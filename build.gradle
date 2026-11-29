@@ -1,7 +1,7 @@
 plugins {
     id 'java-library'
     id 'maven-publish'
-    id 'net.neoforged.moddev' version '2.0.147'
+    id 'net.neoforged.moddev' version '2.0.148'
 }
 
 def releaseTag = System.getenv('TAG')?.trim()
@@ -106,10 +106,10 @@ dependencies {
     // AE2 — publicly available on CurseForge maven. compileOnly: this layer patches AE2 via
     // mixins; AE2 is provided by the modpack at runtime. The pure planner core under
     // `crafting.core` has NO AE2 dependency and is unit-tested standalone.
-    compileOnly "org.appliedenergistics:appliedenergistics2:26.1.12-beta"
+    compileOnly "org.appliedenergistics:appliedenergistics2:26.3.2-alpha"
     if (enableAe2DevRuntime) {
-        runtimeOnly "org.appliedenergistics:appliedenergistics2:26.1.12-beta"
-        runtimeOnly "org.appliedenergistics:guideme:26.1.10-alpha"
+        runtimeOnly "org.appliedenergistics:appliedenergistics2:26.3.2-alpha"
+        runtimeOnly "org.appliedenergistics:guideme:26.3.7-alpha"
     }
 
     // AdvancedAE (+ its compile-time companions) — the lib hosts the batch-CPU mixin/accessors that
@@ -126,7 +126,7 @@ dependencies {
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
     // AE2 API types exercised directly by unit tests (e.g. ByteTracker's AEKeyType);
     // compileOnly deps are absent from the test runtime classpath otherwise.
-    testRuntimeOnly "org.appliedenergistics:appliedenergistics2:26.1.12-beta"
+    testRuntimeOnly "org.appliedenergistics:appliedenergistics2:26.3.2-alpha"
 }
 
 tasks.named('processResources') {
@@ -142,6 +142,7 @@ sourceSets.test.runtimeClasspath += sourceSets.main.runtimeClasspath
 test {
     useJUnitPlatform()
     def fmlClasses = [
+            'IndexedCellConservationStressTest', 'IndexedStorageFastPathTest', 'SmallExactTransferTest',
             'AEFluidKeyComponentPatchTest', 'AEItemKeyComponentPatchTest',
             'AppliedEModuleBatchSupportTest', 'BigIndexedStorageTest',
             'EjectCapabilityRegistryContractTest', 'ExtendedAePlusSuperMatrixBatchBridgeTest',

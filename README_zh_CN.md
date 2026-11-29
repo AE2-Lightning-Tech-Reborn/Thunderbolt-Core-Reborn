@@ -4,16 +4,18 @@
 
 雷电核心：重生 是 AE2 闪电科技：重生 使用的 AE2 优化与底层基础设施模组，也可以单独安装为 AE2 自动合成加速器。
 
-当前是 **Minecraft NeoForge 1.21.1** 分支。如需 Minecraft 1.20.1 与 Forge 版本，请查看 [`1.20.1`](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/tree/1.20.1) 分支。
+当前是 **Minecraft 26.3 / NeoForge** 分支。如需 Minecraft 1.20.1 与 Forge 版本，请查看 [`1.20.1`](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/tree/1.20.1) 分支。
 
 ## 环境要求
 
-- Minecraft `1.21.1`
-- NeoForge `21.1.x`（开发基线：`21.1.219`）
-- Java `21`
-- Applied Energistics 2 `19.2.17`–`19.2.x`
+- Minecraft `26.3`
+- NeoForge `26.3.0.118`（开发基线）
+- Java `25`
+- Applied Energistics 2 `26.3.2-alpha` · GuideME `26.3.7-alpha`
 
 客户端和服务端均需将 雷电核心：重生 与 AE2 放入 `mods` 目录。
+
+[26.3 移植说明与验证范围](docs/port-26.3.md)
 
 ## 主要功能
 
@@ -24,6 +26,9 @@
 - 包含 Advanced AE、NeoECO、AE2 Crafting Tree 和 ExtendedAE Plus 的可选兼容钩子；仅在对应模组存在时加载
 
 ## 配置
+
+V2 会在预算内继续优化可行方案，优先减少配方执行次数，并允许为此使用其他已有库存。
+执行次数相同时，只接受不增加其他材料用量的节省方案。这是有预算限制的优化，不保证全局最优。
 
 通用配置位于 `config/thunderbolt-common.toml`：
 
@@ -36,8 +41,14 @@
 - `-Dthunderbolt.planningTimeoutMs=<毫秒>`：协作退出期限（默认：`3000`）
 - `-Dthunderbolt.planningInterruptGraceMs=<毫秒>`：发送中断前的宽限时间（默认：`2000`）
 - `-Dthunderbolt.planningStopGraceMs=<毫秒>`：超时后到隔离的总宽限时间（默认：`5000`）
-- `-Dthunderbolt.maxCraftSearchWork=<数量>`：规划器搜索工作量上限
+- `-Dthunderbolt.maxCraftSearchWork=<数量>`：规划器搜索工作量上限（默认：`thunderbolt.maxReachablePlanningWork` 的 4 倍，即 `262144`）
 - `-Dthunderbolt.maxCraftDepth=<数量>`：规划深度上限
+- `-Dthunderbolt.feasibleOptimizationStallMs=<毫秒>`：可选的方案优化连续这么久没有把执行次数减少 1% 就停止（默认：`500`；`0` 表示跑满 2.8 秒上限）
+
+## 致谢
+
+感谢 **AdUhTkJm（[AW 项目](https://github.com/AdUhTkJm/AW)）**提供的优化研究与对照案例，
+为减少配方执行次数的改进提供了参考。雷电核心的有界候选仍沿用自身的库存核算与执行验证。
 
 ## 开发构建
 
@@ -53,9 +64,9 @@
 .\gradlew.bat publishToMavenLocal
 ```
 
-- 版本：`2.0.0-beta.2`
-- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt:2.0.0-beta.2`
-- 可分发 JAR：`build/libs/thunderbolt-2.0.0-beta.2.jar`
+- 版本：`2.0.3+26.3`
+- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt:2.0.3+26.3`
+- 可分发 JAR：`build/libs/thunderbolt-2.0.3+26.3.jar`
 
 问题反馈：[GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 许可证：[GNU LGPL 3.0](LICENSE)

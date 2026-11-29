@@ -6,19 +6,21 @@ Thunderbolt Core Reborn is the shared AE2 optimization and infrastructure layer 
 AE2 Lightning Tech Reborn. It can also be installed as a standalone AE2 autocrafting
 accelerator.
 
-This is the **Minecraft NeoForge 1.21.1** branch. For Minecraft 1.20.1 and
+This is the **Minecraft 26.3 / NeoForge** branch. For Minecraft 1.20.1 and
 Forge, see the
 [`1.20.1`](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/tree/1.20.1) branch.
 
 ## Requirements
 
-- Minecraft `1.21.1`
-- NeoForge `21.1.x` (development baseline: `21.1.219`)
-- Java `21`
-- Applied Energistics 2 `19.2.17`–`19.2.x`
+- Minecraft `26.3`
+- NeoForge `26.3.0.118` (development baseline)
+- Java `25`
+- Applied Energistics 2 `26.3.2-alpha` · GuideME `26.3.7-alpha`
 
 Install Thunderbolt Core Reborn and AE2 in the `mods` directory on both the client and
 server.
+
+[26.3 port and test notes (Chinese)](docs/port-26.3.md)
 
 ## Features
 
@@ -33,6 +35,11 @@ server.
   and ExtendedAE Plus; hooks load only when the corresponding mod is present
 
 ## Configuration
+
+V2 improves feasible plans by preferring fewer recipe executions and may use different
+available inventory to shorten a route. At equal execution counts, it only accepts
+material savings without increasing another material's draw. This optimization is bounded
+by the planning budget; it does not guarantee a globally optimal plan.
 
 Common options are written to `config/thunderbolt-common.toml`:
 
@@ -56,7 +63,17 @@ properties:
 - `-Dthunderbolt.planningStopGraceMs=<ms>`: total post-deadline grace before
   isolation (default: `5000`)
 - `-Dthunderbolt.maxCraftSearchWork=<count>`: planner search-work budget
+  (default: 4 × `thunderbolt.maxReachablePlanningWork`, i.e. `262144`)
 - `-Dthunderbolt.maxCraftDepth=<count>`: planner depth limit
+- `-Dthunderbolt.feasibleOptimizationStallMs=<ms>`: stop optional plan
+  optimization once this long passes without cutting executions by 1%
+  (default: `500`; `0` runs to the 2.8 s cap)
+
+## Acknowledgements
+
+Thanks to **AdUhTkJm**, author of [AW](https://github.com/AdUhTkJm/AW), for the
+optimization research and comparison cases that informed our work on reducing recipe
+executions. Thunderbolt's bounded proposals retain its own inventory and execution checks.
 
 ## Development
 
@@ -72,9 +89,9 @@ Publish it to the local Maven repository:
 .\gradlew.bat publishToMavenLocal
 ```
 
-- Version: `2.0.0-beta.2`
-- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt:2.0.0-beta.2`
-- Distributable JAR: `build/libs/thunderbolt-2.0.0-beta.2.jar`
+- Version: `2.0.3+26.3`
+- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt:2.0.3+26.3`
+- Distributable JAR: `build/libs/thunderbolt-2.0.3+26.3.jar`
 
 Issues: [GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 License: [GNU LGPL 3.0](LICENSE)

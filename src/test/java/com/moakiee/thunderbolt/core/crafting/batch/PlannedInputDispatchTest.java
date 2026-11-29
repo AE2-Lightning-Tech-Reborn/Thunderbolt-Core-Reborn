@@ -60,16 +60,12 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
                                 default -> null;
                             });
             var schedule = new TickProviderDispatchSchedule();
-            var scheduleClass = Class.forName(TickProviderDispatchSchedule.class.getName() + "$PatternSchedule");
-            var constructor = scheduleClass.getDeclaredConstructor(List.class);
-            constructor.setAccessible(true);
-            var schedules = TickProviderDispatchSchedule.class.getDeclaredField("patterns");
-            schedules.setAccessible(true);
             // Two providers reserve ten copies; the first receives five. Failure must leave
             // the second half available without attempting the second provider.
             var secondProvider = java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
                     new Class<?>[] {providerType}, java.lang.reflect.Proxy.getInvocationHandler(provider));
-            ((Map) schedules.get(schedule)).put(source, constructor.newInstance(List.of(provider, secondProvider)));
+            schedule.candidates(null, Long.MIN_VALUE, source, () -> List.of(provider,
+                    (appeng.api.networking.crafting.ICraftingProvider) secondProvider));
             var handle = new com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle() {
                 public IPatternDetails details() { return planned; }
                 public long getValue() { return progress[0]; }
@@ -98,6 +94,75 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
             assertEquals(1, calls[0], mode);
             assertEquals(5, held(stock, A), mode);
             assertEquals(10, progress[0], mode);
+        }
+    }
+
+    @Test
+    void dispatchSelectionKeepsSharedSeedOwnershipAndOrdinaryCopyBudgets() {
+        for (boolean shared : List.of(false, true)) {
+            var source = pattern(new Input(new AEKey[]{A}, 1, false, shared ? A : null), input(1, B));
+            var planned = new PlannedInputPattern(source, List.of(Map.of(A, 1L), Map.of(B, 1L)));
+            var stock = inventory(shared ? 1 : 20, 20);
+            var waiting = inventory(0, 0);
+            var calls = new java.util.ArrayList<String>();
+            class Provider implements com.moakiee.thunderbolt.api.crafting.batch.IBatchCraftingProvider {
+                final String name;
+                final long capacity;
+                final com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode mode;
+                Provider(String name, long capacity, boolean unbounded) {
+                    this.name = name;
+                    this.capacity = capacity;
+                    this.mode = unbounded ? com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode.UNBOUNDED
+                            : com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode.NORMAL;
+                }
+                public List<IPatternDetails> getAvailablePatterns() { return List.of(source); }
+                public boolean isBusy() { return false; }
+                public boolean supportsSharedBatchInputs() { return true; }
+                public long getBatchCapacity(IPatternDetails details) { return capacity; }
+                public com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode getBatchDispatchMode(IPatternDetails details) {
+                    return mode;
+                }
+                public long pushBatch(IPatternDetails details, KeyCounter[] inputs, long copies) {
+                    assertSame(source, details);
+                    assertEquals(1, inputs[0].get(A));
+                    assertEquals(1, inputs[1].get(B));
+                    calls.add(name + ":" + copies);
+                    return 0;
+                }
+            }
+            var providers = List.<appeng.api.networking.crafting.ICraftingProvider>of(
+                    new Provider("normal-large", 20, false), new Provider("unbounded-small", 3, true),
+                    new Provider("unbounded-large", 5, true), new Provider("unbounded-tie", 5, true));
+            var schedule = new TickProviderDispatchSchedule();
+            schedule.beginTick(0);
+            schedule.candidates(null, 0, source, () -> providers);
+            var remaining = new long[]{20};
+            var task = new com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle() {
+                public IPatternDetails details() { return planned; }
+                public long getValue() { return remaining[0]; }
+                public void setValue(long value) { remaining[0] = value; }
+            };
+            var job = new com.moakiee.thunderbolt.api.crafting.batch.BatchJobView() {
+                public Level level() { return null; }
+                public java.util.UUID craftingId() { return null; }
+                public java.util.Iterator<com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle> taskIterator() {
+                    return List.<com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle>of(task).iterator();
+                }
+                public ListCraftingInventory waitingFor() { return waiting; }
+                public void addContainerMaxItems(long count, AEKeyType type) { }
+            };
+            var energyType = appeng.api.networking.energy.IEnergyService.class;
+            var energy = (appeng.api.networking.energy.IEnergyService) java.lang.reflect.Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[]{energyType},
+                    (proxy, method, args) -> method.getName().equals("extractAEPower") ? args[0] : null);
+            var result = BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH,
+                    null, energy, job, stock, new java.util.HashMap<>(), () -> {}, Map.of(), 10, 7, false, schedule);
+            assertEquals(shared ? 5 : 7, result.dispatchedCopies());
+            assertEquals(shared ? List.of("unbounded-large:5") : List.of("unbounded-small:3", "unbounded-large:4"), calls);
+            assertEquals(shared ? 15 : 13, remaining[0]);
+            assertEquals(shared ? 0 : 13, held(stock, A));
+            assertEquals(shared ? 15 : 13, held(stock, B));
+            assertEquals(shared ? 1 : 0, held(waiting, A));
         }
     }
 
@@ -274,46 +339,29 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
     }
 
     @Test
-    void persistedMixedAllocationStillProtectsItsSiblingAfterReload() throws Exception {
-        if (net.neoforged.fml.loading.LoadingModList.get() == null) {
-            net.neoforged.fml.loading.LoadingModList.of(List.of(), List.of(), List.of(), List.of(), List.of(), Map.of());
-        }
-        net.minecraft.SharedConstants.tryDetectVersion();
-        net.minecraft.server.Bootstrap.bootStrap();
-        var registryField = appeng.api.stacks.AEKeyTypesInternal.class.getDeclaredField("registry");
-        registryField.setAccessible(true);
-        var previous = registryField.get(null);
-        // Resolve through the current registry even if AE2 memoizes this codec after this test.
-        var typeCodec = Identifier.CODEC.xmap(
-                id -> appeng.api.stacks.AEKeyTypesInternal.getRegistry().getValue(id), AEKeyType::getId);
-        var registry = java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[] {net.minecraft.core.Registry.class}, (proxy, method, args) -> switch (method.getName()) {
-                    case "byNameCodec" -> typeCodec;
-                    case "getValue" -> TestKey.TYPE;
-                    default -> throw new UnsupportedOperationException(method.getName());
-                });
-        registryField.set(null, registry);
-        try {
-            net.minecraft.core.HolderLookup.Provider lookups = net.minecraft.core.RegistryAccess.EMPTY;
-            var source = pattern(input(3, B, A));
-            var planned = new PlannedInputPattern(source, List.of(Map.of(A, 1L, B, 2L)));
-            var tag = new CompoundTag();
-            planned.writeToTag(tag, lookups);
-            var restored = (PlannedInputPattern) PlannedInputPattern.readFromTag(source, tag, lookups);
-            assertEquals(planned.allocations(), restored.allocations());
-            var inventory = inventory(4, 10);
-            var result = ParallelBatchCpuHelper.bulkExtract(restored, inventory, 4, false, Map.of(), null);
-            assertNotNull(result);
-            assertEquals(4, result.scaledInputs[0].get(A));
-            assertEquals(8, result.scaledInputs[0].get(B));
-            assertEquals(2, held(inventory, B));
-            var invalid = tag.copy();
-            invalid.putString(PlannedInputPattern.NBT_INPUTS, "invalid");
-            assertThrows(IllegalArgumentException.class,
-                    () -> PlannedInputPattern.readFromTag(source, invalid, lookups));
-        } finally {
-            registryField.set(null, previous);
-        }
+    void persistedMixedAllocationStillProtectsItsSiblingAfterReload() {
+        // This is an FML test: round-trip registered keys instead of replacing AE2's global registry.
+        var first = appeng.api.stacks.AEItemKey.of(net.minecraft.world.item.Items.IRON_INGOT);
+        var second = appeng.api.stacks.AEItemKey.of(net.minecraft.world.item.Items.GOLD_INGOT);
+        var lookups = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+        var source = pattern(input(3, second, first));
+        var planned = new PlannedInputPattern(source, List.of(Map.of(first, 1L, second, 2L)));
+        var tag = new CompoundTag();
+        planned.writeToTag(tag, lookups);
+        var restored = (PlannedInputPattern) PlannedInputPattern.readFromTag(source, tag, lookups);
+        assertEquals(planned.allocations(), restored.allocations());
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.insert(first, 4, Actionable.MODULATE);
+        inventory.insert(second, 10, Actionable.MODULATE);
+        var result = ParallelBatchCpuHelper.bulkExtract(restored, inventory, 4, false, Map.of(), null);
+        assertNotNull(result);
+        assertEquals(4, result.scaledInputs[0].get(first));
+        assertEquals(8, result.scaledInputs[0].get(second));
+        assertEquals(2, held(inventory, second));
+        var invalid = tag.copy();
+        invalid.putString(PlannedInputPattern.NBT_INPUTS, "invalid");
+        assertThrows(IllegalArgumentException.class, () -> PlannedInputPattern.readFromTag(source, invalid, lookups));
     }
 
     private static ListCraftingInventory inventory(long a, long b) {
