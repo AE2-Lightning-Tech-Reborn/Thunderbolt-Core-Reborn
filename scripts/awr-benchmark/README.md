@@ -1,5 +1,7 @@
 # AWR → Thunderbolt v2 benchmark
 
+For the combined vanilla/small/NAST/ATM regression run, generated complex structural workloads, industrial modpack corpora, and the `smoke` / `optimization` (12-request core) / `extended` (52-request) / `full` (556-request) profiles, see [planner stress workloads and optimization benchmarks](../../docs/planner-complex-workloads.zh-CN.md). That entry point adds witnessed feasible inventories, certified shortages, and exact batch-cost comparisons using this adapter.
+
 This portable entry point runs the current Thunderbolt checkout against `.awr` v1–v3 data and saved benchmark manifests. It imports the selected trusted `awrlib.py` and calls `Graph(path).prepare()`; it does not duplicate AW's parser or normalization. No Minecraft process or native CP-SAT runtime starts. The default and only engine in this runner is `tb-v2`.
 
 ## Run
@@ -64,4 +66,4 @@ The adapter preserves prepared multi-output material columns, execution costs, t
 
 `python3 scripts/awr-benchmark/test_adapter.py --awrlib /path/to/awrlib.py` checks actual v1/v2/v3 miniature files, old-reader defaults, weighted multi-output serialization, and rejection of malformed tags, outputs, and costs. It does not start Java or Gradle.
 
-`TestAwrBench.java` is a standalone Java check compiled alongside `AwrBench.java` with the runner's generated classpath. Its main class is `com.moakiee.thunderbolt.core.crafting.planner.TestAwrBench`. It verifies secondary-output discovery, reuse of both joint outputs, shared source identity, summed anchor counts, weighted costs, explicit tags, legacy binary input, and replay with seeds and zero-input recipes.
+`TestAwrBench.java` is a standalone Java check compiled alongside `AwrBench.java` with the runner's generated classpath. Its main class is `com.moakiee.thunderbolt.core.crafting.planner.TestAwrBench`. It verifies secondary-output discovery, reuse of both joint outputs, shared source identity, summed anchor counts, weighted costs, explicit tags, legacy binary input, replay with seeds and zero-input recipes, and sparse request selection with exact ordering and rejection of unknown or duplicate requests.

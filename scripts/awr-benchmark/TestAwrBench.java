@@ -53,7 +53,28 @@ public final class TestAwrBench {
         reject(new Recipe(1, 1, 0, new long[0][], new long[][]{{0, 1}}));
         reject(new Recipe(1, 1, 1, new long[][]{{1, 2}}, new long[][]{{0, 1}}));
         reject(new Recipe(4, 1, 0, new long[][]{{2, 1}}, new long[][]{{0, 1}}));
+        checkSelection();
         System.out.println("PASS AWR adapter: legacy, weighted multi-output anchors, summed physical firings, tags, replay, malformed input");
+    }
+
+    static void checkSelection() {
+        var config = AwrBench.JSON.fromJson("""
+                {"stock_paths":{"empty":"unused","rich":"unused"},
+                 "query_selection":["rich/2/1000000","empty/1/1"]}
+                """, com.google.gson.JsonObject.class);
+        var queries = List.of(new AwrBench.Query(0, "first", 1), new AwrBench.Query(1, "second", 1000000));
+        var selected = AwrBench.selectRequests(config, queries);
+        check(selected.equals(List.of(new AwrBench.Request("rich", queries.get(1)),
+                new AwrBench.Request("empty", queries.get(0)))), "exact sparse selection and order");
+        config.remove("query_selection");
+        check(AwrBench.selectRequests(config, queries).size() == 4, "full Cartesian selection retained");
+        for (String invalid : List.of("[]", "[\"rich/2/1\"]", "[\"absent/1/1\"]",
+                "[\"rich/2/1000000\",\"rich/2/1000000\"]")) {
+            config.add("query_selection", AwrBench.JSON.fromJson(invalid, com.google.gson.JsonArray.class));
+            try { AwrBench.selectRequests(config, queries); }
+            catch (IllegalArgumentException expected) { continue; }
+            throw new AssertionError("invalid selection accepted: " + invalid);
+        }
     }
 
     static void checkRow(AwrBench.InputGraph input, Map<Integer, Long> stock, int target, long amount,
