@@ -50,11 +50,16 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
         if (!result.handled()) {
             return PlanningAttempt.DECLINE;
         }
-        if (result.plan() != null) {
-            reusableStock.put(result.plan(), result.usedReusableStock());
-        }
-        if (result.simulationFallback() != null) {
-            reusableStock.put(result.simulationFallback(), result.usedReusableStock());
+        if (result.usedReusableStock().isEmpty()) {
+            if (!reusableStock.isEmpty()) {
+                reusableStock.remove(result.plan());
+                reusableStock.remove(result.simulationFallback());
+            }
+        } else {
+            if (result.plan() != null) reusableStock.put(result.plan(), result.usedReusableStock());
+            if (result.simulationFallback() != null) {
+                reusableStock.put(result.simulationFallback(), result.usedReusableStock());
+            }
         }
         return new PlanningAttempt(
                 PlanningAttempt.Status.HANDLED, result.plan(), result.simulationFallback());

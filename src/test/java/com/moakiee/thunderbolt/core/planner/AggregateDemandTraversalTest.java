@@ -13,6 +13,45 @@ import org.junit.jupiter.api.Test;
 
 class AggregateDemandTraversalTest {
     @Test
+    void nestedBoundaryKeepsTheOuterPendingSharedDemand() {
+        var source = new ReusableStockSource("host", "pool");
+        for (long amount : new long[] {1, 2, 7, 1_000_000}) {
+            var shared = new CraftPattern<>("shared", 3, List.of(CraftInput.of("raw", 3)), "shared");
+            var graph = CraftGraph.<String>builder().pattern(shared)
+                    .pattern("inner", 1, List.of(CraftInput.of("shared", 2)))
+                    .pattern("boundary", 1, List.of(CraftInput.returned("inner-tool", 1),
+                            CraftInput.of("inner", 1)))
+                    .pattern("outer", 1, List.of(CraftInput.of("boundary", 1), CraftInput.of("shared", 1)))
+                    .pattern("T", 1, List.of(CraftInput.returnedFrom("tool", 1, source),
+                            CraftInput.of("outer", 1)))
+                    .stock("raw", 3 * amount).reusableStock("host", "tool", 1)
+                    .reusableStockRoute(source, "tool", List.of("tool"))
+                    .stock("inner-tool", 1).build();
+            boolean[] nested = {false};
+            var context = new PlanningAttemptContext() {
+                public long deadlineNanos() { return Long.MAX_VALUE; }
+                public void report(PlanningDiagnosticSnapshot snapshot) {}
+                public void checkpoint() {
+                    if (!nested[0]) nested[0] = StackWalker.getInstance().walk(frames -> frames.filter(frame ->
+                            frame.getClassName().equals(CraftPlannerV2.class.getName())
+                                    && frame.getMethodName().equals("obtainAggregate")).count() > 1);
+                }
+            };
+            PlanningResult<String> result;
+            try (var ignored = PlanningCancellation.bind(context)) {
+                var session = new CraftPlannerV2.PlanningSession<String>();
+                session.optimizeFeasible = false;
+                result = CraftPlannerV2.planDetailed(graph, "T", amount, session);
+            }
+            assertTrue(nested[0], "exercise a nested aggregate boundary");
+            assertTrue(result.plan().feasible());
+            assertFalse(result.plan().budgetExhausted());
+            assertEquals(Map.of("raw", 3 * amount, "inner-tool", 1L), result.plan().usedStock());
+            assertEquals(amount, result.plan().firings().get(shared));
+        }
+    }
+
+    @Test
     void independentConesDoNotRescanEverySibling() {
         long small = checkpointsForIndependentCones(128);
         long large = checkpointsForIndependentCones(512);

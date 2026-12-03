@@ -2,6 +2,7 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
@@ -10,6 +11,54 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 class BoundedIntegerLinearSolverTest {
+
+    @Test
+    void sparseRowsPreserveTheSolutionOrderAndLogicalWorkCharge() {
+        int variables = 97;
+        long[] demand = new long[variables];
+        demand[0] = 2;
+        demand[73] = 4;
+        long[] supply = new long[variables];
+        supply[73] = -3;
+        supply[96] = 3;
+        long[] cap = new long[variables];
+        cap[96] = -1;
+        var dense = List.of(row(18, demand), row(0, supply), row(-4, cap), row(0, new long[variables]));
+        var sparse = List.of(
+                BoundedIntegerLinearSolver.Constraint.sparse(variables, new int[] {0, 73}, new long[] {2, 4}, 18),
+                BoundedIntegerLinearSolver.Constraint.sparse(variables, new int[] {73, 96}, new long[] {-3, 3}, 0),
+                BoundedIntegerLinearSolver.Constraint.sparse(variables, new int[] {96}, new long[] {-1}, -4),
+                BoundedIntegerLinearSolver.Constraint.sparse(variables, new int[0], new long[0], 0));
+
+        for (long work : new long[] {variables - 1, variables * 2L, 2_000_000}) {
+            var a = BoundedIntegerLinearSolver.solve(variables, dense, 100, 64,
+                    BoundedIntegerLinearSolver.WorkBudget.bounded(100_000, work, Long.MAX_VALUE));
+            var b = BoundedIntegerLinearSolver.solve(variables, sparse, 100, 64,
+                    BoundedIntegerLinearSolver.WorkBudget.bounded(100_000, work, Long.MAX_VALUE));
+            assertEquals(a.status(), b.status());
+            assertEquals(a.visitedNodes(), b.visitedNodes());
+            assertArrayEquals(a.values(), b.values());
+        }
+
+        var empty = BoundedIntegerLinearSolver.Constraint.sparse(variables, new int[0], new long[0], 1);
+        assertEquals(BoundedIntegerLinearSolver.Status.INFEASIBLE,
+                BoundedIntegerLinearSolver.solve(variables, List.of(empty), 100, 64).status());
+    }
+
+    @Test
+    void sparseRowsRetainSignedLongCoefficientsAndOwnTheirContents() {
+        int[] columns = {1, 3};
+        long[] values = {Long.MIN_VALUE, Long.MAX_VALUE};
+        var sparse = BoundedIntegerLinearSolver.Constraint.sparse(5, columns, values, -1);
+        columns[0] = 2;
+        values[1] = 0;
+        long[] dense = {0, Long.MIN_VALUE, 0, Long.MAX_VALUE, 0};
+        assertArrayEquals(dense, sparse.coefficients());
+        sparse.coefficients()[1] = 0;
+        assertArrayEquals(dense, sparse.coefficients());
+        assertThrows(IllegalArgumentException.class, () -> BoundedIntegerLinearSolver.Constraint.sparse(
+                5, new int[] {1, 1}, new long[] {2, 3}, 0));
+    }
 
     @Test
     void aSharedResourceRowReplacesItsRedundantIndividualBounds() {

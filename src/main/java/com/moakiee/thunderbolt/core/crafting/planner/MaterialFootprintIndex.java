@@ -1,6 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -69,10 +69,10 @@ final class MaterialFootprintIndex {
             }
         }
 
-        FootprintInterner interner = new FootprintInterner();
+        FootprintInterner interner = new FootprintInterner(order.size() * 2);
         int[] scratchIds = new int[8];
         long[] scratchAmounts = new long[8];
-        Map<K, Integer> footprintByKey = new HashMap<>();
+        Map<K, Integer> footprintByKey = HashMap.newHashMap(order.size());
         int patternsVisited = 0;
         for (int i = order.size() - 1; i >= 0; i--) {
             PlanningCancellation.check();
@@ -114,6 +114,9 @@ final class MaterialFootprintIndex {
         return java.util.Collections.unmodifiableMap(footprints);
     }
 
+    private static final int[] EMPTY_INTS = new int[0];
+    private static final long[] EMPTY_LONGS = new long[0];
+
     private static <K> Integer materialFootprint(
             CraftPattern<K> pattern,
             Map<K, Integer> footprintByKey,
@@ -121,38 +124,68 @@ final class MaterialFootprintIndex {
         if (!pattern.byproducts().isEmpty()) {
             return null;
         }
-
-        if (pattern.inputs().size() <= scratchIds.length) {
-            int size = 0;
-            // Small recipes share sorted scratch storage; size limits all reads to this recipe.
-            var inputs = pattern.inputs();
-            for (int slot = 0; slot < inputs.size(); slot++) {
-                CraftInput<K> input = inputs.get(slot);
-                if (input.returned() || input.remainder() != null
-                        || input.reusableStockSource() != null) return null;
-                Integer footprint = footprintByKey.get(input.key());
-                if (footprint == null) return null;
-                int at = 0;
-                while (at < size && scratchIds[at] < footprint) at++;
-                if (at < size && scratchIds[at] == footprint) {
-                    if (Long.MAX_VALUE - scratchAmounts[at] < input.amount()) return null;
-                    scratchAmounts[at] += input.amount();
-                } else {
-                    System.arraycopy(scratchIds, at, scratchIds, at + 1, size - at);
-                    System.arraycopy(scratchAmounts, at, scratchAmounts, at + 1, size - at);
-                    scratchIds[at] = footprint;
-                    scratchAmounts[at] = input.amount();
-                    size++;
-                }
-            }
-            List<MaterialTerm> terms = new ArrayList<>(size);
-            for (int at = 0; at < size; at++) terms.add(new MaterialTerm(scratchIds[at], scratchAmounts[at]));
-            return interner.intern(new MaterialRecipe(pattern.outputAmount(), List.copyOf(terms)));
+        var inputs = pattern.inputs();
+        int inputCount = inputs.size();
+        if (inputCount == 1) {
+            CraftInput<K> input = inputs.get(0);
+            if (input.returned() || input.remainder() != null
+                    || input.reusableStockSource() != null) return null;
+            Integer footprint = footprintByKey.get(input.key());
+            if (footprint == null) return null;
+            return interner.internSingle(pattern.outputAmount(), footprint.intValue(), input.amount());
         }
+        if (inputCount <= scratchIds.length) {
+            return narrowMaterialFootprint(pattern, inputs, inputCount, footprintByKey, interner, scratchIds, scratchAmounts);
+        }
+        return wideMaterialFootprint(pattern, inputs, footprintByKey, interner);
+    }
+
+    private static <K> Integer narrowMaterialFootprint(
+            CraftPattern<K> pattern,
+            List<CraftInput<K>> inputs,
+            int inputCount,
+            Map<K, Integer> footprintByKey,
+            FootprintInterner interner, int[] scratchIds, long[] scratchAmounts) {
+        int size = 0;
+        // Small recipes share sorted scratch storage; size limits all reads to this recipe.
+        for (int slot = 0; slot < inputCount; slot++) {
+            CraftInput<K> input = inputs.get(slot);
+            if (input.returned() || input.remainder() != null
+                    || input.reusableStockSource() != null) return null;
+            Integer footprint = footprintByKey.get(input.key());
+            if (footprint == null) return null;
+            int fp = footprint.intValue();
+            int at = 0;
+            while (at < size && scratchIds[at] < fp) at++;
+            if (at < size && scratchIds[at] == fp) {
+                if (Long.MAX_VALUE - scratchAmounts[at] < input.amount()) return null;
+                scratchAmounts[at] += input.amount();
+            } else {
+                System.arraycopy(scratchIds, at, scratchIds, at + 1, size - at);
+                System.arraycopy(scratchAmounts, at, scratchAmounts, at + 1, size - at);
+                scratchIds[at] = fp;
+                scratchAmounts[at] = input.amount();
+                size++;
+            }
+        }
+        if (size == 1) {
+            return interner.internSingle(pattern.outputAmount(), scratchIds[0], scratchAmounts[0]);
+        }
+        if (size == 0) {
+            return interner.intern(new MaterialRecipe(pattern.outputAmount(), EMPTY_INTS, EMPTY_LONGS));
+        }
+        return interner.intern(new MaterialRecipe(pattern.outputAmount(),
+                Arrays.copyOf(scratchIds, size), Arrays.copyOf(scratchAmounts, size)));
+    }
+
+    private static <K> Integer wideMaterialFootprint(
+            CraftPattern<K> pattern,
+            List<CraftInput<K>> inputs,
+            Map<K, Integer> footprintByKey,
+            FootprintInterner interner) {
         Map<Integer, Long> amounts = new HashMap<>();
         int inputIndex = 0;
-        var inputs = pattern.inputs();
-        for (int slot = 0; slot < inputs.size(); slot++) {
+        for (int slot = 0, inputCount = inputs.size(); slot < inputCount; slot++) {
             CraftInput<K> input = inputs.get(slot);
             if ((++inputIndex & 255) == 0) PlanningCancellation.check();
             if (input.returned() || input.remainder() != null
@@ -169,14 +202,26 @@ final class MaterialFootprintIndex {
             }
             amounts.put(inputFootprint, previous + input.amount());
         }
-
-        List<MaterialTerm> terms = new ArrayList<>(amounts.size());
-        for (Map.Entry<Integer, Long> entry : amounts.entrySet()) {
-            if ((++inputIndex & 255) == 0) PlanningCancellation.check();
-            terms.add(new MaterialTerm(entry.getKey(), entry.getValue()));
+        if (amounts.size() == 1) {
+            Map.Entry<Integer, Long> only = amounts.entrySet().iterator().next();
+            return interner.internSingle(pattern.outputAmount(), only.getKey().intValue(), only.getValue().longValue());
         }
-        terms.sort((left, right) -> Integer.compare(left.footprint(), right.footprint()));
-        return interner.intern(new MaterialRecipe(pattern.outputAmount(), List.copyOf(terms)));
+        return internWideMulti(pattern.outputAmount(), amounts, inputIndex, interner);
+    }
+
+    private static Integer internWideMulti(
+            long outputAmount, Map<Integer, Long> amounts, int inputIndex, FootprintInterner interner) {
+        int size = amounts.size();
+        int[] ids = new int[size];
+        int k = 0;
+        for (Integer id : amounts.keySet()) ids[k++] = id;
+        Arrays.sort(ids);
+        long[] amts = new long[size];
+        for (int i = 0; i < size; i++) {
+            if ((++inputIndex & 255) == 0) PlanningCancellation.check();
+            amts[i] = amounts.get(ids[i]);
+        }
+        return interner.intern(new MaterialRecipe(outputAmount, ids, amts));
     }
 
     private record MaterialLeaf(Object key) {
@@ -185,20 +230,198 @@ final class MaterialFootprintIndex {
     private record MaterialTerm(int footprint, long amount) {
     }
 
-    private record MaterialRecipe(long outputAmount, List<MaterialTerm> inputs) {
+    private static final class MaterialRecipe {
+        final long outputAmount;
+        final int[] ids;
+        final long[] amounts;
+        final int hash;
+
+        MaterialRecipe(long outputAmount, int[] ids, long[] amounts) {
+            this.outputAmount = outputAmount;
+            this.ids = ids;
+            this.amounts = amounts;
+            int h = Long.hashCode(outputAmount);
+            h = 31 * h + Arrays.hashCode(ids);
+            h = 31 * h + Arrays.hashCode(amounts);
+            this.hash = h;
+        }
+
+        MaterialRecipe(long outputAmount, List<MaterialTerm> inputs) {
+            this(outputAmount, toIds(inputs), toAmounts(inputs));
+        }
+
+        private static int[] toIds(List<MaterialTerm> inputs) {
+            int[] result = new int[inputs.size()];
+            for (int i = 0; i < result.length; i++) result[i] = inputs.get(i).footprint();
+            return result;
+        }
+
+        private static long[] toAmounts(List<MaterialTerm> inputs) {
+            long[] result = new long[inputs.size()];
+            for (int i = 0; i < result.length; i++) result[i] = inputs.get(i).amount();
+            return result;
+        }
+
+        @Override
+        public int hashCode() { return hash; }
+
+        @Override
+        public boolean equals(Object obj) {
+            return obj instanceof MaterialRecipe other
+                    && hash == other.hash
+                    && outputAmount == other.outputAmount
+                    && Arrays.equals(ids, other.ids)
+                    && Arrays.equals(amounts, other.amounts);
+        }
     }
 
     private static final class FootprintInterner {
-        private final Map<Object, Integer> ids = new HashMap<>();
+        private final Map<Object, Integer> ids;
+        private final SingleInputTable singleTable;
+        private int nextId = 1;
 
-        private int intern(Object shape) {
+        FootprintInterner() {
+            this(16);
+        }
+
+        FootprintInterner(int expected) {
+            this.ids = HashMap.newHashMap(Math.max(16, expected));
+            this.singleTable = new SingleInputTable(Math.max(16, expected >>> 1));
+        }
+
+        Integer allocateId() {
+            return Integer.valueOf(nextId++);
+        }
+
+        private Integer intern(Object shape) {
             Integer existing = ids.get(shape);
             if (existing != null) {
                 return existing;
             }
-            int id = ids.size() + 1;
+            Integer id = allocateId();
             ids.put(shape, id);
             return id;
+        }
+
+        private Integer internSingle(long outputAmount, int inputId, long inputAmount) {
+            return singleTable.intern(outputAmount, inputId, inputAmount, this);
+        }
+
+        Integer lookup(Object shape) {
+            if (shape instanceof MaterialRecipe recipe && recipe.ids.length == 1) {
+                return singleTable.get(recipe.outputAmount, recipe.ids[0], recipe.amounts[0]);
+            }
+            return ids.get(shape);
+        }
+    }
+
+    /** Primitive open-addressing table for single-input canonical signatures. */
+    private static final class SingleInputTable {
+        private final int initialCapacity;
+        private long[] outAmounts;
+        private int[] inIds;
+        private long[] inAmounts;
+        private Integer[] values;
+        private int size;
+        private int resizeThreshold;
+
+        SingleInputTable(int expectedEntries) {
+            this.initialCapacity = tableSizeFor(expectedEntries);
+        }
+
+        private static int tableSizeFor(int expectedEntries) {
+            long needed = Math.max(16L, ((long) expectedEntries * 3L) / 2L + 1L);
+            if (needed >= (1L << 30)) return 1 << 30;
+            int cap = 16;
+            while (cap < needed) cap <<= 1;
+            return cap;
+        }
+
+        private static int mixHash(long outputAmount, int inputId, long inputAmount) {
+            long h = outputAmount * 0x9E3779B97F4A7C15L;
+            h ^= (inputAmount + 0x9E3779B97F4A7C15L) * 0xBF58476D1CE4E5B9L;
+            h ^= (inputId * 0x94D049BB133111EBL);
+            h ^= (h >>> 32);
+            int x = (int) h;
+            return x ^ (x >>> 16);
+        }
+
+        private void init(int capacity) {
+            this.outAmounts = new long[capacity];
+            this.inIds = new int[capacity];
+            this.inAmounts = new long[capacity];
+            this.values = new Integer[capacity];
+            this.resizeThreshold = (int) (((long) capacity * 2L) / 3L);
+        }
+
+        Integer intern(long outputAmount, int inputId, long inputAmount, FootprintInterner owner) {
+            if (values == null) {
+                init(initialCapacity);
+            }
+            int mask = values.length - 1;
+            int slot = mixHash(outputAmount, inputId, inputAmount) & mask;
+            while (true) {
+                Integer existing = values[slot];
+                if (existing == null) {
+                    Integer id = owner.allocateId();
+                    outAmounts[slot] = outputAmount;
+                    inIds[slot] = inputId;
+                    inAmounts[slot] = inputAmount;
+                    values[slot] = id;
+                    if (++size > resizeThreshold) {
+                        rehash();
+                    }
+                    return id;
+                }
+                if (inIds[slot] == inputId
+                        && outAmounts[slot] == outputAmount
+                        && inAmounts[slot] == inputAmount) {
+                    return existing;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        Integer get(long outputAmount, int inputId, long inputAmount) {
+            if (values == null) {
+                return null;
+            }
+            int mask = values.length - 1;
+            int slot = mixHash(outputAmount, inputId, inputAmount) & mask;
+            while (true) {
+                Integer existing = values[slot];
+                if (existing == null) {
+                    return null;
+                }
+                if (inIds[slot] == inputId
+                        && outAmounts[slot] == outputAmount
+                        && inAmounts[slot] == inputAmount) {
+                    return existing;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        private void rehash() {
+            long[] oldOut = outAmounts;
+            int[] oldIn = inIds;
+            long[] oldAmt = inAmounts;
+            Integer[] oldVal = values;
+            int newCap = oldVal.length << 1;
+            init(newCap);
+            int mask = newCap - 1;
+            for (int i = 0; i < oldVal.length; i++) {
+                Integer v = oldVal[i];
+                if (v == null) continue;
+                int slot = mixHash(oldOut[i], oldIn[i], oldAmt[i]) & mask;
+                while (values[slot] != null) {
+                    slot = (slot + 1) & mask;
+                }
+                outAmounts[slot] = oldOut[i];
+                inIds[slot] = oldIn[i];
+                inAmounts[slot] = oldAmt[i];
+                values[slot] = v;
+            }
         }
     }
 }

@@ -164,6 +164,172 @@ class PositiveFeedbackIndexTest {
         }
     }
 
+    @Test
+    void ringGraphWithAlternateRefillRoutesMatchesPerRecipeSuppressedKeys() throws Exception {
+        var c1 = new CraftPattern<>("T1", 1, List.of(CraftInput.of("A", 2)),
+                List.of(CraftOutput.of("B", 1), CraftOutput.of("D", 1)), "c1");
+        var c2 = new CraftPattern<>("T2", 1, List.of(CraftInput.of("A", 1)),
+                List.of(CraftOutput.of("B", 1), CraftOutput.of("E", 1)), "c2");
+        var c3 = new CraftPattern<>("T3", 1, List.of(CraftInput.of("X", Sat.SAT / 2)),
+                List.of(CraftOutput.of("Y", 1)), "c3");
+
+        // Alternate refill routes for A (including duplicate-slot Sat.add aggregation and ring back-edges).
+        var refillNonGainDup = new CraftPattern<>("A", 2,
+                List.of(CraftInput.of("B", 1), CraftInput.of("B", 1)), "refill-non-gain-dup");
+        var refillAltC2Only = new CraftPattern<>("A", 3, List.of(CraftInput.of("B", 2)), "refill-c2-only");
+        var refillAltBoth = new CraftPattern<>("A", 3, List.of(CraftInput.of("B", 1)), "refill-both");
+        var refillRingD = new CraftPattern<>("A", 5, List.of(CraftInput.of("D", 1)), "refill-d");
+        var refillRingENonGain = new CraftPattern<>("A", 3, List.of(CraftInput.of("E", 3)), "refill-e");
+        // Close a multi-node ring through T1 -> A -> B -> T1.
+        var ringLink = new CraftPattern<>("B", 1, List.of(CraftInput.of("T1", 1)),
+                List.of(CraftOutput.of("A", 1)), "ring-link");
+
+        // Multi-candidate refill bucket for X: largest ratio saturates while smaller batch still gains.
+        var refillXSat = new CraftPattern<>("X", Long.MAX_VALUE, List.of(CraftInput.of("Y", 4)), "refill-x-sat");
+        var refillXSmallGain = new CraftPattern<>("X", Sat.SAT - 1, List.of(CraftInput.of("Y", 1)), "refill-x-small");
+        var refillXNoGain = new CraftPattern<>("X", 1, List.of(CraftInput.of("Y", 2)), "refill-x-nogain");
+
+        var root = new CraftPattern<>("ROOT", 1,
+                List.of(CraftInput.of("T1", 1), CraftInput.of("T2", 1), CraftInput.of("T3", 1)), "root");
+        var allPatterns = List.of(c1, c2, c3, refillNonGainDup, refillAltC2Only, refillAltBoth,
+                refillRingD, refillRingENonGain, ringLink, refillXSat, refillXSmallGain, refillXNoGain, root);
+        var builder = CraftGraph.<String>builder();
+        allPatterns.forEach(builder::pattern);
+        var graph = builder.build();
+
+        // 1. Uncut graph: verify exact per-recipe suppressed byproduct sets.
+        var uncut = suppressed(graph, Map.of(), "ROOT", false);
+        assertEquals(Set.of("B", "D"), uncut.get(c1));
+        assertEquals(Set.of("B"), uncut.get(c2));
+        assertEquals(Set.of("Y"), uncut.get(c3));
+        assertNull(uncut.get(ringLink));
+        assertSuppressedEquals(oracle(allPatterns, null, graph), uncut, "uncut");
+
+        // 2. Cut removes refillAltBoth & refillXSmallGain; alternate refillAltC2Only keeps C2's B suppressed,
+        //    while C1 loses B (retaining D) and C3 loses Y because refillXSat saturates both sides.
+        Map<String, List<CraftPattern<String>>> cut1 = Map.of(
+                "ROOT", List.of(root),
+                "T1", List.of(c1),
+                "T2", List.of(c2),
+                "T3", List.of(c3),
+                "A", List.of(refillNonGainDup, refillAltC2Only, refillRingD, refillRingENonGain),
+                "B", List.of(ringLink),
+                "X", List.of(refillXSat, refillXNoGain));
+        var afterCut1 = suppressed(graph, cut1, "ROOT", true);
+        assertEquals(Set.of("D"), afterCut1.get(c1));
+        assertEquals(Set.of("B"), afterCut1.get(c2));
+        assertNull(afterCut1.get(c3));
+        assertSuppressedEquals(oracle(allPatterns, cut1, graph), afterCut1, "cut1");
+
+        // 3. Cut also removes refillAltC2Only; only C1 retains D.
+        Map<String, List<CraftPattern<String>>> cut2 = Map.of(
+                "ROOT", List.of(root),
+                "T1", List.of(c1),
+                "T2", List.of(c2),
+                "T3", List.of(c3),
+                "A", List.of(refillNonGainDup, refillRingD, refillRingENonGain),
+                "B", List.of(ringLink),
+                "X", List.of(refillXNoGain));
+        var afterCut2 = suppressed(graph, cut2, "ROOT", true);
+        assertEquals(Set.of("D"), afterCut2.get(c1));
+        assertNull(afterCut2.get(c2));
+        assertNull(afterCut2.get(c3));
+        assertSuppressedEquals(oracle(allPatterns, cut2, graph), afterCut2, "cut2");
+    }
+
+    @Test
+    void singleSlotFastPathAndReusedScratchBuffersMatchOracleAcrossCutAndUncutViews() throws Exception {
+        // 1x1 ordinary gain, 1x1 ordinary non-gain, 1x1 returned, 1x1 finite-use, 1x1 remainder.
+        var oneGain = new CraftPattern<>("O1", 1, List.of(CraftInput.of("A", 1)),
+                List.of(CraftOutput.of("B", 1)), "1x1-gain");
+        var oneNoGain = new CraftPattern<>("O2", 1, List.of(CraftInput.of("A", 3)),
+                List.of(CraftOutput.of("B", 1)), "1x1-nogain");
+        var oneReturned = new CraftPattern<>("O3", 1, List.of(CraftInput.returned("A", 1)),
+                List.of(CraftOutput.of("B", 1)), "1x1-returned");
+        var oneFinite = new CraftPattern<>("O4", 1, List.of(CraftInput.finiteUse("A", 1, 5)),
+                List.of(CraftOutput.of("B", 1)), "1x1-finite");
+        var oneRemainder = new CraftPattern<>("O5", 1, List.of(CraftInput.consumedReturning("A", 1, "C")),
+                List.of(CraftOutput.of("B", 1)), "1x1-remainder");
+
+        // Multi-slot recipes in decreasing/varying slot counts to detect any stale scratch reuse.
+        var fourByFour = new CraftPattern<>("M4", 1,
+                List.of(CraftInput.of("A", 1), CraftInput.of("X", 2),
+                        CraftInput.returned("Z", 1), CraftInput.consumedReturning("W", 1, "C")),
+                List.of(CraftOutput.of("B", 1), CraftOutput.of("Y", 1),
+                        CraftOutput.of("Y", 1), CraftOutput.of("U", 1)), "4x4");
+        var twoByOneDup = new CraftPattern<>("M2", 1,
+                List.of(CraftInput.of("A", 1), CraftInput.of("A", 1)),
+                List.of(CraftOutput.of("B", 1)), "2x1-dup");
+        var dupSat = new CraftPattern<>("MS", 1,
+                List.of(CraftInput.of("S", Sat.SAT - 2), CraftInput.of("S", 5)),
+                List.of(CraftOutput.of("SB", Sat.SAT - 1), CraftOutput.of("SB", 10)), "sat-dup");
+        var wideBp = new CraftPattern<>("MW", 1,
+                List.of(CraftInput.of("A", 1), CraftInput.of("X", 1)),
+                List.of(CraftOutput.of("B", 1), CraftOutput.of("Y", 1),
+                        CraftOutput.of("P1", 1), CraftOutput.of("P2", 1), CraftOutput.of("P3", 1)), "2x5");
+        // No ordinary inputs at all after filtering.
+        var onlySpecial = new CraftPattern<>("M0", 1,
+                List.of(CraftInput.returned("A", 1), CraftInput.consumedReturning("X", 1, "C")),
+                List.of(CraftOutput.of("B", 2), CraftOutput.of("Y", 2)), "0-ord");
+
+        var refillA = new CraftPattern<>("A", 2, List.of(CraftInput.of("B", 1)), "refillA");
+        var refillX = new CraftPattern<>("X", 3, List.of(CraftInput.of("Y", 2)), "refillX");
+        var refillS = new CraftPattern<>("S", Sat.SAT, List.of(CraftInput.of("SB", 1)), "refillS");
+
+        var root = new CraftPattern<>("ROOT", 1, List.of(
+                CraftInput.of("M4", 1), CraftInput.of("O1", 1), CraftInput.of("O2", 1),
+                CraftInput.of("O3", 1), CraftInput.of("O4", 1), CraftInput.of("O5", 1),
+                CraftInput.of("M2", 1), CraftInput.of("MS", 1), CraftInput.of("MW", 1),
+                CraftInput.of("M0", 1)), "root");
+
+        var allPatterns = List.of(oneGain, oneNoGain, oneReturned, oneFinite, oneRemainder,
+                fourByFour, twoByOneDup, dupSat, wideBp, onlySpecial,
+                refillA, refillX, refillS, root);
+        var builder = CraftGraph.<String>builder();
+        allPatterns.forEach(builder::pattern);
+        var graph = builder.build();
+
+        var uncut = suppressed(graph, Map.of(), "ROOT", false);
+        assertEquals(Set.of("B"), uncut.get(oneGain));
+        assertNull(uncut.get(oneNoGain));
+        assertNull(uncut.get(oneReturned));
+        assertNull(uncut.get(oneFinite));
+        assertNull(uncut.get(oneRemainder));
+        assertNull(uncut.get(onlySpecial));
+        // twoByOneDup consumes A=2, returns B=1, refillA produces A=2 from B=1 -> equal, no strict gain!
+        assertNull(uncut.get(twoByOneDup));
+        assertEquals(Set.of("B", "Y"), uncut.get(fourByFour));
+        assertEquals(Set.of("B", "Y"), uncut.get(wideBp));
+        assertSuppressedEquals(oracle(allPatterns, null, graph), uncut, "uncut-fast-and-scratch");
+
+        // Cut removes refillA while retaining refillX and refillS.
+        Map<String, List<CraftPattern<String>>> cut = Map.ofEntries(
+                Map.entry("ROOT", List.of(root)),
+                Map.entry("O1", List.of(oneGain)),
+                Map.entry("O2", List.of(oneNoGain)),
+                Map.entry("O3", List.of(oneReturned)),
+                Map.entry("O4", List.of(oneFinite)),
+                Map.entry("O5", List.of(oneRemainder)),
+                Map.entry("M4", List.of(fourByFour)),
+                Map.entry("M2", List.of(twoByOneDup)),
+                Map.entry("MS", List.of(dupSat)),
+                Map.entry("MW", List.of(wideBp)),
+                Map.entry("M0", List.of(onlySpecial)),
+                Map.entry("X", List.of(refillX)),
+                Map.entry("S", List.of(refillS)));
+        var afterCut = suppressed(graph, cut, "ROOT", true);
+        assertNull(afterCut.get(oneGain));
+        assertEquals(Set.of("Y"), afterCut.get(fourByFour));
+        assertEquals(Set.of("Y"), afterCut.get(wideBp));
+        assertSuppressedEquals(oracle(allPatterns, cut, graph), afterCut, "cut-fast-and-scratch");
+    }
+
+    private static <K> void assertSuppressedEquals(Map<CraftPattern<K>, Set<K>> expected,
+            Map<CraftPattern<K>, Set<K>> actual, String label) {
+        assertEquals(expected.size(), actual.size(), label);
+        expected.forEach((pattern, keys) -> assertEquals(keys, actual.get(pattern), label));
+    }
+
     private static final BigInteger CAP = BigInteger.valueOf(Sat.SAT);
 
     private static <K> Map<CraftPattern<K>, Set<K>> oracle(List<CraftPattern<K>> consumers,

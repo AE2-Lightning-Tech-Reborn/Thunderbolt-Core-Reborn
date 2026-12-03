@@ -309,9 +309,10 @@ public final class FastCraftingPlanner {
         boolean needsExact = ExactPlanPreview.needsExact(plan);
         plan = IdOnlyInputGroups.project(plan);
         boolean multi = compiled.multiplePaths;
-        if (session.solverKind == CalculationSession.SolverKind.V2
-                && (amount >= Sat.SAT || needsExact
-                    || computeBytes(plan, compiled.durability, compiled.patternSources) == Long.MAX_VALUE)) {
+        boolean v2 = session.solverKind == CalculationSession.SolverKind.V2;
+        long bytes = v2 && (amount >= Sat.SAT || needsExact) ? Long.MAX_VALUE
+                : computeBytes(plan, compiled.durability, compiled.patternSources);
+        if (v2 && bytes == Long.MAX_VALUE) {
             var exact = CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
                     BigInteger.valueOf(amount), session.plannerSession, compiled.emittable);
             return FastAttempt.handled(ExactPlanPreview.create(output, amount, multi,
@@ -323,7 +324,7 @@ public final class FastCraftingPlanner {
         if (plan.feasible() || noNonEmittableMissing(plan, compiled.emittable)) {
             return FastAttempt.handled(
                     toAe2Plan(output, amount, plan, multi, false, compiled.durability,
-                            compiled.patternSources, compiled.emittable, snapshot, reservedStock),
+                            bytes, compiled.emittable, snapshot, reservedStock),
                     plan.usedReusableStock());
         }
         // Infeasible at this amount. A completed search reports proven shortfalls; a budget-limited
@@ -336,12 +337,12 @@ public final class FastCraftingPlanner {
             // CraftingCalculationMixin reuses it instead of rebuilding and replanning the same graph.
             return FastAttempt.infeasible(
                     toAe2Plan(output, amount, plan, multi, true, compiled.durability,
-                            compiled.patternSources, compiled.emittable, snapshot, reservedStock),
+                            bytes, compiled.emittable, snapshot, reservedStock),
                     plan.usedReusableStock());
         }
         return FastAttempt.handled(
                 toAe2Plan(output, amount, plan, multi, true, compiled.durability,
-                        compiled.patternSources, compiled.emittable, snapshot, reservedStock),
+                        bytes, compiled.emittable, snapshot, reservedStock),
                 plan.usedReusableStock()); // partial + missing
     }
 
@@ -1550,8 +1551,7 @@ public final class FastCraftingPlanner {
     private static CraftingPlan toAe2Plan(AEKey output, long amount, CraftPlan<AEKey> plan,
                                           boolean multiplePaths, boolean simulation,
                                           Map<AEKey, DurabilityChain<AEKey>> durability,
-                                          Map<AEKey, Set<IPatternDetails>> patternSources,
-                                          Set<AEKey> emittable,
+                                          long bytes, Set<AEKey> emittable,
                                           ChildCraftingSimulationState snapshot,
                                           @Nullable CraftingStockPolicy reservedStock) {
         // Several CraftPatterns may share one IPatternDetails (fuzzy combos / multi-output nodes), so
@@ -1585,7 +1585,7 @@ public final class FastCraftingPlanner {
         // AE2 extracts ordinary fuzzy-slot stock before deciding how much must be crafted.
         // Preserve that observable behavior: charge any still-unused accepted stock up to the slot's
         // aggregate demand, even when the compact planner found a more economical concrete mix.
-        chargeAvailableFuzzyStock(plan, usedItems, snapshot, reservedStock);
+        chargeAvailableFuzzyStock(patternTimes, usedItems, snapshot, reservedStock);
 
         KeyCounter missingItems = new KeyCounter();
         for (Map.Entry<AEKey, Long> e : plan.missing().entrySet()) {
@@ -1607,8 +1607,6 @@ public final class FastCraftingPlanner {
             }
         }
 
-        long bytes = computeBytes(plan, durability, patternSources);
-
         var result = new CraftingPlan(
                 new GenericStack(output, amount),
                 bytes,
@@ -1622,15 +1620,11 @@ public final class FastCraftingPlanner {
     }
 
     private static void chargeAvailableFuzzyStock(
-            CraftPlan<AEKey> plan,
+            Map<IPatternDetails, Long> patternTimes,
             KeyCounter usedItems,
             ChildCraftingSimulationState snapshot,
             @Nullable CraftingStockPolicy reservedStock) {
-        Map<IPatternDetails, Long> sourceFirings = new HashMap<>();
-        for (var entry : plan.firings().entrySet()) {
-            sourceFirings.merge((IPatternDetails) entry.getKey().source(), entry.getValue(), Sat::add);
-        }
-        for (var sourceEntry : sourceFirings.entrySet()) {
+        for (var sourceEntry : patternTimes.entrySet()) {
             PlanningCancellation.check();
             long times = sourceEntry.getValue();
             for (IPatternDetails.IInput slot : sourceEntry.getKey().getInputs()) {

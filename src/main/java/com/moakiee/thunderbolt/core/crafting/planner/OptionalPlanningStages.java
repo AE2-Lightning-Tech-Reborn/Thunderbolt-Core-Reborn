@@ -20,11 +20,16 @@ final class OptionalPlanningStages {
         long started = System.nanoTime();
         PlanningResult<K> initial = planCore(graph, target, amount, visitCap, searchWorkBudget, reachableWork, session);
         boolean terminalRecovery = TerminalBatchRecovery.hasBoundedFootprint(graph, target, initial.diagnostics());
+        boolean exactCoverRecovery = !initial.plan().feasible()
+                && JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount);
         if (session.refineMissing && !initial.plan().feasible()
                 && session.searchWorkBudget.remaining > 0
-                && (reachableWork <= SmallConservativeSearch.MAX_WORK || terminalRecovery)) {
+                && (reachableWork <= SmallConservativeSearch.MAX_WORK || terminalRecovery || exactCoverRecovery)) {
             long recoveryLimit = terminalRecovery
-                    ? TerminalBatchRecovery.MAX_NANOS : SmallConservativeSearch.MAX_NANOS;
+                    ? TerminalBatchRecovery.MAX_NANOS
+                    : exactCoverRecovery
+                            ? JointProductExactCoverRecovery.MAX_NANOS
+                            : SmallConservativeSearch.MAX_NANOS;
             long allowance = Math.min(recoveryLimit - session.conservativeSearchNanos,
                     PlanningCancellation.remainingNanos(Long.MAX_VALUE) / 8L);
             if (allowance > 0) {
@@ -45,6 +50,9 @@ final class OptionalPlanningStages {
                             && session.searchWorkBudget.remaining > 0)
                         recovered = TerminalBatchRecovery.tryPlan(graph, target, amount,
                                 SmallConservativeSearch.MAX_STATES, recoveryWork);
+                    if (recovered == null && exactCoverRecovery && !recoveryWorkRejected[0]
+                            && session.searchWorkBudget.remaining > 0)
+                        recovered = JointProductExactCoverRecovery.tryPlan(graph, target, amount, recoveryWork);
                 } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
                     // Optional recovery never invalidates the already-verified missing plan.
                 } finally {
@@ -66,6 +74,7 @@ final class OptionalPlanningStages {
             return initial;
         // Fixed ordinary chains need no optional scan or second planning pass.
         if (initial.diagnostics().contendedOutputs() == 0) return initial;
+        if (initial.plan() == session.conservativeRingOptimalPlan) return initial;
         long remaining = PlanningCancellation.remainingNanos(Long.MAX_VALUE);
         long reserve = Math.max(FeasibleConsumptionOptimizer.EXPORT_RESERVE_NANOS, remaining / 10);
         long allowance = Math.min(FeasibleConsumptionOptimizer.MAX_NANOS - session.consumptionOptimizationNanos,
@@ -88,6 +97,18 @@ final class OptionalPlanningStages {
                 mixed = MultiRouteBatchOptimizer.solve(graph, target, amount, seed,
                         session.searchWorkBudget::tryConsume);
             }
+            boolean skipGeneral = canSkipGeneralOptimization(graph, target, initial.plan(), mixed);
+            if (!skipGeneral) {
+                var singleLeaf = WeightedSingleLeafBatchOptimizer.solve(graph, target, amount,
+                        mixed.plan(), session.searchWorkBudget::tryConsume);
+                if (singleLeaf.plan() != mixed.plan()) {
+                    mixed = singleLeaf;
+                }
+                if (singleLeaf.status() == BatchOptimizationResult.Status.COMPLETE
+                        && graph.stock(target) == 0L) {
+                    skipGeneral = true;
+                }
+            }
             if (mixed.plan() != seed) {
                 seed = mixed.plan();
                 mixedProbes = 1;
@@ -96,7 +117,7 @@ final class OptionalPlanningStages {
             // The local exact search proves optimality only inside incumbent stock draws.
             // Upstream may now use other available inventory to reduce executions, so only
             // skip its scan when that larger inventory domain is exactly the same domain.
-            if (canSkipGeneralOptimization(graph, target, initial.plan(), mixed)) {
+            if (skipGeneral) {
                 optimized = new FeasibleConsumptionOptimizer.Result<>(seed, 0, 0, 0);
             } else {
                 optimized = FeasibleConsumptionOptimizer.optimize(graph, target, amount, seed,

@@ -17,6 +17,145 @@ import org.junit.jupiter.api.Test;
 
 class FeasibleConsumptionOptimizerTest {
     @Test
+    void entryIndexPreservesCostTablesForBothModes() throws ReflectiveOperationException {
+        var rng = new Random(916228);
+        var source = new com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource("host", "pool");
+        for (int trial = 0; trial < 60; trial++) {
+            boolean byproducts = trial % 3 != 0;
+            boolean stateful = trial % 4 != 0;
+            var graph = CraftGraph.<String>builder().pattern("k0", 1, List.of(CraftInput.of("k0", 1)));
+            for (int k = 0; k < 24; k++) {
+                String out = "k" + k;
+                var first = new CraftPattern<>(out, 2, List.of(CraftInput.of("k" + (k + 1) % 24, 1)), null);
+                graph.pattern(first).pattern(first);
+                var inputs = new ArrayList<CraftInput<String>>();
+                for (int slot = 0, slots = trial % 5 == 0 ? 35 : 6 + rng.nextInt(4); slot < slots; slot++) {
+                    String in = "k" + rng.nextInt(28);
+                    inputs.add(stateful && k % 5 == 0
+                            ? CraftInput.returnedFrom(in, 1, source)
+                            : CraftInput.of(in, slot % 2 == 0 ? Sat.SAT / 2 + 1 : 2));
+                }
+                var sides = new ArrayList<CraftOutput<String>>();
+                if (byproducts) {
+                    sides.add(CraftOutput.of(out, 1));
+                    sides.add(CraftOutput.of("k" + (k + 3) % 24, 2));
+                    for (int slot = 0; slot < (trial % 5 == 0 ? 34 : 2); slot++) {
+                        sides.add(CraftOutput.of("side" + slot, 1));
+                        // Side-only keys are numbered, and the one below becomes reachable only as an input.
+                        graph.pattern("side" + slot, 1, List.of(CraftInput.of("unreachable", 1)));
+                    }
+                    if (k % 2 == 0) inputs.add(CraftInput.of("side0", 1));
+                }
+                graph.pattern(new CraftPattern<>(out, 1, inputs, sides, null));
+                if (k % 7 == 0) graph.pattern(CraftPattern.tagConversion("tag" + k, out, null));
+            }
+            assertEntryCostTables(graph.build(), "k0");
+        }
+    }
+
+    @Test
+    void entryIndexPreservesSaturationAndLightweightAdmission() throws ReflectiveOperationException {
+        for (int saturatedSlot = 0; saturatedSlot < 3; saturatedSlot++) {
+            var graph = CraftGraph.<String>builder()
+                    .pattern("target", saturatedSlot == 0 ? Sat.SAT : 1,
+                            List.of(CraftInput.of("target", 1),
+                                    CraftInput.of("raw", saturatedSlot == 1 ? Sat.SAT : 1)),
+                            List.of(CraftOutput.of("saturated", saturatedSlot == 2 ? Sat.SAT : 1)));
+            for (int k = 0; k < 90; k++) graph.pattern("target", 1, List.of(CraftInput.of("raw" + k, 1)));
+            assertEntryCostTables(graph.build(), "target");
+        }
+        var small = CraftGraph.<String>builder().pattern("target", 1, List.of(CraftInput.of("raw", 1))).build();
+        assertNull(PrimaryInputIndex.scanReachable(small, "target", 1_000).index());
+    }
+
+    private static void assertEntryCostTables(CraftGraph<String> graph, String target)
+            throws ReflectiveOperationException {
+        var scan = PrimaryInputIndex.scanReachable(graph, target, 100_000);
+        assertNotNull(scan.index());
+        for (boolean primary : new boolean[] {false, true}) {
+            var original = new FeasibleConsumptionOptimizer.IndexCache<String>(primary);
+            var shared = new FeasibleConsumptionOptimizer.IndexCache<String>(primary);
+            for (var cache : List.of(original, shared))
+                cache.expectSize(graph, target, scan.distances().size(), scan.patternCount(),
+                        scan.inputCount(), scan.byproductCount());
+            shared.shareEntryIndex(scan.index());
+            Object expected = original.get(graph, target);
+            Object actual = shared.get(graph, target);
+            if (expected == null) {
+                assertNull(actual);
+                continue;
+            }
+            assertNotNull(actual);
+            for (String field : List.of("keys", "ids", "choices", "out", "executionCost", "outAmount",
+                    "stateful", "needStart", "needKey", "useStart", "useKey", "useAmount", "selfUseAmount",
+                    "zeroExternalUsePatterns", "sideStart", "sideKey", "producerStart", "producer")) {
+                assertTrue(java.util.Objects.deepEquals(indexField(expected, field), indexField(actual, field)),
+                        () -> "primary=" + primary + " field=" + field);
+            }
+            var expectedPatterns = (List<?>) indexField(expected, "patterns");
+            var actualPatterns = (List<?>) indexField(actual, "patterns");
+            var expectedIds = (Map<?, ?>) indexField(expected, "patternIds");
+            var actualIds = (Map<?, ?>) indexField(actual, "patternIds");
+            assertEquals(expectedPatterns.size(), actualPatterns.size());
+            assertEquals(expectedIds.size(), actualIds.size());
+            for (int i = 0; i < expectedPatterns.size(); i++) {
+                assertSame(expectedPatterns.get(i), actualPatterns.get(i));
+                assertEquals(expectedIds.get(expectedPatterns.get(i)), actualIds.get(actualPatterns.get(i)));
+            }
+        }
+    }
+
+    @Test
+    void graftExpandsSharedDependenciesOnceIncludingPreselectedRoots() throws ReflectiveOperationException {
+        int layers = 12;
+        var builder = CraftGraph.<String>builder().stock("raw", 1L << layers);
+        for (int level = 0; level < layers; level++) {
+            var inputs = level == 0 ? List.of(CraftInput.of("raw", 1))
+                    : List.of(CraftInput.of("left" + (level - 1), 1),
+                            CraftInput.of("right" + (level - 1), 1));
+            builder.pattern("left" + level, 1, inputs).pattern("right" + level, 1, inputs);
+        }
+        var graph = builder.pattern("T", 1, List.of(CraftInput.of("left" + (layers - 1), 1),
+                CraftInput.of("right" + (layers - 1), 1))).build();
+        var initial = baseline(graph, "T", 1);
+        assertTrue(initial.feasible());
+        assertBalance(graph, initial, "T", 1);
+        var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        Object index = cache.get(graph, "T");
+        var search = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var constructor = search.getDeclaredConstructors()[0];
+        constructor.setAccessible(true);
+        var state = constructor.newInstance(graph, "T", 1L, initial, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) candidate -> {
+                    throw new AssertionError("unchanged graft must not enter oracle");
+                }, cache, (java.util.function.IntPredicate) work -> true);
+        var indexMember = search.getDeclaredField("index");
+        indexMember.setAccessible(true);
+        indexMember.set(state, index);
+        var graft = search.getDeclaredMethod("graft", int[].class, CraftPlan.class);
+        graft.setAccessible(true);
+        var ids = (Map<?, ?>) indexField(index, "patternIds");
+        int withdrawn = (Integer) ids.get(graph.patternsFor("left" + (layers / 2)).get(0));
+        int[] checks = {0};
+        var context = new com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext() {
+            public long deadlineNanos() { return Long.MAX_VALUE; }
+            public void report(com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot snapshot) {}
+            public void checkpoint() {
+                assertTrue(++checks[0] <= 8 * layers, "shared graft traversal must be linear");
+            }
+        };
+        try (var ignored = PlanningCancellation.bind(context)) {
+            assertEquals(false, graft.invoke(state, new int[] {withdrawn}, initial));
+            assertTrue(checks[0] >= 2 * layers);
+            checks[0] = 0;
+            int targetRoute = (Integer) ids.get(graph.patternsFor("T").get(0));
+            assertEquals(false, graft.invoke(state, new int[] {targetRoute}, initial));
+        }
+        // The withdrawal root is preselected before traversal, but its upstream cone still needs visiting.
+        assertTrue(checks[0] >= 2 * layers);
+    }
+
+    @Test
     void savingStockNeverJustifiesMoreMachineExecutions() {
         var batch = new CraftPattern<>("T", 10, List.of(CraftInput.of("raw", 10)), null);
         var unit = new CraftPattern<>("T", 1, List.of(CraftInput.of("raw", 1)), null);
@@ -76,7 +215,7 @@ class FeasibleConsumptionOptimizerTest {
         try (var ignored = PlanningCancellation.limitOptionalWork(0)) {
             assertThrows(PlanningCancellation.OptionalWorkLimit.class, () -> cache.get(graph, "T"));
         }
-        var index = cache.get(graph, "T");
+        Object index = cache.get(graph, "T");
         assertNotNull(index);
         assertSame(index, cache.get(graph, "T"));
         assertNotSame(index, cache.get(graph.withStockLimits(Map.of("raw", 2L)), "T"));
@@ -808,6 +947,628 @@ class FeasibleConsumptionOptimizerTest {
         return new AuditSample(builder.build(), 1 + random.nextInt(20));
     }
 
+    @Test
+    void withdrawCursorMatchesFullScanAcrossRandomMultiRoutePlansImprovementsAndRegionExtension()
+            throws ReflectiveOperationException {
+        var random = new Random(20261129L);
+        var searchClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var ctor = searchClass.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        var indexField = searchClass.getDeclaredField("index");
+        var bestField = searchClass.getDeclaredField("best");
+        var regionVersionField = searchClass.getDeclaredField("regionVersion");
+        var withdrawVersionField = searchClass.getDeclaredField("withdrawVersion");
+        var withdrawSingleScanVersionField = searchClass.getDeclaredField("withdrawSingleScanVersion");
+        var nextCandidate = searchClass.getDeclaredMethod("nextWithdrawCandidate", java.util.HashSet.class);
+        indexField.setAccessible(true);
+        bestField.setAccessible(true);
+        regionVersionField.setAccessible(true);
+        withdrawVersionField.setAccessible(true);
+        withdrawSingleScanVersionField.setAccessible(true);
+        nextCandidate.setAccessible(true);
+
+        int[] routeCounts = {0, 1, 2, 3, 15, 16, 17, 32, 64};
+        for (int trial = 0; trial < routeCounts.length * 4; trial++) {
+            int n = routeCounts[trial % routeCounts.length];
+            var builder = CraftGraph.<String>builder().stock("raw", 10_000).stock("tool", 1);
+            var patterns = new ArrayList<CraftPattern<String>>();
+            for (int i = 0; i < Math.max(n, 4); i++) {
+                boolean stateful = (i % 7 == 6);
+                var inputs = stateful
+                        ? List.of(CraftInput.of("raw", 1), CraftInput.returned("tool", 1))
+                        : List.of(CraftInput.of("raw", 1));
+                var pattern = new CraftPattern<>("T", 1, inputs, null);
+                builder.pattern(pattern);
+                patterns.add(pattern);
+            }
+            var graph = builder.build();
+            var index = new FeasibleConsumptionOptimizer.IndexCache<String>().get(graph, "T");
+            @SuppressWarnings("unchecked")
+            var patternIds = (Map<CraftPattern<String>, Integer>) indexField(index, "patternIds");
+            var statefulArr = (boolean[]) indexField(index, "stateful");
+
+            var initialFirings = new LinkedHashMap<CraftPattern<String>, Long>();
+            var order = new ArrayList<Integer>();
+            for (int i = 0; i < n; i++) order.add(i);
+            java.util.Collections.shuffle(order, random);
+            for (int idx : order) {
+                long count = (idx % 5 == 0) ? 10L : 1L + random.nextInt(4);
+                initialFirings.put(patterns.get(idx), count);
+            }
+            var plan1 = new CraftPlan<String>(true, true, initialFirings, Map.of("raw", 1L),
+                    Map.of(), Map.of(), Map.of(), 0, false);
+            var state = ctor.newInstance(graph, "T", 1L, plan1, 32,
+                    (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                    new FeasibleConsumptionOptimizer.IndexCache<String>(),
+                    (java.util.function.IntPredicate) w -> true);
+            indexField.set(state, index);
+
+            var triedActual = new java.util.HashSet<Integer>();
+            var triedOracle = new java.util.HashSet<Integer>();
+            // Step partially through first incumbent, then simulate an incumbent improvement.
+            int stepsBeforeImprove = n <= 2 ? n + 1 : 1 + random.nextInt(n);
+            for (int step = 0; step < stepsBeforeImprove; step++) {
+                int expected = referenceNextWithdraw(plan1, patternIds, statefulArr, triedOracle);
+                int actual = (int) nextCandidate.invoke(state, triedActual);
+                assertEquals(expected, actual, "phase1 trial=" + trial + " step=" + step);
+                if (expected >= 0) {
+                    triedOracle.add(expected);
+                    triedActual.add(actual);
+                }
+            }
+
+            // Simulate accepting an improved plan sharing some tried routes and adding new ones.
+            var improvedFirings = new LinkedHashMap<CraftPattern<String>, Long>();
+            for (int i = 0; i < patterns.size(); i++) {
+                if (random.nextBoolean()) {
+                    improvedFirings.put(patterns.get(i), 1L + random.nextInt(3));
+                }
+            }
+            var plan2 = new CraftPlan<String>(true, true, improvedFirings, Map.of("raw", 1L),
+                    Map.of(), Map.of(), Map.of(), 0, false);
+            bestField.set(state, plan2);
+            regionVersionField.setInt(state, regionVersionField.getInt(state) + 1);
+            while (true) {
+                int expected = referenceNextWithdraw(plan2, patternIds, statefulArr, triedOracle);
+                int actual = (int) nextCandidate.invoke(state, triedActual);
+                assertEquals(expected, actual, "phase2 trial=" + trial);
+                if (expected < 0) break;
+                triedOracle.add(expected);
+                triedActual.add(actual);
+            }
+
+            // Simulate extendRegion clearing tried and resetting cursor.
+            triedOracle.clear();
+            triedActual.clear();
+            withdrawVersionField.setInt(state, -1);
+            withdrawSingleScanVersionField.setInt(state, -1);
+            while (true) {
+                int expected = referenceNextWithdraw(plan2, patternIds, statefulArr, triedOracle);
+                int actual = (int) nextCandidate.invoke(state, triedActual);
+                assertEquals(expected, actual, "extended trial=" + trial);
+                if (expected < 0) break;
+                triedOracle.add(expected);
+                triedActual.add(actual);
+            }
+        }
+    }
+
+    @Test
+    void withdrawOrderPreservesSingleRoutesBeforeCombinedChainsAndReplaysAfterExtendRegion() {
+        // Construct a multi-item graph with distinct firing counts and equal-count ties so single
+        // withdrawals, combined chains and extended-region resets are all exercised end-to-end.
+        var pA0 = new CraftPattern<>("A", 1, List.of(CraftInput.of("rawA", 3)), null);
+        var pA1 = new CraftPattern<>("A", 1, List.of(CraftInput.of("midA", 1)), null);
+        var pA2 = new CraftPattern<>("A", 1, List.of(CraftInput.of("rawA", 2)), null);
+        var pMidA0 = new CraftPattern<>("midA", 1, List.of(CraftInput.of("rawA", 2)), null);
+        var pMidA1 = new CraftPattern<>("midA", 1, List.of(CraftInput.of("rawA", 3)), null);
+        var pB0 = new CraftPattern<>("B", 1, List.of(CraftInput.of("rawB", 3)), null);
+        var pB1 = new CraftPattern<>("B", 1, List.of(CraftInput.of("rawB", 2)), null);
+        var pC0 = new CraftPattern<>("C", 1, List.of(CraftInput.of("rawC", 3)), null);
+        var pC1 = new CraftPattern<>("C", 1, List.of(CraftInput.of("rawC", 2)), null);
+        var pT = new CraftPattern<>("T", 1, List.of(
+                CraftInput.of("A", 5), CraftInput.of("B", 3), CraftInput.of("C", 3)), null);
+        var graph = CraftGraph.<String>builder()
+                .stock("rawA", 100).stock("rawB", 100).stock("rawC", 100)
+                .pattern(pT)
+                .pattern(pA0).pattern(pA1).pattern(pA2)
+                .pattern(pMidA0).pattern(pMidA1)
+                .pattern(pB0).pattern(pB1)
+                .pattern(pC0).pattern(pC1)
+                .build();
+        var initialFirings = new LinkedHashMap<CraftPattern<String>, Long>();
+        initialFirings.put(pT, 1L);
+        initialFirings.put(pA0, 5L);
+        initialFirings.put(pB0, 3L);
+        initialFirings.put(pC0, 3L);
+        var initial = new CraftPlan<String>(true, true, initialFirings,
+                Map.of("rawA", 15L, "rawB", 9L, "rawC", 9L),
+                Map.of(), Map.of(), Map.of(), 0, false);
+
+        var seenWithdrawn = new ArrayList<List<CraftPattern<String>>>();
+        var tracked = List.of(pT, pA0, pA1, pA2, pB0, pB1, pC0, pC1);
+        var result = FeasibleConsumptionOptimizer.optimize(graph, "T", 1, initial, 32, candidate -> {
+            // Identify which tracked incumbent/substitute patterns were removed from the region.
+            var removed = new ArrayList<CraftPattern<String>>();
+            for (var p : tracked) {
+                if (!candidate.patternsFor(p.output()).contains(p)) removed.add(p);
+            }
+            seenWithdrawn.add(removed);
+            // When pA0 is withdrawn alone, return a non-improving substitute using pA1 so a chain
+            // [pA0, pA1] is enqueued; it must only run AFTER single withdrawals pB0, pC0, pT.
+            if (removed.equals(List.of(pA0))) {
+                var subFirings = new LinkedHashMap<CraftPattern<String>, Long>();
+                subFirings.put(pT, 1L);
+                subFirings.put(pA1, 5L);
+                subFirings.put(pMidA0, 5L);
+                subFirings.put(pB0, 3L);
+                subFirings.put(pC0, 3L);
+                return new CraftPlan<>(true, true, subFirings,
+                        Map.of("rawA", 15L, "rawB", 9L, "rawC", 9L),
+                        Map.of(), Map.of(), Map.of(), 0, false);
+            }
+            return new CraftPlan<>(true, false, Map.of(), Map.of(), Map.of(), Map.of("T", 1L),
+                    Map.of(), 0, false);
+        }, work -> false);
+        assertSame(initial, result.plan());
+        // Expected single-withdrawal order: pA0 (5), pB0 (3, lower id than pC0), pC0 (3), pT (1),
+        // followed by combined chain [pA0, pA1], and then repeated after extendRegion.
+        int firstA0 = seenWithdrawn.indexOf(List.of(pA0));
+        int firstB0 = seenWithdrawn.indexOf(List.of(pB0));
+        int firstC0 = seenWithdrawn.indexOf(List.of(pC0));
+        int firstChain = seenWithdrawn.indexOf(List.of(pA0, pA1));
+        assertTrue(firstA0 >= 0 && firstB0 > firstA0 && firstC0 > firstB0,
+                () -> "single withdrawal order mismatch: " + seenWithdrawn);
+        assertTrue(firstChain > firstC0,
+                () -> "combined chain ran before single withdrawals finished: " + seenWithdrawn);
+        // Extended region must replay pA0 after the closed-region chain.
+        int extendedA0 = seenWithdrawn.lastIndexOf(List.of(pA0));
+        assertTrue(extendedA0 > firstChain,
+                () -> "extended region did not reset single withdrawal cursor: " + seenWithdrawn);
+    }
+
+    @Test
+    void sharedRegionTop8MatchesStableSortAcrossEqualCostTiesExtendedRegionAndQuotaBoundary()
+            throws ReflectiveOperationException {
+        var searchClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var ctor = searchClass.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        var propagateStock = searchClass.getDeclaredMethod("propagateStock");
+        var sharedRegion = searchClass.getDeclaredMethod("sharedRegion");
+        var sharedRegionLength = searchClass.getDeclaredMethod("sharedRegionLength");
+        var availableStockField = searchClass.getDeclaredField("availableStock");
+        var indexField = searchClass.getDeclaredField("index");
+        var regionField = searchClass.getDeclaredField("region");
+        var regionClosedLengthField = searchClass.getDeclaredField("regionClosedLength");
+        var extendRegionField = searchClass.getDeclaredField("extendRegion");
+        var regionExtensibleField = searchClass.getDeclaredField("regionExtensible");
+        propagateStock.setAccessible(true);
+        sharedRegion.setAccessible(true);
+        sharedRegionLength.setAccessible(true);
+        availableStockField.setAccessible(true);
+        indexField.setAccessible(true);
+        regionField.setAccessible(true);
+        regionClosedLengthField.setAccessible(true);
+        extendRegionField.setAccessible(true);
+        regionExtensibleField.setAccessible(true);
+
+        var random = new Random(2026112902L);
+        for (int seed = 0; seed < 48; seed++) {
+            var builder = CraftGraph.<String>builder()
+                    .stock("raw0", 1_000).stock("raw1", 1_000).stock("raw2", 1_000).stock("tool", 1);
+            // Incumbent uses T <- mid0 <- raw0 (costly so alternatives are relevant).
+            var pT = new CraftPattern<>("T", 1, List.of(CraftInput.of("mid0", 2)), null);
+            var pMid0 = new CraftPattern<>("mid0", 1, List.of(CraftInput.of("raw0", 2)), null);
+            builder.pattern(pT).pattern(pMid0);
+            // Add 14..22 alternatives for T with deliberate cost ties across slot 8, including
+            // stateful, unfired, and filled-input routes so both Loop 1 and Loop 2 are stressed.
+            int tAlts = 14 + random.nextInt(9);
+            for (int i = 0; i < tAlts; i++) {
+                int execCost = 1 + random.nextInt(3);
+                int outAmt = 1 + random.nextInt(2);
+                if (i % 6 == 5) {
+                    builder.pattern(CraftPattern.weighted("T", outAmt,
+                            List.of(CraftInput.of("raw0", 1), CraftInput.returned("tool", 1)),
+                            List.of(), null, execCost));
+                } else if (i % 5 == 4) {
+                    builder.pattern(CraftPattern.weighted("T", outAmt,
+                            List.of(CraftInput.of("unfunded", 1)), List.of(), null, execCost));
+                } else if (i % 3 == 0) {
+                    builder.pattern(CraftPattern.weighted("T", outAmt,
+                            List.of(CraftInput.of("fillA", 1)), List.of(), null, execCost));
+                } else {
+                    builder.pattern(CraftPattern.weighted("T", outAmt,
+                            List.of(CraftInput.of("raw" + (i % 3), 1 + random.nextInt(2))),
+                            List.of(), null, execCost));
+                }
+            }
+            // Add 14..20 alternatives for fillA (a filled key) with ties across slot 8 and some
+            // needing unavailable inputs to exercise Loop 2's filter + Top-8 boundary.
+            int fAlts = 14 + random.nextInt(7);
+            for (int i = 0; i < fAlts; i++) {
+                int execCost = 1 + random.nextInt(3);
+                int outAmt = 1 + random.nextInt(2);
+                if (i % 4 == 3) {
+                    builder.pattern(CraftPattern.weighted("fillA", outAmt,
+                            List.of(CraftInput.of("unproduced", 1)), List.of(), null, execCost));
+                } else {
+                    builder.pattern(CraftPattern.weighted("fillA", outAmt,
+                            List.of(CraftInput.of("raw" + (i % 3), 1 + random.nextInt(2))),
+                            List.of(), null, execCost));
+                }
+            }
+            var graph = builder.build();
+            var initial = new CraftPlan<String>(true, true,
+                    Map.of(pT, 1L, pMid0, 2L), Map.of("raw0", 4L),
+                    Map.of(), Map.of(), Map.of(), 0, false);
+
+            var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+            var state = ctor.newInstance(graph, "T", 1L, initial, 32,
+                    (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                    cache, (java.util.function.IntPredicate) w -> true);
+            indexField.set(state, cache.get(graph, "T"));
+            availableStockField.setBoolean(state, false);
+            propagateStock.invoke(state);
+            regionField.set(state, null);
+            extendRegionField.setBoolean(state, false);
+            int[] closedBacking = (int[]) sharedRegion.invoke(state);
+            int closedLen = (int) sharedRegionLength.invoke(state);
+            boolean actualExtensible = regionExtensibleField.getBoolean(state);
+
+            var expectedClosed = referenceSharedRegion(state, false);
+            assertArrayEquals(expectedClosed.region(), java.util.Arrays.copyOf(closedBacking, closedLen),
+                    "seed=" + seed + " extend=false");
+            assertEquals(expectedClosed.extensible(), actualExtensible, "extensible seed=" + seed);
+
+            // Widening on the same regionVersion reuses the already-built tail without rebuilding.
+            extendRegionField.setBoolean(state, true);
+            int[] widenedBacking = (int[]) sharedRegion.invoke(state);
+            int widenedLen = (int) sharedRegionLength.invoke(state);
+            assertSame(closedBacking, widenedBacking, "widening should reuse backing array seed=" + seed);
+            assertEquals(widenedBacking.length, widenedLen, "widened length seed=" + seed);
+            var expectedExtended = referenceSharedRegion(state, true);
+            assertArrayEquals(expectedExtended.region(), widenedBacking, "seed=" + seed + " extend=true");
+            assertEquals(expectedExtended.extensible(), actualExtensible, "extensible extended seed=" + seed);
+        }
+
+        // Remaining-quota boundary test near MAX_REGION_PATTERNS (2048): leave only 3 slots (< 8)
+        // for the final key's alternatives, with equal-cost ties across slot 3.
+        int baseKeys = 256; // 256 incumbent patterns + 255*7 = 2041, leaving partial cap < 8
+        var quotaBuilder = CraftGraph.<String>builder().stock("raw", 10_000);
+        var quotaFirings = new LinkedHashMap<CraftPattern<String>, Long>();
+        var targetInputs = new ArrayList<CraftInput<String>>();
+        for (int k = 0; k < baseKeys; k++) {
+            String item = "K" + k;
+            targetInputs.add(CraftInput.of(item, 1));
+            var basePattern = new CraftPattern<>(item, 1, List.of(CraftInput.of("raw", 1)), null);
+            quotaBuilder.pattern(basePattern);
+            quotaFirings.put(basePattern, 1L);
+            int alts = (k == baseKeys - 1) ? 16 : 7;
+            for (int a = 0; a < alts; a++) {
+                // Equal-cost ties (cost 2) interspersed with slightly cheaper (cost 1) and costlier (cost 3).
+                int execCost = (a % 5 == 4) ? 1 : (a % 2 == 0 ? 2 : 3);
+                quotaBuilder.pattern(CraftPattern.weighted(item, 1, List.of(CraftInput.of("raw", 1)),
+                        List.of(), null, execCost));
+            }
+        }
+        var rootPattern = new CraftPattern<>("T", 1, targetInputs, null);
+        quotaBuilder.pattern(rootPattern);
+        quotaFirings.put(rootPattern, 1L);
+        for (int a = 0; a < 16; a++) {
+            int execCost = (a % 4 == 3) ? 1 : 2;
+            quotaBuilder.pattern(CraftPattern.weighted("T", 1, List.of(CraftInput.of("raw", 1)),
+                    List.of(), null, execCost));
+        }
+        var quotaGraph = quotaBuilder.build();
+        var quotaInitial = new CraftPlan<String>(true, true, quotaFirings, Map.of("raw", (long) baseKeys),
+                Map.of(), Map.of(), Map.of(), 0, false);
+        var quotaCache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        var quotaState = ctor.newInstance(quotaGraph, "T", 1L, quotaInitial, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                quotaCache, (java.util.function.IntPredicate) w -> true);
+        indexField.set(quotaState, quotaCache.get(quotaGraph, "T"));
+        availableStockField.setBoolean(quotaState, false);
+        propagateStock.invoke(quotaState);
+        int[] actualQuota = (int[]) sharedRegion.invoke(quotaState);
+        int actualQuotaLen = (int) sharedRegionLength.invoke(quotaState);
+        var expectedQuota = referenceSharedRegion(quotaState, false);
+        assertEquals(FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS, actualQuotaLen);
+        assertArrayEquals(expectedQuota.region(), java.util.Arrays.copyOf(actualQuota, actualQuotaLen));
+    }
+
+    @Test
+    void searchCachesIncumbentExecutionAndStockCountsByPlanIdentityAndInvalidatesOnReplacement()
+            throws ReflectiveOperationException {
+        var pCost1 = CraftPattern.weighted("T", 1, List.of(CraftInput.of("a", 2)), List.of(), null, 1);
+        var pCost5 = CraftPattern.weighted("T", 1, List.of(CraftInput.of("b", 3)), List.of(), null, 5);
+        var pZero = CraftPattern.tagConversion("raw", "a", null);
+        var graph = CraftGraph.<String>builder()
+                .stock("a", 100).stock("b", 100).stock("raw", 100)
+                .pattern(pCost1).pattern(pCost5).pattern(pZero).build();
+
+        var plan1 = new CraftPlan<String>(true, true,
+                Map.of(pCost1, 4L, pCost5, 3L, pZero, 10L),
+                Map.of("a", 8L, "b", 9L), Map.of(), Map.of(), Map.of(), 0, false);
+        var plan2 = new CraftPlan<String>(true, true,
+                Map.of(pCost1, 2L, pZero, 7L),
+                Map.of("a", 4L), Map.of(), Map.of(), Map.of(), 0, false);
+        var plan3 = new CraftPlan<String>(true, true,
+                Map.of(pCost5, Sat.SAT),
+                Map.of("a", Sat.SAT, "b", 5L), Map.of(), Map.of(), Map.of(), 0, false);
+
+        var searchClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var ctor = searchClass.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        var bestField = searchClass.getDeclaredField("best");
+        var bestExecPlanField = searchClass.getDeclaredField("bestExecPlan");
+        var bestStockPlanField = searchClass.getDeclaredField("bestStockPlan");
+        var bestExecutionCount = searchClass.getDeclaredMethod("bestExecutionCount");
+        var bestStockCount = searchClass.getDeclaredMethod("bestStockCount");
+        bestField.setAccessible(true);
+        bestExecPlanField.setAccessible(true);
+        bestStockPlanField.setAccessible(true);
+        bestExecutionCount.setAccessible(true);
+        bestStockCount.setAccessible(true);
+
+        var state = ctor.newInstance(graph, "T", 1L, plan1, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                new FeasibleConsumptionOptimizer.IndexCache<String>(),
+                (java.util.function.IntPredicate) w -> true);
+
+        // Lazy: neither cache populated yet.
+        assertNull(bestExecPlanField.get(state));
+        assertNull(bestStockPlanField.get(state));
+
+        assertEquals(4L * 1L + 3L * 5L, (long) bestExecutionCount.invoke(state));
+        assertSame(plan1, bestExecPlanField.get(state));
+        assertNull(bestStockPlanField.get(state));
+        assertEquals(8L + 9L, (long) bestStockCount.invoke(state));
+        assertSame(plan1, bestStockPlanField.get(state));
+
+        // Replacing best (e.g., via probe / mixSmallBatches / normalizeStock / mixTerminalBatches)
+        // must immediately invalidate both caches by object identity.
+        bestField.set(state, plan2);
+        assertEquals(2L, (long) bestExecutionCount.invoke(state));
+        assertSame(plan2, bestExecPlanField.get(state));
+        assertSame(plan1, bestStockPlanField.get(state));
+        assertEquals(4L, (long) bestStockCount.invoke(state));
+        assertSame(plan2, bestStockPlanField.get(state));
+
+        // Saturated weighted cost and stock still saturate identically.
+        bestField.set(state, plan3);
+        assertEquals(Sat.SAT, (long) bestExecutionCount.invoke(state));
+        assertEquals(Sat.SAT, (long) bestStockCount.invoke(state));
+    }
+
+    @Test
+    void limitedStockGraphIsCachedPerIncumbentEquivalentToWithPatternsThenWithStockLimitsAndInvalidatesOnNewBest()
+            throws ReflectiveOperationException {
+        var host = new com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource(new Object(), new Object());
+        var pA = new CraftPattern<>("T", 1, List.of(CraftInput.of("a", 2)),
+                List.of(CraftOutput.of("side", 1)), null);
+        var pB = CraftPattern.tagConversion("b", "T", null);
+        var pHost = new CraftPattern<>("T", 1,
+                List.of(CraftInput.of("a", 1), CraftInput.returnedFrom("tool", 1, host)), List.of(), null);
+        var graph = CraftGraph.<String>builder()
+                .stock("a", 50).stock("b", 40).stock("c", 30)
+                .reusableStock(host.storageScope(), "tool", 2)
+                .pattern(pA).pattern(pB).pattern(pHost).build();
+
+        var plan1 = new CraftPlan<String>(true, true,
+                Map.of(pA, 5L), Map.of("a", 10L, "b", 6L), Map.of(), Map.of(), Map.of(), 0, false);
+        var plan2 = new CraftPlan<String>(true, true,
+                Map.of(pB, 2L), Map.of("b", 2L), Map.of(), Map.of(), Map.of(), 0, false);
+
+        var searchClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var ctor = searchClass.getDeclaredConstructors()[0];
+        ctor.setAccessible(true);
+        var bestField = searchClass.getDeclaredField("best");
+        var availableStockField = searchClass.getDeclaredField("availableStock");
+        var limitedStockGraphField = searchClass.getDeclaredField("limitedStockGraph");
+        var candidateGraph = searchClass.getDeclaredMethod("candidateGraph", Map.class);
+        bestField.setAccessible(true);
+        availableStockField.setAccessible(true);
+        limitedStockGraphField.setAccessible(true);
+        candidateGraph.setAccessible(true);
+
+        var state = ctor.newInstance(graph, "T", 1L, plan1, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                new FeasibleConsumptionOptimizer.IndexCache<String>(),
+                (java.util.function.IntPredicate) w -> true);
+
+        Map<String, List<CraftPattern<String>>> sel1 = Map.of("T", List.of(pA));
+        Map<String, List<CraftPattern<String>>> sel2 = Map.of("T", List.of(pB));
+        Map<String, List<CraftPattern<String>>> sel3 = Map.of("T", List.of(pHost));
+
+        // Full-inventory phase must keep original graph stock and not build limitedStockGraph.
+        availableStockField.setBoolean(state, true);
+        @SuppressWarnings("unchecked")
+        var fullCand = (CraftGraph<String>) candidateGraph.invoke(state, sel1);
+        assertNull(limitedStockGraphField.get(state));
+        assertCraftGraphEquivalent(graph.withPatterns(sel1), fullCand, List.of("T", "a", "b", "c", "side"), host);
+
+        // Limited-stock phase caches one frozen stock-limited graph across distinct pattern subsets.
+        availableStockField.setBoolean(state, false);
+        @SuppressWarnings("unchecked")
+        var limCand1 = (CraftGraph<String>) candidateGraph.invoke(state, sel1);
+        var cached1 = limitedStockGraphField.get(state);
+        assertNotNull(cached1);
+        assertCraftGraphEquivalent(graph.withPatterns(sel1).withStockLimits(plan1.usedStock()),
+                limCand1, List.of("T", "a", "b", "c", "side"), host);
+
+        @SuppressWarnings("unchecked")
+        var limCand2 = (CraftGraph<String>) candidateGraph.invoke(state, sel2);
+        assertSame(cached1, limitedStockGraphField.get(state));
+        assertCraftGraphEquivalent(graph.withPatterns(sel2).withStockLimits(plan1.usedStock()),
+                limCand2, List.of("T", "a", "b", "c", "side"), host);
+
+        @SuppressWarnings("unchecked")
+        var limCand3 = (CraftGraph<String>) candidateGraph.invoke(state, sel3);
+        assertSame(cached1, limitedStockGraphField.get(state));
+        assertCraftGraphEquivalent(graph.withPatterns(sel3).withStockLimits(plan1.usedStock()),
+                limCand3, List.of("T", "a", "b", "c", "side"), host);
+
+        // Accepting a new best invalidates and rebuilds the limited-stock snapshot.
+        bestField.set(state, plan2);
+        @SuppressWarnings("unchecked")
+        var limCand4 = (CraftGraph<String>) candidateGraph.invoke(state, sel2);
+        assertNotSame(cached1, limitedStockGraphField.get(state));
+        assertCraftGraphEquivalent(graph.withPatterns(sel2).withStockLimits(plan2.usedStock()),
+                limCand4, List.of("T", "a", "b", "c", "side"), host);
+    }
+
+    private static void assertCraftGraphEquivalent(
+            CraftGraph<String> expected, CraftGraph<String> actual, List<String> keys,
+            com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource host) {
+        assertEquals(expected.hasByproducts(), actual.hasByproducts());
+        assertEquals(expected.hasHostFeedbackSeeds(), actual.hasHostFeedbackSeeds());
+        assertEquals(expected.hasTagConversions(), actual.hasTagConversions());
+        assertEquals(expected.reusableStock(host.storageScope(), "tool"),
+                actual.reusableStock(host.storageScope(), "tool"));
+        for (String key : keys) {
+            assertEquals(expected.stock(key), actual.stock(key), "stock " + key);
+            assertEquals(expected.exactStock(key), actual.exactStock(key), "exactStock " + key);
+            assertEquals(expected.patternsFor(key), actual.patternsFor(key), "patterns " + key);
+        }
+    }
+
+    private static int referenceNextWithdraw(CraftPlan<String> best,
+            Map<CraftPattern<String>, Integer> patternIds, boolean[] stateful,
+            java.util.HashSet<Integer> tried) {
+        int busiest = -1;
+        long most = 0;
+        for (var entry : best.firings().entrySet()) {
+            Integer id = patternIds.get(entry.getKey());
+            if (id == null || stateful[id] || tried.contains(id)) continue;
+            if (entry.getValue() > most || entry.getValue() == most && id < busiest) {
+                busiest = id;
+                most = entry.getValue();
+            }
+        }
+        return busiest;
+    }
+
+    private record ReferenceRegion(int[] region, boolean extensible) {}
+
+    @SuppressWarnings("unchecked")
+    private static ReferenceRegion referenceSharedRegion(Object searchState, boolean extendRegion)
+            throws ReflectiveOperationException {
+        var searchClass = searchState.getClass();
+        var index = searchField(searchState, "index");
+        var best = (CraftPlan<?>) searchField(searchState, "best");
+        var target = searchField(searchState, "target");
+        var global = searchField(searchState, "global");
+        var globalArgmin = (int[]) searchField(searchState, "globalArgmin");
+        var limits = (long[]) searchField(searchState, "limits");
+        var patternCost = searchClass.getDeclaredMethod("patternCost", int.class);
+        patternCost.setAccessible(true);
+
+        var keys = (List<?>) indexField(index, "keys");
+        var idsMap = (Map<Object, Integer>) indexField(index, "ids");
+        var patterns = (List<?>) indexField(index, "patterns");
+        var patternIds = (Map<?, Integer>) indexField(index, "patternIds");
+        var out = (int[]) indexField(index, "out");
+        var stateful = (boolean[]) indexField(index, "stateful");
+        var needStart = (int[]) indexField(index, "needStart");
+        var needKey = (int[]) indexField(index, "needKey");
+        var producerStart = (int[]) indexField(index, "producerStart");
+        var producer = (int[]) indexField(index, "producer");
+        var fired = (boolean[]) indexField(global, "fired");
+        var first = (int[]) indexField(global, "first");
+
+        int n = keys.size();
+        boolean[] in = new boolean[patterns.size()];
+        boolean[] produced = new boolean[n];
+        boolean[] incumbent = new boolean[patterns.size()];
+        var list = new ArrayList<Integer>();
+        var touched = new LinkedHashSet<Integer>();
+        var bestIds = new ArrayList<Integer>();
+        for (var p : best.firings().keySet()) {
+            Integer id = patternIds.get(p);
+            if (id != null) bestIds.add(id);
+        }
+        bestIds.sort(Integer::compareTo);
+        for (int p : bestIds) {
+            incumbent[p] = true;
+            in[p] = true;
+            produced[out[p]] = true;
+            list.add(p);
+            touched.add(out[p]);
+            for (int j = needStart[p]; j < needStart[p + 1]; j++) touched.add(needKey[j]);
+        }
+        touched.add(idsMap.get(target));
+        java.util.Comparator<Integer> byCost = (a, b) -> {
+            try {
+                return Double.compare((double) patternCost.invoke(searchState, a),
+                        (double) patternCost.invoke(searchState, b));
+            } catch (ReflectiveOperationException e) {
+                throw new RuntimeException(e);
+            }
+        };
+        for (int key : touched) {
+            var alternatives = new ArrayList<Integer>();
+            for (int j = producerStart[key]; j < producerStart[key + 1]; j++) {
+                int p = producer[j];
+                if (!in[p] && fired[p] && !stateful[p]) alternatives.add(p);
+            }
+            alternatives.sort(byCost);
+            for (int i = 0; i < alternatives.size() && i < FeasibleConsumptionOptimizer.REGION_ALTERNATIVES
+                    && list.size() < FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS; i++) {
+                int p = alternatives.get(i);
+                in[p] = true;
+                produced[key] = true;
+                list.add(p);
+            }
+        }
+        var filled = new ArrayList<Integer>();
+        for (int i = 0; i < list.size() && list.size() < FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS; i++) {
+            int p = list.get(i);
+            for (int j = needStart[p]; j < needStart[p + 1]; j++) {
+                int key = needKey[j];
+                if (produced[key] || limits[key] > 0) continue;
+                produced[key] = true;
+                filled.add(key);
+                for (int extra : new int[] {globalArgmin[key], first[key]}) {
+                    if (extra >= 0 && !in[extra] && (!stateful[extra] || incumbent[extra])
+                            && list.size() < FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS) {
+                        in[extra] = true;
+                        list.add(extra);
+                    }
+                }
+            }
+        }
+        int closed = list.size();
+        for (int f = 0; f < filled.size() && list.size() < FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS; f++) {
+            int key = filled.get(f);
+            var alternatives = new ArrayList<Integer>();
+            outer:
+            for (int k = producerStart[key]; k < producerStart[key + 1]; k++) {
+                int q = producer[k];
+                if (in[q] || !fired[q] || stateful[q]) continue;
+                for (int j = needStart[q]; j < needStart[q + 1]; j++)
+                    if (!produced[needKey[j]] && limits[needKey[j]] == 0) continue outer;
+                alternatives.add(q);
+            }
+            alternatives.sort(byCost);
+            for (int i = 0; i < alternatives.size() && i < FeasibleConsumptionOptimizer.REGION_ALTERNATIVES
+                    && list.size() < FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS; i++) {
+                in[alternatives.get(i)] = true;
+                list.add(alternatives.get(i));
+            }
+        }
+        boolean extensible = list.size() > closed;
+        int len = extendRegion ? list.size() : closed;
+        int[] result = new int[len];
+        for (int i = 0; i < len; i++) result[i] = list.get(i);
+        return new ReferenceRegion(result, extensible);
+    }
+
+    private static Object searchField(Object state, String name) throws ReflectiveOperationException {
+        var field = state.getClass().getDeclaredField(name);
+        field.setAccessible(true);
+        return field.get(state);
+    }
+
     private static CraftGraph<String> batchGraph(long scale) {
         return CraftGraph.<String>builder().stock("raw", 100 * scale)
                 .pattern("T", 10 * scale, List.of(CraftInput.of("raw", 10 * scale)))
@@ -840,5 +1601,467 @@ class FeasibleConsumptionOptimizerTest {
         });
         assertTrue(balance.values().stream().allMatch(n -> n.signum() >= 0));
         assertTrue(balance.getOrDefault(target, BigInteger.ZERO).compareTo(BigInteger.valueOf(amount)) >= 0);
+    }
+
+    @Test
+    void cachedSortedRegionGraphAndIncumbentGroupingPreserveOrderAndInvalidateOnNewBest()
+            throws ReflectiveOperationException {
+        var pAlt0 = CraftPattern.weighted("T", 1, List.of(CraftInput.of("mid", 1)), List.of(), null, 2);
+        var pIncT = CraftPattern.weighted("T", 1, List.of(CraftInput.of("mid", 1)), List.of(), null, 5);
+        var pAlt1 = CraftPattern.weighted("T", 1, List.of(CraftInput.of("raw", 2)), List.of(), null, 3);
+        var pMidAlt = CraftPattern.weighted("mid", 1, List.of(CraftInput.of("raw", 1)), List.of(), null, 1);
+        var pMidInc = CraftPattern.weighted("mid", 1, List.of(CraftInput.of("raw", 2)), List.of(), null, 4);
+        var pFill = CraftPattern.weighted("fill", 1, List.of(CraftInput.of("raw", 1)), List.of(), null, 2);
+        var pFillAlt = CraftPattern.weighted("fill", 1, List.of(CraftInput.of("raw", 2)), List.of(), null, 3);
+        var pTWithFill = CraftPattern.weighted("T", 1, List.of(CraftInput.of("fill", 1)), List.of(), null, 2);
+        var graph = CraftGraph.<String>builder()
+                .stock("raw", 100)
+                .pattern(pAlt0).pattern(pIncT).pattern(pAlt1).pattern(pTWithFill)
+                .pattern(pMidAlt).pattern(pMidInc)
+                .pattern(pFill).pattern(pFillAlt)
+                .build();
+
+        var plan1 = new CraftPlan<String>(true, true,
+                Map.of(pIncT, 1L, pMidInc, 1L), Map.of("raw", 2L),
+                Map.of(), Map.of(), Map.of(), 0, false);
+        var plan2 = new CraftPlan<String>(true, true,
+                Map.of(pAlt0, 1L, pMidAlt, 1L), Map.of("raw", 1L),
+                Map.of(), Map.of(), Map.of(), 0, false);
+
+        Class<?> searchClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var ctor = searchClass.getDeclaredConstructor(
+                CraftGraph.class, Object.class, long.class, CraftPlan.class, int.class,
+                java.util.function.Function.class, FeasibleConsumptionOptimizer.IndexCache.class,
+                java.util.function.IntPredicate.class);
+        ctor.setAccessible(true);
+        var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        var state = ctor.newInstance(graph, "T", 1L, plan1, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                cache, (java.util.function.IntPredicate) w -> true);
+
+        var indexField = searchClass.getDeclaredField("index");
+        var availableStockField = searchClass.getDeclaredField("availableStock");
+        var extendRegionField = searchClass.getDeclaredField("extendRegion");
+        var bestField = searchClass.getDeclaredField("best");
+        var regionField = searchClass.getDeclaredField("region");
+        var regionVersionField = searchClass.getDeclaredField("regionVersion");
+        var propagateStock = searchClass.getDeclaredMethod("propagateStock");
+        var sharedRegion = searchClass.getDeclaredMethod("sharedRegion");
+        var sharedRegionLength = searchClass.getDeclaredMethod("sharedRegionLength");
+        var sortedRegionIds = searchClass.getDeclaredMethod("sortedRegionIds");
+        var regionGraphExcluding = searchClass.getDeclaredMethod("regionGraphExcluding", int[].class);
+        var bestIncumbentByOutput = searchClass.getDeclaredMethod("bestIncumbentByOutput");
+        for (var f : new java.lang.reflect.Field[] {
+                indexField, availableStockField, extendRegionField, bestField, regionField, regionVersionField}) {
+            f.setAccessible(true);
+        }
+        for (var m : new java.lang.reflect.Method[] {
+                propagateStock, sharedRegion, sharedRegionLength, sortedRegionIds,
+                regionGraphExcluding, bestIncumbentByOutput}) {
+            m.setAccessible(true);
+        }
+
+        Object index = cache.get(graph, "T");
+        indexField.set(state, index);
+        availableStockField.setBoolean(state, false);
+        propagateStock.invoke(state);
+
+        int[] rawRegion = (int[]) sharedRegion.invoke(state);
+        int closedLen = (int) sharedRegionLength.invoke(state);
+        int[] closedSorted1 = (int[]) sortedRegionIds.invoke(state);
+        int[] closedSorted2 = (int[]) sortedRegionIds.invoke(state);
+        assertSame(closedSorted1, closedSorted2, "closed sorted region must be cached within same regionVersion");
+
+        // Compare regionGraphExcluding for single and multi withdrawals against reference 2-pass sort.
+        var patternsField = index.getClass().getDeclaredField("patterns");
+        var keysField = index.getClass().getDeclaredField("keys");
+        var outField = index.getClass().getDeclaredField("out");
+        patternsField.setAccessible(true);
+        keysField.setAccessible(true);
+        outField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<CraftPattern<String>> allPatterns = (List<CraftPattern<String>>) patternsField.get(index);
+        @SuppressWarnings("unchecked")
+        List<String> allKeys = (List<String>) keysField.get(index);
+        int[] outArr = (int[]) outField.get(index);
+
+        for (boolean extend : new boolean[] {false, true}) {
+            extendRegionField.setBoolean(state, extend);
+            int len = (int) sharedRegionLength.invoke(state);
+            int[] slice = java.util.Arrays.copyOf(rawRegion, len);
+            int[][] withdrawals = len >= 2
+                    ? new int[][] {new int[] {slice[0]}, new int[] {slice[0], slice[len - 1]}}
+                    : new int[][] {new int[] {slice[0]}};
+            for (int[] withdrawn : withdrawals) {
+                @SuppressWarnings("unchecked")
+                CraftGraph<String> actual = (CraftGraph<String>) regionGraphExcluding.invoke(state, (Object) withdrawn);
+                // Reference construction: filter, sort ascending, incumbent first then non-incumbent.
+                var filtered = new ArrayList<Integer>();
+                outer:
+                for (int p : slice) {
+                    for (int w : withdrawn) if (p == w) continue outer;
+                    filtered.add(p);
+                }
+                filtered.sort(Integer::compareTo);
+                var expected = new HashMap<String, List<CraftPattern<String>>>();
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int p : filtered) {
+                        var pat = allPatterns.get(p);
+                        if (plan1.firings().containsKey(pat) == (pass == 0)) {
+                            expected.computeIfAbsent(allKeys.get(outArr[p]), k -> new ArrayList<>()).add(pat);
+                        }
+                    }
+                }
+                for (String key : allKeys) {
+                    assertEquals(expected.getOrDefault(key, List.of()), actual.patternsFor(key),
+                            "extend=" + extend + " key=" + key);
+                }
+            }
+        }
+
+        // Best incumbent grouping is cached per best identity and refreshed when best changes.
+        Object grouped1 = bestIncumbentByOutput.invoke(state);
+        assertSame(grouped1, bestIncumbentByOutput.invoke(state));
+        @SuppressWarnings("unchecked")
+        Map<String, List<CraftPattern<String>>> g1 = (Map<String, List<CraftPattern<String>>>) grouped1;
+        assertEquals(List.of(pIncT), g1.get("T"));
+        assertEquals(List.of(pMidInc), g1.get("mid"));
+
+        bestField.set(state, plan2);
+        regionField.set(state, null);
+        extendRegionField.setBoolean(state, false);
+        regionVersionField.setInt(state, regionVersionField.getInt(state) + 1);
+        sharedRegion.invoke(state);
+        int[] afterSorted = (int[]) sortedRegionIds.invoke(state);
+        assertNotSame(closedSorted1, afterSorted, "sorted region cache must invalidate on regionVersion bump");
+        @SuppressWarnings("unchecked")
+        Map<String, List<CraftPattern<String>>> g2 =
+                (Map<String, List<CraftPattern<String>>>) bestIncumbentByOutput.invoke(state);
+        assertNotSame(grouped1, g2);
+        assertEquals(List.of(pAlt0), g2.get("T"));
+        assertEquals(List.of(pMidAlt), g2.get("mid"));
+    }
+
+    @Test
+    void regionPatternsCacheReusesUntouchedListsHandlesMultiSameOutputWithdrawAndUpdatesGraphFlags()
+            throws ReflectiveOperationException {
+        var hostSource = new com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource("host", "seed-pool");
+        var pIncT = new CraftPattern<>("T", 1, List.of(CraftInput.of("mid", 1), CraftInput.of("tag", 1)), "incT");
+        var pByprodT = new CraftPattern<>("T", 1, List.of(CraftInput.of("raw", 2)),
+                List.of(CraftOutput.of("slag", 1)), "byprodT");
+        var pPlainT = new CraftPattern<>("T", 1, List.of(CraftInput.of("raw", 3)), "plainT");
+        var pMidHost = new CraftPattern<>("mid", 1, List.of(
+                CraftInput.of("raw", 1), CraftInput.returnedFrom("mold", 1, hostSource)), "midHost");
+        var pMidAlt = new CraftPattern<>("mid", 1, List.of(CraftInput.of("altLeaf", 1)), "midAlt");
+        var pAltLeaf0 = new CraftPattern<>("altLeaf", 1, List.of(CraftInput.of("raw", 1)), "altLeaf0");
+        var pAltLeaf1 = new CraftPattern<>("altLeaf", 1, List.of(CraftInput.of("raw", 2)), "altLeaf1");
+        var pTag = CraftPattern.tagConversion("raw", "tag", "tagConv");
+        var pExtra = new CraftPattern<>("other", 1, List.of(CraftInput.of("raw", 1)), "other");
+
+        var graph = CraftGraph.<String>builder()
+                .stock("raw", 20)
+                .reusableStock("host", "mold", 1)
+                .pattern(pIncT)
+                .pattern(pByprodT)
+                .pattern(pPlainT)
+                .pattern(pMidHost)
+                .pattern(pMidAlt)
+                .pattern(pAltLeaf0)
+                .pattern(pAltLeaf1)
+                .pattern(pTag)
+                .pattern(pExtra)
+                .build();
+
+        var firings1 = new java.util.IdentityHashMap<CraftPattern<String>, Long>();
+        firings1.put(pIncT, 2L);
+        firings1.put(pMidHost, 2L);
+        firings1.put(pTag, 2L);
+        var plan1 = new CraftPlan<>(true, true, firings1, Map.of("raw", 4L),
+                Map.of(), Map.of(), Map.of(), 0, false);
+
+        var firings2 = new java.util.IdentityHashMap<CraftPattern<String>, Long>();
+        firings2.put(pPlainT, 1L);
+        firings2.put(pMidHost, 2L);
+        var plan2 = new CraftPlan<>(true, true, firings2, Map.of("raw", 3L),
+                Map.of(), Map.of(), Map.of(), 0, false);
+
+        Class<?> searchClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var ctor = searchClass.getDeclaredConstructor(
+                CraftGraph.class, Object.class, long.class, CraftPlan.class, int.class,
+                java.util.function.Function.class, FeasibleConsumptionOptimizer.IndexCache.class,
+                java.util.function.IntPredicate.class);
+        ctor.setAccessible(true);
+        var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        var acceptedNext = new java.util.concurrent.atomic.AtomicReference<CraftPlan<String>>(plan2);
+        var state = ctor.newInstance(graph, "T", 1L, plan1, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> acceptedNext.get(),
+                cache, (java.util.function.IntPredicate) w -> true);
+
+        var indexField = searchClass.getDeclaredField("index");
+        var availableStockField = searchClass.getDeclaredField("availableStock");
+        var extendRegionField = searchClass.getDeclaredField("extendRegion");
+        var propagateStock = searchClass.getDeclaredMethod("propagateStock");
+        var sharedRegion = searchClass.getDeclaredMethod("sharedRegion");
+        var regionPatternsByOutput = searchClass.getDeclaredMethod("regionPatternsByOutput");
+        var regionGraphExcluding = searchClass.getDeclaredMethod("regionGraphExcluding", int[].class);
+        var probe = searchClass.getDeclaredMethod("probe", CraftGraph.class);
+        var hasByproducts = CraftGraph.class.getDeclaredMethod("hasByproducts");
+        var hasHostFeedbackSeeds = CraftGraph.class.getDeclaredMethod("hasHostFeedbackSeeds");
+        var hasTagConversions = CraftGraph.class.getDeclaredMethod("hasTagConversions");
+        for (var f : new java.lang.reflect.Field[] {indexField, availableStockField, extendRegionField}) {
+            f.setAccessible(true);
+        }
+        for (var m : new java.lang.reflect.Method[] {
+                propagateStock, sharedRegion, regionPatternsByOutput, regionGraphExcluding, probe,
+                hasByproducts, hasHostFeedbackSeeds, hasTagConversions}) {
+            m.setAccessible(true);
+        }
+
+        Object index = cache.get(graph, "T");
+        indexField.set(state, index);
+        availableStockField.setBoolean(state, false);
+        propagateStock.invoke(state);
+        sharedRegion.invoke(state);
+
+        var patIdsField = index.getClass().getDeclaredField("patternIds");
+        patIdsField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<CraftPattern<String>, Integer> idsByPattern =
+                (Map<CraftPattern<String>, Integer>) patIdsField.get(index);
+
+        int idIncT = idsByPattern.get(pIncT);
+        int idByprodT = idsByPattern.get(pByprodT);
+        int idPlainT = idsByPattern.get(pPlainT);
+        int idMidHost = idsByPattern.get(pMidHost);
+        int idTag = idsByPattern.get(pTag);
+
+        // Cached closed grouping reused across calls; untouched output lists share exact identity.
+        @SuppressWarnings("unchecked")
+        Map<String, List<CraftPattern<String>>> closedMap1 =
+                (Map<String, List<CraftPattern<String>>>) regionPatternsByOutput.invoke(state);
+        assertSame(closedMap1, regionPatternsByOutput.invoke(state));
+
+        @SuppressWarnings("unchecked")
+        CraftGraph<String> dropTwoOfT =
+                (CraftGraph<String>) regionGraphExcluding.invoke(state, (Object) new int[] {idIncT, idByprodT});
+        assertEquals(1, dropTwoOfT.patternsFor("T").size());
+        assertSame(pPlainT, dropTwoOfT.patternsFor("T").get(0));
+        assertSame(closedMap1.get("mid"), dropTwoOfT.patternsFor("mid"),
+                "untouched output list must be zero-copy reused");
+        assertSame(closedMap1.get("tag"), dropTwoOfT.patternsFor("tag"),
+                "untouched output list must be zero-copy reused");
+        // Removing the sole byproduct route must clear hasByproducts while keeping the other two flags.
+        assertFalse((boolean) hasByproducts.invoke(dropTwoOfT));
+        assertTrue((boolean) hasHostFeedbackSeeds.invoke(dropTwoOfT));
+        assertTrue((boolean) hasTagConversions.invoke(dropTwoOfT));
+
+        // Removing all routes of output T removes the key cleanly.
+        @SuppressWarnings("unchecked")
+        CraftGraph<String> dropAllOfT =
+                (CraftGraph<String>) regionGraphExcluding.invoke(state, (Object) new int[] {idIncT, idByprodT, idPlainT});
+        assertTrue(dropAllOfT.patternsFor("T").isEmpty());
+
+        // Removing the sole host-feedback-seed route clears hasHostFeedbackSeeds only.
+        @SuppressWarnings("unchecked")
+        CraftGraph<String> dropHost =
+                (CraftGraph<String>) regionGraphExcluding.invoke(state, (Object) new int[] {idMidHost});
+        assertTrue((boolean) hasByproducts.invoke(dropHost));
+        assertFalse((boolean) hasHostFeedbackSeeds.invoke(dropHost));
+        assertTrue((boolean) hasTagConversions.invoke(dropHost));
+        assertEquals(List.of(pIncT, pByprodT, pPlainT), dropHost.patternsFor("T"));
+        for (int i = 0; i < 3; i++) {
+            assertSame(closedMap1.get("T").get(i), dropHost.patternsFor("T").get(i));
+        }
+
+        // Removing the sole tag conversion clears hasTagConversions only.
+        @SuppressWarnings("unchecked")
+        CraftGraph<String> dropTag =
+                (CraftGraph<String>) regionGraphExcluding.invoke(state, (Object) new int[] {idTag});
+        assertTrue((boolean) hasByproducts.invoke(dropTag));
+        assertTrue((boolean) hasHostFeedbackSeeds.invoke(dropTag));
+        assertFalse((boolean) hasTagConversions.invoke(dropTag));
+
+        // Removing all three special routes together clears all three flags.
+        @SuppressWarnings("unchecked")
+        CraftGraph<String> dropAllSpecial =
+                (CraftGraph<String>) regionGraphExcluding.invoke(state, (Object) new int[] {idByprodT, idMidHost, idTag});
+        assertFalse((boolean) hasByproducts.invoke(dropAllSpecial));
+        assertFalse((boolean) hasHostFeedbackSeeds.invoke(dropAllSpecial));
+        assertFalse((boolean) hasTagConversions.invoke(dropAllSpecial));
+
+        // Switching extendRegion selects a distinct cached map with extended alternatives.
+        extendRegionField.setBoolean(state, true);
+        @SuppressWarnings("unchecked")
+        Map<String, List<CraftPattern<String>>> fullMap =
+                (Map<String, List<CraftPattern<String>>>) regionPatternsByOutput.invoke(state);
+        assertNotSame(closedMap1, fullMap);
+        assertSame(fullMap, regionPatternsByOutput.invoke(state));
+        assertTrue(fullMap.get("altLeaf").size() >= closedMap1.get("altLeaf").size());
+
+        // Accepting a better plan via probe() invalidates cached groupings and reorders incumbent first.
+        boolean improved = (boolean) probe.invoke(state, dropAllSpecial);
+        assertTrue(improved);
+        extendRegionField.setBoolean(state, false);
+        sharedRegion.invoke(state);
+        @SuppressWarnings("unchecked")
+        Map<String, List<CraftPattern<String>>> afterAccept =
+                (Map<String, List<CraftPattern<String>>>) regionPatternsByOutput.invoke(state);
+        assertNotSame(closedMap1, afterAccept);
+        assertNotSame(fullMap, afterAccept);
+        assertSame(pPlainT, afterAccept.get("T").get(0), "new incumbent must lead output T routes");
+    }
+
+    @Test
+    void localWorthwhileReusedTopologyMatchesFreshFilteredScanAndBlocksDisabledByproductsAndSeeds()
+            throws ReflectiveOperationException {
+        // Explicit scenario: withdrawing a route that supplies a zero-cost byproduct or tag seed must
+        // prevent that route from supplying free byproducts or zero-cost seeds in localWorthwhile.
+        var pIncT = new CraftPattern<>("T", 1, List.of(CraftInput.of("M", 1)), "incT");
+        var pByprod = new CraftPattern<>("B", 1, List.of(CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("freeMid", 1)), "byprod");
+        var pUseFree = new CraftPattern<>("T", 2, List.of(CraftInput.of("freeMid", 1)), "useFree");
+        var pTagSeed = CraftPattern.tagConversion("raw", "M", "tagSeed");
+        var pExpensiveM = new CraftPattern<>("M", 1, List.of(CraftInput.of("raw", 5)), "expM");
+        var pZeroNeed = new CraftPattern<>("T", 1, List.of(), "zeroNeed");
+
+        var graph = CraftGraph.<String>builder()
+                .stock("raw", 10)
+                .pattern(pIncT)
+                .pattern(pByprod)
+                .pattern(pUseFree)
+                .pattern(pTagSeed)
+                .pattern(pExpensiveM)
+                .pattern(pZeroNeed)
+                .build();
+
+        var firings = new java.util.IdentityHashMap<CraftPattern<String>, Long>();
+        firings.put(pIncT, 2L);
+        firings.put(pExpensiveM, 2L);
+        var incumbent = new CraftPlan<>(true, true, firings, Map.of("raw", 10L),
+                Map.of(), Map.of(), Map.of(), 0, false);
+
+        Class<?> searchClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Search");
+        var ctor = searchClass.getDeclaredConstructor(
+                CraftGraph.class, Object.class, long.class, CraftPlan.class, int.class,
+                java.util.function.Function.class, FeasibleConsumptionOptimizer.IndexCache.class,
+                java.util.function.IntPredicate.class);
+        ctor.setAccessible(true);
+        var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        var state = ctor.newInstance(graph, "T", 2L, incumbent, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                cache, (java.util.function.IntPredicate) w -> true);
+
+        var indexField = searchClass.getDeclaredField("index");
+        var availableStockField = searchClass.getDeclaredField("availableStock");
+        var extendRegionField = searchClass.getDeclaredField("extendRegion");
+        var propagateStock = searchClass.getDeclaredMethod("propagateStock");
+        var sharedRegion = searchClass.getDeclaredMethod("sharedRegion");
+        var sharedRegionLength = searchClass.getDeclaredMethod("sharedRegionLength");
+        var regionTopology = searchClass.getDeclaredMethod("regionTopology");
+        var localWorthwhileExcluding = searchClass.getDeclaredMethod("localWorthwhileExcluding", int[].class);
+        var localWorthwhileFresh = searchClass.getDeclaredMethod("localWorthwhile", int[].class, int.class);
+        for (var f : new java.lang.reflect.Field[] {indexField, availableStockField, extendRegionField}) {
+            f.setAccessible(true);
+        }
+        for (var m : new java.lang.reflect.Method[] {
+                propagateStock, sharedRegion, sharedRegionLength, regionTopology,
+                localWorthwhileExcluding, localWorthwhileFresh}) {
+            m.setAccessible(true);
+        }
+
+        Object index = cache.get(graph, "T");
+        indexField.set(state, index);
+        availableStockField.setBoolean(state, false);
+        propagateStock.invoke(state);
+        int[] reg = (int[]) sharedRegion.invoke(state);
+        int rLen = (int) sharedRegionLength.invoke(state);
+        Object topo1 = regionTopology.invoke(state);
+        assertSame(topo1, regionTopology.invoke(state), "region topology must be cached in same regionVersion");
+
+        // Test all single and pair withdrawals on this graph (covering byproduct, zero-need, tag-seed routes).
+        for (int i = 0; i < rLen; i++) {
+            int[] w1 = new int[] {reg[i]};
+            int[] f1 = filterOut(reg, rLen, w1);
+            assertEquals(localWorthwhileFresh.invoke(state, f1, f1.length),
+                    localWorthwhileExcluding.invoke(state, (Object) w1), "single withdraw pos=" + i);
+            for (int j = i + 1; j < rLen; j++) {
+                int[] w2 = new int[] {reg[i], reg[j]};
+                int[] f2 = filterOut(reg, rLen, w2);
+                assertEquals(localWorthwhileFresh.invoke(state, f2, f2.length),
+                        localWorthwhileExcluding.invoke(state, (Object) w2), "pair withdraw " + i + "," + j);
+            }
+        }
+
+        // Randomized multi-route cyclic/byproduct/tag graphs: verify 1..4 withdrawals match fresh scan.
+        var rng = new java.util.Random(20261201L);
+        for (int trial = 0; trial < 40; trial++) {
+            var gb = CraftGraph.<String>builder();
+            int nItems = 8 + rng.nextInt(8);
+            for (int k = 0; k < nItems; k++) {
+                if (rng.nextInt(3) == 0) gb.stock("K" + k, 1 + rng.nextInt(20));
+            }
+            gb.stock("RAW", 100);
+            // Always provide a valid incumbent chain to T.
+            var incP = new CraftPattern<>("T", 1, List.of(CraftInput.of("RAW", 4)), "inc-" + trial);
+            gb.pattern(incP);
+            for (int r = 0; r < 24; r++) {
+                String out = r < 4 ? "T" : "K" + rng.nextInt(nItems);
+                int inCnt = rng.nextInt(3);
+                var ins = new ArrayList<CraftInput<String>>();
+                for (int s = 0; s < inCnt; s++) {
+                    String inKey = rng.nextInt(4) == 0 ? "RAW" : "K" + rng.nextInt(nItems);
+                    ins.add(CraftInput.of(inKey, 1 + rng.nextInt(3)));
+                }
+                var sides = new ArrayList<CraftOutput<String>>();
+                if (rng.nextInt(4) == 0) {
+                    sides.add(CraftOutput.of("K" + rng.nextInt(nItems), 1));
+                }
+                if (inCnt == 1 && sides.isEmpty() && rng.nextInt(5) == 0) {
+                    gb.pattern(CraftPattern.tagConversion(ins.get(0).key(), out, "tag-" + trial + "-" + r));
+                } else {
+                    gb.pattern(new CraftPattern<>(out, 1 + rng.nextInt(3), ins, sides, "p-" + trial + "-" + r));
+                }
+            }
+            var g = gb.build();
+            var incMap = new java.util.IdentityHashMap<CraftPattern<String>, Long>();
+            incMap.put(incP, 5L);
+            var incPlan = new CraftPlan<>(true, true, incMap, Map.of("RAW", 20L),
+                    Map.of(), Map.of(), Map.of(), 0, false);
+            var trialCache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+            var st = ctor.newInstance(g, "T", 5L, incPlan, 32,
+                    (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) cand -> null,
+                    trialCache, (java.util.function.IntPredicate) w -> true);
+            Object idx = trialCache.get(g, "T");
+            indexField.set(st, idx);
+            availableStockField.setBoolean(st, false);
+            propagateStock.invoke(st);
+            int[] shared = (int[]) sharedRegion.invoke(st);
+            for (boolean ext : new boolean[] {false, true}) {
+                extendRegionField.setBoolean(st, ext);
+                int len = (int) sharedRegionLength.invoke(st);
+                if (len == 0) continue;
+                for (int sample = 0; sample < 8; sample++) {
+                    int wLen = 1 + rng.nextInt(Math.min(4, len));
+                    int[] w = new int[wLen];
+                    for (int k = 0; k < wLen; k++) w[k] = shared[rng.nextInt(len)];
+                    int[] f = filterOut(shared, len, w);
+                    assertEquals(localWorthwhileFresh.invoke(st, f, f.length),
+                            localWorthwhileExcluding.invoke(st, (Object) w),
+                            "trial=" + trial + " ext=" + ext + " sample=" + sample);
+                }
+            }
+        }
+    }
+
+    private static int[] filterOut(int[] shared, int len, int[] withdrawn) {
+        int[] buf = new int[len];
+        int out = 0;
+        outer:
+        for (int i = 0; i < len; i++) {
+            int p = shared[i];
+            for (int w : withdrawn) if (p == w) continue outer;
+            buf[out++] = p;
+        }
+        return java.util.Arrays.copyOf(buf, out);
     }
 }
