@@ -362,6 +362,29 @@ class FastCraftingPlannerPlanConversionTest {
     }
 
     @Test
+    void eightSingleSlotsPlusLastTwoCandidateSlotKeepsExactBytesAndPatternTimes() {
+        var slots = new IPatternDetails.IInput[9];
+        for (int i = 0; i < 8; i++) slots[i] = new FakeInput(new GenericStack(A, 1));
+        slots[8] = new FakeInput(new GenericStack(B, 1), new GenericStack(C, 1));
+        var source = new FakePattern(TARGET, slots);
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(A, 16, Actionable.MODULATE);
+        inventory.insert(B, 1, Actionable.MODULATE);
+        inventory.insert(C, 1, Actionable.MODULATE);
+        var attempt = FastCraftingPlanner.tryAttempt(service(Map.of(TARGET, List.of(source))),
+                new ChildCraftingSimulationState(inventory), null, TARGET, 2, false);
+        assertTrue(attempt.handled());
+        assertFalse(attempt.plan().simulation());
+        assertEquals(2L, attempt.plan().patternTimes().get(source));
+        assertEquals(16L, attempt.plan().usedItems().get(A));
+        assertEquals(1L, attempt.plan().usedItems().get(B));
+        assertEquals(1L, attempt.plan().usedItems().get(C));
+        assertTrue(attempt.plan().missingItems().isEmpty());
+        // 4 demand nodes (TARGET, A, B, C) minus 1 fuzzy reduction = 3 nodes (24) + 2 firings (2) + 20 requested units (160/apb)
+        assertEquals(26L + (long) Math.ceil(160.0 / A.getType().getAmountPerByte()), attempt.plan().bytes());
+    }
+
+    @Test
     void duplicatedFuzzyCandidatesAndSharedPhysicalPatternReduceNodesOnce() {
         var source = new FakePattern(TARGET, new IPatternDetails.IInput[] {
                 new FakeInput(new GenericStack(A, 1), new GenericStack(A, 1),

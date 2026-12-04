@@ -113,7 +113,145 @@ public final class GamePlanConversionBench {
         runAlternatives();
         runFuzzy();
         runMidStock();
+        runCombos();
         runCatalog(args);
+    }
+
+    private static void runCombos() throws Throwable {
+        if (!"game-combos-".startsWith(scenarioPrefix) && !scenarioPrefix.startsWith("game-combos-")) {
+            return;
+        }
+        // 1. Nine distinct single-choice input slots
+        {
+            AEKey target = new TestKey("nine-target");
+            var slots = new IPatternDetails.IInput[9];
+            var inventory = new ListCraftingInventory(key -> {});
+            for (int i = 0; i < 9; i++) {
+                AEKey in = new TestKey("nine-in-" + i);
+                slots[i] = new FakeInput(new GenericStack(in, 1));
+                inventory.insert(in, 16, Actionable.MODULATE);
+            }
+            var source = new FakePattern(target, slots);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = singlePatternService(target, source, Set.of(target));
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+            if (!check.handled() || check.plan() == null || check.plan().simulation()
+                    || !check.plan().missingItems().isEmpty()
+                    || check.plan().patternTimes().get(source) != 1L) {
+                throw new AssertionError("unexpected nine-single fixture plan");
+            }
+            run("game-combos-nine-single-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, target, 1, false), 1);
+        }
+        // 2. Eight single-choice slots + last slot with two candidates
+        {
+            AEKey target = new TestKey("last2-target");
+            var slots = new IPatternDetails.IInput[9];
+            var inventory = new ListCraftingInventory(key -> {});
+            for (int i = 0; i < 8; i++) {
+                AEKey in = new TestKey("last2-in-" + i);
+                slots[i] = new FakeInput(new GenericStack(in, 1));
+                inventory.insert(in, 16, Actionable.MODULATE);
+            }
+            AEKey optA = new TestKey("last2-opt-a");
+            AEKey optB = new TestKey("last2-opt-b");
+            slots[8] = new FakeInput(new GenericStack(optA, 1), new GenericStack(optB, 1));
+            inventory.insert(optA, 1, Actionable.MODULATE);
+            inventory.insert(optB, 1, Actionable.MODULATE);
+            var source = new FakePattern(target, slots);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = singlePatternService(target, source, Set.of(target));
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 2, false);
+            if (!check.handled() || check.plan() == null || check.plan().simulation()
+                    || !check.plan().missingItems().isEmpty()
+                    || check.plan().patternTimes().get(source) != 2L) {
+                throw new AssertionError("unexpected last-two fixture plan");
+            }
+            run("game-combos-last-two-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, target, 2, false), 1);
+        }
+        // 3. Four 4-candidate slots (256 combinations truncated at FUZZY_NONCYCLE_STEPS = 64 with ties)
+        {
+            AEKey target = new TestKey("tietrunc-target");
+            var slots = new IPatternDetails.IInput[4];
+            var inventory = new ListCraftingInventory(key -> {});
+            for (int s = 0; s < 4; s++) {
+                var cands = new GenericStack[4];
+                for (int c = 0; c < 4; c++) {
+                    AEKey k = new TestKey("tietrunc-s" + s + "-c" + c);
+                    cands[c] = new GenericStack(k, 1);
+                    inventory.insert(k, 10 - c, Actionable.MODULATE);
+                }
+                slots[s] = new FakeInput(cands);
+            }
+            var source = new FakePattern(target, slots);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = singlePatternService(target, source, Set.of(target));
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+            if (!check.handled() || check.plan() == null || check.plan().simulation()
+                    || !check.plan().missingItems().isEmpty()
+                    || check.plan().patternTimes().get(source) != 1L) {
+                throw new AssertionError("unexpected tie-trunc fixture plan");
+            }
+            runBatched("game-combos-tie-trunc-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, target, 1, false), 1, 1_000);
+        }
+        // 4. Single declared template expanding to two same-ID craftable variants
+        {
+            AEKey target = new TestKey("sameid-target");
+            AEKey declared = new TestKey("sameid-mat", "v0");
+            AEKey variant = new TestKey("sameid-mat", "v1");
+            AEKey raw = new TestKey("sameid-raw");
+            var slot = new IPatternDetails.IInput() {
+                private final GenericStack[] possible = {new GenericStack(declared, 1)};
+                @Override public GenericStack[] getPossibleInputs() { return possible; }
+                @Override public long getMultiplier() { return 1; }
+                @Override public boolean isValid(AEKey key, Level level) {
+                    return declared.dropSecondary().equals(key.dropSecondary());
+                }
+                @Override public AEKey getRemainingKey(AEKey template) { return null; }
+            };
+            var rootPattern = new FakePattern(target, new IPatternDetails.IInput[] {slot});
+            var variantPattern = new FakePattern(variant, new IPatternDetails.IInput[] {
+                    new FakeInput(new GenericStack(raw, 1))});
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            patterns.put(target, List.of(rootPattern));
+            patterns.put(variant, List.of(variantPattern));
+            var craftables = new LinkedHashSet<AEKey>(List.of(target, variant));
+            var inventory = new ListCraftingInventory(key -> {});
+            inventory.insert(raw, 16, Actionable.MODULATE);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                    GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                    (proxy, method, arguments) -> switch (method.getName()) {
+                        case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
+                        case "getCraftables" -> craftables;
+                        case "canEmitFor" -> false;
+                        case "getFuzzyCraftable" -> null;
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+            if (!check.handled() || check.plan() == null || check.plan().simulation()
+                    || !check.plan().missingItems().isEmpty()
+                    || check.plan().patternTimes().get(rootPattern) != 1L
+                    || check.plan().patternTimes().get(variantPattern) != 1L) {
+                throw new AssertionError("unexpected sameid-variant fixture plan");
+            }
+            run("game-combos-sameid-variant-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, target, 1, false), 1);
+        }
+    }
+
+    private static ICraftingService singlePatternService(AEKey target, IPatternDetails source, Set<AEKey> craftables) {
+        return (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getCraftingFor" -> target.equals(arguments[0]) ? List.of(source) : List.of();
+                    case "getCraftables" -> craftables;
+                    case "canEmitFor" -> false;
+                    case "getFuzzyCraftable" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
     }
 
     private static void runMidStock() throws Throwable {
