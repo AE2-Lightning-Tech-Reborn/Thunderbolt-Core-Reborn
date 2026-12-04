@@ -13,6 +13,8 @@ public record BigExecutionProgram<K>(
         List<Block<K>> blocks, Map<K, BigInteger> required, Map<K, BigInteger> delta) {
     private static final BigInteger ZERO = BigInteger.ZERO, ONE = BigInteger.ONE;
     private static final int MAX_CERTIFICATE_WORK = 200_000;
+    private static final int MAX_REPEAT_WINDOW_SWEEPS = 32;
+    private static final int MAX_REPEAT_WINDOW_STEPS = 1024;
 
     public BigExecutionProgram {
         blocks = List.copyOf(blocks);
@@ -293,6 +295,10 @@ public record BigExecutionProgram<K>(
                 repeats = ZERO;
             }
             pendingBlocks.add(new PendingBlock<>(steps, repeats.add(ONE)));
+            if (!left.isEmpty() && repeats.signum() == 0) {
+                work += repeatRecentSweeps(left, stock, pendingBlocks, recipeArcs,
+                        MAX_CERTIFICATE_WORK - work);
+            }
         }
         // Rebuild every block from its recipes at the public verification boundary. The cached
         // arcs and internally assembled summaries above are not trusted by this final proof.
@@ -312,6 +318,54 @@ public record BigExecutionProgram<K>(
             if (e.getValue().compareTo(supplied.getOrDefault(e.getKey(), ZERO)) > 0)
                 throw new IllegalStateException("Invalid executable prefix proof");
         return Optional.of(program);
+    }
+
+    /** A seed can return to its starting state only after several differently ordered sweeps. */
+    private static <K> int repeatRecentSweeps(
+            LinkedHashMap<CraftPattern<K>, BigInteger> left,
+            Map<K, BigInteger> stock,
+            List<PendingBlock<K>> blocks,
+            Map<CraftPattern<K>, Summary<K>> recipeArcs,
+            int remainingWork) {
+        var copies = new IdentityHashMap<CraftPattern<K>, BigInteger>();
+        int work = 0;
+        int stepCount = 0;
+        int end = blocks.size();
+        for (int start = end - 1, min = Math.max(0, end - MAX_REPEAT_WINDOW_SWEEPS);
+                start >= min; start--) {
+            PlanningCancellation.check();
+            var previous = blocks.get(start);
+            if (!previous.repetitions().equals(ONE)) break;
+            for (var step : previous.steps()) {
+                if (work >= remainingWork || ++stepCount > MAX_REPEAT_WINDOW_STEPS) return work;
+                work++;
+                if (!left.containsKey(step.recipe())) return work;
+                copies.merge(step.recipe(), step.copies(), BigInteger::add);
+            }
+            if (start == end - 1) continue;
+            BigInteger repetitions = null;
+            for (var entry : copies.entrySet()) {
+                if (work >= remainingWork) return work;
+                work++;
+                var bound = left.get(entry.getKey()).divide(entry.getValue());
+                repetitions = repetitions == null ? bound : repetitions.min(bound);
+            }
+            if (repetitions.signum() == 0) return work;
+            var steps = new ArrayList<Step<K>>(stepCount);
+            for (int i = start; i < end; i++) steps.addAll(blocks.get(i).steps());
+            var summary = compose(steps, recipeArcs);
+            repetitions = supported(summary, stock, repetitions);
+            if (repetitions.signum() == 0) continue;
+            applyInPlace(stock, summary.delta(), repetitions);
+            for (var entry : copies.entrySet()) {
+                var remaining = left.get(entry.getKey()).subtract(entry.getValue().multiply(repetitions));
+                if (remaining.signum() == 0) left.remove(entry.getKey());
+                else left.put(entry.getKey(), remaining);
+            }
+            blocks.add(new PendingBlock<>(steps, repetitions));
+            return work;
+        }
+        return work;
     }
 
     /**

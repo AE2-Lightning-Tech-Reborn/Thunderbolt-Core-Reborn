@@ -91,6 +91,29 @@ class BigExecutionProgramTest {
     }
 
     @Test
+    void catalyticCycleSpanningTwoSweepsCertifiesWithoutExpandingTheOrder() {
+        var make = new CraftPattern<>("product", 1,
+                List.of(CraftInput.of("seed0", 1), CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("seed1", 1)), null);
+        var second = new CraftPattern<>("seed2", 1, List.of(CraftInput.of("seed1", 1)), null);
+        var third = new CraftPattern<>("seed3", 1, List.of(CraftInput.of("seed2", 1)), null);
+        var reset = new CraftPattern<>("seed0", 1, List.of(CraftInput.of("seed3", 1)), null);
+        var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
+        for (var recipe : List.of(make, third, second, reset)) counts.put(recipe, N);
+        var before = new LinkedHashMap<>(counts);
+        var stock = Map.of("seed0", BigInteger.ONE, "raw", N);
+        var program = BigExecutionProgram.certify(counts, stock).orElseThrow();
+        assertCounts(program, counts);
+        assertEquals(before, counts);
+        assertEquals(stock, program.required());
+        assertEquals(Map.of("raw", N.negate(), "product", N), program.delta());
+        assertTrue(program.blocks().size() <= 4);
+        assertTrue(BigExecutionProgram.certify(counts,
+                Map.of("seed0", BigInteger.ONE, "raw", N.subtract(BigInteger.ONE))).isEmpty());
+        assertTrue(BigExecutionProgram.certify(counts, Map.of("raw", N)).isEmpty());
+    }
+
+    @Test
     void cancellationDoesNotConsumeCountsOrInventory() {
         var counts = reverseChain(8, N);
         var before = new LinkedHashMap<>(counts);
