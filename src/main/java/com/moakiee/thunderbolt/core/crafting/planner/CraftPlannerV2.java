@@ -164,8 +164,9 @@ public final class CraftPlannerV2<K> {
         boolean optimizeFeasible = true;
         final FeasibleConsumptionOptimizer.IndexCache<K> consumptionIndex =
                 new FeasibleConsumptionOptimizer.IndexCache<>();
-        private final FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex =
-                new FeasibleConsumptionOptimizer.IndexCache<>(true);
+        private FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex;
+        private int scannedPatternCount;
+        private int scannedInputCount;
         private long primaryPolicyNanos;
         private int primaryPolicyWork;
         private CraftPlan<K> primaryFallback;
@@ -176,7 +177,7 @@ public final class CraftPlannerV2<K> {
         private List<MaterialDagOrders.Candidate<K>> materialDagOrders;
         private List<MaterialDagOrders.Candidate<K>> materialDagOrderTemplates;
         private Map<K, Long> materialDagAdditionalStock;
-        private final Map<Integer, PreparedGraph<K>> preparedMaterialDagOrders = new HashMap<>();
+        private Map<Integer, PreparedGraph<K>> preparedMaterialDagOrders;
         private int preferredMaterialDagOrder;
         private int materialDagOrderAttempts;
         private long materialDagOrderNanos;
@@ -209,23 +210,50 @@ public final class CraftPlannerV2<K> {
                     inputDistances = scan.distances();
                     primaryInputIndex = scan.index();
                     deterministicOrdinaryDag = scan.deterministicOrdinaryDag();
+                    scannedPatternCount = scan.patternCount();
+                    scannedInputCount = scan.inputCount();
                     consumptionIndex.shareEntryIndex(primaryInputIndex);
-                    primaryIndex.shareEntryIndex(primaryInputIndex);
                     consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
                             scan.patternCount(), scan.inputCount(), scan.byproductCount());
-                    primaryIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
-                            scan.patternCount(), scan.inputCount(), 0);
+                    if (primaryIndex != null) {
+                        primaryIndex.shareEntryIndex(primaryInputIndex);
+                        primaryIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
+                                scan.patternCount(), scan.inputCount(), 0);
+                    }
                 }
                 reachableWorkEstimate = work;
             }
             return reachableWorkEstimate;
         }
 
+        private FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex() {
+            FeasibleConsumptionOptimizer.IndexCache<K> index = primaryIndex;
+            if (index == null) {
+                index = new FeasibleConsumptionOptimizer.IndexCache<>(true);
+                if (primaryInputIndex != null) index.shareEntryIndex(primaryInputIndex);
+                if (inputDistances != null) {
+                    index.expectSize(graph, target, inputDistances.size(),
+                            scannedPatternCount, scannedInputCount, 0);
+                }
+                primaryIndex = index;
+            }
+            return index;
+        }
+
+        private Map<Integer, PreparedGraph<K>> preparedMaterialDagOrders() {
+            Map<Integer, PreparedGraph<K>> map = preparedMaterialDagOrders;
+            if (map == null) {
+                map = new HashMap<>();
+                preparedMaterialDagOrders = map;
+            }
+            return map;
+        }
+
         private void releaseUnusedEntryIndex() {
             if (primaryInputIndex == null || structuralIndex != null) return;
             primaryInputIndex = null;
             consumptionIndex.shareEntryIndex(null);
-            primaryIndex.shareEntryIndex(null);
+            if (primaryIndex != null) primaryIndex.shareEntryIndex(null);
         }
 
         private PrimaryInputIndex<K> admittedDagIndex() {
@@ -660,7 +688,33 @@ public final class CraftPlannerV2<K> {
             int reachableWork, PlanningSession<K> session) {
         long started = System.nanoTime();
         session.conservativeRingOptimalPlan = null;
+        session.validateOwner(graph, target);
         int fallbackLimit = fallbackWorkBudget(reachableWork);
+        if (amount <= 0) {
+            CraftPlan<K> empty = new CraftPlan<>(
+                    true, true, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, false);
+            return new PlanningResult<>(empty, deterministicDiagnostics(
+                    reachableWork, searchWorkBudget, fallbackLimit,
+                    0, 0, 0, 0, 0, 0, 0L, System.nanoTime() - started));
+        }
+        if (reachableWork <= MAX_REACHABLE_PLANNING_WORK) {
+            var deterministicDag = session.requireFullPreparation ? null : session.deterministicOrdinaryDag;
+            if (deterministicDag != null && amount < Sat.SAT) {
+                long linearStarted = System.nanoTime();
+                CraftPlan<K> fast = tryDeterministicOrdinaryDag(graph, target, amount, deterministicDag);
+                if (fast != null) {
+                    long now = System.nanoTime();
+                    long linearNanos = Math.max(0L, now - linearStarted);
+                    boolean reused = session.deterministicOrdinaryDagUsed;
+                    session.deterministicOrdinaryDagUsed = true;
+                    return new PlanningResult<>(fast, deterministicDiagnostics(
+                            reachableWork, searchWorkBudget, fallbackLimit,
+                            deterministicDag.keys.length, deterministicDag.patternCount,
+                            deterministicDag.inputCount, 1, reused ? 0 : 1, reused ? 1 : 0,
+                            linearNanos, Math.max(0L, now - started)));
+                }
+            }
+        }
         session.bind(
                 graph,
                 target,
@@ -669,11 +723,6 @@ public final class CraftPlannerV2<K> {
                 fallbackLimit);
         DiagnosticsCollector diagnostics =
                 new DiagnosticsCollector(reachableWork, searchWorkBudget, session);
-        if (amount <= 0) {
-            CraftPlan<K> empty = new CraftPlan<>(
-                    true, true, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, false);
-            return new PlanningResult<>(empty, diagnostics.finish(started, null));
-        }
         if (reachableWork > MAX_REACHABLE_PLANNING_WORK) {
             CraftPlan<K> boundedMissing = new CraftPlan<>(
                     true,
@@ -686,18 +735,6 @@ public final class CraftPlannerV2<K> {
                     0,
                     true);
             return new PlanningResult<>(boundedMissing, diagnostics.finish(started, null));
-        }
-        var deterministicDag = session.requireFullPreparation ? null : session.deterministicOrdinaryDag;
-        if (deterministicDag != null && amount < Sat.SAT) {
-            long linearStarted = System.nanoTime();
-            CraftPlan<K> fast = tryDeterministicOrdinaryDag(graph, target, amount, deterministicDag);
-            if (fast != null) {
-                long linearNanos = Math.max(0L, System.nanoTime() - linearStarted);
-                diagnostics.recordDeterministicOrdinaryDag(
-                        deterministicDag, session.deterministicOrdinaryDagUsed, linearNanos);
-                session.deterministicOrdinaryDagUsed = true;
-                return new PlanningResult<>(fast, diagnostics.finish(started, null));
-            }
         }
         SearchBudget budget = new SearchBudget(
                 searchWorkBudget, session.searchWorkBudget, diagnostics);
@@ -719,7 +756,7 @@ public final class CraftPlannerV2<K> {
                 try (var ignored = PlanningCancellation.limitOptionalWork(allowance)) {
                     // Leave room to combine the rejected fixed policies into one small region.
                     int[] left = {workAllowance - Math.min(65_536, workAllowance / 4)};
-                    primary = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, session.primaryIndex,
+                    primary = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, session.primaryIndex(),
                             work -> {
                                 if (work > left[0]) return false;
                                 if (!budget.tryConsume(work)) return false;
@@ -966,6 +1003,7 @@ public final class CraftPlannerV2<K> {
         int n = keys.length;
         int[] inputStarts = dag.inputStarts;
         int[] inputKeyIds = dag.inputKeyIds;
+        int[] topoOrder = dag.topoOrder;
         long[] need = new long[n];
         long[] used = null;
         long[] fired = new long[n];
@@ -975,8 +1013,9 @@ public final class CraftPlannerV2<K> {
         int firedCount = 0;
         int onlyUsedIdx = -1;
 
-        for (int i = 0; i < n; i++) {
-            if ((i & 255) == 0 && i > 0) PlanningCancellation.check();
+        for (int step = 0; step < n; step++) {
+            if ((step & 255) == 0 && step > 0) PlanningCancellation.check();
+            int i = topoOrder == null ? step : topoOrder[step];
             long d = need[i];
             if (d <= 0L) continue;
             if (d >= Sat.SAT) return null;
@@ -1052,6 +1091,46 @@ public final class CraftPlannerV2<K> {
         return new CraftPlan<>(true, true, firedMap, usedMap, Map.of(), Map.of(), grossMap, done, false);
     }
 
+    private static PlanningDiagnostics deterministicDiagnostics(
+            int reachableWorkEstimate,
+            int configuredSearchBudget,
+            int fallbackBudget,
+            int reachableItems,
+            int reachablePatterns,
+            int inputEdges,
+            int planRuns,
+            int compiledOrientations,
+            int reusedCompilations,
+            long linearPassNanos,
+            long totalNanos) {
+        return new PlanningDiagnostics(
+                reachableWorkEstimate,
+                reachableItems,
+                reachablePatterns,
+                inputEdges,
+                0,
+                0,
+                false,
+                Math.max(1, configuredSearchBudget),
+                0,
+                fallbackBudget,
+                0,
+                fallbackBudget,
+                0,
+                planRuns,
+                compiledOrientations,
+                reusedCompilations,
+                0, 0, 0, 0, 0,
+                false, false, false,
+                0L,
+                linearPassNanos,
+                0L,
+                Math.max(0L, totalNanos),
+                0, 0, 0, 0, 0, 0,
+                0, 0, 0L,
+                0, 0, 0L);
+    }
+
     /** Small material-order portfolio; every result is a complete ordinary DAG replay, never a splice. */
     private CraftPlan<K> tryMaterialDagOrders(K target, long amount) {
         PlanningSession<K> session = planningSession;
@@ -1086,14 +1165,14 @@ public final class CraftPlannerV2<K> {
                 // route search has stopped. Minimal-search replenishment uses this identical path.
                 if (!lowWidthWorkBudget.tryConsume(16L * charge)) return null;
                 session.materialDagOrderAttempts++;
-                PreparedGraph<K> prepared = session.preparedMaterialDagOrders.get(index);
+                PreparedGraph<K> prepared = session.preparedMaterialDagOrders().get(index);
                 CraftPlannerV2<K> planner = prepared == null
                         ? new CraftPlannerV2<>(projected, visitCap, searchBudget, lowWidthWorkBudget, diagnostics)
                         : new CraftPlannerV2<>(prepared, visitCap, searchBudget, lowWidthWorkBudget, diagnostics);
                 planner.objectiveDistances = objectiveDistances;
                 planner.materialDagProjection = true;
                 CraftPlan<K> candidate = planner.run(target, amount, List.of());
-                session.preparedMaterialDagOrders.putIfAbsent(index, planner.preparedGraph);
+                session.preparedMaterialDagOrders().putIfAbsent(index, planner.preparedGraph);
                 if (candidate.feasible()) {
                     candidate = UnorderedByproductSafety.protect(graph, order.restore(candidate), target, amount);
                     if (candidate.feasible()) {
@@ -1114,7 +1193,7 @@ public final class CraftPlannerV2<K> {
             // bounds permit it; do not carry index-based preparations across portfolios.
             session.materialDagOrderTemplates = null;
             session.materialDagOrders = null;
-            session.preparedMaterialDagOrders.clear();
+            if (session.preparedMaterialDagOrders != null) session.preparedMaterialDagOrders.clear();
             session.preferredMaterialDagOrder = 0;
             return tryMaterialDagOrders(target, amount);
         }

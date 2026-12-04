@@ -34,9 +34,10 @@ final class PrimaryInputIndex<K> {
     private Map<K, Integer> unmodifiableKeyIds;
 
     /**
-     * Read-only topological snapshot for a strictly layered, single-route ordinary DAG (no
-     * alternative routes, no stateful inputs, no byproducts, no execution slots, no virtual tag
-     * edges, and every input strictly deeper in BFS order than its producer).
+     * Read-only topological snapshot for an acyclic, single-route ordinary DAG (no alternative
+     * routes, no stateful inputs, no byproducts, no execution slots, and no virtual tag edges).
+     * When all edges go to strictly deeper BFS layers, {@code topoOrder} is {@code null} and BFS
+     * index order {@code 0..keys.length-1} is already a valid topological order.
      */
     static final class DeterministicOrdinaryDag<K> {
         private static final CraftPattern<?>[] LEAF_PATTERNS = new CraftPattern<?>[1];
@@ -47,23 +48,26 @@ final class PrimaryInputIndex<K> {
         final CraftPattern<K>[] patterns;
         final int[] inputStarts;
         final int[] inputKeyIds;
+        final int[] topoOrder;
         final int patternCount;
         final int inputCount;
 
         @SuppressWarnings("unchecked")
         DeterministicOrdinaryDag(Object[] keys, CraftPattern<?>[] patterns,
-                int[] inputStarts, int[] inputKeyIds, int patternCount, int inputCount) {
+                int[] inputStarts, int[] inputKeyIds, int[] topoOrder,
+                int patternCount, int inputCount) {
             this.keys = keys;
             this.patterns = (CraftPattern<K>[]) patterns;
             this.inputStarts = inputStarts;
             this.inputKeyIds = inputKeyIds;
+            this.topoOrder = topoOrder;
             this.patternCount = patternCount;
             this.inputCount = inputCount;
         }
 
         static <K> DeterministicOrdinaryDag<K> singleLeaf(K target) {
             return new DeterministicOrdinaryDag<>(
-                    new Object[] {target}, LEAF_PATTERNS, LEAF_INPUT_STARTS, EMPTY_INTS, 0, 0);
+                    new Object[] {target}, LEAF_PATTERNS, LEAF_INPUT_STARTS, EMPTY_INTS, null, 0, 0);
         }
     }
 
@@ -214,14 +218,7 @@ final class PrimaryInputIndex<K> {
                         if (!hasNonForward && dists.data[id] <= curDist) hasNonForward = true;
                     }
                     if (deterministicDag) {
-                        if (hasNonForward) {
-                            deterministicDag = false;
-                            singlePatterns = null;
-                            fastInputStarts = null;
-                            fastInputKeys = null;
-                        } else {
-                            fastInputKeys.add(id);
-                        }
+                        fastInputKeys.add(id);
                     }
                     if (recording) inputKeys.add(id);
                 }
@@ -244,21 +241,50 @@ final class PrimaryInputIndex<K> {
         }
 
         int finalWork = Math.max(1, (int) work);
+        DeterministicOrdinaryDag<K> fastDag = null;
+        if (deterministicDag) {
+            fastInputStarts.add(fastInputKeys.size);
+            int[] topoOrder = hasNonForward
+                    ? computeTopoOrder(keys.size(), fastInputStarts.data, fastInputKeys.data)
+                    : null;
+            if (!hasNonForward || topoOrder != null) {
+                fastDag = new DeterministicOrdinaryDag<>(
+                        keys.toArray(), singlePatterns, fastInputStarts.data, fastInputKeys.data,
+                        topoOrder, patCount, inCount);
+            }
+        }
         if (recording) {
             patternStarts.add(patCount);
             inputStarts.add(inCount);
             var index = new PrimaryInputIndex<>(keys, keyIds, dists.data, patCount, inCount,
                     patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
-            return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index, null);
-        }
-        DeterministicOrdinaryDag<K> fastDag = null;
-        if (deterministicDag && !hasNonForward) {
-            fastInputStarts.add(fastInputKeys.size);
-            fastDag = new DeterministicOrdinaryDag<>(
-                    keys.toArray(), singlePatterns, fastInputStarts.data, fastInputKeys.data, patCount, inCount);
+            return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index, fastDag);
         }
         Map<K, Integer> distMap = buildLightweightDistanceMap(keys, keyIds, dists.data);
         return new EntryScan<>(finalWork, patCount, inCount, bpCount, distMap, null, fastDag);
+    }
+
+    /** Kahn topological sort over compact single-route edges; returns {@code null} iff cyclic. */
+    private static int[] computeTopoOrder(int n, int[] inputStarts, int[] inputKeys) {
+        int[] indeg = new int[n];
+        int totalEdges = inputStarts[n];
+        for (int e = 0; e < totalEdges; e++) {
+            indeg[inputKeys[e]]++;
+        }
+        int[] queue = new int[n];
+        int head = 0, tail = 0;
+        for (int i = 0; i < n; i++) {
+            if (indeg[i] == 0) queue[tail++] = i;
+        }
+        while (head < tail) {
+            if ((head & 255) == 0) PlanningCancellation.check();
+            int u = queue[head++];
+            for (int e = inputStarts[u], end = inputStarts[u + 1]; e < end; e++) {
+                int v = inputKeys[e];
+                if (--indeg[v] == 0) queue[tail++] = v;
+            }
+        }
+        return tail == n ? queue : null;
     }
 
     private static <K> void backfillPrefix(CraftGraph<K> graph, List<K> keys, Map<K, Integer> keyIds,

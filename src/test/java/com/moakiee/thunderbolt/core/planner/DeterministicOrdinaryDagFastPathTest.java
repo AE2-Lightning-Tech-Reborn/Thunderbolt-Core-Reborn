@@ -198,13 +198,36 @@ class DeterministicOrdinaryDagFastPathTest {
         assertFalse(preparedMap(satSession).isEmpty(), "saturated intermediate must fall back");
         assertPlansEqual(planForcingFull(satGraph, "T", 10L).plan(), satRes.plan());
 
-        // 2. Non-forward edge in acyclic DAG (T -> A, M; A -> M): M is at dist 1, A at dist 1
+        // 2. Non-layered acyclic DAG (T -> A, M; A -> M): M is at dist 1, A at dist 1.
+        //    Kahn topological order admits it cleanly and aggregates M across both layers before batch rounding.
         CraftGraph<String> nonLayered = CraftGraph.<String>builder()
-                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("M", 1)))
-                .pattern("A", 1, List.of(CraftInput.of("M", 1)))
-                .pattern("M", 1, List.of(CraftInput.of("raw", 1)))
+                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("M", 3)))
+                .pattern("A", 1, List.of(CraftInput.of("M", 2)))
+                .pattern("M", 4, List.of(CraftInput.of("raw", 5)))
                 .stock("raw", 10).build();
-        assertNull(PrimaryInputIndex.scanReachable(nonLayered, "T", 10_000).deterministicOrdinaryDag());
+        var nlScan = PrimaryInputIndex.scanReachable(nonLayered, "T", 10_000);
+        assertNotNull(nlScan.deterministicOrdinaryDag(), "acyclic cross-layer single-route DAG must be admitted");
+        assertNotNull(nlScan.deterministicOrdinaryDag().topoOrder);
+        var nlSession = new CraftPlannerV2.PlanningSession<String>();
+        var nlFast = CraftPlannerV2.planDetailed(nonLayered, "T", 1, nlSession);
+        var nlFull = planForcingFull(nonLayered, "T", 1);
+        assertTrue(nlFast.plan().feasible());
+        assertTrue(preparedMap(nlSession).isEmpty());
+        assertPlansEqual(nlFull.plan(), nlFast.plan());
+        assertEquals(5L, nlFast.plan().grossDemand().get("M"));
+        assertEquals(10L, nlFast.plan().usedStock().get("raw"));
+
+        // 2b. Self-loop and multi-node cycles must still be rejected cleanly.
+        CraftGraph<String> selfLoop = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("T", 1)))
+                .stock("T", 10).build();
+        assertNull(PrimaryInputIndex.scanReachable(selfLoop, "T", 10_000).deterministicOrdinaryDag());
+        CraftGraph<String> twoCycle = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("B", 1)))
+                .pattern("B", 1, List.of(CraftInput.of("A", 1)))
+                .stock("A", 10).build();
+        assertNull(PrimaryInputIndex.scanReachable(twoCycle, "T", 10_000).deterministicOrdinaryDag());
 
         // 3. Byproduct pattern
         CraftGraph<String> withBp = CraftGraph.<String>builder()
