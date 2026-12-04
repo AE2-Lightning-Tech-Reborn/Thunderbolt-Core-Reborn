@@ -33,10 +33,45 @@ final class PrimaryInputIndex<K> {
     private Map<K, Integer> distancesMap;
     private Map<K, Integer> unmodifiableKeyIds;
 
+    /**
+     * Read-only topological snapshot for a strictly layered, single-route ordinary DAG (no
+     * alternative routes, no stateful inputs, no byproducts, no execution slots, no virtual tag
+     * edges, and every input strictly deeper in BFS order than its producer).
+     */
+    static final class DeterministicOrdinaryDag<K> {
+        private static final CraftPattern<?>[] LEAF_PATTERNS = new CraftPattern<?>[1];
+        private static final int[] LEAF_INPUT_STARTS = new int[] {0, 0};
+        private static final int[] EMPTY_INTS = new int[0];
+
+        final Object[] keys;
+        final CraftPattern<K>[] patterns;
+        final int[] inputStarts;
+        final int[] inputKeyIds;
+        final int patternCount;
+        final int inputCount;
+
+        @SuppressWarnings("unchecked")
+        DeterministicOrdinaryDag(Object[] keys, CraftPattern<?>[] patterns,
+                int[] inputStarts, int[] inputKeyIds, int patternCount, int inputCount) {
+            this.keys = keys;
+            this.patterns = (CraftPattern<K>[]) patterns;
+            this.inputStarts = inputStarts;
+            this.inputKeyIds = inputKeyIds;
+            this.patternCount = patternCount;
+            this.inputCount = inputCount;
+        }
+
+        static <K> DeterministicOrdinaryDag<K> singleLeaf(K target) {
+            return new DeterministicOrdinaryDag<>(
+                    new Object[] {target}, LEAF_PATTERNS, LEAF_INPUT_STARTS, EMPTY_INTS, 0, 0);
+        }
+    }
+
     record EntryScan<K>(int work, int patternCount, int inputCount, int byproductCount,
-            Map<K, Integer> distances, PrimaryInputIndex<K> index) {
+            Map<K, Integer> distances, PrimaryInputIndex<K> index,
+            DeterministicOrdinaryDag<K> deterministicOrdinaryDag) {
         static <K> EntryScan<K> overLimit(int maxWork) {
-            return new EntryScan<>(maxWork + 1, 0, 0, 0, null, null);
+            return new EntryScan<>(maxWork + 1, 0, 0, 0, null, null, null);
         }
     }
 
@@ -98,7 +133,8 @@ final class PrimaryInputIndex<K> {
         List<CraftPattern<K>> rootRoutes = graph.patternsFor(target);
         if (rootRoutes.isEmpty()) {
             return maxWork < 1 ? EntryScan.overLimit(maxWork)
-                    : new EntryScan<>(1, 0, 0, 0, Map.of(target, 0), null);
+                    : new EntryScan<>(1, 0, 0, 0, Map.of(target, 0), null,
+                            DeterministicOrdinaryDag.singleLeaf(target));
         }
         var keyIds = new HashMap<K, Integer>();
         var keys = new ArrayList<K>(16);
@@ -110,6 +146,10 @@ final class PrimaryInputIndex<K> {
         boolean recording = false;
         boolean hasNonForward = false;
         boolean hasStateful = false;
+        boolean deterministicDag = rootRoutes.size() <= 1;
+        CraftPattern<?>[] singlePatterns = deterministicDag ? new CraftPattern<?>[16] : null;
+        IntBuffer fastInputStarts = deterministicDag ? new IntBuffer(16) : null;
+        IntBuffer fastInputKeys = deterministicDag ? new IntBuffer(16) : null;
         IntBuffer patternStarts = null;
         IntBuffer inputStarts = null;
         IntBuffer inputKeys = null;
@@ -124,8 +164,33 @@ final class PrimaryInputIndex<K> {
             int nextDist = curDist + 1;
             if (++work > maxWork) return EntryScan.overLimit(maxWork);
             if (recording) patternStarts.add(patCount);
+            if (deterministicDag) fastInputStarts.add(fastInputKeys.size);
             List<CraftPattern<K>> routes = k == 0 ? rootRoutes : graph.patternsFor(keys.get(k));
-            for (int r = 0, rLen = routes.size(); r < rLen; r++) {
+            int rLen = routes.size();
+            if (deterministicDag) {
+                if (rLen > 1) {
+                    deterministicDag = false;
+                    singlePatterns = null;
+                    fastInputStarts = null;
+                    fastInputKeys = null;
+                } else if (rLen == 1) {
+                    CraftPattern<K> only = routes.get(0);
+                    if (only.hasStatefulInputs() || !only.byproducts().isEmpty()
+                            || !only.executionSlots().isEmpty() || only.executionCost() <= 0) {
+                        deterministicDag = false;
+                        singlePatterns = null;
+                        fastInputStarts = null;
+                        fastInputKeys = null;
+                    } else {
+                        if (k >= singlePatterns.length) {
+                            singlePatterns = Arrays.copyOf(
+                                    singlePatterns, Math.max(k + 1, Math.multiplyExact(singlePatterns.length, 2)));
+                        }
+                        singlePatterns[k] = only;
+                    }
+                }
+            }
+            for (int r = 0; r < rLen; r++) {
                 CraftPattern<K> pattern = routes.get(r);
                 if (++work > maxWork) return EntryScan.overLimit(maxWork);
                 if ((patCount & 1023) == 0) PlanningCancellation.check();
@@ -147,6 +212,16 @@ final class PrimaryInputIndex<K> {
                     } else {
                         id = idObj.intValue();
                         if (!hasNonForward && dists.data[id] <= curDist) hasNonForward = true;
+                    }
+                    if (deterministicDag) {
+                        if (hasNonForward) {
+                            deterministicDag = false;
+                            singlePatterns = null;
+                            fastInputStarts = null;
+                            fastInputKeys = null;
+                        } else {
+                            fastInputKeys.add(id);
+                        }
                     }
                     if (recording) inputKeys.add(id);
                 }
@@ -174,10 +249,16 @@ final class PrimaryInputIndex<K> {
             inputStarts.add(inCount);
             var index = new PrimaryInputIndex<>(keys, keyIds, dists.data, patCount, inCount,
                     patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
-            return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index);
+            return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index, null);
+        }
+        DeterministicOrdinaryDag<K> fastDag = null;
+        if (deterministicDag && !hasNonForward) {
+            fastInputStarts.add(fastInputKeys.size);
+            fastDag = new DeterministicOrdinaryDag<>(
+                    keys.toArray(), singlePatterns, fastInputStarts.data, fastInputKeys.data, patCount, inCount);
         }
         Map<K, Integer> distMap = buildLightweightDistanceMap(keys, keyIds, dists.data);
-        return new EntryScan<>(finalWork, patCount, inCount, bpCount, distMap, null);
+        return new EntryScan<>(finalWork, patCount, inCount, bpCount, distMap, null, fastDag);
     }
 
     private static <K> void backfillPrefix(CraftGraph<K> graph, List<K> keys, Map<K, Integer> keyIds,
@@ -200,12 +281,6 @@ final class PrimaryInputIndex<K> {
 
     private static <K> Map<K, Integer> buildLightweightDistanceMap(
             List<K> keys, Map<K, Integer> keyIds, int[] distances) {
-        int n = keys.size();
-        if (n <= 16) {
-            var copy = HashMap.<K, Integer>newHashMap(n);
-            for (int k = 0; k < n; k++) copy.put(keys.get(k), distances[k]);
-            return Map.copyOf(copy);
-        }
         return new DistanceMap<>(keys, keyIds, distances);
     }
 

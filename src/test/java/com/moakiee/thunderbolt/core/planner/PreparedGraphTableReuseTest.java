@@ -200,7 +200,9 @@ class PreparedGraphTableReuseTest {
     @Test
     void inventoryProjectionAndSeparateSessionCompileTheirOwnStockSensitiveTables() throws Exception {
         var graph = CraftGraph.<String>builder()
-                .pattern("T", 1, List.of(CraftInput.of("raw", 1))).stock("raw", 8).build();
+                .pattern("T", 1, List.of(CraftInput.of("raw", 1)))
+                .pattern("T", 1, List.of(CraftInput.of("alt", 1)))
+                .stock("raw", 8).build();
         var limited = graph.withStockLimits(Map.of("raw", 2L));
         var originalSession = PreparedGraphTableReuseTest.<String>session();
         var limitedSession = PreparedGraphTableReuseTest.<String>session();

@@ -185,6 +185,9 @@ public final class CraftPlannerV2<K> {
         private int reachableWorkEstimate;
         private Map<K, Integer> inputDistances;
         private PrimaryInputIndex<K> primaryInputIndex;
+        private PrimaryInputIndex.DeterministicOrdinaryDag<K> deterministicOrdinaryDag;
+        private boolean deterministicOrdinaryDagUsed;
+        boolean requireFullPreparation;
         private ProducibleRouteOrder.StructuralIndex<K> structuralIndex;
         private CycleAnalysis<K> cycleAnalysis;
 
@@ -205,6 +208,7 @@ public final class CraftPlannerV2<K> {
                 if (work <= MAX_REACHABLE_PLANNING_WORK) {
                     inputDistances = scan.distances();
                     primaryInputIndex = scan.index();
+                    deterministicOrdinaryDag = scan.deterministicOrdinaryDag();
                     consumptionIndex.shareEntryIndex(primaryInputIndex);
                     primaryIndex.shareEntryIndex(primaryInputIndex);
                     consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
@@ -586,13 +590,16 @@ public final class CraftPlannerV2<K> {
         PreparedGraph<K> prepared = session.preparedByOrientation.get(new Orientation<>(List.of(), false));
         if (prepared == null) {
             boolean optimize = session.optimizeFeasible;
+            boolean requireFull = session.requireFullPreparation;
             session.optimizeFeasible = false;
+            session.requireFullPreparation = true;
             try {
-                // Exact display needs the full compiled graph, even if an ordinary witness
-                // answered a previous executable quantity without constructing that graph.
+                // Exact display needs the full compiled graph, even if an ordinary witness or
+                // deterministic fast path answered a previous executable quantity without it.
                 planDetailed(graph, target, amount.min(BigInteger.valueOf(Sat.SAT)).longValueExact(), session);
             } finally {
                 session.optimizeFeasible = optimize;
+                session.requireFullPreparation = requireFull;
             }
             prepared = session.preparedByOrientation.get(new Orientation<>(List.of(), false));
         }
@@ -675,6 +682,18 @@ public final class CraftPlannerV2<K> {
                     0,
                     true);
             return new PlanningResult<>(boundedMissing, diagnostics.finish(started, null));
+        }
+        var deterministicDag = session.requireFullPreparation ? null : session.deterministicOrdinaryDag;
+        if (deterministicDag != null && amount < Sat.SAT) {
+            long linearStarted = System.nanoTime();
+            CraftPlan<K> fast = tryDeterministicOrdinaryDag(graph, target, amount, deterministicDag);
+            if (fast != null) {
+                long linearNanos = Math.max(0L, System.nanoTime() - linearStarted);
+                diagnostics.recordDeterministicOrdinaryDag(
+                        deterministicDag, session.deterministicOrdinaryDagUsed, linearNanos);
+                session.deterministicOrdinaryDagUsed = true;
+                return new PlanningResult<>(fast, diagnostics.finish(started, null));
+            }
         }
         SearchBudget budget = new SearchBudget(
                 searchWorkBudget, session.searchWorkBudget, diagnostics);
@@ -915,6 +934,118 @@ public final class CraftPlannerV2<K> {
             bestIncomplete = markBudgetExhausted(bestIncomplete);
         }
         return finish(firstPlanner.guaranteeReplenishment(bestIncomplete, target, amount), diagnostics, budget, started, graph, target, amount, session);
+    }
+
+    /**
+     * Direct topological demand sweep for a strictly layered, single-route ordinary DAG admitted
+     * during entry scanning. Writes only private local arrays and publishes a plan only when every
+     * raw leaf is covered from stock and every quantity and intermediate value stays below
+     * {@link Sat#SAT}. Any shortfall or saturation falls back cleanly to the general planner.
+     */
+    @SuppressWarnings("unchecked")
+    private static <K> CraftPlan<K> tryDeterministicOrdinaryDag(
+            CraftGraph<K> graph,
+            K target,
+            long amount,
+            PrimaryInputIndex.DeterministicOrdinaryDag<K> dag) {
+        PlanningCancellation.check();
+        long rootStock = graph.stock(target);
+        if (rootStock >= amount) {
+            Map<K, Long> single = Map.of(target, amount);
+            return new CraftPlan<>(true, true, Map.of(), single, Map.of(), Map.of(), single, 1, false);
+        }
+        CraftPattern<K>[] patterns = dag.patterns;
+        if (patterns[0] == null) {
+            return null;
+        }
+        Object[] keys = dag.keys;
+        int n = keys.length;
+        int[] inputStarts = dag.inputStarts;
+        int[] inputKeyIds = dag.inputKeyIds;
+        long[] need = new long[n];
+        long[] used = null;
+        long[] fired = new long[n];
+        need[0] = amount;
+        int done = 0;
+        int usedCount = 0;
+        int firedCount = 0;
+        int onlyUsedIdx = -1;
+
+        for (int i = 0; i < n; i++) {
+            if ((i & 255) == 0 && i > 0) PlanningCancellation.check();
+            long d = need[i];
+            if (d <= 0L) continue;
+            if (d >= Sat.SAT) return null;
+            done++;
+            K key = (K) keys[i];
+            long stock = i == 0 ? rootStock : graph.stock(key);
+            if (stock > 0L) {
+                long fromStock = Math.min(d, stock);
+                if (used == null) used = new long[n];
+                used[i] = fromStock;
+                usedCount++;
+                onlyUsedIdx = i;
+                d -= fromStock;
+                if (d == 0L) continue;
+            }
+            CraftPattern<K> pattern = patterns[i];
+            if (pattern == null) {
+                return null;
+            }
+            long outAmt = pattern.outputAmount();
+            if (outAmt >= Sat.SAT) return null;
+            long times = Sat.ceilDiv(d, outAmt);
+            if (times <= 0L || times >= Sat.SAT || Sat.mul(times, outAmt) >= Sat.SAT) return null;
+            fired[i] = times;
+            firedCount++;
+            List<CraftInput<K>> inputs = pattern.inputs();
+            int inStart = inputStarts[i];
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                if ((s & 4095) == 0 && s > 0) PlanningCancellation.check();
+                long inAmt = inputs.get(s).amount();
+                if (inAmt >= Sat.SAT) return null;
+                long req = Sat.mul(inAmt, times);
+                if (req >= Sat.SAT) return null;
+                int inId = inputKeyIds[inStart + s];
+                long nextNeed = Sat.add(need[inId], req);
+                if (nextNeed >= Sat.SAT) return null;
+                need[inId] = nextNeed;
+            }
+        }
+
+        Map<CraftPattern<K>, Long> firedMap;
+        if (firedCount == 0) {
+            firedMap = Map.of();
+        } else {
+            firedMap = new IdentityHashMap<>(firedCount);
+            for (int i = 0; i < n; i++) {
+                long t = fired[i];
+                if (t > 0L) firedMap.put(patterns[i], t);
+            }
+        }
+        Map<K, Long> usedMap;
+        if (usedCount == 0) {
+            usedMap = Map.of();
+        } else if (usedCount == 1) {
+            usedMap = Map.of((K) keys[onlyUsedIdx], used[onlyUsedIdx]);
+        } else {
+            usedMap = HashMap.newHashMap(usedCount);
+            for (int i = 0; i < n; i++) {
+                long u = used[i];
+                if (u > 0L) usedMap.put((K) keys[i], u);
+            }
+        }
+        Map<K, Long> grossMap;
+        if (done == 1) {
+            grossMap = Map.of(target, amount);
+        } else {
+            grossMap = HashMap.newHashMap(done);
+            for (int i = 0; i < n; i++) {
+                long g = need[i];
+                if (g > 0L) grossMap.put((K) keys[i], g);
+            }
+        }
+        return new CraftPlan<>(true, true, firedMap, usedMap, Map.of(), Map.of(), grossMap, done, false);
     }
 
     /** Small material-order portfolio; every result is a complete ordinary DAG replay, never a splice. */
@@ -11283,6 +11414,20 @@ public final class CraftPlannerV2<K> {
 
         private void recordCompilationReuse() {
             reusedCompilations = increment(reusedCompilations);
+        }
+
+        private void recordDeterministicOrdinaryDag(
+                PrimaryInputIndex.DeterministicOrdinaryDag<?> dag, boolean reused, long linearNanos) {
+            planRuns = increment(planRuns);
+            if (reused) {
+                reusedCompilations = increment(reusedCompilations);
+            } else {
+                compiledOrientations = increment(compiledOrientations);
+            }
+            reachableItems = Math.max(reachableItems, dag.keys.length);
+            reachablePatterns = Math.max(reachablePatterns, dag.patternCount);
+            inputEdges = Math.max(inputEdges, dag.inputCount);
+            linearPassNanos = addNanos(linearPassNanos, linearNanos);
         }
 
         private void recordPlanRun() {
