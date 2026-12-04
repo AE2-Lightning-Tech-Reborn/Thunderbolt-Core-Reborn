@@ -507,6 +507,7 @@ public final class CraftPlannerV2<K> {
     /** Exact component quotas retained when only an unresolved sibling reaches recursive fallback. */
     private Map<CraftPattern<K>, Long> fixedFiringQuota;
     private Set<K> fixedFallbackItems;
+    private IdentityHashMap<CraftPattern<K>, List<CraftInput<K>>> staticInputAcquisitionOrder;
     /** Pure-material outputs with batch routes that need split primary credit during fixed replay. */
     private final Set<K> fixedBatchReplayOutputs = new HashSet<>();
     private final Set<K> fixedByproductReplayItems = new HashSet<>();
@@ -2225,6 +2226,7 @@ public final class CraftPlannerV2<K> {
         usedReusableStock = new HashMap<>();
         fixedFiringQuota = new IdentityHashMap<>();
         fixedFallbackItems = new HashSet<>();
+        staticInputAcquisitionOrder = null;
         failedSpeculativeSearches = new HashSet<>();
         trail = new UndoTrail();
 
@@ -9690,16 +9692,85 @@ public final class CraftPlannerV2<K> {
         if (inLen < 2 || reachableByproductKeys.isEmpty()) {
             return inputs;
         }
+        boolean hasFixedByproductReplay = !fixedByproductReplayItems.isEmpty();
+        boolean hasFixedFallback = !fixedFallbackItems.isEmpty();
+        boolean cacheStatic = !hasFixedByproductReplay && !hasFixedFallback;
+        if (cacheStatic && staticInputAcquisitionOrder != null) {
+            List<CraftInput<K>> cached = staticInputAcquisitionOrder.get(pattern);
+            if (cached != null) return cached;
+        }
         boolean relevant = false;
+        boolean anyFixedByproduct = false;
         for (int s = 0; s < inLen; s++) {
             CraftInput<K> input = inputs.get(s);
-            if (input.returned() || input.reusableStockSource() != null || input.remainder() != null)
+            if (input.returned() || input.reusableStockSource() != null || input.remainder() != null) {
+                if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
                 return inputs;
-            relevant |= reachableByproductKeys.contains(input.key())
-                    || fixedByproductReplayItems.contains(input.key());
+            }
+            K key = input.key();
+            if (!relevant && reachableByproductKeys.contains(key)) {
+                relevant = true;
+            }
+            if (hasFixedByproductReplay && fixedByproductReplayItems.contains(key)) {
+                relevant = true;
+                anyFixedByproduct = true;
+            }
         }
         // Neither a sibling-precedence destination nor a solved replay item can occur here.
-        if (!relevant) return inputs;
+        if (!relevant) {
+            if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
+            return inputs;
+        }
+        // Zero-allocation fast path when BFS cannot expand beyond direct sibling inputs.
+        if (!anyFixedByproduct && (!hasFixedByproductReplay || !hasFixedFallback) && inLen <= 16) {
+            boolean hasOrderIndex = orderItemToId != null && orderPatternsById != null;
+            int work = 0;
+            boolean hasEdge = false;
+            outer:
+            for (int s = 0; s < inLen; s++) {
+                K source = inputs.get(s).key();
+                for (int prev = 0; prev < s; prev++) {
+                    if (source.equals(inputs.get(prev).key())) continue outer;
+                }
+                PlanningCancellation.check();
+                if (++work > 4096) {
+                    if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
+                    return inputs;
+                }
+                List<CraftPattern<K>> producers;
+                if (hasOrderIndex) {
+                    Integer sid = orderItemToId.get(source);
+                    producers = sid == null ? List.of() : orderPatternsById[sid.intValue()];
+                } else {
+                    producers = patternsByOutput.getOrDefault(source, List.of());
+                }
+                boolean checkQuota = hasFixedFallback && fixedFallbackItems.contains(source);
+                for (int p = 0, pLen = producers.size(); p < pLen; p++) {
+                    CraftPattern<K> producer = producers.get(p);
+                    if (checkQuota && fixedFiringQuota.getOrDefault(producer, 0L) <= 0L) continue;
+                    var byproducts = producer.byproducts();
+                    int bLen = byproducts.size();
+                    if (bLen == 0) continue;
+                    for (int b = 0; b < bLen; b++) {
+                        if (++work > 4096) {
+                            if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
+                            return inputs;
+                        }
+                        K destination = byproducts.get(b).key();
+                        if (!source.equals(destination)
+                                && containsInputKey(inputs, inLen, destination)
+                                && mayReuseByproduct(producer, destination)) {
+                            hasEdge = true;
+                            break outer;
+                        }
+                    }
+                }
+            }
+            if (!hasEdge) {
+                if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
+                return inputs;
+            }
+        }
         Map<K, List<CraftInput<K>>> groups = new LinkedHashMap<>();
         for (int s = 0; s < inLen; s++) {
             CraftInput<K> input = inputs.get(s);
@@ -9716,15 +9787,21 @@ public final class CraftPlannerV2<K> {
                 PlanningCancellation.check();
                 K current = pending.removeFirst();
                 if (!visited.add(current)) continue;
-                if (++work > 4096) return inputs;
+                if (++work > 4096) {
+                    if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
+                    return inputs;
+                }
                 var producers = patternsByOutput.getOrDefault(current, List.of());
                 for (int p = 0, pLen = producers.size(); p < pLen; p++) {
                     CraftPattern<K> producer = producers.get(p);
-                    if (fixedFallbackItems.contains(current)
+                    if (hasFixedFallback && fixedFallbackItems.contains(current)
                             && fixedFiringQuota.getOrDefault(producer, 0L) <= 0L) continue;
                     var byproducts = producer.byproducts();
                     for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
-                        if (++work > 4096) return inputs;
+                        if (++work > 4096) {
+                            if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
+                            return inputs;
+                        }
                         K destination = byproducts.get(b).key();
                         if (!source.equals(destination) && groups.containsKey(destination)
                                 && mayReuseByproduct(producer, destination)
@@ -9733,10 +9810,12 @@ public final class CraftPlannerV2<K> {
                     }
                     // Follow solved side-output components and their deterministic wrappers.
                     // Unselected cyclic alternatives must not impose new sibling precedence.
-                    boolean selectedComponent = fixedByproductReplayItems.contains(current)
+                    boolean selectedComponent = hasFixedByproductReplay
+                            && fixedByproductReplayItems.contains(current)
+                            && hasFixedFallback
                             && fixedFallbackItems.contains(current);
-                    boolean wrapper = !fixedByproductReplayItems.isEmpty()
-                            && !fixedFallbackItems.isEmpty()
+                    boolean wrapper = hasFixedByproductReplay
+                            && hasFixedFallback
                             && producers.size() == 1;
                     if (selectedComponent || wrapper) {
                         var prodInputs = producer.inputs();
@@ -9751,13 +9830,6 @@ public final class CraftPlannerV2<K> {
             }
         }
         List<K> baseOrder = new ArrayList<>(groups.keySet());
-        boolean anyFixedByproduct = false;
-        for (int i = 0, n = baseOrder.size(); i < n; i++) {
-            if (fixedByproductReplayItems.contains(baseOrder.get(i))) {
-                anyFixedByproduct = true;
-                break;
-            }
-        }
         if (anyFixedByproduct) {
             // The compiled byproduct schedule also includes supplies produced deeper in a sibling
             // cone. A direct-sibling scan alone misses those when exact quotas deliberately keep
@@ -9765,7 +9837,10 @@ public final class CraftPlannerV2<K> {
             Map<K, Integer> ranks = replayRanks();
             baseOrder.sort(java.util.Comparator.comparingInt(key ->
                     ranks.getOrDefault(key, Integer.MAX_VALUE)));
-        } else if (indegree.isEmpty()) return inputs;
+        } else if (indegree.isEmpty()) {
+            if (cacheStatic) cacheStaticInputOrder(pattern, inputs);
+            return inputs;
+        }
         Deque<K> ready = new ArrayDeque<>();
         for (int i = 0, n = baseOrder.size(); i < n; i++) {
             K key = baseOrder.get(i);
@@ -9781,7 +9856,25 @@ public final class CraftPlannerV2<K> {
         }
         // Sibling cycles still need the existing seed rules. An ordering hint is never an
         // execution proof: fire() obtains every real input before exposing this pattern's outputs.
-        return result.size() == inLen ? result : inputs;
+        List<CraftInput<K>> ordered = result.size() == inLen ? result : inputs;
+        if (cacheStatic) cacheStaticInputOrder(pattern, ordered);
+        return ordered;
+    }
+
+    private void cacheStaticInputOrder(CraftPattern<K> pattern, List<CraftInput<K>> ordered) {
+        if (staticInputAcquisitionOrder == null) {
+            staticInputAcquisitionOrder = new IdentityHashMap<>();
+        }
+        staticInputAcquisitionOrder.put(pattern, ordered);
+    }
+
+    private static <K> boolean containsInputKey(List<CraftInput<K>> inputs, int inLen, K key) {
+        for (int i = 0; i < inLen; i++) {
+            if (key.equals(inputs.get(i).key())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

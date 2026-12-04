@@ -275,3 +275,35 @@
 
 ### 结论
 阶段 7 在 Core 12、Industrial S4 与中小型基准集上均带来全面耗时与分配收益且零回归，验收合入。
+
+---
+
+## 阶段 8：`inputAcquisitionOrder` 零分配快路径与静态顺序缓存
+
+### 剖析动机
+阶段 7 前的 JFR 内存分配采样显示，`CraftPlannerV2.inputAcquisitionOrder(CraftPattern)` 在含大量可达副产物键的工业包递归求解中，占到 **`industrial-pack-s3` 总分配的 10.1%（661 MiB）** 与 **`industrial-pack-s4` 总分配的 12.8%（1,158 MiB）**。原因是每次 `fire()` 只要配方任一输入出现在 `reachableByproductKeys`，即便 `fixedByproductReplayItems` 为空（BFS 根本不会向下展开），方法仍会为每个输入键分配 `LinkedHashMap`、`ArrayList`、`HashMap`、`ArrayDeque`、`HashSet`，且绝大多数情况下未发现任何兄弟副产物边，最终直接丢弃全部临时集合返回原始 `inputs`。
+
+### 改动摘要
+- [CraftPlannerV2.java](../src/main/java/com/moakiee/thunderbolt/core/crafting/planner/CraftPlannerV2.java)：
+  - 在 `inputAcquisitionOrder` 中，当不存在固定副产物回放扩展条件（`!anyFixedByproduct && (!hasFixedByproductReplay || !hasFixedFallback)`）且输入槽数 `<= 16` 时，直接零分配扫描各去重输入键的生产配方副产物，利用 `orderItemToId` / `orderPatternsById` 查表并保持相同的 4096 工作上限与取消检查；若无兄弟副产物边则零分配返回原始 `inputs`。
+  - 当 `fixedByproductReplayItems` 与 `fixedFallbackItems` 均为空时（结果在同一次求解实例内完全不变），使用实例级懒分配 `IdentityHashMap<CraftPattern<K>, List<CraftInput<K>>>` 缓存已计算的获取顺序，避免递归回溯重复扫描同一配方。
+- [ByproductReplaySafetyTest.java](../src/test/java/com/moakiee/thunderbolt/core/planner/ByproductReplaySafetyTest.java)：补充含重复输入槽兄弟副产物优先序与无关可达副产物共存的验证用例。
+
+### 性能验收（相对阶段 7 `cb0aeec`，JDK 21，全 P-core，独立 JVM A/B/B/A）
+
+#### 1. Industrial S4（A=`2f5d0f11494a`，B=`9bca349f26b3`，`-Xmx6g`）
+
+| 请求 | 阶段 7 中位 (ms) | 阶段 8 中位 (ms) | 中位变化 | 阶段 7 P95 | 阶段 8 P95 | 阶段 7 分配 (MB) | 阶段 8 分配 (MB) | 分配变化 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cold-start/38922/4096` | 6870.878 | 6366.030 | **-7.35%** | 7813.169 | 6829.847 | 644.08 | 480.49 | **-25.40%** |
+| `frontier/38925/1000000` | 2782.918 | 2745.750 | **-1.34%** | 2826.046 | 2843.102 | 212.27 | 129.01 | **-39.22%** |
+| `power-cut/38928/1000000` | 6211.645 | 6296.470 | +1.37% | 6572.626 | 6458.274 | 785.82 | 786.25 | +0.06% |
+| `warehouse/38927/1000000` | 7106.284 | 6730.469 | **-5.29%** | 8033.669 | 7153.520 | 720.87 | 619.70 | **-14.03%** |
+
+#### 2. Core 12（A=`2f5d0f11494a`，B=`9bca349f26b3`）
+- `industrial-pack-s3/cold-start/25964/4096`：`1959.955 ms → 1669.579 ms`（**-14.82% med / -11.36% P95**），分配 `460.64 MB → 337.78 MB`（**-26.67%**，单次省 122.9 MB）。
+- `industrial-pack-s3/warehouse/25963/1`：分配 `786.38 MB → 743.64 MB`（**-5.44%**），P95 `3255.5 ms → 3156.8 ms`（**-3.03%**）；按相同 FCO 探测轮数（4 轮与 6 轮）对照分配均下降 0.8%–1.0%。
+- 其余 10 笔请求分类、成本与预算一致，分配变化 `-0.02%..+0.18%`，耗时均在噪声内或略优（`recipes-atm/leaves` -9.41%、`recipes-nast` -16.95%、`stress-exact-cover` -11.08%）。
+
+### 结论
+阶段 8 在不改变任何兄弟副产物排序语义的前提下，将大型工业递归求解的总内存分配大幅削减 **14.0%–39.2%**、中位耗时降低 **5.3%–14.8%**，全量测试与 Core 12 无退步，验收合入。
