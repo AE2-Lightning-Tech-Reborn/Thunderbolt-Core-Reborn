@@ -298,6 +298,53 @@ class FastCraftingPlannerPlanConversionTest {
     }
 
     @Test
+    void coveredIntermediateInDeepChainMatchesBytesAndTransitionsAcrossSessionProbes() {
+        int depth = 8;
+        var keys = new AEKey[depth + 1];
+        for (int i = 0; i <= depth; i++) keys[i] = new TestKey("mid-" + i);
+        var patterns = new java.util.HashMap<AEKey, List<IPatternDetails>>();
+        var sources = new IPatternDetails[depth];
+        for (int i = 0; i < depth; i++) {
+            sources[i] = new FakePattern(keys[i], new FakeInput[] {new FakeInput(new GenericStack(keys[i + 1], 2))});
+            patterns.put(keys[i], List.of(sources[i]));
+        }
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(keys[1], 4, Actionable.MODULATE);
+        inventory.insert(keys[depth], 256, Actionable.MODULATE);
+        var snapshot = new ChildCraftingSimulationState(inventory);
+        var craftingService = service(patterns);
+        var session = new FastCraftingPlanner.CalculationSession();
+
+        var covered1 = FastCraftingPlanner.tryAttempt(craftingService, snapshot, null, keys[0], 1, false, null, session);
+        assertTrue(covered1.handled());
+        assertFalse(covered1.plan().simulation());
+        assertEquals(20L, covered1.plan().bytes());
+        assertEquals(1L, covered1.plan().patternTimes().get(sources[0]));
+        assertEquals(1, covered1.plan().patternTimes().size());
+        assertEquals(2L, covered1.plan().usedItems().get(keys[1]));
+        assertEquals(0L, covered1.plan().usedItems().get(keys[depth]));
+        assertTrue(covered1.plan().missingItems().isEmpty());
+
+        var expanded = FastCraftingPlanner.tryAttempt(craftingService, snapshot, null, keys[0], 3, false, null, session);
+        assertTrue(expanded.handled());
+        assertFalse(expanded.plan().simulation());
+        assertEquals(3L, expanded.plan().patternTimes().get(sources[0]));
+        assertEquals(2L, expanded.plan().patternTimes().get(sources[1]));
+        assertEquals(4L, expanded.plan().usedItems().get(keys[1]));
+        assertEquals(256L, expanded.plan().usedItems().get(keys[depth]));
+        assertTrue(expanded.plan().missingItems().isEmpty());
+
+        var covered2 = FastCraftingPlanner.tryAttempt(craftingService, snapshot, null, keys[0], 2, false, null, session);
+        assertTrue(covered2.handled());
+        assertFalse(covered2.plan().simulation());
+        assertEquals(2L, covered2.plan().patternTimes().get(sources[0]));
+        assertEquals(1, covered2.plan().patternTimes().size());
+        assertEquals(4L, covered2.plan().usedItems().get(keys[1]));
+        assertEquals(0L, covered2.plan().usedItems().get(keys[depth]));
+        assertTrue(covered2.plan().missingItems().isEmpty());
+    }
+
+    @Test
     void ordinaryNineSingleCandidateSlotsKeepExactByteCountAndTaskSource() {
         var slots = new IPatternDetails.IInput[9];
         java.util.Arrays.fill(slots, new FakeInput(new GenericStack(A, 1)));

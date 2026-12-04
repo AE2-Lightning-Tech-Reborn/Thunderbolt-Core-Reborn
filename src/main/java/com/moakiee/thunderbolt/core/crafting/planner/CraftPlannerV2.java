@@ -1048,8 +1048,16 @@ public final class CraftPlannerV2<K> {
         }
         CraftPattern<K>[] patterns = dag.patterns;
         Object[] keys = dag.keys;
-        int n = keys.length;
         int[] inputStarts = dag.inputStarts;
+        if (rootStock == 0L && inputStarts[1] == 1) {
+            long inStock = graph.stock((K) keys[1]);
+            if (inStock > 0L) {
+                CraftPlan<K> direct = tryCoveredSingleDirectInput(
+                        target, amount, patterns[0], (K) keys[1], inStock);
+                if (direct != null) return direct;
+            }
+        }
+        int n = keys.length;
         int[] inputKeyIds = dag.inputKeyIds;
         int[] topoOrder = dag.topoOrder;
         long[] need = new long[n];
@@ -1138,6 +1146,29 @@ public final class CraftPlannerV2<K> {
             }
         }
         return new CraftPlan<>(true, true, firedMap, usedMap, Map.of(), Map.of(), grossMap, done, false);
+    }
+
+    /** Completes a zero-target-stock, single-input root pattern before allocating whole-DAG scratch arrays. */
+    private static <K> CraftPlan<K> tryCoveredSingleDirectInput(
+            K target, long amount, CraftPattern<K> rootPattern, K inKey, long inStock) {
+        long outAmt = rootPattern.outputAmount();
+        CraftInput<K> input = rootPattern.inputs().get(0);
+        long inAmt = input.amount();
+        if (outAmt >= Sat.SAT || inAmt >= Sat.SAT) return null;
+        long times = Sat.ceilDiv(amount, outAmt);
+        if (times <= 0L || times >= Sat.SAT || Sat.mul(times, outAmt) >= Sat.SAT) return null;
+        long req = Sat.mul(inAmt, times);
+        if (req <= 0L || req >= Sat.SAT || inStock < req) return null;
+        BigInteger exactIn = input.exactAmount();
+        if (exactIn.bitLength() > 62 || exactIn.longValue() != inAmt) return null;
+        Map<CraftPattern<K>, Long> firedMap = new IdentityHashMap<>(1);
+        firedMap.put(rootPattern, times);
+        Map<K, Long> grossMap = HashMap.newHashMap(2);
+        grossMap.put(target, amount);
+        grossMap.put(inKey, req);
+        return new CraftPlan<>(
+                true, true, firedMap, Map.of(inKey, req),
+                Map.of(), Map.of(), grossMap, 2, false);
     }
 
     /** Continues the same sweep after its first leaf deficit; covered orders never enter here. */

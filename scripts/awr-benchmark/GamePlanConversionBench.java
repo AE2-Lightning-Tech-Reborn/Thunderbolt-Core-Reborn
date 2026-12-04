@@ -112,7 +112,56 @@ public final class GamePlanConversionBench {
         }
         runAlternatives();
         runFuzzy();
+        runMidStock();
         runCatalog(args);
+    }
+
+    private static void runMidStock() throws Throwable {
+        if (!"game-midstock-chain8-first".startsWith(scenarioPrefix)
+                && !"game-midstock-chain8-probe".startsWith(scenarioPrefix)
+                && !"game-midstock-chain8-probes4".startsWith(scenarioPrefix)
+                && !"game-midstock-chain8-probes8".startsWith(scenarioPrefix)) {
+            return;
+        }
+        int depth = 8;
+        var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+        AEKey[] keys = new AEKey[depth + 1];
+        for (int i = 0; i <= depth; i++) keys[i] = new TestKey("ms" + i);
+        for (int i = 0; i < depth; i++) {
+            var source = new FakePattern(keys[i], new IPatternDetails.IInput[] {
+                    new FakeInput(new GenericStack(keys[i + 1], 1))});
+            patterns.put(keys[i], List.of(source));
+        }
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.insert(keys[1], 4, Actionable.MODULATE);
+        inventory.insert(keys[depth], 16, Actionable.MODULATE);
+        var network = new ChildCraftingSimulationState(inventory);
+        var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
+                    case "getCraftables" -> patterns.keySet();
+                    case "canEmitFor" -> false;
+                    case "getFuzzyCraftable" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 1, false);
+        if (!check.handled() || check.plan() == null || check.plan().simulation()
+                || !check.plan().missingItems().isEmpty()
+                || check.plan().usedItems().get(keys[1]) != 1L
+                || check.plan().patternTimes().size() != 1) {
+            throw new AssertionError("unexpected mid-stock game fixture plan");
+        }
+        var session = new FastCraftingPlanner.CalculationSession();
+        run("game-midstock-chain8-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, keys[0], 1, false), 1);
+        run("game-midstock-chain8-probe", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, keys[0], 1, false, null, session), 1);
+        for (int count : new int[] {4, 8}) run("game-midstock-chain8-probes" + count, () -> {
+            var series = new FastCraftingPlanner.CalculationSession();
+            for (int i = 1; i <= count; i++) sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], i, false, null, series);
+        }, count);
     }
 
     private static void runCatalog(String[] args) throws Throwable {

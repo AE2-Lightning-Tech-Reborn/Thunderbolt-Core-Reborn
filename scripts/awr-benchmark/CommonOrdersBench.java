@@ -26,6 +26,35 @@ public final class CommonOrdersBench {
                 .pattern("quartz", 1, List.of(CraftInput.of("quartz-ore", 1)))
                 .stock("cobblestone", 2).stock("quartz-ore", 2).build();
         measure("andesite-missing-first", andesite, "andesite", 1, false);
+        boolean reverse = args.length > 1 && args[1].equals("desc");
+        int[] depths = reverse ? new int[] {256, 64, 8} : new int[] {8, 64, 256};
+        for (int depth : depths) {
+            var midGraph = unitMidStockChain(depth, 1);
+            var verify = CraftPlannerV2.planDetailed(midGraph, "L0", 1, new CraftPlannerV2.PlanningSession<>());
+            if (!verify.plan().feasible() || verify.plan().itemsProcessed() != 2
+                    || verify.plan().firings().size() != 1
+                    || !verify.plan().grossDemand().equals(java.util.Map.of("L0", 1L, "L1", 1L))) {
+                throw new AssertionError("unexpected mid-stock plan at depth " + depth);
+            }
+            measure("midstock-chain" + depth + "-probe", midGraph, "L0", 1, true);
+        }
+        measure("midstock-chain8-first", unitMidStockChain(8, 1), "L0", 1, false);
+        measureSeries("midstock-chain8-probes4", unitMidStockChain(8, 4), 4);
+        measureSeries("midstock-chain8-probes8", unitMidStockChainWithLeaf(8, 4, 4), 8);
+    }
+
+    private static CraftGraph<String> unitMidStockChain(int depth, long l1Stock) {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < depth; i++)
+            builder.pattern("L" + i, 1, List.of(CraftInput.of("L" + (i + 1), 1)));
+        return builder.stock("L1", l1Stock).build();
+    }
+
+    private static CraftGraph<String> unitMidStockChainWithLeaf(int depth, long l1Stock, long leafStock) {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < depth; i++)
+            builder.pattern("L" + i, 1, List.of(CraftInput.of("L" + (i + 1), 1)));
+        return builder.stock("L1", l1Stock).stock("L" + depth, leafStock).build();
     }
 
     private static CraftGraph<String> chain(long stock) {
@@ -53,12 +82,14 @@ public final class CommonOrdersBench {
     }
 
     private static void run(String name, Runnable operation, int probes) {
-        if (scenario != null && !scenario.equals(name)) return;
+        if (scenario != null && !name.startsWith(scenario)) return;
         int batch = switch (name) {
             case "chain8-stock-first", "chain8-stock-probe" -> 200_000;
             case "chain8-probes4" -> 100_000;
             case "chain8-missing-probe" -> 20_000;
             case "chain8-probes8" -> 5_000;
+            case "midstock-chain8-probe", "midstock-chain64-probe", "midstock-chain256-probe",
+                    "midstock-chain8-first", "midstock-chain8-probes4", "midstock-chain8-probes8" -> 4_096;
             default -> 2_000;
         };
         long thread = Thread.currentThread().threadId();

@@ -125,6 +125,164 @@ class DeterministicOrdinaryDagFastPathTest {
     }
 
     @Test
+    void coveredSingleDirectInputMatchesFullAcrossDeepChainsAndPreservesWeightAndOverproduction() throws Exception {
+        for (int depth : new int[] {8, 64, 256}) {
+            var builder = CraftGraph.<String>builder();
+            CraftPattern<String> root = null;
+            for (int i = 0; i < depth; i++) {
+                var pattern = i == 0
+                        ? CraftPattern.weighted("L0", 4, List.of(CraftInput.of("L1", 3)), List.of(), "root", 7)
+                        : new CraftPattern<>("L" + i, 1, List.of(CraftInput.of("L" + (i + 1), 1)), "p" + i);
+                if (i == 0) root = pattern;
+                builder.pattern(pattern);
+            }
+            var graph = builder.stock("L1", 6).build();
+
+            var session = new CraftPlannerV2.PlanningSession<String>();
+            var fast = CraftPlannerV2.planDetailed(graph, "L0", 5, session);
+            var full = planForcingFull(graph, "L0", 5);
+
+            assertTrue(fast.plan().feasible());
+            assertTrue(preparedMap(session).isEmpty());
+            assertPlansEqual(full.plan(), fast.plan());
+            assertEquals(Map.of(root, 2L), fast.plan().firings());
+            assertSame(root, fast.plan().firings().keySet().iterator().next());
+            assertEquals(BigInteger.valueOf(14), fast.plan().executionCount());
+            assertEquals(Map.of("L1", 6L), fast.plan().usedStock());
+            assertEquals(Map.of("L0", 5L, "L1", 6L), fast.plan().grossDemand());
+            assertEquals(2, fast.plan().itemsProcessed());
+            assertEquals(1, fast.diagnostics().compiledOrientations());
+            assertEquals(0, fast.diagnostics().reusedCompilations());
+            assertReplays(graph, "L0", 5, fast.plan());
+        }
+    }
+
+    @Test
+    void coveredIntermediateSessionTransitionsAcrossDownstreamExpansionAndBack() throws Exception {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < 8; i++) {
+            builder.pattern(new CraftPattern<>("L" + i, 1, List.of(CraftInput.of("L" + (i + 1), 2)), "p" + i));
+        }
+        // L1 covers amount=1 (needs 2) and amount=2 (needs 4); amount=3 needs 6 -> crafts 1 L1 from downstream.
+        var graph = builder.stock("L1", 4).stock("L8", 256).build();
+
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        var covered1 = CraftPlannerV2.planDetailed(graph, "L0", 1, session);
+        var expanded = CraftPlannerV2.planDetailed(graph, "L0", 3, session);
+        var covered2 = CraftPlannerV2.planDetailed(graph, "L0", 2, session);
+
+        assertTrue(preparedMap(session).isEmpty());
+        assertNull(session.searchWorkBudget);
+
+        assertTrue(covered1.plan().feasible());
+        assertEquals(2, covered1.plan().itemsProcessed());
+        assertEquals(1, covered1.diagnostics().compiledOrientations());
+        assertEquals(0, covered1.diagnostics().reusedCompilations());
+        assertPlansEqual(planForcingFull(graph, "L0", 1).plan(), covered1.plan());
+        assertReplays(graph, "L0", 1, covered1.plan());
+
+        assertTrue(expanded.plan().feasible());
+        assertEquals(9, expanded.plan().itemsProcessed());
+        assertEquals(0, expanded.diagnostics().compiledOrientations());
+        assertEquals(1, expanded.diagnostics().reusedCompilations());
+        assertPlansEqual(planForcingFull(graph, "L0", 3).plan(), expanded.plan());
+        assertReplays(graph, "L0", 3, expanded.plan());
+
+        assertTrue(covered2.plan().feasible());
+        assertEquals(2, covered2.plan().itemsProcessed());
+        assertEquals(0, covered2.diagnostics().compiledOrientations());
+        assertEquals(1, covered2.diagnostics().reusedCompilations());
+        assertPlansEqual(planForcingFull(graph, "L0", 2).plan(), covered2.plan());
+        assertReplays(graph, "L0", 2, covered2.plan());
+
+        // Earlier returned plans remain intact after subsequent probes on the same session.
+        assertEquals(Map.of("L1", 2L), covered1.plan().usedStock());
+        assertEquals(Map.of("L0", 1L, "L1", 2L), covered1.plan().grossDemand());
+        assertEquals(Map.of("L1", 4L, "L8", 256L), expanded.plan().usedStock());
+    }
+
+    @Test
+    void coveredIntermediateBoundariesFallThroughToExistingSweepCleanly() throws Exception {
+        // 1. Short by one on intermediate -> must produce downstream.
+        var shortByOne = CraftGraph.<String>builder()
+                .pattern("L0", 1, List.of(CraftInput.of("L1", 2)))
+                .pattern("L1", 1, List.of(CraftInput.of("L2", 3)))
+                .stock("L1", 1).stock("L2", 3).build();
+        var s1 = new CraftPlannerV2.PlanningSession<String>();
+        var r1 = CraftPlannerV2.planDetailed(shortByOne, "L0", 1, s1);
+        assertTrue(r1.plan().feasible());
+        assertTrue(preparedMap(s1).isEmpty());
+        assertEquals(3, r1.plan().itemsProcessed());
+        assertPlansEqual(planForcingFull(shortByOne, "L0", 1).plan(), r1.plan());
+        assertReplays(shortByOne, "L0", 1, r1.plan());
+
+        // 2. Partial target stock + covered intermediate.
+        var partialTarget = CraftGraph.<String>builder()
+                .pattern("L0", 1, List.of(CraftInput.of("L1", 2)))
+                .pattern("L1", 1, List.of(CraftInput.of("L2", 5)))
+                .stock("L0", 1).stock("L1", 4).build();
+        var s2 = new CraftPlannerV2.PlanningSession<String>();
+        var r2 = CraftPlannerV2.planDetailed(partialTarget, "L0", 3, s2);
+        assertTrue(r2.plan().feasible());
+        assertTrue(preparedMap(s2).isEmpty());
+        assertPlansEqual(planForcingFull(partialTarget, "L0", 3).plan(), r2.plan());
+        assertReplays(partialTarget, "L0", 3, r2.plan());
+
+        // 3. Multi-slot shared intermediate stock.
+        var multiSlot = CraftGraph.<String>builder()
+                .pattern("L0", 1, List.of(CraftInput.of("L1", 2), CraftInput.of("L1", 3)))
+                .pattern("L1", 1, List.of(CraftInput.of("L2", 5)))
+                .stock("L1", 5).build();
+        var s3 = new CraftPlannerV2.PlanningSession<String>();
+        var r3 = CraftPlannerV2.planDetailed(multiSlot, "L0", 1, s3);
+        assertTrue(r3.plan().feasible());
+        assertTrue(preparedMap(s3).isEmpty());
+        assertPlansEqual(planForcingFull(multiSlot, "L0", 1).plan(), r3.plan());
+        assertReplays(multiSlot, "L0", 1, r3.plan());
+
+        // 4. Inexact input quantity matches full path.
+        var inexact = new CraftInput<>("L1", 1, false, CraftInput.INFINITE_USES,
+                null, null, BigInteger.valueOf(2));
+        var inexactGraph = CraftGraph.<String>builder()
+                .pattern("L0", 1, List.of(inexact))
+                .stock("L1", 1).build();
+        var s4 = new CraftPlannerV2.PlanningSession<String>();
+        var r4 = CraftPlannerV2.planDetailed(inexactGraph, "L0", 1, s4);
+        assertPlansEqual(planForcingFull(inexactGraph, "L0", 1).plan(), r4.plan());
+
+        // 5. Saturation boundary on output / input / product falls back cleanly.
+        var satInput = CraftGraph.<String>builder()
+                .pattern("L0", 1, List.of(CraftInput.of("L1", Sat.SAT)))
+                .stock("L1", Sat.SAT).build();
+        var s5 = new CraftPlannerV2.PlanningSession<String>();
+        var r5 = CraftPlannerV2.planDetailed(satInput, "L0", 1, s5);
+        assertFalse(preparedMap(s5).isEmpty());
+        assertPlansEqual(planForcingFull(satInput, "L0", 1).plan(), r5.plan());
+
+        // 6. Non-layered (topoOrder != null) DAG beneath a single-input root: both hit and fallthrough.
+        var nonLayeredUnderSingleRoot = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("M", 2)))
+                .pattern("M", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 3)))
+                .pattern("A", 1, List.of(CraftInput.of("B", 2)))
+                .pattern("B", 4, List.of(CraftInput.of("raw", 5)))
+                .stock("M", 2).stock("raw", 20).build();
+        assertNotNull(PrimaryInputIndex.scanReachable(nonLayeredUnderSingleRoot, "T", 10_000)
+                .deterministicOrdinaryDag().topoOrder);
+        var s6 = new CraftPlannerV2.PlanningSession<String>();
+        var hit = CraftPlannerV2.planDetailed(nonLayeredUnderSingleRoot, "T", 1, s6);
+        assertTrue(hit.plan().feasible());
+        assertEquals(2, hit.plan().itemsProcessed());
+        assertPlansEqual(planForcingFull(nonLayeredUnderSingleRoot, "T", 1).plan(), hit.plan());
+        assertReplays(nonLayeredUnderSingleRoot, "T", 1, hit.plan());
+
+        var fallthrough = CraftPlannerV2.planDetailed(nonLayeredUnderSingleRoot, "T", 2, s6);
+        assertTrue(fallthrough.plan().feasible());
+        assertTrue(preparedMap(s6).isEmpty());
+        assertPlansEqual(planForcingFull(nonLayeredUnderSingleRoot, "T", 2).plan(), fallthrough.plan());
+        assertReplays(nonLayeredUnderSingleRoot, "T", 2, fallthrough.plan());
+    }
+
+    @Test
     void exactDiagnosticForcesFullPreparationAfterFastPathSuccess() throws Exception {
         CraftGraph.Builder<String> builder = CraftGraph.builder();
         for (int layer = 0; layer < 5; layer++) {
