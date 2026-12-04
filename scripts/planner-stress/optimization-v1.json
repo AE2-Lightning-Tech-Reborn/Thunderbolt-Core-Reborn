@@ -2,6 +2,7 @@
   "schema": 1,
   "id": "optimization-v1",
   "query_count": 52,
+  "big_query_count": 1,
   "datasets": [
     {
       "dataset": "recipes-vanilla",
@@ -265,26 +266,33 @@
           "key": "power-cut/25968/4096",
           "name": "endgame/storage-network"
         }
+      ],
+      "big_queries": [
+        {
+          "key": "exact-frontier/25967/9223372036854775809",
+          "name": "endgame/quantum-computer",
+          "witness_ref": "frontier/25967/1"
+        }
       ]
     },
     {
       "dataset": "industrial-pack-s4-seed20261108",
-      "awr_sha256": "d45eddafa771ba3d593fdf13ce0333b6cfecbdc0e0e189f6d6e85ab81f3460a8",
+      "awr_sha256": "d9e20a12493eb9938a6eedbc0bab55a11d274525986f57a30ca6c06c0988a5e4",
       "queries": [
         {
-          "key": "frontier/62253/1000000",
+          "key": "frontier/38925/1000000",
           "name": "endgame/power-grid"
         },
         {
-          "key": "warehouse/62255/1000000",
+          "key": "warehouse/38927/1000000",
           "name": "endgame/quantum-computer"
         },
         {
-          "key": "cold-start/62250/4096",
+          "key": "cold-start/38922/4096",
           "name": "endgame/factory-controller"
         },
         {
-          "key": "power-cut/62256/1000000",
+          "key": "power-cut/38928/1000000",
           "name": "endgame/storage-network"
         }
       ]

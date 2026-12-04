@@ -2,7 +2,7 @@
 
 本套件用于离线验证和评估 **Thunderbolt v2（TB v2）** 规划器（统一调用公共 `CraftPlannerV2.planDetailed` 入口）。文中的 **AWR v1 / AWR v3** 表示 `.awr` 配方数据的文件格式版本，与规划器版本分别记录。
 
-测试入口位于 `scripts/planner-stress/`，复用 `scripts/awr-benchmark/` 的 AWR 适配器。完整输入由 **6 类结构化压力图（108 请求）**、**S1–S4 大型工业整合包模拟图（256 请求）** 与 **`vanilla / small / nast / atm` 四套真实配方图（192 请求）** 组成，共 **556 个请求**。
+测试入口位于 `scripts/planner-stress/`，复用 `scripts/awr-benchmark/` 的 AWR 适配器（普通请求走 `AwrBench.java`，超 `long` 大数请求走独立入口 `AwrBigBench.java`）。完整输入由 **6 类结构化压力图（108 请求）**、**S1–S4 大型工业整合包模拟图（256 普通请求 + 1 笔 S3 大数请求）** 与 **`vanilla / small / nast / atm` 四套真实配方图（192 请求）** 组成，共 **556 笔普通请求 + 1 笔大数请求**。
 
 ## 运行档位
 
@@ -10,8 +10,8 @@
 | --- | ---: | --- | --- |
 | `smoke` | 10 | 0 / 1 | 六类 S1 结构图、工业 S1 与 vanilla/small/NAST，快速回归检查 |
 | `optimization`（默认） | 12 | 1 / 3 | 冻结核心集：ATM×2、NAST×1、六类 S3 结构图×6、工业 S3×3，日常受控性能对照 |
-| `extended` | 52 | 1 / 3 | 覆盖四套真实图（24）、六类 S3 结构图（12）、工业 S1/S3（12）与 S4 百万订单（4） |
-| `full` | 556 | 0 / 1 | 全量正确性、成本、库存、余额与独立物理回放验收；性能曲线显式传 `--warmup 1 --repeats 3` |
+| `extended` | 52 + 1 大数 | 1 / 3 | 覆盖四套真实图（24）、六类 S3 结构图（12）、工业 S1/S3（12）、S4 百万订单（4）与 S3 `2^63+1` 大数订单（1） |
+| `full` | 556 + 1 大数 | 0 / 1 | 全量正确性、成本、库存、余额与独立物理回放验收；性能曲线显式传 `--warmup 1 --repeats 3` |
 
 冻结清单位于 `scripts/planner-stress/smoke-v1.json`、`optimization-core-v1.json` 与 `optimization-v1.json`（`v1` 为清单版本），固定 AWR 指纹、目标 ID、数量、库存与执行顺序。
 
@@ -38,8 +38,8 @@
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | S1 | 8 × 12 × 8 | 2,457 | 3,225 | 15,272 | 3,088 | 1,344 | 1, 4096 |
 | S2 | 20 × 24 × 12 | 17,817 | 23,577 | 113,864 | 23,056 | 6,720 | 1, 4096 |
-| S3 | 40 × 32 × 16 | 62,777 | 83,257 | 404,584 | 81,936 | 17,920 | 1, 4096 |
-| S4 | 64 × 48 × 16 | 150,585 | 199,737 | 970,856 | 196,624 | 43,008 | 4096, 1000000 |
+| S3 | 40 × 32 × 16 | 62,777 | 83,257 | 404,584 | 81,936 | 17,920 | 1, 4096（另附 `2^63+1` 量子计算机大数单） |
+| S4 | 40 × 48 × 16 | 94,137 | 124,857 | 606,824 | 122,896 | 26,880 | 4096, 1000000 |
 
 每档固定 8 个终端产品 × 2 个数量 × 4 种库存 = 64 请求（S1–S4 共 256 请求，其中 192 项已知可行、64 项能源不足证明）：
 - `frontier`：公共基础原料与催化状态种子，覆盖全部目标见证；
@@ -139,4 +139,5 @@ python scripts/planner-stress/run.py @plannerBenchArgs --profile full --jobs 4 -
 | `scripts/planner-stress/profiles.py` | 档位定义、冻结选择集与准备缓存逻辑 |
 | `scripts/planner-stress/test_*.py` | 生成器、工业库、性能统计与档位选择单元测试 |
 | `scripts/awr-benchmark/AwrBench.java` | 公共规划调用、原图余额校验、物理执行回放与线程分配计量 |
+| `scripts/awr-benchmark/AwrBigBench.java` | 超 `long` 精确规划（`BigCraftingPlanner.plan`）独立入口、重复见证校验与块序批量物理回放 |
 | `scripts/awr-benchmark/TestAwrBench.java` | Java 适配器与回放独立测试 |

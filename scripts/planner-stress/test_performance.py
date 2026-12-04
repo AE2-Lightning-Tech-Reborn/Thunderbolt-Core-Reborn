@@ -85,6 +85,34 @@ class PerformanceChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 performance.analyze(directory)
 
+    def test_big_queries_are_reported_separately_with_replay_timing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            summary = self.fixture(directory)
+            big_key = "toy/exact-frontier/9/9223372036854775809"
+            summary["big_queries"] = {big_key: {
+                "dataset": "toy", "family": "toy", "scale": 3, "stock": "exact-frontier", "target": 9,
+                "amount": "9223372036854775809", "target_name": "quantum-computer", "witness_ref": "frontier/9/1",
+                "classification": {"unverified": 3}, "samples": 3, "verified_samples": 0, "executable_samples": 0,
+                "cost_min": None, "cost_max": None, "witness_cost": "999",
+                "exceeds_long_stock_items_min": None, "exceeds_long_stock_items_max": None,
+                "metrics": {"plan_ms": {"median": 2400.0, "p95": 2500.0},
+                            "allocated_bytes": {"median": 2 * 1024**3, "p95": 2 * 1024**3},
+                            "replay_ms": {"median": 0.0, "p95": 0.0}},
+            }}
+            (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            big_rows = [{"type": "query", "dataset": "toy", "stock": "exact-frontier", "target": 9,
+                         "amount": "9223372036854775809", "target_name": "quantum-computer",
+                         "allocated_bytes": 2 * 1024**3, "plan_ms": 2400.0, "replay_ms": 0.0}
+                        for _ in range(3)]
+            (directory / "toy.tb-v2-big.jsonl").write_text("\n".join(json.dumps(r) for r in big_rows), encoding="utf-8")
+            report = performance.analyze(directory)
+            self.assertEqual(report["aggregates"]["toy/s3"]["queries"], 1)
+            self.assertEqual(report["big_queries"][big_key]["replay_ms"]["median"], 0.0)
+            rendered = performance.render(report)
+            self.assertIn("Big-number exact queries", rendered)
+            self.assertIn(big_key, rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

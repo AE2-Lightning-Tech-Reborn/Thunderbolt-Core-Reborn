@@ -77,8 +77,38 @@ def analyze(directory):
     slowest = sorted(queries, key=lambda key: queries[key]["plan_ms"]["median"], reverse=True)[:15]
     allocations = sorted((key for key in queries if queries[key]["allocated_bytes"] is not None),
                          key=lambda key: queries[key]["allocated_bytes"]["median"], reverse=True)[:15]
+    big_raw = defaultdict(list)
+    big_queries = {}
+    for dataset in {row["dataset"] for row in summary.get("big_queries", {}).values()}:
+        for line in (directory / f"{dataset}.tb-v2-big.jsonl").read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("type") != "query":
+                continue
+            key = f"{row['dataset']}/{row['stock']}/{row['target']}/{row['amount']}"
+            big_raw[key].append(row)
+    if big_raw.keys() != summary.get("big_queries", {}).keys():
+        raise ValueError("raw big query set differs from summary")
+    for key, query in summary.get("big_queries", {}).items():
+        rows = big_raw[key]
+        if len(rows) != query["samples"]:
+            raise ValueError(f"{key}: big sample count differs from summary")
+        metrics = query["metrics"]
+        big_queries[key] = {
+            "dataset": query["dataset"], "family": query["family"], "scale": query["scale"],
+            "name": rows[0]["target_name"], "amount": query["amount"], "witness_ref": query.get("witness_ref"),
+            "classification": query["classification"], "samples": len(rows),
+            "verified_samples": query.get("verified_samples", 0),
+            "executable_samples": query.get("executable_samples", 0),
+            "plan_ms": metrics["plan_ms"], "allocated_bytes": metrics.get("allocated_bytes"),
+            "replay_ms": metrics.get("replay_ms"),
+            "allocation_samples": sum("allocated_bytes" in row for row in rows),
+            "cost_range": [query["cost_min"], query["cost_max"]],
+            "witness_cost": query.get("witness_cost"),
+            "exceeds_long_stock_items_range": [query.get("exceeds_long_stock_items_min"),
+                                               query.get("exceeds_long_stock_items_max")],
+        }
     return {"schema": 1, "configuration": summary["configuration"], "inputs": summary["inputs"],
-            "aggregates": aggregates, "growth": growth, "queries": queries,
+            "aggregates": aggregates, "growth": growth, "queries": queries, "big_queries": big_queries,
             "slowest_queries": slowest, "largest_allocations": allocations}
 
 
@@ -122,6 +152,19 @@ def render(report):
         allocated = query["allocated_bytes"]
         memory = f"{allocated['median'] / 1024**2:.1f}" if allocated is not None else "n/a"
         lines.append(f"| {key} | {query['plan_ms']['median']:.3f} | {query['plan_ms']['p95']:.3f} | {memory} | {query['budget_exhausted_samples']}/{query['samples']} |")
+    if report.get("big_queries"):
+        lines += ["", "## Big-number exact queries", "",
+                  "| Query | Outcomes | Median plan ms | P95 plan ms | Median allocated MiB | Median replay ms | Exceeds-long items |",
+                  "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        for key, query in report["big_queries"].items():
+            allocated = query.get("allocated_bytes")
+            memory = f"{allocated['median'] / 1024**2:.1f}" if allocated is not None else "n/a"
+            replay = query.get("replay_ms")
+            replay_ms = f"{replay['median']:.3f}" if replay is not None else "n/a"
+            lo, hi = query.get("exceeds_long_stock_items_range", [None, None])
+            exceeds = f"{lo}" if lo is not None and lo == hi else f"{lo}..{hi}" if lo is not None else "n/a"
+            lines.append(f"| {key} | {query['classification']} | {query['plan_ms']['median']:.3f} | "
+                         f"{query['plan_ms']['p95']:.3f} | {memory} | {replay_ms} | {exceeds} |")
     lines += ["", "Allocation is cumulative thread allocation. Phase timers describe reported planner stages and can overlap.",
               "Inspect outcomes and work counts alongside timing; budget-limited searches may do less work at a larger scale."]
     return "\n".join(lines) + "\n"

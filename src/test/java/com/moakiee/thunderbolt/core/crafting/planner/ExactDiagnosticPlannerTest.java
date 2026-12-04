@@ -2,7 +2,9 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.*;
 import java.math.BigInteger;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 
@@ -139,5 +141,106 @@ class ExactDiagnosticPlannerTest {
     void representationGuardIsExplicit() {
         assertThrows(IllegalArgumentException.class, () -> solve(CraftGraph.<String>builder().build(),
                 "a", BigInteger.ONE.shiftLeft(32768)));
+    }
+
+    @Test
+    void multiRawOverflowSharedChainMatchesExactFormulaAcrossStockAndScaleCases() {
+        BigInteger maxLong = BigInteger.valueOf(Long.MAX_VALUE);
+        BigInteger mainN = BigInteger.valueOf(1_000_001L);
+        var main = multiRawExpected(mainN);
+        assertEquals(new BigInteger("68630445995260364883"), main.p0Demand);
+        assertEquals(new BigInteger("17157611498815091221"), main.p0Batches);
+        assertEquals(new BigInteger("51472834496445273663"), main.rawStock.get("iron"));
+        assertEquals(new BigInteger("85788057494075456105"), main.rawStock.get("copper"));
+        assertEquals(new BigInteger("120103280491705638547"), main.rawStock.get("silicon"));
+        main.rawStock.values().forEach(amount -> assertTrue(amount.compareTo(maxLong) > 0));
+
+        // 1. N = 1,000,001 with exact sufficient stock.
+        assertMultiRawDiagnostic(mainN, main.rawStock, main.rawStock, Map.of(), main);
+
+        // 2. Same request, copper short by 1.
+        var copperShortByOne = new LinkedHashMap<>(main.rawStock);
+        copperShortByOne.put("copper", main.rawStock.get("copper").subtract(BigInteger.ONE));
+        assertMultiRawDiagnostic(mainN, copperShortByOne, copperShortByOne, Map.of("copper", BigInteger.ONE), main);
+
+        // 3. Same request, empty stock.
+        var emptyPlan = assertMultiRawDiagnostic(mainN, Map.of(), Map.of(), main.rawStock, main);
+        emptyPlan.missing().values().forEach(amount -> assertTrue(amount.compareTo(maxLong) > 0));
+
+        // 4. N = 1 and N = 2^63 + 1 stocked by formula.
+        for (BigInteger order : List.of(BigInteger.ONE, BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE))) {
+            var expected = multiRawExpected(order);
+            assertMultiRawDiagnostic(order, expected.rawStock, expected.rawStock, Map.of(), expected);
+        }
+    }
+
+    private record MultiRawExpected(
+            BigInteger p0Demand,
+            BigInteger p0Batches,
+            Map<String, BigInteger> rawStock,
+            Map<String, BigInteger> grossDemand,
+            Map<String, BigInteger> firingsByOutput) {}
+
+    private static MultiRawExpected multiRawExpected(BigInteger n) {
+        BigInteger nine = BigInteger.valueOf(9);
+        BigInteger threeN = n.multiply(BigInteger.valueOf(3));
+        BigInteger p0Demand = threeN.multiply(nine.pow(14));
+        BigInteger p0Batches = p0Demand.add(BigInteger.valueOf(3)).divide(BigInteger.valueOf(4));
+        Map<String, BigInteger> rawStock = new LinkedHashMap<>();
+        rawStock.put("iron", p0Batches.multiply(BigInteger.valueOf(3)));
+        rawStock.put("copper", p0Batches.multiply(BigInteger.valueOf(5)));
+        rawStock.put("silicon", p0Batches.multiply(BigInteger.valueOf(7)));
+
+        Map<String, BigInteger> gross = new LinkedHashMap<>();
+        Map<String, BigInteger> firings = new LinkedHashMap<>();
+        gross.put("T", n);
+        gross.put("A", n);
+        gross.put("B", n);
+        firings.put("T", n);
+        firings.put("A", n);
+        firings.put("B", n);
+        for (int i = 14; i >= 1; i--) {
+            BigInteger count = threeN.multiply(nine.pow(14 - i));
+            gross.put("P" + i, count);
+            firings.put("P" + i, count);
+        }
+        gross.put("P0", p0Demand);
+        firings.put("P0", p0Batches);
+        gross.putAll(rawStock);
+        return new MultiRawExpected(p0Demand, p0Batches, Map.copyOf(rawStock), Map.copyOf(gross), Map.copyOf(firings));
+    }
+
+    private static CraftGraph<String> multiRawGraph(Map<String, BigInteger> stock) {
+        var builder = CraftGraph.<String>builder()
+                .pattern("P0", 4, List.of(
+                        CraftInput.of("iron", 3),
+                        CraftInput.of("copper", 5),
+                        CraftInput.of("silicon", 7)));
+        for (int i = 1; i <= 14; i++) {
+            builder.pattern("P" + i, 1, List.of(CraftInput.of("P" + (i - 1), 9)));
+        }
+        builder.pattern("A", 1, List.of(CraftInput.of("P14", 1)))
+                .pattern("B", 1, List.of(CraftInput.of("P14", 2)))
+                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)));
+        stock.forEach(builder::stockExact);
+        return builder.build();
+    }
+
+    private ExactCraftPlan<String> assertMultiRawDiagnostic(
+            BigInteger n,
+            Map<String, BigInteger> stock,
+            Map<String, BigInteger> expectedUsed,
+            Map<String, BigInteger> expectedMissing,
+            MultiRawExpected expected) {
+        var plan = solve(multiRawGraph(stock), "T", n);
+        assertFalse(plan.incomplete());
+        assertEquals(expected.grossDemand, plan.grossDemand());
+        assertEquals(expectedUsed, plan.usedStock());
+        assertEquals(expectedMissing, plan.missing());
+        assertEquals(18, plan.firings().size());
+        var actualFirings = new LinkedHashMap<String, BigInteger>();
+        plan.firings().forEach((pattern, count) -> assertNull(actualFirings.put(pattern.output(), count)));
+        assertEquals(expected.firingsByOutput, actualFirings);
+        return plan;
     }
 }

@@ -66,6 +66,7 @@ class ProfileChecks(unittest.TestCase):
     def test_frozen_selection_covers_corpora_structures_inventories_and_million_orders(self):
         selection, entries = profiles.load_selection()
         self.assertEqual(selection["query_count"], 52)
+        self.assertEqual(selection["big_query_count"], 1)
         self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8])
         structures = [n for n in entries if n.startswith("stress-")]
         self.assertEqual(len(structures), 6)
@@ -76,6 +77,56 @@ class ProfileChecks(unittest.TestCase):
             self.assertEqual({q["key"].split("/")[0] for q in entry["queries"]},
                              {"frontier", "warehouse", "cold-start", "power-cut"})
         self.assertEqual({q["key"].split("/")[-1] for q in industrial[-1]["queries"]}, {"4096", "1000000"})
+        self.assertEqual(industrial[-1]["awr_sha256"], "d9e20a12493eb9938a6eedbc0bab55a11d274525986f57a30ca6c06c0988a5e4")
+        self.assertEqual([q["key"] for q in industrial[-1]["queries"]], [
+            "frontier/38925/1000000", "warehouse/38927/1000000",
+            "cold-start/38922/4096", "power-cut/38928/1000000"])
+        self.assertEqual(entries["industrial-pack-s3-seed20261108"]["big_queries"], [{
+            "key": "exact-frontier/25967/9223372036854775809",
+            "name": "endgame/quantum-computer",
+            "witness_ref": "frontier/25967/1",
+        }])
+        for name in ("smoke", "optimization"):
+            sel, _ = profiles.load_selection(profiles.SELECTIONS[name])
+            self.assertEqual(sel.get("big_query_count", 0), 0)
+
+    def test_big_query_selection_summary_and_comparison(self):
+        big_spec = {"key": "exact-frontier/25967/9223372036854775809", "name": "endgame/quantum-computer",
+                    "witness_ref": "frontier/25967/1", "expected": "feasible",
+                    "witness_cost": "100", "witness_exceeds_long_items": 1281}
+        entry = {"dataset": "s3", "awr_sha256": "sha", "queries": [{"key": "frontier/1/1", "name": "x"}],
+                 "big_queries": [{"key": big_spec["key"], "name": big_spec["name"], "witness_ref": big_spec["witness_ref"]}]}
+        self.assertEqual(profiles.select_big_queries(entry, [big_spec], "sha"), [big_spec["key"]])
+        self.assertEqual(profiles.select_big_queries(None, [big_spec], "sha"), [big_spec["key"]])
+        with self.assertRaises(ValueError):
+            profiles.select_big_queries(entry, [{**big_spec, "witness_ref": "other"}], "sha")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = {"dataset": "s3", "family": "industrial-pack", "scale": 3, "queries": 1,
+                    "selected_queries": ["frontier/1/1"], "selected_big_queries": [big_spec["key"]],
+                    "big_requests": [big_spec], "input_fingerprint": {}}
+            ordinary = {"type": "query", "stock": "frontier", "target": 1, "amount": 1, "repeat": 0,
+                        "status": "ok", "feasible": True, "replay": "pass", "cost": 5, "plan_ms": 1.0}
+            (root / "s3.tb-v2.jsonl").write_text("\n".join(json.dumps(r) for r in [
+                {**ordinary, "type": "warmup", "repeat": -1}, ordinary,
+                {**ordinary, "repeat": 1}, {**ordinary, "repeat": 2}]), encoding="utf-8")
+            big_row = {"type": "query", "stock": "exact-frontier", "target": 25967,
+                       "amount": "9223372036854775809", "target_name": "endgame/quantum-computer",
+                       "repeat": 0, "status": "ok", "feasible": True, "verified": True, "executable": True,
+                       "replay": "pass", "cost": "1234567890123456789012345", "exceeds_long_stock_items": 1281,
+                       "plan_ms": 200.0, "allocated_bytes": 1048576, "replay_ms": 12.5}
+            (root / "s3.tb-v2-big.jsonl").write_text("\n".join(json.dumps(r) for r in [
+                {**big_row, "type": "warmup", "repeat": -1}, big_row,
+                {**big_row, "repeat": 1}, {**big_row, "repeat": 2}]), encoding="utf-8")
+            summary = run.summarize(root, [case], {"repeats": 3, "warmup": 1})
+            full_key = f"s3/{big_spec['key']}"
+            self.assertEqual(summary["big_queries"][full_key]["classification"], {"solved": 3})
+            self.assertEqual(summary["big_queries"][full_key]["cost_min"], "1234567890123456789012345")
+            self.assertEqual(summary["big_queries"][full_key]["metrics"]["replay_ms"]["median"], 12.5)
+            self.assertIn("Big-number exact queries", (root / "summary.md").read_text(encoding="utf-8"))
+            compared = run.compare(summary, summary)
+            self.assertTrue(compared[full_key]["timing_comparable"])
+            self.assertIn("replay_ms", compared[full_key]["metrics"])
 
     def test_sparse_selection_preserves_order_and_rejects_changed_inputs(self):
         entry = {"dataset": "toy", "awr_sha256": "sha", "queries": [
