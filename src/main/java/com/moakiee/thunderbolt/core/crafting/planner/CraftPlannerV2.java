@@ -589,19 +589,9 @@ public final class CraftPlannerV2<K> {
         ExactDiagnosticPlanner.checked(amount);
         PreparedGraph<K> prepared = session.preparedByOrientation.get(new Orientation<>(List.of(), false));
         if (prepared == null) {
-            boolean optimize = session.optimizeFeasible;
-            boolean requireFull = session.requireFullPreparation;
-            session.optimizeFeasible = false;
-            session.requireFullPreparation = true;
-            try {
-                // Exact display needs the full compiled graph, even if an ordinary witness or
-                // deterministic fast path answered a previous executable quantity without it.
-                planDetailed(graph, target, amount.min(BigInteger.valueOf(Sat.SAT)).longValueExact(), session);
-            } finally {
-                session.optimizeFeasible = optimize;
-                session.requireFullPreparation = requireFull;
-            }
-            prepared = session.preparedByOrientation.get(new Orientation<>(List.of(), false));
+            // Exact display needs only the default orientation's normalized graph, without
+            // spending search/orientation retries on a saturating long-path shortage probe.
+            prepared = prepareDefaultOrientation(graph, target, session);
         }
         if (prepared == null) {
             return new ExactCraftPlan<>(Map.of(), Map.of(), Map.of(target, amount),
@@ -612,6 +602,30 @@ public final class CraftPlannerV2<K> {
                 prepared.linearContainerBootstrapReserves, emitted)
                 .plan(target, amount, prepared.seedOrdered || !prepared.cutOutputs.isEmpty()
                         || prepared.contendedOutputCount > 0);
+    }
+
+    private static <K> PreparedGraph<K> prepareDefaultOrientation(
+            CraftGraph<K> graph, K target, PlanningSession<K> session) {
+        Objects.requireNonNull(session, "session");
+        int reachableWork = session.reachableWork(graph, target);
+        if (reachableWork > MAX_REACHABLE_PLANNING_WORK) {
+            return null;
+        }
+        int searchWorkBudget = scaledSearchWorkBudget(reachableWork);
+        int fallbackLimit = fallbackWorkBudget(reachableWork);
+        session.bind(graph, target, searchWorkBudget, fallbackLimit, fallbackLimit);
+        DiagnosticsCollector diagnostics =
+                new DiagnosticsCollector(reachableWork, searchWorkBudget, session);
+        SearchBudget budget = new SearchBudget(
+                searchWorkBudget, session.searchWorkBudget, diagnostics);
+        CraftPlannerV2<K> planner = new CraftPlannerV2<>(
+                graph, DEFAULT_VISIT_CAP, budget, session.lowWidthWorkBudget, diagnostics);
+        planner.objectiveDistances = session.inputDistances();
+        planner.planningSession = session;
+        PreparedGraph<K> compiled = planner.compileOrientation(
+                target, List.of(), session.admittedDagIndex());
+        session.preparedByOrientation.put(new Orientation<>(List.of(), false), compiled);
+        return compiled;
     }
 
     static <K> PlanningResult<K> planDetailed(
@@ -1650,6 +1664,76 @@ public final class CraftPlannerV2<K> {
                 true);
     }
 
+    private PreparedGraph<K> compileOrientation(
+            K target, List<K> priorityRoots, PrimaryInputIndex<K> dagIndex) {
+        PlanningCancellation.check();
+        long compileStarted = System.nanoTime();
+        if (uncutPositiveFeedbackOutputs == null) {
+            identifyPositiveFeedbackByproducts(target, false);
+            uncutPositiveFeedbackOutputs = snapshotPatternValues(
+                    suppressedPositiveFeedbackOutputs, Set::copyOf);
+        } else {
+            suppressedPositiveFeedbackOutputs.putAll(uncutPositiveFeedbackOutputs);
+        }
+
+        // Build an acyclic view of the reachable recipe graph: a DFS from the target drops any
+        // recipe whose input is an ancestor still being expanded (a back-edge), i.e. AE2's
+        // "去头尾". The resulting graph facts are frozen and reused by amount probes and any
+        // retry of this cycle orientation.
+        int dagHint = objectiveDistances.size();
+        Set<K> items = dagHint > 16 ? LinkedHashSet.newLinkedHashSet(dagHint) : new LinkedHashSet<>();
+        List<K> postOrder = new ArrayList<>(Math.max(16, dagHint));
+        buildDag(target, priorityRoots, postOrder, items, dagIndex);
+        // A reverse recipe removed by this DAG cannot amplify the side output any more.
+        // Keep suppression for every retained growing return, including unused alternatives.
+        suppressedPositiveFeedbackOutputs.clear();
+        identifyPositiveFeedbackByproducts(target, true);
+        if (!requiresSeedOrderedPlanning
+                && ordinaryReturnedSeedKeys.stream().anyMatch(reachableByproductKeys::contains)) {
+            // A byproduct might otherwise appear in the aggregate pool before the pattern that
+            // needs the catalyst is executable.
+            requiresSeedOrderedPlanning = true;
+        }
+        List<K> order = new ArrayList<>(postOrder.size());
+        for (int i = postOrder.size() - 1; i >= 0; i--) {
+            order.add(postOrder.get(i));
+        }
+        buildOrderIndex(order);
+        // Include primary and byproduct material flow in SCC classification before any
+        // algebraic pass can treat a returned state as supply. Only proven non-growing marked
+        // graphs survive as ordinary feedback components; gain/ambiguous loops are excluded.
+        ConservativeFeedbackAnalysis.Analysis<K> feedbackAnalysis =
+                ConservativeFeedbackAnalysis.analyzeAll(order, patternsByOutput, orderItemToId);
+        conservativeFeedbackComponents = feedbackAnalysis.components();
+        canonicalFeedbackFallbackComponents = feedbackAnalysis.fallbacks();
+        boolean requiresCraftableFeedbackOrder = false;
+        for (ConservativeFeedbackAnalysis.Component<K> component
+                : conservativeFeedbackComponents) {
+            if (component.hasExternalProducer()) {
+                craftableConservativeFeedbackPatterns.addAll(component.patterns());
+                boolean containerFeedback = component.patterns().stream()
+                        .flatMap(pattern -> pattern.inputs().stream())
+                        .anyMatch(input -> input.remainder() != null);
+                requiresCraftableFeedbackOrder |= !containerFeedback;
+            }
+        }
+        if (requiresCraftableFeedbackOrder) {
+            // A general feedback seed made by an acyclic producer still needs ordered validation:
+            // aggregate balance may cancel its input against its own later output. A container
+            // remainder is the narrow exception because fireLinear withholds one returned batch
+            // and the conservative prefix postcondition validates the exact startup marking.
+            requiresSeedOrderedPlanning = true;
+        }
+        indexLinearContainerBootstrapReserves();
+        indexSeedOrderedDependencyCone(order);
+        this.capacity = capacityFromOrder(order, items.size());
+        indexCapacityOrder();
+        ByproductSchedule<K> compiledByproductSchedule = lowWidthByproductSchedule(order);
+        PreparedGraph<K> compiled = snapshotPreparedGraph(order, items, compiledByproductSchedule);
+        diagnostics.recordCompilation(compiled, System.nanoTime() - compileStarted);
+        return compiled;
+    }
+
     private CraftPlan<K> run(K target, long amount, List<K> priorityRoots) {
         return run(target, amount, priorityRoots, null);
     }
@@ -1667,70 +1751,9 @@ public final class CraftPlannerV2<K> {
         List<K> order;
         Set<K> items;
         if (preparedGraph == null) {
-            long compileStarted = System.nanoTime();
-            if (uncutPositiveFeedbackOutputs == null) {
-                identifyPositiveFeedbackByproducts(target, false);
-                uncutPositiveFeedbackOutputs = snapshotPatternValues(
-                        suppressedPositiveFeedbackOutputs, Set::copyOf);
-            } else {
-                suppressedPositiveFeedbackOutputs.putAll(uncutPositiveFeedbackOutputs);
-            }
-
-            // Build an acyclic view of the reachable recipe graph: a DFS from the target drops any
-            // recipe whose input is an ancestor still being expanded (a back-edge), i.e. AE2's
-            // "去头尾". The resulting graph facts are frozen and reused by amount probes and any
-            // retry of this cycle orientation.
-            int dagHint = objectiveDistances.size();
-            items = dagHint > 16 ? LinkedHashSet.newLinkedHashSet(dagHint) : new LinkedHashSet<>();
-            List<K> postOrder = new ArrayList<>(Math.max(16, dagHint));
-            buildDag(target, priorityRoots, postOrder, items, dagIndex);
-            // A reverse recipe removed by this DAG cannot amplify the side output any more.
-            // Keep suppression for every retained growing return, including unused alternatives.
-            suppressedPositiveFeedbackOutputs.clear();
-            identifyPositiveFeedbackByproducts(target, true);
-            if (!requiresSeedOrderedPlanning
-                    && ordinaryReturnedSeedKeys.stream().anyMatch(reachableByproductKeys::contains)) {
-                // A byproduct might otherwise appear in the aggregate pool before the pattern that
-                // needs the catalyst is executable.
-                requiresSeedOrderedPlanning = true;
-            }
-            order = new ArrayList<>(postOrder.size());
-            for (int i = postOrder.size() - 1; i >= 0; i--) {
-                order.add(postOrder.get(i));
-            }
-            buildOrderIndex(order);
-            // Include primary and byproduct material flow in SCC classification before any
-            // algebraic pass can treat a returned state as supply. Only proven non-growing marked
-            // graphs survive as ordinary feedback components; gain/ambiguous loops are excluded.
-            ConservativeFeedbackAnalysis.Analysis<K> feedbackAnalysis =
-                    ConservativeFeedbackAnalysis.analyzeAll(order, patternsByOutput, orderItemToId);
-            conservativeFeedbackComponents = feedbackAnalysis.components();
-            canonicalFeedbackFallbackComponents = feedbackAnalysis.fallbacks();
-            boolean requiresCraftableFeedbackOrder = false;
-            for (ConservativeFeedbackAnalysis.Component<K> component
-                    : conservativeFeedbackComponents) {
-                if (component.hasExternalProducer()) {
-                    craftableConservativeFeedbackPatterns.addAll(component.patterns());
-                    boolean containerFeedback = component.patterns().stream()
-                            .flatMap(pattern -> pattern.inputs().stream())
-                            .anyMatch(input -> input.remainder() != null);
-                    requiresCraftableFeedbackOrder |= !containerFeedback;
-                }
-            }
-            if (requiresCraftableFeedbackOrder) {
-                // A general feedback seed made by an acyclic producer still needs ordered validation:
-                // aggregate balance may cancel its input against its own later output. A container
-                // remainder is the narrow exception because fireLinear withholds one returned batch
-                // and the conservative prefix postcondition validates the exact startup marking.
-                requiresSeedOrderedPlanning = true;
-            }
-            indexLinearContainerBootstrapReserves();
-            indexSeedOrderedDependencyCone(order);
-            this.capacity = capacityFromOrder(order, items.size());
-            indexCapacityOrder();
-            ByproductSchedule<K> compiledByproductSchedule = lowWidthByproductSchedule(order);
-            preparedGraph = snapshotPreparedGraph(order, items, compiledByproductSchedule);
-            diagnostics.recordCompilation(preparedGraph, System.nanoTime() - compileStarted);
+            preparedGraph = compileOrientation(target, priorityRoots, dagIndex);
+            order = preparedGraph.order;
+            items = preparedGraph.items;
         } else {
             order = preparedGraph.order;
             items = preparedGraph.items;

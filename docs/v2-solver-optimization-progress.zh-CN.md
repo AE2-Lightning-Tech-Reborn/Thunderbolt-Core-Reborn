@@ -146,4 +146,25 @@
 - 正确性与回归：S3 `2^63 + 1` 订单的 `firings`、`usedStock`、`missing`、`grossDemand` 与 `incomplete` 哈希指纹（`f555e522ce669df9`）在 A/B 间 100% 比特级一致；全量 `./gradlew test` 与工具链自检全部通过。
 
 ### 结论
-阶段 3a 经实测不满足稀疏前提予以放弃；阶段 3b 将精确诊断核心阶段分配压缩 **-87.3%**、耗时压缩 **-60.4%**，并带动端到端 S3 `2^63 + 1` 中位耗时 **-6.93%**、P95 **-9.05%**、分配 **-3.96%**，验收合入。
+阶段 3a 经实测不满足稀疏前提予以放弃；阶段 3b 将精确诊断核心阶段分配压缩 **-87.3%**、耗时压缩 **-60.4%**，并带动端到端 S3 `2^63 + 1` 中位耗时 **-6.93%**、P95 **-9.05%**、分配 **-3.96%**，验收合入（提交 `09fa8da`）。
+
+---
+
+## 阶段 4：`planExactDiagnostic` 仅编译默认方向 `PreparedGraph`
+
+### 改动摘要
+- [CraftPlannerV2.java](../src/main/java/com/moakiee/thunderbolt/core/crafting/planner/CraftPlannerV2.java)：
+  - 从 `run(...)` 抽出独立的 `compileOrientation(...)` 编译过程（完全不依赖请求数量 `amount`）。
+  - `planExactDiagnostic` 缺失默认方向 `PreparedGraph` 时改为调用 `prepareDefaultOrientation(...)`：完成图工作上限校验、会话绑定与默认方向编译后直接发布缓存，不再借用 `planDetailed(graph, target, Sat.SAT, session)` 触发必然缺料的线性/低宽/修复/递归/多切向重试与补料阶段。
+- [ExactDiagnosticPlannerTest.java](../src/test/java/com/moakiee/thunderbolt/core/crafting/planner/ExactDiagnosticPlannerTest.java)：新增多环图测试，验证 `planExactDiagnostic` 与先跑完整 `planDetailed` 得到的精确结果逐项一致、仅编译 1 个默认方向且不消耗共享搜索预算。
+
+### 性能验收（相对阶段 3b `09fa8da`，工业 S3 量子计算机 `2^63 + 1`，JDK 21，全 P-core，独立 JVM A/B/B/A）
+
+| 口径 | 阶段 3b 中位 (ms) | 阶段 4 中位 (ms) | 中位变化 | 阶段 3b P95 (ms) | 阶段 4 P95 (ms) | P95 变化 | 阶段 3b 分配 (MiB) | 阶段 4 分配 (MiB) | 分配变化 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 端到端 `AwrBigBench`（`BigCraftingPlanner.plan`，1 预热 + 3 测量 × A/B/B/A） | 2,705.26 | 1,550.47 | **-42.69%** | 3,071.30 | 1,753.87 | **-42.89%** | 1,976.96 | 1,648.65 | **-16.61%** |
+
+- 正确性与回归：S3 `2^63 + 1` 订单的精确结果指纹（`f555e522ce669df9`）与阶段 2 / 阶段 3b 100% 比特级一致；Core 12 严格 A/B/B/A 零退步；`extended`（52 普通 + 1 S3 大数）零 `invalid` / `false-positive` / `error` / `replay-inconclusive`；全量 `./gradlew test` 通过。
+
+### 结论
+消除 `Sat.SAT` 无效缺料搜索与多切向重试后，S3 `2^63 + 1` 端到端耗时与 P95 均再降 **~42.8%**、分配再降 **-16.6%**（-328 MiB），且不消耗同会话共享搜索预算，验收合入。

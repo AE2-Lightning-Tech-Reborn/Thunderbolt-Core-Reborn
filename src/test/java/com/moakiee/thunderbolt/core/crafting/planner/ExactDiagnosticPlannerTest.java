@@ -301,4 +301,42 @@ class ExactDiagnosticPlannerTest {
         assertNull(seedPlan.firings().get(s2));
         assertEquals(Map.of("x", BigInteger.valueOf(2)), seedPlan.missing());
     }
+
+    @Test
+    void exactDiagnosticPreparesOnlyDefaultOrientationWithoutSpendingSearchBudget() throws Exception {
+        // Multi-ring cyclic graph that would trigger orientation retries under a normal shortage probe.
+        var builder = CraftGraph.<String>builder();
+        var inputs = new java.util.ArrayList<CraftInput<String>>();
+        for (int i = 0; i < 4; i++) {
+            String a = "A" + i, b = "B" + i;
+            inputs.add(CraftInput.of(b, 1));
+            inputs.add(CraftInput.of(a, 1));
+            builder.pattern(a, 1, List.of(CraftInput.of(b, 3)))
+                    .pattern(b, 1, List.of(CraftInput.of(a, 3)))
+                    .stock(b, 16);
+        }
+        var graph = builder.pattern("T", 1, inputs).build();
+
+        var directSession = new CraftPlannerV2.PlanningSession<String>();
+        var direct = CraftPlannerV2.planExactDiagnostic(graph, "T", HUGE, directSession, Set.of());
+
+        // Compare against a session that first ran a full planning pass to populate default orientation.
+        var fullSession = new CraftPlannerV2.PlanningSession<String>();
+        fullSession.optimizeFeasible = false;
+        CraftPlannerV2.planDetailed(graph, "T", 1, fullSession);
+        var fromFull = CraftPlannerV2.planExactDiagnostic(graph, "T", HUGE, fullSession, Set.of());
+
+        assertEquals(fromFull.firings(), direct.firings());
+        assertEquals(fromFull.usedStock(), direct.usedStock());
+        assertEquals(fromFull.missing(), direct.missing());
+        assertEquals(fromFull.grossDemand(), direct.grossDemand());
+        assertEquals(fromFull.incomplete(), direct.incomplete());
+
+        var prepField = CraftPlannerV2.PlanningSession.class.getDeclaredField("preparedByOrientation");
+        prepField.setAccessible(true);
+        Map<?, ?> prepared = (Map<?, ?>) prepField.get(directSession);
+        assertEquals(1, prepared.size(), "exact diagnostic must compile only the default orientation");
+        assertEquals(CraftPlannerV2.scaledSearchWorkBudget(graph, "T"), directSession.searchWorkBudget.remaining,
+                "exact diagnostic preparation must not spend shared search budget");
+    }
 }
