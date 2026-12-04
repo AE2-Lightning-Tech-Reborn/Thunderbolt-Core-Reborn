@@ -114,7 +114,39 @@ public final class GamePlanConversionBench {
         runFuzzy();
         runMidStock();
         runCombos();
+        runByproducts();
         runCatalog(args);
+    }
+
+    private static void runByproducts() throws Throwable {
+        if (!"game-byproducts-first".startsWith(scenarioPrefix)
+                && !"game-byproducts-probe".startsWith(scenarioPrefix)) return;
+        AEKey target = new TestKey("byproduct-target");
+        AEKey raw = new TestKey("byproduct-raw");
+        AEKey side = new TestKey("byproduct-side");
+        var inputs = new IPatternDetails.IInput[] {new FakeInput(new GenericStack(raw, 1))};
+        var outputs = List.of(new GenericStack(target, 1), new GenericStack(side, 1));
+        var source = new IPatternDetails() {
+            @Override public AEItemKey getDefinition() { return null; }
+            @Override public IInput[] getInputs() { return inputs; }
+            @Override public List<GenericStack> getOutputs() { return outputs; }
+        };
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.insert(raw, 100, Actionable.MODULATE);
+        var network = new ChildCraftingSimulationState(inventory);
+        var service = singlePatternService(target, source, Set.of(target, side));
+        var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+        if (!check.handled() || check.plan() == null || check.plan().simulation()
+                || !check.plan().missingItems().isEmpty()
+                || check.plan().usedItems().get(raw) != 1L
+                || check.plan().patternTimes().get(source) != 1L) {
+            throw new AssertionError("unexpected byproduct fixture plan");
+        }
+        var session = new FastCraftingPlanner.CalculationSession();
+        runBatched("game-byproducts-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, target, 1, false), 1, 2_000);
+        runBatched("game-byproducts-probe", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, target, 1, false, null, session), 1, 2_000);
     }
 
     private static void runCombos() throws Throwable {
