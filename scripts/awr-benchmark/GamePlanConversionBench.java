@@ -82,10 +82,17 @@ public final class GamePlanConversionBench {
             try {
                 byteCalculator = MethodHandles.insertArguments(lookup.findStatic(
                         FastCraftingPlanner.class, "computeBytes", MethodType.methodType(
-                                long.class, CraftPlan.class, Map.class, Map.class, boolean.class)), 3, false);
+                                long.class, CraftPlan.class, Map.class, Map.class,
+                                boolean.class, boolean.class)), 3, false, false);
             } catch (NoSuchMethodException baseline) {
-                byteCalculator = lookup.findStatic(FastCraftingPlanner.class, "computeBytes",
-                        MethodType.methodType(long.class, CraftPlan.class, Map.class, Map.class));
+                try {
+                    byteCalculator = MethodHandles.insertArguments(lookup.findStatic(
+                            FastCraftingPlanner.class, "computeBytes", MethodType.methodType(
+                                    long.class, CraftPlan.class, Map.class, Map.class, boolean.class)), 3, false);
+                } catch (NoSuchMethodException earlierBaseline) {
+                    byteCalculator = lookup.findStatic(FastCraftingPlanner.class, "computeBytes",
+                            MethodType.methodType(long.class, CraftPlan.class, Map.class, Map.class));
+                }
             }
             var computeBytes = byteCalculator;
             var convert = lookup.findStatic(FastCraftingPlanner.class, "toAe2Plan",
@@ -102,6 +109,35 @@ public final class GamePlanConversionBench {
             }, 1);
         }
         runAlternatives();
+        runFuzzy();
+    }
+
+    private static void runFuzzy() throws Throwable {
+        AEKey output = new TestKey("fuzzy-target");
+        AEKey raw = new TestKey("fuzzy-raw");
+        AEKey other = new TestKey("fuzzy-other");
+        var source = new FakePattern(output, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(raw, 1), new GenericStack(other, 1))});
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.insert(raw, 1, Actionable.MODULATE);
+        inventory.insert(other, 1, Actionable.MODULATE);
+        var network = new ChildCraftingSimulationState(inventory);
+        var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getCraftingFor" -> output.equals(arguments[0]) ? List.of(source) : List.of();
+                    case "getCraftables" -> Set.of(output);
+                    case "canEmitFor" -> false;
+                    case "getFuzzyCraftable" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        run("game-fuzzy-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, output, 2, false), 1);
+        run("game-fuzzy-probes2", () -> {
+            var session = new FastCraftingPlanner.CalculationSession();
+            for (int amount = 1; amount <= 2; amount++) sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, output, amount, false, null, session);
+        }, 2);
     }
 
     private static void runAlternatives() throws Throwable {

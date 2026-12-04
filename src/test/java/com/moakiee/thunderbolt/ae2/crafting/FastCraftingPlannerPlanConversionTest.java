@@ -332,6 +332,40 @@ class FastCraftingPlannerPlanConversionTest {
         assertEquals(1L, attempt.plan().usedItems().get(B));
     }
 
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void laterFuzzySlotInDependencyKeepsNodeReductionAcrossQuantityProbes(boolean reuseGraph) {
+        var target = new FakePattern(TARGET, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(D, 2))});
+        var dependency = new FakePattern(D, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(C, 1)),
+                new FakeInput(new GenericStack(A, 1), new GenericStack(B, 1))});
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(C, 4, Actionable.MODULATE);
+        inventory.insert(A, 2, Actionable.MODULATE);
+        inventory.insert(B, 2, Actionable.MODULATE);
+        var snapshot = new ChildCraftingSimulationState(inventory);
+        var craftingService = service(Map.of(TARGET, List.of(target), D, List.of(dependency)));
+        var session = new FastCraftingPlanner.CalculationSession();
+        if (reuseGraph) {
+            var first = FastCraftingPlanner.tryAttempt(
+                    craftingService, snapshot, null, TARGET, 1, false, null, session);
+            assertTrue(first.handled());
+            assertFalse(first.plan().simulation());
+        }
+        var attempt = FastCraftingPlanner.tryAttempt(
+                craftingService, snapshot, null, TARGET, 2, false, null, session);
+        assertTrue(attempt.handled());
+        assertFalse(attempt.plan().simulation());
+        assertEquals(38L + (long) Math.ceil(112.0 / A.getType().getAmountPerByte()), attempt.plan().bytes());
+        assertEquals(2L, attempt.plan().patternTimes().get(target));
+        assertEquals(4L, attempt.plan().patternTimes().get(dependency));
+        assertEquals(4L, attempt.plan().usedItems().get(C));
+        assertEquals(2L, attempt.plan().usedItems().get(A));
+        assertEquals(2L, attempt.plan().usedItems().get(B));
+        assertTrue(attempt.plan().missingItems().isEmpty());
+    }
+
     @Test
     void ordinaryAttemptKeepsItsExistingExecutionPath() {
         var batch = new FakePattern(A, new IPatternDetails.IInput[0]);

@@ -103,6 +103,7 @@ import com.moakiee.thunderbolt.core.crafting.support.CraftingPatternDelegates;
 public final class FastCraftingPlanner {
     private static final int MULTIPLE_PATHS = 1;
     private static final int ALTERNATIVE_PATTERN_SOURCES = 2;
+    private static final int FUZZY_INPUT_SLOTS = 4;
     private static final PlanningDiagnosticSnapshot GRAPH_EXPORT_DIAGNOSTIC =
             PlanningDiagnosticSnapshot.phase("graph_export");
     private static final PlanningDiagnosticSnapshot PLANNING_DIAGNOSTIC =
@@ -314,7 +315,8 @@ public final class FastCraftingPlanner {
         boolean v2 = session.solverKind == CalculationSession.SolverKind.V2;
         long bytes = v2 && (amount >= Sat.SAT || needsExact) ? Long.MAX_VALUE
                 : computeBytes(plan, compiled.durability, compiled.patternSources,
-                        (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0);
+                        (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0,
+                        (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0);
         if (v2 && bytes == Long.MAX_VALUE) {
             var exact = CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
                     BigInteger.valueOf(amount), session.plannerSession, compiled.emittable);
@@ -683,12 +685,14 @@ public final class FastCraftingPlanner {
                     }
                     DurabilityChain<AEKey> chain = lookup.chain();
                     if (chain != null) {
+                        GenericStack[] possible = in.getPossibleInputs();
+                        if (possible.length > 1) pathFlags[0] |= FUZZY_INPUT_SLOTS;
                         // Chain "uses" per firing = tools in the slot x multiplier. One chain step
                         // already encodes this slot's per-craft durability cost (the chain was built
                         // from this slot's own getRemainingKey), so a 2-durability-per-craft recipe
                         // simply produces a chain whose length is the firings a full tool survives.
                         slotOptions.add(List.of(new SlotChoice(List.of(
-                                CraftInput.of(chain.carrier(), Math.max(1, in.getPossibleInputs()[0].amount()))
+                                CraftInput.of(chain.carrier(), Math.max(1, possible[0].amount()))
                                         .scaled(Math.max(1, in.getMultiplier()))))));
                         // A durability carrier means one exact full tool. An ID_ONLY producer is
                         // late-bound and must never be priced as that full carrier.
@@ -698,7 +702,7 @@ public final class FastCraftingPlanner {
                     boolean sameIdClosure = overloadView != null
                             && overloadView.acceptsSameIdVariants(slot);
                     List<GenericStack> templates = inputTemplates(
-                            in, snapshot, primaryIdentityCraftables, level, exportBudget);
+                            in, snapshot, primaryIdentityCraftables, level, exportBudget, pathFlags);
                     templates = addConservativeDurabilityTemplates(
                             in, templates, craftingService, snapshot, level,
                             conservativeDurabilityItems, exportBudget);
@@ -845,9 +849,13 @@ public final class FastCraftingPlanner {
             ChildCraftingSimulationState snapshot,
             PrimaryIdentityCraftables craftableIndex,
             Level level,
-            GraphExportBudget exportBudget) {
+            GraphExportBudget exportBudget,
+            int[] pathFlags) {
+        GenericStack[] possible = in.getPossibleInputs();
+        if (possible.length > 1) pathFlags[0] |= FUZZY_INPUT_SLOTS;
         return expandInputTemplates(
                 in,
+                possible,
                 snapshot::findFuzzyTemplates,
                 craftableIndex::get,
                 level,
@@ -860,16 +868,16 @@ public final class FastCraftingPlanner {
             Function<AEKey, ? extends Iterable<AEKey>> craftableVariants,
             Level level) {
         return expandInputTemplates(
-                in, stockedVariants, craftableVariants, level, null);
+                in, in.getPossibleInputs(), stockedVariants, craftableVariants, level, null);
     }
 
     private static List<GenericStack> expandInputTemplates(
             IPatternDetails.IInput in,
+            GenericStack[] possible,
             Function<AEKey, ? extends Iterable<AEKey>> stockedVariants,
             Function<AEKey, ? extends Iterable<AEKey>> craftableVariants,
             Level level,
             @Nullable GraphExportBudget exportBudget) {
-        GenericStack[] possible = in.getPossibleInputs();
         LinkedHashMap<AEKey, GenericStack> byKey = new LinkedHashMap<>();
         for (GenericStack template : possible) {
             consumeExportWork(exportBudget);
@@ -1674,7 +1682,8 @@ public final class FastCraftingPlanner {
     private static long computeBytes(CraftPlan<AEKey> plan,
                                      Map<AEKey, DurabilityChain<AEKey>> durability,
                                      Map<AEKey, Set<IPatternDetails>> patternSources,
-                                     boolean hasAlternativeSources) {
+                                     boolean hasAlternativeSources,
+                                     boolean hasFuzzyInputs) {
         double bytes = 0;
         for (Map.Entry<AEKey, Long> e : plan.grossDemand().entrySet()) {
             PlanningCancellation.check();
@@ -1696,7 +1705,10 @@ public final class FastCraftingPlanner {
                 }
             }
         }
-        long nodeCount = plan.grossDemand().size() - fuzzyNodeReduction(plan);
+        long nodeCount = plan.grossDemand().size();
+        if (hasFuzzyInputs) {
+            nodeCount -= fuzzyNodeReduction(plan);
+        }
         if (hasAlternativeSources) {
             nodeCount = Sat.add(nodeCount, unusedAlternativeNodeCount(plan, patternSources));
         }
