@@ -1071,22 +1071,44 @@ public final class FastCraftingPlanner {
         List<AEKey> get(AEKey identity) {
             queriedIdentities.add(identity);
             if (byIdentity == null) {
-                var mutable = new LinkedHashMap<AEKey, List<AEKey>>();
                 var craftables = source.get();
-                if (craftables != null) {
+                Map<AEKey, List<AEKey>> built;
+                if (craftables == null || (craftables instanceof Collection<?> c && c.isEmpty())) {
+                    built = Map.of();
+                } else {
+                    Map<AEKey, List<AEKey>> map = craftables instanceof Collection<?> c && c.size() <= 12
+                            ? HashMap.newHashMap(c.size())
+                            : new HashMap<>();
+                    List<AEKey> multiMemberKeys = null;
                     for (var craftable : craftables) {
                         if (exportBudget != null) exportBudget.consume();
                         else PlanningCancellation.check();
                         if (craftable == null) continue;
-                        mutable.computeIfAbsent(
-                                craftable.dropSecondary(), ignored -> new ArrayList<>()).add(craftable);
+                        AEKey primary = craftable.dropSecondary();
+                        List<AEKey> existing = map.get(primary);
+                        if (existing == null) {
+                            map.put(primary, List.of(craftable));
+                        } else if (existing instanceof ArrayList<AEKey> list) {
+                            list.add(craftable);
+                        } else {
+                            var list = new ArrayList<AEKey>();
+                            list.add(existing.get(0));
+                            list.add(craftable);
+                            map.put(primary, list);
+                            if (multiMemberKeys == null) multiMemberKeys = new ArrayList<>();
+                            multiMemberKeys.add(primary);
+                        }
                     }
+                    if (multiMemberKeys != null) {
+                        for (int i = 0; i < multiMemberKeys.size(); i++) {
+                            if ((i & 255) == 0) PlanningCancellation.check();
+                            AEKey key = multiMemberKeys.get(i);
+                            map.put(key, List.copyOf(map.get(key)));
+                        }
+                    }
+                    built = map.isEmpty() ? Map.of() : map;
                 }
-                var frozen = new HashMap<AEKey, List<AEKey>>();
-                for (var entry : mutable.entrySet()) {
-                    frozen.put(entry.getKey(), List.copyOf(entry.getValue()));
-                }
-                byIdentity = Map.copyOf(frozen);
+                byIdentity = built;
             }
             var primary = byIdentity.getOrDefault(identity, List.of());
             var secondary = byproducts.get(identity);

@@ -16,8 +16,10 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
 import java.lang.management.ManagementFactory;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -110,6 +112,72 @@ public final class GamePlanConversionBench {
         }
         runAlternatives();
         runFuzzy();
+        runCatalog(args);
+    }
+
+    private static void runCatalog(String[] args) throws Throwable {
+        boolean reverse = args.length > 1 && args[1].equals("desc");
+        int[] sizes = reverse ? new int[] {1024, 128, 0} : new int[] {0, 128, 1024};
+        for (int unrelated : sizes) {
+            var extras = new LinkedHashSet<AEKey>();
+            for (int i = 0; i < unrelated; i++) extras.add(new TestKey("unrelated-" + i));
+            runCatalogCase("game-catalog-" + unrelated, extras);
+        }
+        var mixedVariants = new LinkedHashSet<AEKey>();
+        for (int i = 0; i < 512; i++) mixedVariants.add(new TestKey("unrelated-" + i));
+        for (int g = 0; g < 64; g++) {
+            for (int v = 0; v < 8; v++) {
+                mixedVariants.add(new TestKey("variant-group-" + g, "v" + v));
+            }
+        }
+        runCatalogCase("game-catalog-variants-1024", mixedVariants);
+
+        var allVariants = new LinkedHashSet<AEKey>();
+        for (int g = 0; g < 64; g++) {
+            for (int v = 0; v < 16; v++) {
+                allVariants.add(new TestKey("dense-group-" + g, "v" + v));
+            }
+        }
+        runCatalogCase("game-catalog-allvariants-1024", allVariants);
+    }
+
+    private static void runCatalogCase(String prefix, Set<AEKey> extraCraftables) throws Throwable {
+        if (!(prefix + "-first").startsWith(scenarioPrefix) && !(prefix + "-probe").startsWith(scenarioPrefix)) {
+            return;
+        }
+        AEKey target = new TestKey("l0");
+        AEKey raw = new TestKey("l1");
+        var source = new FakePattern(target, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(raw, 2))});
+        var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+        patterns.put(target, List.of(source));
+        var craftables = new LinkedHashSet<AEKey>(patterns.keySet());
+        craftables.addAll(extraCraftables);
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.insert(raw, 32, Actionable.MODULATE);
+        var network = new ChildCraftingSimulationState(inventory);
+        var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
+                    case "getCraftables" -> craftables;
+                    case "canEmitFor" -> false;
+                    case "getFuzzyCraftable" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+        if (!check.handled() || check.plan() == null || check.plan().simulation()
+                || !check.plan().missingItems().isEmpty()
+                || check.plan().usedItems().get(raw) != 2L
+                || check.plan().patternTimes().get(source) != 1L
+                || check.plan().bytes() != 20L) {
+            throw new AssertionError("unexpected catalog fixture plan for " + prefix);
+        }
+        var session = new FastCraftingPlanner.CalculationSession();
+        runBatched(prefix + "-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, target, 1, false), 1, 512);
+        runBatched(prefix + "-probe", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, target, 1, false, null, session), 1, 512);
     }
 
     private static void runFuzzy() throws Throwable {
@@ -173,8 +241,11 @@ public final class GamePlanConversionBench {
     @FunctionalInterface private interface Operation { void run() throws Throwable; }
 
     private static void run(String name, Operation operation, int probes) throws Throwable {
+        runBatched(name, operation, probes, 10_000);
+    }
+
+    private static void runBatched(String name, Operation operation, int probes, int batch) throws Throwable {
         if (!name.startsWith(scenarioPrefix)) return;
-        int batch = 10_000;
         long thread = Thread.currentThread().threadId();
         long warmupStarted = System.nanoTime();
         for (int group = 0; group < 12 || System.nanoTime() - warmupStarted < 500_000_000L; group++)
@@ -205,20 +276,24 @@ public final class GamePlanConversionBench {
     private static final class TestKey extends AEKey {
         private static final TestKeyType TYPE = new TestKeyType();
         private final String id;
-        private TestKey(String id) { this.id = id; }
+        private final String variant;
+        private TestKey(String id) { this(id, null); }
+        private TestKey(String id, String variant) { this.id = id; this.variant = variant; }
         @Override public AEKeyType getType() { return TYPE; }
-        @Override public AEKey dropSecondary() { return this; }
+        @Override public AEKey dropSecondary() { return variant == null ? this : new TestKey(id, null); }
         @Override public CompoundTag toTag(net.minecraft.core.HolderLookup.Provider registries) {
             var tag = new CompoundTag(); tag.putString("id", id); return tag;
         }
         @Override public Object getPrimaryKey() { return id; }
         @Override public ResourceLocation getId() { return ResourceLocation.fromNamespaceAndPath("thunderbolt_test", id); }
         @Override public void writeToPacket(RegistryFriendlyByteBuf data) {}
-        @Override protected Component computeDisplayName() { return Component.literal(id); }
+        @Override protected Component computeDisplayName() { return Component.literal(variant == null ? id : id + "#" + variant); }
         @Override public void addDrops(long amount, List<ItemStack> drops, Level level, BlockPos pos) {}
-        @Override public boolean hasComponents() { return false; }
-        @Override public boolean equals(Object obj) { return obj instanceof TestKey other && id.equals(other.id); }
-        @Override public int hashCode() { return id.hashCode(); }
+        @Override public boolean hasComponents() { return variant != null; }
+        @Override public boolean equals(Object obj) {
+            return obj instanceof TestKey other && id.equals(other.id) && Objects.equals(variant, other.variant);
+        }
+        @Override public int hashCode() { return variant == null ? id.hashCode() : 31 * id.hashCode() + variant.hashCode(); }
     }
     private static final class TestKeyType extends AEKeyType {
         private TestKeyType() { super(ResourceLocation.fromNamespaceAndPath("thunderbolt_test", "simulation_key"),
