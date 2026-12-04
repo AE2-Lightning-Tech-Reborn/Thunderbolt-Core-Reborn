@@ -1568,6 +1568,7 @@ public final class FastCraftingPlanner {
     }
 
     private static CraftInput<AEKey> scaleInput(CraftInput<AEKey> input, long units) {
+        if (units == 1 && input.amount() <= Sat.SAT) return input;
         return input.scaled(units);
     }
 

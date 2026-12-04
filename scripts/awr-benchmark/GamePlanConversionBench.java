@@ -115,7 +115,60 @@ public final class GamePlanConversionBench {
         runMidStock();
         runCombos();
         runByproducts();
+        runScaledInputs();
         runCatalog(args);
+    }
+
+    private static void runScaledInputs() throws Throwable {
+        if (!"game-scaled-".startsWith(scenarioPrefix) && !scenarioPrefix.startsWith("game-scaled-")) return;
+        for (String mode : new String[] {"ordinary", "returned", "container", "all-multiplied"}) {
+            for (long multiplier : new long[] {1, 3}) {
+                if (mode.equals("all-multiplied") && multiplier == 1) continue;
+                String name = "game-scaled-" + mode + "-m" + multiplier + "-first";
+                AEKey target = new TestKey(name + "-target");
+                AEKey raw = new TestKey(name + "-raw");
+                AEKey side = new TestKey(name + "-side");
+                AEKey fuel = new TestKey(name + "-fuel");
+                var slot = new IPatternDetails.IInput() {
+                    private final GenericStack[] possible = {new GenericStack(raw, 2)};
+                    @Override public GenericStack[] getPossibleInputs() { return possible; }
+                    @Override public long getMultiplier() { return multiplier; }
+                    @Override public boolean isValid(AEKey key, Level level) { return raw.equals(key); }
+                    @Override public AEKey getRemainingKey(AEKey template) {
+                        return switch (mode) {
+                            case "returned" -> raw;
+                            case "container" -> side;
+                            default -> null;
+                        };
+                    }
+                };
+                long fuelMultiplier = mode.equals("all-multiplied") ? multiplier : 1;
+                var fuelSlot = new IPatternDetails.IInput() {
+                    private final GenericStack[] possible = {new GenericStack(fuel, 1)};
+                    @Override public GenericStack[] getPossibleInputs() { return possible; }
+                    @Override public long getMultiplier() { return fuelMultiplier; }
+                    @Override public boolean isValid(AEKey key, Level level) { return fuel.equals(key); }
+                    @Override public AEKey getRemainingKey(AEKey template) { return null; }
+                };
+                var source = new FakePattern(target, new IPatternDetails.IInput[] {slot, fuelSlot});
+                var inventory = new ListCraftingInventory(key -> {});
+                inventory.insert(raw, 100, Actionable.MODULATE);
+                inventory.insert(fuel, 100, Actionable.MODULATE);
+                var network = new ChildCraftingSimulationState(inventory);
+                var service = singlePatternService(target, source, Set.of(target));
+                var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 4, false);
+                long expectedRaw = 2 * multiplier * (mode.equals("returned") ? 1 : 4);
+                if (!check.handled() || check.plan() == null || check.plan().simulation()
+                        || !check.plan().missingItems().isEmpty()
+                        || check.plan().usedItems().get(raw) != expectedRaw
+                        || check.plan().usedItems().get(fuel) != 4 * fuelMultiplier
+                        || check.plan().patternTimes().get(source) != 4L) {
+                    throw new AssertionError("unexpected scaled input fixture for " + name);
+                }
+                runBatched(name, () -> sink = FastCraftingPlanner.tryAttempt(
+                        service, network, null, target, 4, false), 1, 2_000);
+            }
+        }
     }
 
     private static void runByproducts() throws Throwable {
