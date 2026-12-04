@@ -67,3 +67,26 @@ The adapter preserves prepared multi-output material columns, execution costs, t
 `python3 scripts/awr-benchmark/test_adapter.py --awrlib /path/to/awrlib.py` checks actual v1/v2/v3 miniature files, old-reader defaults, weighted multi-output serialization, and rejection of malformed tags, outputs, and costs. It does not start Java or Gradle.
 
 `TestAwrBench.java` is a standalone Java check compiled alongside `AwrBench.java` with the runner's generated classpath. Its main class is `com.moakiee.thunderbolt.core.crafting.planner.TestAwrBench`. It verifies secondary-output discovery, reuse of both joint outputs, shared source identity, summed anchor counts, weighted costs, explicit tags, legacy binary input, replay with seeds and zero-input recipes, and sparse request selection with exact ordering and rejection of unknown or duplicate requests.
+
+## Common-order microbenchmarks
+
+`CommonOrdersBench.java` measures ordinary stock and shortage orders, shared raw demand, and complete quantity-probe sequences. `GamePlanConversionBench.java` measures first and compiled-graph `FastCraftingPlanner.tryAttempt` calls plus the post-core conversion pipeline using AE2 test objects. Both consume each returned result and emit JSON rows with `scenario`, `batch`, `operations`, `probes`, `ns`, and `bytes`; sequence rows report the whole sequence. Time percentiles are computed from batch means. The [common-order verification record](../../docs/v2-solver-common-orders-progress.zh-CN.md) gives warmup, batch sizes, JVM flags and acceptance results.
+
+Compile these standalone fixtures against a classpath produced by the stress runner. Run each revision in independent JVMs under the same CPU affinity, with JFR disabled and A/A followed by A/B/B/A:
+
+```powershell
+$commonOrderCp = Get-Content -Raw build/planner-compare/current/classpath.txt
+$commonOrderClasses = 'build/common-order-bench-classes'
+New-Item -ItemType Directory -Path $commonOrderClasses -Force | Out-Null
+& "$env:JAVA_HOME/bin/javac.exe" --release 21 -proc:none -cp $commonOrderCp -d $commonOrderClasses `
+    scripts/awr-benchmark/CommonOrdersBench.java scripts/awr-benchmark/GamePlanConversionBench.java
+
+& "$env:JAVA_HOME/bin/java.exe" -Xmx3g -Xbatch -XX:ActiveProcessorCount=1 `
+    -cp "$commonOrderClasses;$commonOrderCp" `
+    com.moakiee.thunderbolt.core.crafting.planner.CommonOrdersBench
+& "$env:JAVA_HOME/bin/java.exe" -Xms3g -Xmx3g -Xbatch -XX:ActiveProcessorCount=1 `
+    -cp "$commonOrderClasses;$commonOrderCp" `
+    com.moakiee.thunderbolt.core.crafting.planner.GamePlanConversionBench
+```
+
+`CommonOrdersBench` accepts an optional scenario name to select one fixture. `GamePlanConversionBench skip-projection` skips projection only in its isolated conversion fixture for the documented experiment; complete `tryAttempt` measurements always execute the supplied revision's production code. Filter JSON scenario rows when the game libraries also write console logging.

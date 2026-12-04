@@ -1736,8 +1736,10 @@ public final class FastCraftingPlanner {
             IPatternDetails source = (IPatternDetails) pattern.source();
             if (!visited.add(source)) continue;
             for (IPatternDetails.IInput slot : source.getInputs()) {
+                GenericStack[] possibleInputs = slot.getPossibleInputs();
+                if (possibleInputs.length < 2) continue;
                 Set<AEKey> present = new HashSet<>();
-                for (GenericStack possible : slot.getPossibleInputs()) {
+                for (GenericStack possible : possibleInputs) {
                     if (plan.grossDemand().containsKey(possible.what())) {
                         present.add(possible.what());
                     }

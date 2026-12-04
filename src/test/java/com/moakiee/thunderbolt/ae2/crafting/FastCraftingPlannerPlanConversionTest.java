@@ -298,6 +298,41 @@ class FastCraftingPlannerPlanConversionTest {
     }
 
     @Test
+    void ordinaryNineSingleCandidateSlotsKeepExactByteCountAndTaskSource() {
+        var slots = new IPatternDetails.IInput[9];
+        java.util.Arrays.fill(slots, new FakeInput(new GenericStack(A, 1)));
+        var source = new FakePattern(TARGET, slots);
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(A, 9, Actionable.MODULATE);
+        var attempt = FastCraftingPlanner.tryAttempt(service(Map.of(TARGET, List.of(source))),
+                new ChildCraftingSimulationState(inventory), null, TARGET, 1, false);
+        assertTrue(attempt.handled());
+        assertFalse(attempt.plan().simulation());
+        assertEquals(17L + (long) Math.ceil(80.0 / A.getType().getAmountPerByte()), attempt.plan().bytes());
+        assertEquals(9L, attempt.plan().usedItems().get(A));
+        assertEquals(1L, attempt.plan().patternTimes().get(source));
+        assertTrue(attempt.plan().missingItems().isEmpty());
+    }
+
+    @Test
+    void duplicatedFuzzyCandidatesAndSharedPhysicalPatternReduceNodesOnce() {
+        var source = new FakePattern(TARGET, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(A, 1), new GenericStack(A, 1),
+                        new GenericStack(B, 1), new GenericStack(B, 1))});
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(A, 1, Actionable.MODULATE);
+        inventory.insert(B, 1, Actionable.MODULATE);
+        var attempt = FastCraftingPlanner.tryAttempt(service(Map.of(TARGET, List.of(source))),
+                new ChildCraftingSimulationState(inventory), null, TARGET, 2, false);
+        assertTrue(attempt.handled());
+        assertFalse(attempt.plan().simulation());
+        assertEquals(18L + (long) Math.ceil(32.0 / A.getType().getAmountPerByte()), attempt.plan().bytes());
+        assertEquals(2L, attempt.plan().patternTimes().get(source));
+        assertEquals(1L, attempt.plan().usedItems().get(A));
+        assertEquals(1L, attempt.plan().usedItems().get(B));
+    }
+
+    @Test
     void ordinaryAttemptKeepsItsExistingExecutionPath() {
         var batch = new FakePattern(A, new IPatternDetails.IInput[0]);
         var attempt = FastCraftingPlanner.tryAttempt(service(Map.of(A, List.of(batch))),

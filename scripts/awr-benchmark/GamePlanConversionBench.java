@@ -1,0 +1,150 @@
+package com.moakiee.thunderbolt.core.crafting.planner;
+
+import appeng.api.config.Actionable;
+import appeng.api.crafting.IPatternDetails;
+import appeng.api.networking.crafting.ICraftingService;
+import appeng.api.stacks.AEItemKey;
+import appeng.api.stacks.AEKey;
+import appeng.api.stacks.AEKeyType;
+import appeng.api.stacks.GenericStack;
+import appeng.crafting.inv.ChildCraftingSimulationState;
+import appeng.crafting.inv.ListCraftingInventory;
+import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
+import com.mojang.serialization.MapCodec;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.management.ManagementFactory;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import net.minecraft.core.BlockPos;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.RegistryFriendlyByteBuf;
+import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+
+/** Game-object fixtures matching FastCraftingPlannerPlanConversionTest, without game startup. */
+public final class GamePlanConversionBench {
+    private static volatile Object sink;
+    private static final com.sun.management.ThreadMXBean ALLOCATION =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+
+    private GamePlanConversionBench() {}
+
+    public static void main(String[] args) throws Throwable {
+        boolean skipProjection = args.length > 0 && args[0].equals("skip-projection");
+        for (int depth : new int[] {1, 8}) {
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            var graphBuilder = CraftGraph.<AEKey>builder();
+            var sources = new HashMap<AEKey, Set<IPatternDetails>>();
+            AEKey[] keys = new AEKey[depth + 1];
+            for (int i = 0; i <= depth; i++) keys[i] = new TestKey("l" + i);
+            for (int i = 0; i < depth; i++) {
+                var source = new FakePattern(keys[i], new IPatternDetails.IInput[] {
+                        new FakeInput(new GenericStack(keys[i + 1], 2))});
+                patterns.put(keys[i], List.of(source));
+                sources.put(keys[i], Set.of(source));
+                graphBuilder.pattern(new CraftPattern<>(keys[i], 1,
+                        List.of(CraftInput.of(keys[i + 1], 2)), source));
+            }
+            long stock = (1L << depth) * 16;
+            var inventory = new ListCraftingInventory(key -> {});
+            inventory.insert(keys[depth], stock, Actionable.MODULATE);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                    GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                    (proxy, method, arguments) -> switch (method.getName()) {
+                        case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
+                        case "getCraftables" -> patterns.keySet();
+                        case "canEmitFor" -> false;
+                        case "getFuzzyCraftable" -> null;
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+            var session = new FastCraftingPlanner.CalculationSession();
+            run("game-chain" + depth + "-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], 1, false), 1);
+            run("game-chain" + depth + "-probe", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], 1, false, null, session), 1);
+            for (int count : new int[] {4, 8}) run("game-chain" + depth + "-probes" + count, () -> {
+                var series = new FastCraftingPlanner.CalculationSession();
+                for (int i = 1; i <= count; i++) sink = FastCraftingPlanner.tryAttempt(
+                        service, network, null, keys[0], i, false, null, series);
+            }, count);
+            var internal = CraftPlannerV2.plan(graphBuilder.stock(keys[depth], stock).build(), keys[0], 1);
+            var lookup = MethodHandles.privateLookupIn(FastCraftingPlanner.class, MethodHandles.lookup());
+            var computeBytes = lookup.findStatic(FastCraftingPlanner.class, "computeBytes",
+                    MethodType.methodType(long.class, CraftPlan.class, Map.class, Map.class));
+            var convert = lookup.findStatic(FastCraftingPlanner.class, "toAe2Plan",
+                    MethodType.methodType(appeng.crafting.CraftingPlan.class, AEKey.class, long.class,
+                            CraftPlan.class, boolean.class, boolean.class, Map.class, long.class,
+                            Set.class, ChildCraftingSimulationState.class, CraftingStockPolicy.class));
+            run("game-chain" + depth + "-conversion", () -> {
+                // Same post-core pipeline, using the fixture's known absence of tag conversions.
+                if (ExactPlanPreview.needsExact(internal)) throw new AssertionError("ordinary fixture overflow");
+                var projected = skipProjection ? internal : IdOnlyInputGroups.project(internal);
+                long bytes = (long) computeBytes.invoke(projected, Map.of(), sources);
+                sink = convert.invoke(keys[0], 1L, projected, false, false, Map.of(), bytes,
+                        Set.of(), new ChildCraftingSimulationState(network), null);
+            }, 1);
+        }
+    }
+
+    @FunctionalInterface private interface Operation { void run() throws Throwable; }
+
+    private static void run(String name, Operation operation, int probes) throws Throwable {
+        int batch = 10_000;
+        long thread = Thread.currentThread().threadId();
+        long warmupStarted = System.nanoTime();
+        for (int group = 0; group < 12 || System.nanoTime() - warmupStarted < 500_000_000L; group++)
+            for (int i = 0; i < batch; i++) operation.run();
+        for (int group = -12; group < 15; group++) {
+            long bytes = ALLOCATION.getThreadAllocatedBytes(thread);
+            long started = System.nanoTime();
+            for (int i = 0; i < batch; i++) operation.run();
+            long nanos = System.nanoTime() - started;
+            bytes = ALLOCATION.getThreadAllocatedBytes(thread) - bytes;
+            if (group >= 0) System.out.printf(java.util.Locale.ROOT,
+                    "{\"scenario\":\"%s\",\"batch\":%d,\"operations\":%d,\"probes\":%d,\"ns\":%.3f,\"bytes\":%.3f}%n",
+                    name, group, batch, probes, nanos / (double) batch, bytes / (double) batch);
+        }
+    }
+
+    private record FakePattern(AEKey output, IInput[] inputs) implements IPatternDetails {
+        @Override public AEItemKey getDefinition() { return null; }
+        @Override public IInput[] getInputs() { return inputs; }
+        @Override public List<GenericStack> getOutputs() { return List.of(new GenericStack(output, 1)); }
+    }
+    private record FakeInput(GenericStack... possible) implements IPatternDetails.IInput {
+        @Override public GenericStack[] getPossibleInputs() { return possible; }
+        @Override public long getMultiplier() { return 1; }
+        @Override public boolean isValid(AEKey key, Level level) { return true; }
+        @Override public AEKey getRemainingKey(AEKey key) { return null; }
+    }
+    private static final class TestKey extends AEKey {
+        private static final TestKeyType TYPE = new TestKeyType();
+        private final String id;
+        private TestKey(String id) { this.id = id; }
+        @Override public AEKeyType getType() { return TYPE; }
+        @Override public AEKey dropSecondary() { return this; }
+        @Override public CompoundTag toTag(net.minecraft.core.HolderLookup.Provider registries) {
+            var tag = new CompoundTag(); tag.putString("id", id); return tag;
+        }
+        @Override public Object getPrimaryKey() { return id; }
+        @Override public ResourceLocation getId() { return ResourceLocation.fromNamespaceAndPath("thunderbolt_test", id); }
+        @Override public void writeToPacket(RegistryFriendlyByteBuf data) {}
+        @Override protected Component computeDisplayName() { return Component.literal(id); }
+        @Override public void addDrops(long amount, List<ItemStack> drops, Level level, BlockPos pos) {}
+        @Override public boolean hasComponents() { return false; }
+        @Override public boolean equals(Object obj) { return obj instanceof TestKey other && id.equals(other.id); }
+        @Override public int hashCode() { return id.hashCode(); }
+    }
+    private static final class TestKeyType extends AEKeyType {
+        private TestKeyType() { super(ResourceLocation.fromNamespaceAndPath("thunderbolt_test", "simulation_key"),
+                TestKey.class, Component.literal("simulation key")); }
+        @Override public MapCodec<? extends AEKey> codec() { return null; }
+        @Override public AEKey readFromPacket(RegistryFriendlyByteBuf input) { return null; }
+    }
+}
