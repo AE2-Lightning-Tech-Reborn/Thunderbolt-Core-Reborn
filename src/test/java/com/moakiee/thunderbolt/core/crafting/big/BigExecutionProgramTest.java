@@ -108,6 +108,44 @@ class BigExecutionProgramTest {
     }
 
     @Test
+    void supportedHandlesZeroLimitUnitLimitExactConsumptionAndMultiInputShortfall() {
+        var multi = new CraftPattern<>("out", 1, List.of(
+                CraftInput.of("a", 1),
+                CraftInput.of("b", 3),
+                CraftInput.returned("cat", 2),
+                CraftInput.of("c", 5)), null);
+        var arcs = BigExecutionProgram.arcs(multi);
+        var fullStock = Map.of(
+                "a", BigInteger.valueOf(100),
+                "b", BigInteger.valueOf(19),
+                "cat", BigInteger.valueOf(2),
+                "c", BigInteger.valueOf(40));
+        assertEquals(BigInteger.ZERO, BigExecutionProgram.supported(arcs, fullStock, BigInteger.ZERO));
+        assertEquals(BigInteger.ONE, BigExecutionProgram.supported(arcs, fullStock, BigInteger.ONE));
+        assertEquals(BigInteger.valueOf(6), BigExecutionProgram.supported(arcs, fullStock, BigInteger.valueOf(50)));
+
+        var shortLast = Map.of(
+                "a", BigInteger.valueOf(100),
+                "b", BigInteger.valueOf(19),
+                "cat", BigInteger.valueOf(2),
+                "c", BigInteger.valueOf(4));
+        assertEquals(BigInteger.ZERO, BigExecutionProgram.supported(arcs, shortLast, BigInteger.valueOf(50)));
+
+        // Non-trivial net delta (-delta != required): input 5, byproduct 3 -> net -2, req 5.
+        // With stock 11: 1 + (11 - 5) / 2 = 4.
+        var partialReturn = new CraftPattern<>("p", 1, List.of(CraftInput.of("x", 5)),
+                List.of(CraftOutput.of("x", 3)), null);
+        var prArcs = BigExecutionProgram.arcs(partialReturn);
+        assertEquals(BigInteger.valueOf(4),
+                BigExecutionProgram.supported(prArcs, Map.of("x", BigInteger.valueOf(11)), BigInteger.valueOf(10)));
+        assertEquals(BigInteger.ONE,
+                BigExecutionProgram.supported(prArcs, Map.of("x", BigInteger.valueOf(6)), BigInteger.valueOf(10)));
+        assertEquals(BigInteger.ZERO,
+                BigExecutionProgram.supported(prArcs, Map.of("x", BigInteger.valueOf(4)), BigInteger.valueOf(10)));
+        assertSame(prArcs, BigExecutionProgram.repeat(prArcs, BigInteger.ONE));
+    }
+
+    @Test
     void randomCertificatesReplayAllFiringsWithCatalystsContainersAndByproducts() {
         var random = new Random(0xB16CE47L);
         for (int run = 0; run < 500; run++) {

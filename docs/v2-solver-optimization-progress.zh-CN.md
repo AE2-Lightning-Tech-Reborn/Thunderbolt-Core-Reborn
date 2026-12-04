@@ -167,4 +167,28 @@
 - 正确性与回归：S3 `2^63 + 1` 订单的精确结果指纹（`f555e522ce669df9`）与阶段 2 / 阶段 3b 100% 比特级一致；Core 12 严格 A/B/B/A 零退步；`extended`（52 普通 + 1 S3 大数）零 `invalid` / `false-positive` / `error` / `replay-inconclusive`；全量 `./gradlew test` 通过。
 
 ### 结论
-消除 `Sat.SAT` 无效缺料搜索与多切向重试后，S3 `2^63 + 1` 端到端耗时与 P95 均再降 **~42.8%**、分配再降 **-16.6%**（-328 MiB），且不消耗同会话共享搜索预算，验收合入。
+消除 `Sat.SAT` 无效缺料搜索与多切向重试后，S3 `2^63 + 1` 端到端耗时与 P95 均再降 **~42.8%**、分配再降 **-16.6%**（-328 MiB），且不消耗同会话共享搜索预算，验收合入（提交 `a554203`）。
+
+---
+
+## 阶段 5：`BigExecutionProgram.certify` 消除证书构建热循环中间分配
+
+### 改动摘要
+- [BigExecutionProgram.java](../src/main/java/com/moakiee/thunderbolt/core/crafting/big/BigExecutionProgram.java)：
+  - 保留 `dependencyOrder` 含环回退语义与 `MAX_CERTIFICATE_WORK` 守卫不变，仅做 100% 语义等价的分配与算术优化。
+  - `certify` 循环中先计算重复次数上界 `repeats`，当 `repeats == 0` 时跳过整轮 `compose` / `supported` / `repeat`；循环内仅保存轻量 `PendingBlock(steps, repetitions)`，认证成功后再在公开验证边界重建并独立校验全部 `Block`。
+  - 新增私有 `applyInPlace` 在已通过 `supported` 校验的私有库存上原地更新，消除每次 `apply` 创建临时 `LinkedHashMap`（公开 `apply` 原子语义不变）。
+  - `compose` 融合 `repeat + append` 为 `appendRepeated`，消除每步构造 4 个中间 Map；`repeat(s, 1)` 直接返回既有不可变 `Summary`。
+  - `supported` 先做零分配的输入满足检查（缺任一输入即返回 `ZERO`，不再对前置输入做无效大整数除法），并对普通消耗（`-delta == required`）、单位消耗与 `result == 1` 早退简化运算。
+- [BigExecutionProgramTest.java](../src/test/java/com/moakiee/thunderbolt/core/crafting/big/BigExecutionProgramTest.java)：补充 `supported` 零/单位上限、普通消耗直除、净消耗小于单次需求（部分返还）及多输入尾项缺料短路边界单测。
+
+### 性能验收（相对阶段 4 `a554203`，工业 S3 量子计算机 `2^63 + 1`，JDK 21，全 P-core，独立 JVM A/B/B/A）
+
+| 口径 | 阶段 4 中位 (ms) | 阶段 5 中位 (ms) | 中位变化 | 阶段 4 P95 (ms) | 阶段 5 P95 (ms) | P95 变化 | 阶段 4 分配 (MiB) | 阶段 5 分配 (MiB) | 分配变化 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 端到端 `AwrBigBench`（`BigCraftingPlanner.plan`，1 预热 + 3 测量 × A/B/B/A） | 1,605.05 | 1,161.13 | **-27.66%** | 1,896.84 | 1,327.54 | **-30.01%** | 1,578.62 | 576.99 | **-63.45%** |
+
+- 正确性与回归：`BigExecutionProgramTest` 500 轮随机回放与全部大数测试通过；全量 `./gradlew test` 通过；`smoke` 全部通过。
+
+### 结论
+阶段 5 在阶段 4 基础上再砍掉 **-63.45% 内存分配（-1.00 GiB）**、**-27.66% 中位耗时**与 **-30.01% P95 耗时**。累计阶段 3b–5，S3 量子计算机 `2^63 + 1` 端到端性能已由基线 `2,851 ms / 2,025 MiB` 压至 **`1,161 ms / 577 MiB`**（耗时 **-59.3%**，分配 **-71.5%**），验收合入。

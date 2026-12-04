@@ -63,8 +63,9 @@ public record BigExecutionProgram<K>(
 
     public static <K> Summary<K> repeat(Summary<K> s, BigInteger n) {
         if (n.signum() <= 0) throw new IllegalArgumentException("repetitions");
+        if (n.equals(ONE)) return s;
         var pre = new LinkedHashMap<K, BigInteger>(s.required());
-        var delta = new LinkedHashMap<K, BigInteger>();
+        var delta = LinkedHashMap.<K, BigInteger>newLinkedHashMap(s.delta().size());
         var previousRepetitions = n.subtract(ONE);
         s.delta()
                 .forEach(
@@ -84,25 +85,60 @@ public record BigExecutionProgram<K>(
             List<Step<K>> steps, Map<CraftPattern<K>, Summary<K>> recipeArcs) {
         var pre = new LinkedHashMap<K, BigInteger>();
         var delta = new LinkedHashMap<K, BigInteger>();
-        for (var step : steps) {
+        for (int i = 0, len = steps.size(); i < len; i++) {
             PlanningCancellation.check();
+            var step = steps.get(i);
             var physical = recipeArcs == null ? arcs(step.recipe())
                     : recipeArcs.computeIfAbsent(step.recipe(), BigExecutionProgram::arcs);
-            var s = repeat(physical, step.copies());
-            append(pre, delta, s);
+            appendRepeated(pre, delta, physical, step.copies());
         }
         return new Summary<>(Map.copyOf(pre), Map.copyOf(delta));
     }
 
+    private static <K> void appendRepeated(
+            Map<K, BigInteger> pre, Map<K, BigInteger> delta, Summary<K> physical, BigInteger copies) {
+        if (copies.equals(ONE)) {
+            append(pre, delta, physical);
+            return;
+        }
+        BigInteger prevReps = copies.subtract(ONE);
+        Map<K, BigInteger> physReq = physical.required();
+        Map<K, BigInteger> physDelta = physical.delta();
+        for (var entry : physReq.entrySet()) {
+            K k = entry.getKey();
+            BigInteger req = entry.getValue();
+            BigInteger d = physDelta.get(k);
+            if (d != null && d.signum() < 0) {
+                req = req.add(d.negate().multiply(prevReps));
+            }
+            BigInteger curDelta = delta.get(k);
+            BigInteger needed = curDelta == null ? req : req.subtract(curDelta).max(ZERO);
+            pre.merge(k, needed, BigInteger::max);
+        }
+        for (var entry : physDelta.entrySet()) {
+            K k = entry.getKey();
+            BigInteger d = entry.getValue();
+            if (d.signum() < 0 && !physReq.containsKey(k)) {
+                BigInteger req = d.negate().multiply(prevReps);
+                BigInteger curDelta = delta.get(k);
+                BigInteger needed = curDelta == null ? req : req.subtract(curDelta).max(ZERO);
+                pre.merge(k, needed, BigInteger::max);
+            }
+            delta.merge(k, d.multiply(copies), BigInteger::add);
+        }
+    }
+
     private static <K> void append(Map<K, BigInteger> pre, Map<K, BigInteger> delta, Summary<K> s) {
-        s.required()
-                .forEach(
-                        (k, n) ->
-                                pre.merge(
-                                        k,
-                                        n.subtract(delta.getOrDefault(k, ZERO)).max(ZERO),
-                                        BigInteger::max));
-        s.delta().forEach((k, n) -> delta.merge(k, n, BigInteger::add));
+        for (var entry : s.required().entrySet()) {
+            K k = entry.getKey();
+            BigInteger n = entry.getValue();
+            BigInteger curDelta = delta.get(k);
+            BigInteger needed = curDelta == null ? n : n.subtract(curDelta).max(ZERO);
+            pre.merge(k, needed, BigInteger::max);
+        }
+        for (var entry : s.delta().entrySet()) {
+            delta.merge(entry.getKey(), entry.getValue(), BigInteger::add);
+        }
     }
 
     public static <K> Block<K> block(List<Step<K>> steps, BigInteger repetitions) {
@@ -127,15 +163,33 @@ public record BigExecutionProgram<K>(
 
     public static <K> BigInteger supported(
             Summary<K> s, Map<K, BigInteger> stock, BigInteger limit) {
-        var result = limit;
-        for (var entry : s.required().entrySet()) {
-            var available = stock.getOrDefault(entry.getKey(), ZERO);
+        if (limit.signum() <= 0) return ZERO;
+        Map<K, BigInteger> reqMap = s.required();
+        for (var entry : reqMap.entrySet()) {
+            BigInteger available = stock.getOrDefault(entry.getKey(), ZERO);
             if (available.compareTo(entry.getValue()) < 0) return ZERO;
-            var d = s.delta().getOrDefault(entry.getKey(), ZERO);
-            if (d.signum() < 0)
-                result =
-                        result.min(
-                                ONE.add(available.subtract(entry.getValue()).divide(d.negate())));
+        }
+        BigInteger result = limit;
+        if (result.equals(ONE)) return ONE;
+        Map<K, BigInteger> deltaMap = s.delta();
+        for (var entry : reqMap.entrySet()) {
+            BigInteger d = deltaMap.get(entry.getKey());
+            if (d == null || d.signum() >= 0) continue;
+            BigInteger available = stock.getOrDefault(entry.getKey(), ZERO);
+            BigInteger req = entry.getValue();
+            BigInteger negD = d.negate();
+            BigInteger cap;
+            if (negD.equals(req)) {
+                cap = req.equals(ONE) ? available : available.divide(req);
+            } else if (negD.equals(ONE)) {
+                cap = available.subtract(req).add(ONE);
+            } else {
+                cap = ONE.add(available.subtract(req).divide(negD));
+            }
+            if (cap.compareTo(result) < 0) {
+                result = cap;
+                if (result.equals(ONE)) return ONE;
+            }
         }
         return result;
     }
@@ -157,6 +211,23 @@ public record BigExecutionProgram<K>(
                 });
     }
 
+    private static <K> void applyInPlace(
+            Map<K, BigInteger> stock, Map<K, BigInteger> delta, BigInteger times) {
+        BigAmounts.nonNegative(times);
+        if (times.signum() == 0) return;
+        boolean single = times.equals(ONE);
+        for (var entry : delta.entrySet()) {
+            K k = entry.getKey();
+            BigInteger change = single ? entry.getValue() : entry.getValue().multiply(times);
+            BigInteger cur = stock.get(k);
+            BigInteger next = BigAmounts.nonNegative(cur == null ? change : cur.add(change));
+            if (next.signum() == 0) stock.remove(k);
+            else stock.put(k, next);
+        }
+    }
+
+    private record PendingBlock<K>(List<Step<K>> steps, BigInteger repetitions) {}
+
     /**
      * Orders a candidate and accelerates repeatable sweeps. Failure is not an unreachability proof.
      */
@@ -168,7 +239,7 @@ public record BigExecutionProgram<K>(
                 left.put(entry.getKey(), entry.getValue());
         }
         var stock = new LinkedHashMap<K, BigInteger>(supplied);
-        var blocks = new ArrayList<Block<K>>();
+        var pendingBlocks = new ArrayList<PendingBlock<K>>();
         // CraftPattern is immutable. Keep physical arcs local to this certificate attempt;
         // inventory, remaining counts and execution order must never enter this cache.
         var recipeArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>(
@@ -185,34 +256,58 @@ public record BigExecutionProgram<K>(
                 var n = supported(arcs, stock, e.getValue());
                 if (n.signum() == 0) continue;
                 steps.add(new Step<>(e.getKey(), n));
-                apply(stock, arcs.delta(), n);
+                applyInPlace(stock, arcs.delta(), n);
                 var remaining = e.getValue().subtract(n);
                 if (remaining.signum() == 0) pending.remove();
                 else e.setValue(remaining);
             }
             if (steps.isEmpty()) return Optional.empty();
-            var summary = compose(steps, recipeArcs);
             BigInteger repeats = null;
-            for (var step : steps) {
-                var n = left.getOrDefault(step.recipe(), ZERO).divide(step.copies());
+            for (int i = 0, len = steps.size(); i < len; i++) {
+                var step = steps.get(i);
+                BigInteger rem = left.get(step.recipe());
+                if (rem == null) {
+                    repeats = ZERO;
+                    break;
+                }
+                BigInteger n = rem.divide(step.copies());
+                if (n.signum() == 0) {
+                    repeats = ZERO;
+                    break;
+                }
                 repeats = repeats == null ? n : repeats.min(n);
             }
-            repeats = supported(summary, stock, repeats);
-            if (repeats.signum() > 0) {
-                apply(stock, summary.delta(), repeats);
-                for (var step : steps) {
-                    var n = left.get(step.recipe()).subtract(step.copies().multiply(repeats));
-                    if (n.signum() == 0) left.remove(step.recipe());
-                    else left.put(step.recipe(), n);
+            if (repeats != null && repeats.signum() > 0) {
+                var summary = compose(steps, recipeArcs);
+                repeats = supported(summary, stock, repeats);
+                if (repeats.signum() > 0) {
+                    applyInPlace(stock, summary.delta(), repeats);
+                    for (int i = 0, len = steps.size(); i < len; i++) {
+                        var step = steps.get(i);
+                        var n = left.get(step.recipe()).subtract(step.copies().multiply(repeats));
+                        if (n.signum() == 0) left.remove(step.recipe());
+                        else left.put(step.recipe(), n);
+                    }
                 }
+            } else {
+                repeats = ZERO;
             }
-            var repetitions = repeats.add(ONE);
-            var repeated = repeat(summary, repetitions);
-            blocks.add(new Block<>(steps, repetitions, repeated.required(), repeated.delta()));
+            pendingBlocks.add(new PendingBlock<>(steps, repeats.add(ONE)));
         }
         // Rebuild every block from its recipes at the public verification boundary. The cached
         // arcs and internally assembled summaries above are not trusted by this final proof.
-        var program = of(blocks);
+        var pre = new LinkedHashMap<K, BigInteger>();
+        var delta = new LinkedHashMap<K, BigInteger>();
+        var verified = new ArrayList<Block<K>>(pendingBlocks.size());
+        for (int i = 0, len = pendingBlocks.size(); i < len; i++) {
+            var pb = pendingBlocks.get(i);
+            var checked = block(pb.steps(), pb.repetitions());
+            verified.add(checked);
+            append(pre, delta, new Summary<>(checked.required(), checked.delta()));
+        }
+        pre.values().removeIf(n -> n.signum() == 0);
+        delta.values().removeIf(n -> n.signum() == 0);
+        var program = new BigExecutionProgram<>(verified, pre, delta);
         for (var e : program.required().entrySet())
             if (e.getValue().compareTo(supplied.getOrDefault(e.getKey(), ZERO)) > 0)
                 throw new IllegalStateException("Invalid executable prefix proof");
