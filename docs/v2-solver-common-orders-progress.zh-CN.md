@@ -2,6 +2,8 @@
 
 环境：Minecraft 1.21.1、NeoForge 21.1.219、JDK 21。起点为 `1c3480e`；实施顺序与验收要求见[常见订单优化指南](v2-solver-common-orders.zh-CN.md)，冻结输入与独立回放口径见[复杂场景测试套件](planner-complex-workloads.zh-CN.md)。
 
+后续 S3 `2^63+1` 量子计算机订单已恢复为可执行并通过独立回放，详见[大数执行恢复与验证](big-order-recovery.zh-CN.md)。下文保留各阶段当时的诊断与测量结果。
+
 前三阶段正式对照在同一机器、P-core 亲和性 `0xFFF` 下串行运行，关闭 JFR，使用独立 JVM 的 A/A 和 A/B/B/A。AWR 对照保持 `--jobs 1`；Full 的 `--jobs 4` 用于正确性筛查，分类、成本或预算差异另做串行复核。前三阶段运行产物保存在本地 `build/common-orders-20261204/`，阶段 4 使用 `build/common-orders-followup-20261204/`。
 
 ## 阶段 1：一次拓扑汇总完成普通单路线缺料订单

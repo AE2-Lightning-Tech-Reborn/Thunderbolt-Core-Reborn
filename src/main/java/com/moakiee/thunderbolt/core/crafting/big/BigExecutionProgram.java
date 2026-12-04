@@ -246,7 +246,7 @@ public record BigExecutionProgram<K>(
         // inventory, remaining counts and execution order must never enter this cache.
         var recipeArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>(
                 Math.min(left.size(), MAX_CERTIFICATE_WORK));
-        left = dependencyOrder(left, recipeArcs);
+        left = dependencyOrder(left, recipeArcs, supplied);
         int work = 0;
         while (!left.isEmpty()) {
             PlanningCancellation.check();
@@ -375,7 +375,8 @@ public record BigExecutionProgram<K>(
      */
     private static <K> LinkedHashMap<CraftPattern<K>, BigInteger> dependencyOrder(
             LinkedHashMap<CraftPattern<K>, BigInteger> counts,
-            Map<CraftPattern<K>, Summary<K>> recipeArcs) {
+            Map<CraftPattern<K>, Summary<K>> recipeArcs,
+            Map<K, BigInteger> supplied) {
         if (counts.size() > MAX_CERTIFICATE_WORK) return counts;
         var recipes = new ArrayList<>(counts.keySet());
         var producers = new HashMap<K, List<Integer>>();
@@ -395,8 +396,12 @@ public record BigExecutionProgram<K>(
         var indegree = new int[recipes.size()];
         for (int consumer = 0; consumer < recipes.size(); consumer++) {
             PlanningCancellation.check();
-            for (var key : recipeArcs.get(recipes.get(consumer)).required().keySet()) {
+            for (var requirement : recipeArcs.get(recipes.get(consumer)).required().entrySet()) {
+                var key = requirement.getKey();
                 if (++work > MAX_CERTIFICATE_WORK) return counts;
+                // Initial stock can start this process before its producers. Every actual firing
+                // still checks the current physical stock, including after that initial seed is used.
+                if (supplied.getOrDefault(key, ZERO).compareTo(requirement.getValue()) >= 0) continue;
                 for (int producer : producers.getOrDefault(key, List.of())) {
                     if (++work > MAX_CERTIFICATE_WORK) return counts;
                     if (successors.get(producer).add(consumer)) indegree[consumer]++;

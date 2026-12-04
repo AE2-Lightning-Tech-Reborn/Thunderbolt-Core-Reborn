@@ -70,8 +70,19 @@ class BigExecutionProgramTest {
     void cyclicFallbackKeepsWorkLimitAndDoesNotPublishPartialCertificate() {
         var counts = reverseChain(640, N);
         counts.put(new CraftPattern<>("seed", 2, List.of(CraftInput.of("seed", 1)), null), BigInteger.ONE);
-        // A self-dependent producer retains the bounded general sweep algorithm.
-        assertTrue(BigExecutionProgram.certify(counts, Map.of("p0", N, "seed", BigInteger.ONE)).isEmpty());
+        // An unseeded self-dependent producer retains the bounded general sweep algorithm.
+        assertTrue(BigExecutionProgram.certify(counts, Map.of("p0", N)).isEmpty());
+    }
+
+    @Test
+    void suppliedSeedKeepsAnIndependentDeepChainInDependencyOrder() {
+        var counts = reverseChain(640, N);
+        counts.put(new CraftPattern<>("seed", 2, List.of(CraftInput.of("seed", 1)), null), BigInteger.ONE);
+        var program = BigExecutionProgram.certify(counts, Map.of("p0", N, "seed", BigInteger.ONE))
+                .orElseThrow();
+        assertCounts(program, counts);
+        assertEquals(Map.of("p0", N, "seed", BigInteger.ONE), program.required());
+        assertEquals(Map.of("p0", N.negate(), "p640", N, "seed", BigInteger.ONE), program.delta());
     }
 
     @Test

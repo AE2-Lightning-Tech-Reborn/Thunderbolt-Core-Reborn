@@ -108,6 +108,7 @@ python scripts/planner-stress/run.py @plannerBenchArgs --profile full --jobs 4 -
 ### 3. 资源额度与准备缓存
 
 - 普通数据集默认使用 `-Xmx3g -Xss16m -XX:ActiveProcessorCount=1`，图遍历与搜索预算各 `2,000,000`，单请求协作截止时间 `10` 秒；S4 自动追加 `-Xmx6g` 与 `8,000,000` 图遍历预算。可通过 `--jvm-arg=-Dthunderbolt.<属性>=<值>` 覆盖。
+- 超 `long` 执行恢复的模板搜索单独使用 `thunderbolt.maxBigTemplateSearchWork`，默认及上限为 `20,000,000`；图遍历、整个请求的截止时间及取消检查仍使用原设置。[大数执行恢复与验证](big-order-recovery.zh-CN.md)
 - 准备缓存位于 `build/planner-stress-cache/`：按输入与工具指纹复用规范化二进制图；外部依赖类路径与 `javac --release 21 -proc:none` 编译结果同样按源码/依赖/JDK 指纹缓存。
 - 每次运行自动输出 `summary.json` / `.md`、`performance/performance.json` / `.md`、`timing.json`，传入 `--compare` 时额外生成 `comparison.json` / `.md`。
 

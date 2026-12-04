@@ -15,6 +15,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
@@ -632,6 +633,52 @@ public final class CraftPlannerV2<K> {
                 prepared.linearContainerBootstrapReserves, emitted)
                 .plan(target, amount, prepared.seedOrdered || !prepared.cutOutputs.isEmpty()
                         || prepared.contendedOutputCount > 0);
+    }
+
+    /** Finds a bounded ordinary template for independently certified oversized execution. */
+    public static <K> Optional<CraftPlan<K>> findExactExecutionTemplate(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
+        if (amount.signum() <= 0) throw new IllegalArgumentException("amount");
+        ExactDiagnosticPlanner.checked(amount);
+        var consumers = new HashMap<K, Integer>();
+        int work = 0;
+        for (var routes : graph.outputRoutes()) {
+            for (var pattern : routes) {
+                PlanningCancellation.check();
+                if (++work > MAX_REACHABLE_PLANNING_WORK) return Optional.empty();
+                for (var input : pattern.inputs()) {
+                    if (++work > MAX_REACHABLE_PLANNING_WORK) return Optional.empty();
+                    if (!Objects.equals(input.key(), target)
+                            && stock.getOrDefault(input.key(), BigInteger.ZERO).compareTo(amount) >= 0) {
+                        consumers.merge(input.key(), 1, Integer::sum);
+                    }
+                }
+            }
+        }
+        K bottleneck = null;
+        int fanout = 1;
+        for (var entry : consumers.entrySet()) {
+            if (entry.getValue() > fanout) {
+                bottleneck = entry.getKey();
+                fanout = entry.getValue();
+            }
+        }
+        var limits = new HashMap<K, Long>();
+        for (var key : stock.keySet()) {
+            if (!Objects.equals(key, target)) limits.put(key, graph.stock(key));
+        }
+        if (bottleneck != null) {
+            limits.put(bottleneck, stock.get(bottleneck).divide(amount)
+                    .min(BigInteger.valueOf(graph.stock(bottleneck))).longValueExact());
+        }
+        int budget = Math.min(20_000_000, Math.max(MIN_SEARCH_WORK_BUDGET,
+                Integer.getInteger("thunderbolt.maxBigTemplateSearchWork", 20_000_000)));
+        var templateGraph = graph.withStockLimits(limits);
+        var session = new PlanningSession<K>();
+        session.optimizeFeasible = false;
+        var plan = planDetailed(templateGraph, target, 1, DEFAULT_VISIT_CAP, budget,
+                session.compileReachableGraph(templateGraph, target), session).plan();
+        return plan.feasible() ? Optional.of(plan) : Optional.empty();
     }
 
     private static <K> PreparedGraph<K> prepareDefaultOrientation(
