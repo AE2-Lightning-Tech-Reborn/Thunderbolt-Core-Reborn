@@ -114,8 +114,230 @@ final class MaterialFootprintIndex {
         return java.util.Collections.unmodifiableMap(footprints);
     }
 
+    /**
+     * Indexed build over a prepared orientation whose {@code order} keys are unique and mapped to
+     * dense ids {@code 0..order.size()-1}. Avoids {@code MaterialLeaf} interning, per-key HashMap
+     * nodes, and IdentityHashMap resizes while preserving identical equivalence classes and
+     * cancellation checkpoints.
+     */
+    static <K> Map<CraftPattern<K>, Integer> build(
+            CraftGraph<K> graph,
+            List<K> order,
+            Map<K, List<CraftPattern<K>>> patternsByOutput,
+            Map<K, Integer> itemToId,
+            List<CraftPattern<K>>[] patternsById,
+            int patternCount) {
+        int n = order.size();
+        if (itemToId == null || patternsById == null || patternsById.length != n
+                || itemToId.size() != n || patternsByOutput.size() > n) {
+            return build(graph, order, patternsByOutput);
+        }
+        boolean[] dynamicPoolById = new boolean[n];
+        int metadataWork = 0;
+        int singleCandidates = 0;
+        int multiCandidates = 0;
+        int totalPatterns = 0;
+        for (int i = 0; i < n; i++) {
+            List<CraftPattern<K>> routes = patternsById[i];
+            int routeCount = routes.size();
+            if (routeCount == 0) continue;
+            PlanningCancellation.check();
+            totalPatterns += routeCount;
+            for (int p = 0; p < routeCount; p++) {
+                CraftPattern<K> pattern = routes.get(p);
+                if ((++metadataWork & 255) == 0) PlanningCancellation.check();
+                if (pattern.outputAmount() > 1) {
+                    dynamicPoolById[i] = true;
+                }
+                var byproducts = pattern.byproducts();
+                int bpLen = byproducts.size();
+                for (int slot = 0; slot < bpLen; slot++) {
+                    CraftOutput<K> output = byproducts.get(slot);
+                    if ((++metadataWork & 255) == 0) PlanningCancellation.check();
+                    Integer bpId = itemToId.get(output.key());
+                    if (bpId != null) {
+                        dynamicPoolById[bpId.intValue()] = true;
+                    }
+                }
+                var inputs = pattern.inputs();
+                int inLen = inputs.size();
+                boolean stateful = false;
+                for (int slot = 0; slot < inLen; slot++) {
+                    CraftInput<K> input = inputs.get(slot);
+                    if ((++metadataWork & 255) == 0) PlanningCancellation.check();
+                    if (input.returned() || input.remainder() != null
+                            || input.reusableStockSource() != null) {
+                        stateful = true;
+                        Integer inId = itemToId.get(input.key());
+                        if (inId != null) {
+                            dynamicPoolById[inId.intValue()] = true;
+                        }
+                        if (input.remainder() != null) {
+                            Integer remId = itemToId.get(input.remainder());
+                            if (remId != null) {
+                                dynamicPoolById[remId.intValue()] = true;
+                            }
+                        }
+                    }
+                }
+                if (!stateful && bpLen == 0) {
+                    if (inLen == 1) singleCandidates++;
+                    else multiCandidates++;
+                }
+            }
+        }
+
+        int expectedPatterns = Math.max(patternCount, totalPatterns);
+        Map<CraftPattern<K>, Integer> footprints = expectedPatterns > 0
+                ? new IdentityHashMap<>(expectedPatterns)
+                : new IdentityHashMap<>(16);
+        FootprintInterner interner = new FootprintInterner(multiCandidates, singleCandidates);
+        int[] scratchIds = new int[8];
+        long[] scratchAmounts = new long[8];
+        int[] footprintById = new int[n];
+        int patternsVisited = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            PlanningCancellation.check();
+            K key = order.get(i);
+            List<CraftPattern<K>> patterns = patternsById[i];
+            int pLen = patterns.size();
+            if (pLen == 0) {
+                // Every key in order is distinct, so each concrete leaf gets a fresh unique id
+                // without allocating or hashing a MaterialLeaf wrapper.
+                footprintById[i] = interner.allocateLeafId();
+                continue;
+            }
+
+            int common = 0;
+            boolean allEquivalent = true;
+            for (int p = 0; p < pLen; p++) {
+                CraftPattern<K> pattern = patterns.get(p);
+                if ((++patternsVisited & 255) == 0) PlanningCancellation.check();
+                Integer footprint = materialFootprint(
+                        pattern, itemToId, footprintById, interner, scratchIds, scratchAmounts);
+                if (footprint != null) {
+                    footprints.put(pattern, footprint);
+                    int fp = footprint.intValue();
+                    if (common == 0) {
+                        common = fp;
+                    } else if (common != fp) {
+                        allEquivalent = false;
+                    }
+                } else {
+                    allEquivalent = false;
+                }
+            }
+
+            if (graph.stock(key) > 0 || dynamicPoolById[i] || !allEquivalent || common == 0) {
+                footprintById[i] = interner.allocateLeafId();
+            } else {
+                footprintById[i] = common;
+            }
+        }
+        PlanningCancellation.check();
+        return java.util.Collections.unmodifiableMap(footprints);
+    }
+
     private static final int[] EMPTY_INTS = new int[0];
     private static final long[] EMPTY_LONGS = new long[0];
+
+    private static <K> Integer materialFootprint(
+            CraftPattern<K> pattern,
+            Map<K, Integer> itemToId,
+            int[] footprintById,
+            FootprintInterner interner, int[] scratchIds, long[] scratchAmounts) {
+        if (!pattern.byproducts().isEmpty()) {
+            return null;
+        }
+        var inputs = pattern.inputs();
+        int inputCount = inputs.size();
+        if (inputCount == 1) {
+            CraftInput<K> input = inputs.get(0);
+            if (input.returned() || input.remainder() != null
+                    || input.reusableStockSource() != null) return null;
+            Integer id = itemToId.get(input.key());
+            int fp = id == null ? 0 : footprintById[id.intValue()];
+            if (fp == 0) return null;
+            return interner.internSingle(pattern.outputAmount(), fp, input.amount());
+        }
+        if (inputCount <= scratchIds.length) {
+            return narrowMaterialFootprintIndexed(
+                    pattern, inputs, inputCount, itemToId, footprintById, interner, scratchIds, scratchAmounts);
+        }
+        return wideMaterialFootprintIndexed(pattern, inputs, itemToId, footprintById, interner);
+    }
+
+    private static <K> Integer narrowMaterialFootprintIndexed(
+            CraftPattern<K> pattern,
+            List<CraftInput<K>> inputs,
+            int inputCount,
+            Map<K, Integer> itemToId,
+            int[] footprintById,
+            FootprintInterner interner, int[] scratchIds, long[] scratchAmounts) {
+        int size = 0;
+        for (int slot = 0; slot < inputCount; slot++) {
+            CraftInput<K> input = inputs.get(slot);
+            if (input.returned() || input.remainder() != null
+                    || input.reusableStockSource() != null) return null;
+            Integer id = itemToId.get(input.key());
+            int fp = id == null ? 0 : footprintById[id.intValue()];
+            if (fp == 0) return null;
+            int at = 0;
+            while (at < size && scratchIds[at] < fp) at++;
+            if (at < size && scratchIds[at] == fp) {
+                if (Long.MAX_VALUE - scratchAmounts[at] < input.amount()) return null;
+                scratchAmounts[at] += input.amount();
+            } else {
+                System.arraycopy(scratchIds, at, scratchIds, at + 1, size - at);
+                System.arraycopy(scratchAmounts, at, scratchAmounts, at + 1, size - at);
+                scratchIds[at] = fp;
+                scratchAmounts[at] = input.amount();
+                size++;
+            }
+        }
+        if (size == 1) {
+            return interner.internSingle(pattern.outputAmount(), scratchIds[0], scratchAmounts[0]);
+        }
+        if (size == 0) {
+            return interner.intern(new MaterialRecipe(pattern.outputAmount(), EMPTY_INTS, EMPTY_LONGS));
+        }
+        return interner.intern(new MaterialRecipe(pattern.outputAmount(),
+                Arrays.copyOf(scratchIds, size), Arrays.copyOf(scratchAmounts, size)));
+    }
+
+    private static <K> Integer wideMaterialFootprintIndexed(
+            CraftPattern<K> pattern,
+            List<CraftInput<K>> inputs,
+            Map<K, Integer> itemToId,
+            int[] footprintById,
+            FootprintInterner interner) {
+        Map<Integer, Long> amounts = new HashMap<>();
+        int inputIndex = 0;
+        for (int slot = 0, inputCount = inputs.size(); slot < inputCount; slot++) {
+            CraftInput<K> input = inputs.get(slot);
+            if ((++inputIndex & 255) == 0) PlanningCancellation.check();
+            if (input.returned() || input.remainder() != null
+                    || input.reusableStockSource() != null) {
+                return null;
+            }
+            Integer id = itemToId.get(input.key());
+            int fp = id == null ? 0 : footprintById[id.intValue()];
+            if (fp == 0) {
+                return null;
+            }
+            Integer fpBoxed = Integer.valueOf(fp);
+            long previous = amounts.getOrDefault(fpBoxed, 0L);
+            if (Long.MAX_VALUE - previous < input.amount()) {
+                return null;
+            }
+            amounts.put(fpBoxed, previous + input.amount());
+        }
+        if (amounts.size() == 1) {
+            Map.Entry<Integer, Long> only = amounts.entrySet().iterator().next();
+            return interner.internSingle(pattern.outputAmount(), only.getKey().intValue(), only.getValue().longValue());
+        }
+        return internWideMulti(pattern.outputAmount(), amounts, inputIndex, interner);
+    }
 
     private static <K> Integer materialFootprint(
             CraftPattern<K> pattern,
@@ -285,8 +507,16 @@ final class MaterialFootprintIndex {
         }
 
         FootprintInterner(int expected) {
-            this.ids = HashMap.newHashMap(Math.max(16, expected));
-            this.singleTable = new SingleInputTable(Math.max(16, expected >>> 1));
+            this(expected, expected >>> 1);
+        }
+
+        FootprintInterner(int expectedMulti, int expectedSingle) {
+            this.ids = HashMap.newHashMap(Math.max(16, expectedMulti));
+            this.singleTable = new SingleInputTable(Math.max(16, expectedSingle));
+        }
+
+        int allocateLeafId() {
+            return nextId++;
         }
 
         Integer allocateId() {

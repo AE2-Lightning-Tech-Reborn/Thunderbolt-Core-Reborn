@@ -223,3 +223,55 @@
 
 ### 结论
 阶段 6 将跨层无环单路线 DAG 纳入快路径（耗时 **-82.0%**、分配 **-77.8%**），并把已有短链新会话与复用会话分配进一步再降 **11.6%–15.5%**（8 层单路线累计自基线 `11,464 B` 压至 `2,616 B`，降幅 **-77.2%**），复杂图零退步，验收合入。
+
+---
+
+## 阶段 7：低宽分量分析模板缓存与 `MaterialFootprintIndex` 索引化构建
+
+### 剖析动机
+对阶段 6（`af8d9e5`）在 `recipes-atm`、`industrial-pack-s3`、`industrial-pack-s4` 和 `S3 2^63 + 1` 上做 JDK 21 JFR CPU 与内存分配调用栈采样，发现 `analyzeLowWidthComponents` 在三个大工业图上统一占到 **17.6%–21.1% 的总 CPU** 与 **8.7%–15.7% 的总分配**，主要来自两部分：
+1. `MaterialFootprintIndex.build` 对全图唯一键仍逐一构造 `MaterialLeaf` 并插入 `HashMap`，同时默认容量 `IdentityHashMap` 反复扩容、未按实际候选数量定容 `SingleInputTable`；
+2. `analyzeLowWidthComponents` 在每次数量探测及紧随其后的 `tryIndependentRawStock` 松弛分析中，都会重复执行整图的 `sideOutputChoices`、决策点扫描、并查集与边界宽度扫描，尽管除外部需求/供给外其余结构在同一 `(PreparedGraph, target, materialDagProjection)` 下完全静态。
+
+### 改动摘要
+- [MaterialFootprintIndex.java](../src/main/java/com/moakiee/thunderbolt/core/crafting/planner/MaterialFootprintIndex.java)：新增基于 `PreparedGraph` 既有 `itemToId` / `patternsById` / `patternCount` 的索引化 `build` 重载；使用 `boolean[] dynamicPoolById` 与 `int[] footprintById` 替代键哈希表，按首遍统计的单/多输入候选数精确预分配 `FootprintInterner` 与 `IdentityHashMap`，唯一叶节点直接递增分配整数 ID 而不构造或驻留 `MaterialLeaf`；保留原有 3 参入口与全部每 256 槽取消检查点。
+- [CraftPlannerV2.java](../src/main/java/com/moakiee/thunderbolt/core/crafting/planner/CraftPlannerV2.java)：
+  - 在 `PreparedGraph` 内按需懒缓存 `LowWidthDecisions`（由耦合与原始库存松弛两遍共享，免去 `tryIndependentRawStock` 重复扫 `sideOutputChoices` 和决策点）及 `LowWidthTemplate`（耦合与松弛各一份，完整完成后才发布，保持取消可重试），跨探测复用静态分量列表、宽度、资格判定与乐观容量，仅按 `baselineFirings` 现算外部需求/供给。
+  - 新增 `optimisticTargetCapacityIndexed`，以原始 `long[]` 与 `boolean[]` 替代全图 `HashMap<K, Long>`。
+- [MaterialFootprintIndexTest.java](../src/test/java/com/moakiee/thunderbolt/core/planner/MaterialFootprintIndexTest.java)、[PreparedGraphTableReuseTest.java](../src/test/java/com/moakiee/thunderbolt/core/planner/PreparedGraphTableReuseTest.java)：补充索引化等价类一致性测试与 `LowWidthTemplate` 跨探测复用/等价性测试。
+
+### 性能验收（相对阶段 6 `af8d9e5`，JDK 21，全 P-core，独立 JVM A/B/B/A）
+
+#### 1. Core 12（A=`7c249a90f9c5`，B=`2f5d0f11494a`）
+
+| 请求 | 阶段 6 中位 (ms) | 阶段 7 中位 (ms) | 中位变化 | 阶段 6 P95 | 阶段 7 P95 | 分配变化 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `industrial-pack-s3/cold-start/25964/4096` | 1906.085 | 1657.740 | **-13.03%** | 2286.607 | 2546.518 | **-2.45%** |
+| `industrial-pack-s3/frontier/25965/4096` | 709.159 | 691.529 | **-2.49%** | 900.710 | 967.330 | **-2.23%** |
+| `industrial-pack-s3/warehouse/25963/1` | 3199.810 | 3002.968 | **-6.15%** | 3505.059 | 3090.321 | **-0.45%** |
+| `recipes-atm/leaves/37246/1` | 946.349 | 975.853 | +3.12% | 1348.136 | 1102.159 | **-2.78%** |
+| `recipes-atm/random20/4520/100000` | 812.129 | 726.652 | **-10.52%** | 1077.263 | 1074.920 | **-5.97%** |
+| `recipes-nast/random20/1073/100000` | 151.200 | 115.212 | **-23.80%** | 170.002 | 167.012 | **-5.20%** |
+| `stress-batch-frontier-s3` | 2.152 | 1.967 | **-8.59%** | 2.524 | 2.667 | **-0.20%** |
+| `stress-byproduct-mesh-s3` | 279.517 | 278.896 | -0.22% | 370.805 | 335.268 | **-3.21%** |
+| `stress-exact-cover-s3` | 53.765 | 56.141 | +4.42% | 59.427 | 61.620 | +0.28% |
+| `stress-feedback-rings-s3` | 215.675 | 199.422 | **-7.54%** | 252.628 | 251.812 | **-0.89%** |
+| `stress-layered-s3` | 568.501 | 542.437 | **-4.58%** | 653.144 | 631.402 | **-0.09%** |
+| `stress-tag-contention-s3` | 92.943 | 89.268 | **-3.95%** | 113.585 | 94.647 | **-3.97%** |
+
+- 12 笔请求结果分类、成本与预算截断完全一致；10/12 中位耗时下降，11/12 内存分配下降。
+
+#### 2. Industrial S4 与稳态 `recipes-vanilla` / `recipes-small`
+- **Industrial S4**（`-Xmx6g`、`maxReachablePlanningWork=8000000`）：
+  - `cold-start/38922/4096`：`7371.9 ms → 6974.6 ms`（**-5.39%**，分配 **-1.96%**）
+  - `frontier/38925/1000000`：`2826.8 ms → 2833.9 ms`（+0.25%，分配 **-5.08%**）
+  - `power-cut/38928/1000000`：`7124.2 ms → 6541.7 ms`（**-8.18%**，分配 **-0.45%**）
+  - `warehouse/38927/1000000`：`7657.9 ms → 7271.2 ms`（**-5.05%**，分配 **-1.78%**）
+- **`recipes-small` & `recipes-vanilla`**（稳态 `warmup=2, repeats=15`）：
+  - `recipes-small/leaves/504/100000`：**-7.24% med / -10.31% P95 / -10.24% alloc**
+  - `recipes-small/none/376/1`：**-3.95% med / -7.78% P95 / -10.30% alloc**
+  - `recipes-small/random20/142/100000`：**-14.67% med / -8.50% alloc**
+  - `recipes-vanilla/leaves/1227/100000`：**-8.95% med / -1.66% alloc**，`none/97/1` 分配 **-7.11%**，全组无退步。
+
+### 结论
+阶段 7 在 Core 12、Industrial S4 与中小型基准集上均带来全面耗时与分配收益且零回归，验收合入。

@@ -192,6 +192,55 @@ class MaterialFootprintIndexTest {
         assertEquals(2, checkpoints[0]);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void indexedBuildMatchesLegacyEquivalenceClassesAcrossStockBatchAndByproducts() {
+        var viaLeft = ordinary("target", "left");
+        var viaRight = ordinary("target", "right");
+        var viaStocked = ordinary("target", "stocked");
+        var viaBatch = ordinary("target", "batched");
+        var viaBp = new CraftPattern<>("target", 1, List.of(CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("scrap", 1)), "bp");
+        var left = ordinary("left", "raw");
+        var right = ordinary("right", "raw");
+        var stocked = ordinary("stocked", "raw");
+        var batched = new CraftPattern<>("batched", 2, List.of(CraftInput.of("raw", 1)), "batched");
+        var graph = CraftGraph.<String>builder()
+                .pattern(viaLeft).pattern(viaRight).pattern(viaStocked).pattern(viaBatch).pattern(viaBp)
+                .pattern(left).pattern(right).pattern(stocked).pattern(batched)
+                .stock("raw", 10).stock("stocked", 1)
+                .build();
+        var order = List.of("target", "left", "right", "stocked", "batched", "raw", "scrap");
+        var selected = Map.of(
+                "target", List.of(viaLeft, viaRight, viaStocked, viaBatch, viaBp),
+                "left", List.of(left),
+                "right", List.of(right),
+                "stocked", List.of(stocked),
+                "batched", List.of(batched));
+        var itemToId = new HashMap<String, Integer>();
+        List<CraftPattern<String>>[] byId = (List<CraftPattern<String>>[]) new List<?>[order.size()];
+        for (int i = 0; i < order.size(); i++) {
+            itemToId.put(order.get(i), i);
+            byId[i] = selected.getOrDefault(order.get(i), List.of());
+        }
+
+        var legacy = MaterialFootprintIndex.build(graph, order, selected);
+        var indexed = MaterialFootprintIndex.build(graph, order, selected, itemToId, byId, 9);
+
+        assertEquals(legacy.keySet(), indexed.keySet());
+        var patterns = List.of(viaLeft, viaRight, viaStocked, viaBatch, left, right, stocked, batched);
+        for (var a : patterns) {
+            for (var b : patterns) {
+                assertEquals(
+                        legacy.get(a).equals(legacy.get(b)),
+                        indexed.get(a).equals(indexed.get(b)),
+                        () -> "equivalence mismatch for " + a.output() + " vs " + b.output());
+            }
+        }
+        assertFalse(indexed.containsKey(viaBp));
+        assertThrows(UnsupportedOperationException.class, indexed::clear);
+    }
+
     private static CraftPattern<String> ordinary(String output, String input) {
         return new CraftPattern<>(output, 1, List.of(CraftInput.of(input, 1)), null);
     }

@@ -5932,6 +5932,14 @@ public final class CraftPlannerV2<K> {
             itemIdMap = preparedGraph.replayItemToId();
             replayPatterns = preparedGraph.replayPatternsById();
             replayToOrder = preparedGraph.replayToOrderId();
+            LowWidthTemplate<K> cachedTemplate = coupledComponents < 0
+                    ? preparedGraph.coupledLowWidthTemplate
+                    : preparedGraph.relaxedLowWidthTemplate;
+            if (cachedTemplate != null
+                    && cachedTemplate.matches(target, materialDagProjection, coupledComponents)) {
+                return materializeLowWidthAnalysis(
+                        cachedTemplate, byproductSchedule, itemIdMap, target, amount, baselineFirings);
+            }
         } else {
             itemIdMap = HashMap.newHashMap(orderSize);
             for (int i = 0; i < orderSize; i++) itemIdMap.put(analysisOrder.get(i), i);
@@ -5968,92 +5976,111 @@ public final class CraftPlannerV2<K> {
             }
         }
 
-        // Stock versus crafting is also a decision when crafting supplies a useful side output.
-        // Include its primary consumer ancestors below the target: a stocked wrapper may need to
-        // be remade to fund that producer. Independent sibling cones then remain separate exact
-        // components instead of being merged merely because each item has only one recipe.
-        boolean[] sideOutputChoices = null;
-        if (byproductSchedule.hasRelevantByproducts()) {
-            sideOutputChoices = new boolean[orderSize];
-            for (int i = orderSize - 1; i >= 0; i--) {
-                PlanningCancellation.check();
-                K output = analysisOrder.get(i);
-                if (output.equals(target)) continue;
-                var routes = replayPatterns != null
-                        ? replayPatterns[i]
-                        : patternsByOutput.getOrDefault(output, List.of());
-                for (int p = 0, pSize = routes.size(); p < pSize; p++) {
-                    var pattern = routes.get(p);
-                    boolean choice = false;
-                    var byproducts = pattern.byproducts();
-                    for (int s = 0, sSize = byproducts.size(); s < sSize; s++) {
-                        if (byproductSchedule.models(pattern, byproducts.get(s).key())) {
-                            choice = true;
-                            break;
-                        }
-                    }
-                    if (!choice) {
-                        var inputs = pattern.inputs();
-                        for (int s = 0, sSize = inputs.size(); s < sSize; s++) {
-                            Integer iid = itemIdMap.get(inputs.get(s).key());
-                            if (iid != null && sideOutputChoices[iid.intValue()]) {
+        int[] decisionById = null;
+        int decisionCount = 0;
+        LowWidthDecisions<K> cachedDecisions = reusePrepared ? preparedGraph.lowWidthDecisions : null;
+        if (cachedDecisions != null && cachedDecisions.matches(target, materialDagProjection)) {
+            decisionById = cachedDecisions.decisionById;
+            decisionCount = cachedDecisions.decisionCount;
+        } else {
+            // Stock versus crafting is also a decision when crafting supplies a useful side output.
+            // Include its primary consumer ancestors below the target: a stocked wrapper may need to
+            // be remade to fund that producer. Independent sibling cones then remain separate exact
+            // components instead of being merged merely because each item has only one recipe.
+            boolean[] sideOutputChoices = null;
+            if (byproductSchedule.hasRelevantByproducts()) {
+                sideOutputChoices = new boolean[orderSize];
+                for (int i = orderSize - 1; i >= 0; i--) {
+                    PlanningCancellation.check();
+                    K output = analysisOrder.get(i);
+                    if (output.equals(target)) continue;
+                    var routes = replayPatterns != null
+                            ? replayPatterns[i]
+                            : patternsByOutput.getOrDefault(output, List.of());
+                    for (int p = 0, pSize = routes.size(); p < pSize; p++) {
+                        var pattern = routes.get(p);
+                        boolean choice = false;
+                        var byproducts = pattern.byproducts();
+                        for (int s = 0, sSize = byproducts.size(); s < sSize; s++) {
+                            if (byproductSchedule.models(pattern, byproducts.get(s).key())) {
                                 choice = true;
                                 break;
                             }
                         }
-                    }
-                    if (choice) {
-                        sideOutputChoices[i] = true;
-                        break;
+                        if (!choice) {
+                            var inputs = pattern.inputs();
+                            for (int s = 0, sSize = inputs.size(); s < sSize; s++) {
+                                Integer iid = itemIdMap.get(inputs.get(s).key());
+                                if (iid != null && sideOutputChoices[iid.intValue()]) {
+                                    choice = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (choice) {
+                            sideOutputChoices[i] = true;
+                            break;
+                        }
                     }
                 }
             }
-        }
-        int[] decisionById = new int[orderSize];
-        Arrays.fill(decisionById, -1);
-        int decisionCount = 0;
-        // A bounded material-DAG candidate may need to remake a stocked ancestor to fund an
-        // otherwise unneeded intermediate's useful side output. Include that ancestor's demand
-        // in the same model; freezing it at the baseline would rule out a valid allocation.
-        if (materialDagProjection) {
-            Integer targetId = itemIdMap.get(target);
-            if (targetId != null) decisionById[targetId.intValue()] = decisionCount++;
-        }
-        for (int i = 0; i < orderSize; i++) {
+            decisionById = new int[orderSize];
+            Arrays.fill(decisionById, -1);
+            // A bounded material-DAG candidate may need to remake a stocked ancestor to fund an
+            // otherwise unneeded intermediate's useful side output. Include that ancestor's demand
+            // in the same model; freezing it at the baseline would rule out a valid allocation.
+            if (materialDagProjection) {
+                Integer targetId = itemIdMap.get(target);
+                if (targetId != null) decisionById[targetId.intValue()] = decisionCount++;
+            }
+            for (int i = 0; i < orderSize; i++) {
+                PlanningCancellation.check();
+                if (decisionById[i] >= 0) continue;
+                K output = analysisOrder.get(i);
+                // Stock used as finished output can also be needed to start a self-returning route.
+                // Keep that choice with its upstream materials: the stock-first baseline alone cannot
+                // freeze their demand before ordered seed acquisition has decided whether to copy it.
+                boolean seedStockChoice = false;
+                if (hasSelfReturnedSeeds && graph.stock(output) > 0L) {
+                    var routes = replayPatterns != null
+                            ? replayPatterns[i]
+                            : patternsByOutput.getOrDefault(output, List.of());
+                    for (int p = 0, pSize = routes.size(); p < pSize; p++) {
+                        if (hasSelfReturnedSeed(routes.get(p))) {
+                            seedStockChoice = true;
+                            break;
+                        }
+                    }
+                }
+                boolean contended = replayPatterns != null
+                        ? isContendedOutputByOrderId(replayToOrder == null ? i : replayToOrder[i], output)
+                        : isContendedOutput(output);
+                if (contended || (sideOutputChoices != null && sideOutputChoices[i]) || seedStockChoice) {
+                    decisionById[i] = decisionCount++;
+                }
+            }
+            // A single material fork can still constrain another fixed branch through shared stock.
+            // Solve it in the same global balance model instead of committing locally and replaying the
+            // entire plan after a later sibling exposes the conflict.
+            if (decisionCount == 0 && byproductSchedule.hasRelevantByproducts()) {
+                // Even one recipe per item has an allocation choice: using stocked primary output can
+                // suppress the recipe whose byproduct another branch needs. Model that shared request.
+                Integer targetId = itemIdMap.get(target);
+                if (targetId != null) decisionById[targetId.intValue()] = decisionCount++;
+            }
             PlanningCancellation.check();
-            if (decisionById[i] >= 0) continue;
-            K output = analysisOrder.get(i);
-            // Stock used as finished output can also be needed to start a self-returning route.
-            // Keep that choice with its upstream materials: the stock-first baseline alone cannot
-            // freeze their demand before ordered seed acquisition has decided whether to copy it.
-            boolean seedStockChoice = false;
-            if (hasSelfReturnedSeeds && graph.stock(output) > 0L) {
-                var routes = replayPatterns != null
-                        ? replayPatterns[i]
-                        : patternsByOutput.getOrDefault(output, List.of());
-                for (int p = 0, pSize = routes.size(); p < pSize; p++) {
-                    if (hasSelfReturnedSeed(routes.get(p))) {
-                        seedStockChoice = true;
-                        break;
-                    }
-                }
-            }
-            boolean contended = replayPatterns != null
-                    ? isContendedOutputByOrderId(replayToOrder == null ? i : replayToOrder[i], output)
-                    : isContendedOutput(output);
-            if (contended || (sideOutputChoices != null && sideOutputChoices[i]) || seedStockChoice) {
-                decisionById[i] = decisionCount++;
+            if (reusePrepared) {
+                preparedGraph.lowWidthDecisions =
+                        new LowWidthDecisions<>(target, materialDagProjection, decisionById, decisionCount);
             }
         }
-        // A single material fork can still constrain another fixed branch through shared stock.
-        // Solve it in the same global balance model instead of committing locally and replaying the
-        // entire plan after a later sibling exposes the conflict.
-        if (decisionCount == 0) {
-            if (!byproductSchedule.hasRelevantByproducts()) return null;
-            // Even one recipe per item has an allocation choice: using stocked primary output can
-            // suppress the recipe whose byproduct another branch needs. Model that shared request.
-            Integer targetId = itemIdMap.get(target);
-            if (targetId != null) decisionById[targetId.intValue()] = decisionCount++;
+        if (decisionCount == 0 && !byproductSchedule.hasRelevantByproducts()) {
+            if (reusePrepared) {
+                LowWidthTemplate<K> empty = LowWidthTemplate.empty(target, materialDagProjection, coupledComponents);
+                if (coupledComponents < 0) preparedGraph.coupledLowWidthTemplate = empty;
+                else preparedGraph.relaxedLowWidthTemplate = empty;
+            }
+            return null;
         }
 
         IntDisjointSet unions = new IntDisjointSet(decisionCount);
@@ -6117,7 +6144,7 @@ public final class CraftPlannerV2<K> {
             }
         }
 
-        return buildLowWidthComponents(
+        LowWidthTemplate<K> template = buildLowWidthTemplate(
                 byproductSchedule,
                 analysisOrder,
                 orderSize,
@@ -6130,13 +6157,18 @@ public final class CraftPlannerV2<K> {
                 unions,
                 ownerById,
                 target,
-                amount,
-                baselineFirings,
                 coupledComponents);
+        PlanningCancellation.check();
+        if (reusePrepared) {
+            if (coupledComponents < 0) preparedGraph.coupledLowWidthTemplate = template;
+            else preparedGraph.relaxedLowWidthTemplate = template;
+        }
+        return materializeLowWidthAnalysis(
+                template, byproductSchedule, itemIdMap, target, amount, baselineFirings);
     }
 
     @SuppressWarnings("unchecked")
-    private LowWidthAnalysis<K> buildLowWidthComponents(
+    private LowWidthTemplate<K> buildLowWidthTemplate(
             ByproductSchedule<K> byproductSchedule,
             List<K> analysisOrder,
             int orderSize,
@@ -6149,8 +6181,6 @@ public final class CraftPlannerV2<K> {
             IntDisjointSet unions,
             int[] ownerById,
             K target,
-            long amount,
-            Map<CraftPattern<K>, Long> baselineFirings,
             int coupledComponents) {
         int[] rootToComp = new int[decisionCount];
         Arrays.fill(rootToComp, -1);
@@ -6184,9 +6214,9 @@ public final class CraftPlannerV2<K> {
                         analysisOrder, replayPatterns, componentById, compItemCounts, compCount);
             }
             if (routeCounts == null) {
-                recordRejectedRelaxedWidths(byproductSchedule, analysisOrder, itemIdMap,
+                int peak = computeRejectedRelaxedPeakWidth(byproductSchedule, analysisOrder, itemIdMap,
                         replayPatterns, componentById, compCount);
-                return null;
+                return LowWidthTemplate.rejected(target, materialDagProjection, coupledComponents, peak);
             }
         }
         int[][] compItemIds = new int[compCount][];
@@ -6205,9 +6235,9 @@ public final class CraftPlannerV2<K> {
 
         if (hasRelaxedRaw && !appendRelaxedInputs(
                 analysisOrder, itemIdMap, replayPatterns, relaxedRaw, compItemIds, itemsByComp)) {
-            recordRejectedRelaxedWidths(byproductSchedule, analysisOrder, itemIdMap,
+            int peak = computeRejectedRelaxedPeakWidth(byproductSchedule, analysisOrder, itemIdMap,
                     replayPatterns, componentById, compCount);
-            return null;
+            return LowWidthTemplate.rejected(target, materialDagProjection, coupledComponents, peak);
         }
 
         List<CraftPattern<K>>[] patternsByComp = (List<CraftPattern<K>>[]) new List<?>[compCount];
@@ -6282,63 +6312,12 @@ public final class CraftPlannerV2<K> {
             proofByComp[c] = exactProof;
         }
 
-        // Firings outside a component are deterministic prefix work. Their consumption is fixed
-        // boundary demand; reusable byproducts they emit are fixed boundary supply. Keeping these as
-        // separate non-negative maps avoids signed saturation and makes unused excess harmless.
-        Map<K, Long>[] externalDemandByComp = (Map<K, Long>[]) new Map<?, ?>[compCount];
-        Map<K, Long>[] externalSupplyByComp = (Map<K, Long>[]) new Map<?, ?>[compCount];
-        Integer targetIdObj = itemIdMap.get(target);
-        if (targetIdObj != null) {
-            int targetComp = componentById[targetIdObj.intValue()];
-            if (targetComp >= 0) {
-                Map<K, Long> dm = externalDemandByComp[targetComp];
-                if (dm == null) externalDemandByComp[targetComp] = dm = new HashMap<>();
-                dm.merge(target, amount, Sat::add);
-            }
-        }
-        for (Map.Entry<CraftPattern<K>, Long> firing : baselineFirings.entrySet()) {
-            PlanningCancellation.check();
-            long times = firing.getValue();
-            if (times <= 0) {
-                continue;
-            }
-            CraftPattern<K> pattern = firing.getKey();
-            Integer outIdObj = itemIdMap.get(pattern.output());
-            int outputComp = outIdObj == null ? -1 : componentById[outIdObj.intValue()];
-            var inputs = pattern.inputs();
-            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
-                CraftInput<K> input = inputs.get(s);
-                Integer inIdObj = itemIdMap.get(input.key());
-                if (inIdObj != null) {
-                    int inputComp = componentById[inIdObj.intValue()];
-                    if (inputComp >= 0 && inputComp != outputComp) {
-                        Map<K, Long> dm = externalDemandByComp[inputComp];
-                        if (dm == null) externalDemandByComp[inputComp] = dm = new HashMap<>();
-                        dm.merge(input.key(), input.unitsFor(times), Sat::add);
-                    }
-                }
-            }
-            if (hasByproducts) {
-                var byproducts = pattern.byproducts();
-                for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
-                    CraftOutput<K> byproduct = byproducts.get(b);
-                    if (!byproductSchedule.reuses(pattern, byproduct.key())) {
-                        continue;
-                    }
-                    Integer supIdObj = itemIdMap.get(byproduct.key());
-                    if (supIdObj != null) {
-                        int suppliedComp = componentById[supIdObj.intValue()];
-                        if (suppliedComp >= 0 && suppliedComp != outputComp) {
-                            Map<K, Long> sm = externalSupplyByComp[suppliedComp];
-                            if (sm == null) externalSupplyByComp[suppliedComp] = sm = new HashMap<>();
-                            sm.merge(byproduct.key(), Sat.mul(times, byproduct.amount()), Sat::add);
-                        }
-                    }
-                }
-            }
-        }
-
-        List<LowWidthComponent<K>> components = new ArrayList<>(compCount);
+        List<K>[] frozenItemsByComp = (List<K>[]) new List<?>[compCount];
+        List<CraftPattern<K>>[] frozenPatternsByComp = (List<CraftPattern<K>>[]) new List<?>[compCount];
+        boolean[] hasComponentByproductsByComp = new boolean[compCount];
+        int[] widths = new int[compCount];
+        boolean[] hasSpeculativeByproductByComp = new boolean[compCount];
+        boolean[] exactEligibleByComp = new boolean[compCount];
         int[] boundaryStamp = compCount > 0 ? new int[orderSize] : null;
         for (int c = 0; c < compCount; c++) {
             PlanningCancellation.check();
@@ -6398,8 +6377,6 @@ public final class CraftPlannerV2<K> {
                 }
                 if (boundarySize > width) width = boundarySize;
             }
-            diagnostics.recordSeparatorWidth(width);
-
             boolean validatedByproductWidth = hasSpeculativeByproduct
                     && width <= MAX_VALIDATED_BYPRODUCT_SEPARATOR;
             // Ordinary balances are bounded by actual post-presolve tableau allocation and work.
@@ -6411,27 +6388,133 @@ public final class CraftPlannerV2<K> {
                             || !orderedValidationByComp[c])
                     && patterns.size() <= MAX_LOW_WIDTH_VARIABLES
                     && items.size() <= MAX_LOW_WIDTH_CONSTRAINTS;
-            Map<K, Long> extDemand = externalDemandByComp[c];
-            Map<K, Long> extSupply = externalSupplyByComp[c];
-            components.add(new LowWidthComponent<>(
-                    List.copyOf(items),
-                    List.copyOf(patterns),
-                    extDemand == null ? Map.of() : Map.copyOf(extDemand),
-                    extSupply == null ? Map.of() : Map.copyOf(extSupply),
-                    hasComponentByproducts,
-                    hasComponentByproducts ? byproductSchedule : null,
-                    width,
-                    hasSpeculativeByproduct,
-                    exactEligible,
-                    orderedValidationByComp[c],
-                    proofByComp[c]));
+            frozenItemsByComp[c] = List.copyOf(items);
+            frozenPatternsByComp[c] = List.copyOf(patterns);
+            hasComponentByproductsByComp[c] = hasComponentByproducts;
+            widths[c] = width;
+            hasSpeculativeByproductByComp[c] = hasSpeculativeByproduct;
+            exactEligibleByComp[c] = exactEligible;
         }
 
         long optimisticCapacity = byproductSchedule.hasRelevantByproducts()
                 ? Sat.SAT
-                : optimisticTargetCapacity(analysisOrder, target);
+                : (replayPatterns != null
+                        ? optimisticTargetCapacityIndexed(analysisOrder, itemIdMap, replayPatterns, target)
+                        : optimisticTargetCapacity(analysisOrder, target));
+        return new LowWidthTemplate<>(
+                target,
+                materialDagProjection,
+                coupledComponents,
+                false,
+                -1,
+                componentById,
+                frozenItemsByComp,
+                frozenPatternsByComp,
+                hasComponentByproductsByComp,
+                widths,
+                hasSpeculativeByproductByComp,
+                exactEligibleByComp,
+                orderedValidationByComp,
+                proofByComp,
+                optimisticCapacity,
+                List.copyOf(analysisOrder));
+    }
+
+    @SuppressWarnings("unchecked")
+    private LowWidthAnalysis<K> materializeLowWidthAnalysis(
+            LowWidthTemplate<K> template,
+            ByproductSchedule<K> byproductSchedule,
+            Map<K, Integer> itemIdMap,
+            K target,
+            long amount,
+            Map<CraftPattern<K>, Long> baselineFirings) {
+        if (template.empty) {
+            if (template.rejectedPeakWidth >= 0) {
+                diagnostics.recordSeparatorWidth(template.rejectedPeakWidth);
+            }
+            return null;
+        }
+        int compCount = template.itemsByComp.length;
+        int[] componentById = template.componentById;
+        boolean hasByproducts = byproductSchedule.hasRelevantByproducts();
+
+        // Firings outside a component are deterministic prefix work. Their consumption is fixed
+        // boundary demand; reusable byproducts they emit are fixed boundary supply. Keeping these as
+        // separate non-negative maps avoids signed saturation and makes unused excess harmless.
+        Map<K, Long>[] externalDemandByComp = (Map<K, Long>[]) new Map<?, ?>[compCount];
+        Map<K, Long>[] externalSupplyByComp = (Map<K, Long>[]) new Map<?, ?>[compCount];
+        Integer targetIdObj = itemIdMap.get(target);
+        if (targetIdObj != null) {
+            int targetComp = componentById[targetIdObj.intValue()];
+            if (targetComp >= 0) {
+                Map<K, Long> dm = externalDemandByComp[targetComp];
+                if (dm == null) externalDemandByComp[targetComp] = dm = new HashMap<>();
+                dm.merge(target, amount, Sat::add);
+            }
+        }
+        for (Map.Entry<CraftPattern<K>, Long> firing : baselineFirings.entrySet()) {
+            PlanningCancellation.check();
+            long times = firing.getValue();
+            if (times <= 0) {
+                continue;
+            }
+            CraftPattern<K> pattern = firing.getKey();
+            Integer outIdObj = itemIdMap.get(pattern.output());
+            int outputComp = outIdObj == null ? -1 : componentById[outIdObj.intValue()];
+            var inputs = pattern.inputs();
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                CraftInput<K> input = inputs.get(s);
+                Integer inIdObj = itemIdMap.get(input.key());
+                if (inIdObj != null) {
+                    int inputComp = componentById[inIdObj.intValue()];
+                    if (inputComp >= 0 && inputComp != outputComp) {
+                        Map<K, Long> dm = externalDemandByComp[inputComp];
+                        if (dm == null) externalDemandByComp[inputComp] = dm = new HashMap<>();
+                        dm.merge(input.key(), input.unitsFor(times), Sat::add);
+                    }
+                }
+            }
+            if (hasByproducts) {
+                var byproducts = pattern.byproducts();
+                for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                    CraftOutput<K> byproduct = byproducts.get(b);
+                    if (!byproductSchedule.reuses(pattern, byproduct.key())) {
+                        continue;
+                    }
+                    Integer supIdObj = itemIdMap.get(byproduct.key());
+                    if (supIdObj != null) {
+                        int suppliedComp = componentById[supIdObj.intValue()];
+                        if (suppliedComp >= 0 && suppliedComp != outputComp) {
+                            Map<K, Long> sm = externalSupplyByComp[suppliedComp];
+                            if (sm == null) externalSupplyByComp[suppliedComp] = sm = new HashMap<>();
+                            sm.merge(byproduct.key(), Sat.mul(times, byproduct.amount()), Sat::add);
+                        }
+                    }
+                }
+            }
+        }
+
+        List<LowWidthComponent<K>> components = new ArrayList<>(compCount);
+        for (int c = 0; c < compCount; c++) {
+            diagnostics.recordSeparatorWidth(template.widths[c]);
+            Map<K, Long> extDemand = externalDemandByComp[c];
+            Map<K, Long> extSupply = externalSupplyByComp[c];
+            boolean hasCompByproducts = template.hasComponentByproducts[c];
+            components.add(new LowWidthComponent<>(
+                    template.itemsByComp[c],
+                    template.patternsByComp[c],
+                    extDemand == null ? Map.of() : Map.copyOf(extDemand),
+                    extSupply == null ? Map.of() : Map.copyOf(extSupply),
+                    hasCompByproducts,
+                    hasCompByproducts ? byproductSchedule : null,
+                    template.widths[c],
+                    template.hasSpeculativeByproduct[c],
+                    template.exactEligible[c],
+                    template.orderedValidation[c],
+                    template.exactProof[c]));
+        }
         return new LowWidthAnalysis<>(
-                List.copyOf(components), optimisticCapacity, List.copyOf(analysisOrder));
+                List.copyOf(components), template.optimisticCapacity, template.analysisOrder);
     }
 
     private List<CraftPattern<K>> analysisPatterns(List<K> order, List<CraftPattern<K>>[] replay, int itemId) {
@@ -6492,7 +6575,7 @@ public final class CraftPlannerV2<K> {
         return size == extra.length ? extra : Arrays.copyOf(extra, size);
     }
 
-    private void recordRejectedRelaxedWidths(ByproductSchedule<K> schedule, List<K> order,
+    private int computeRejectedRelaxedPeakWidth(ByproductSchedule<K> schedule, List<K> order,
             Map<K, Integer> itemIdMap, List<CraftPattern<K>>[] replay, int[] componentById, int componentCount) {
         // Filtering the analysis order by component gives the same separator sweep. Relaxed raw
         // leaves have no output routes and never enter the separator.
@@ -6516,7 +6599,7 @@ public final class CraftPlannerV2<K> {
             boundarySize[c] = width;
             peak = Math.max(peak, width);
         }
-        diagnostics.recordSeparatorWidth(peak);
+        return peak;
     }
 
     private int markRelaxedSeparator(CraftPattern<K> pattern, ByproductSchedule<K> schedule,
@@ -7021,6 +7104,42 @@ public final class CraftPlannerV2<K> {
             optimistic.put(output, total);
         }
         return optimistic.getOrDefault(target, graph.stock(target));
+    }
+
+    private long optimisticTargetCapacityIndexed(
+            List<K> order,
+            Map<K, Integer> itemIdMap,
+            List<CraftPattern<K>>[] replayPatterns,
+            K target) {
+        int orderSize = order.size();
+        long[] optimistic = new long[orderSize];
+        boolean[] computed = new boolean[orderSize];
+        for (int i = orderSize - 1; i >= 0; i--) {
+            K output = order.get(i);
+            long total = graph.stock(output);
+            List<CraftPattern<K>> patterns = replayPatterns[i];
+            for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                CraftPattern<K> pattern = patterns.get(p);
+                long firings = Sat.SAT;
+                var inputs = pattern.inputs();
+                for (int slot = 0, sLen = inputs.size(); slot < sLen; slot++) {
+                    CraftInput<K> input = inputs.get(slot);
+                    Integer inId = itemIdMap.get(input.key());
+                    long available = (inId != null && computed[inId.intValue()])
+                            ? optimistic[inId.intValue()]
+                            : graph.stock(input.key());
+                    firings = Math.min(firings, input.firingsFrom(available));
+                    if (firings == 0) {
+                        break;
+                    }
+                }
+                total = Sat.add(total, Sat.mul(firings, pattern.outputAmount()));
+            }
+            optimistic[i] = total;
+            computed[i] = true;
+        }
+        Integer tid = itemIdMap.get(target);
+        return (tid != null && computed[tid.intValue()]) ? optimistic[tid.intValue()] : graph.stock(target);
     }
 
     private LowWidthSolve<K> solveLowWidthComponent(
@@ -11114,6 +11233,9 @@ public final class CraftPlannerV2<K> {
         private List<CraftPattern<K>>[] replayCapacityOrderById;
         private int[] replayToOrderId;
         private RecursiveIndex<K> recursiveIndex;
+        private LowWidthDecisions<K> lowWidthDecisions;
+        private LowWidthTemplate<K> coupledLowWidthTemplate;
+        private LowWidthTemplate<K> relaxedLowWidthTemplate;
         private final ByproductSchedule<K> byproductSchedule;
         private final int patternCount;
         private final int inputCount;
@@ -11427,9 +11549,101 @@ public final class CraftPlannerV2<K> {
             if (materialFootprintByPattern == null) {
                 // Linear plans need no equivalence proof. Publish only a completed immutable
                 // index; a cancelled build remains retryable on this exact stock/orientation.
-                materialFootprintByPattern = MaterialFootprintIndex.build(graph, order, patternsByOutput);
+                materialFootprintByPattern = MaterialFootprintIndex.build(
+                        graph, order, patternsByOutput, itemToId, patternsById, patternCount);
             }
             return materialFootprintByPattern;
+        }
+    }
+
+    /** Cached decision nodes shared by coupled and raw-stock-relaxed low-width passes. */
+    private static final class LowWidthDecisions<K> {
+        final K target;
+        final boolean materialDagProjection;
+        final int[] decisionById;
+        final int decisionCount;
+
+        LowWidthDecisions(K target, boolean materialDagProjection, int[] decisionById, int decisionCount) {
+            this.target = target;
+            this.materialDagProjection = materialDagProjection;
+            this.decisionById = decisionById;
+            this.decisionCount = decisionCount;
+        }
+
+        boolean matches(K queryTarget, boolean queryProjection) {
+            return this.materialDagProjection == queryProjection && this.target.equals(queryTarget);
+        }
+    }
+
+    /** Static per-(PreparedGraph, target, projection, mode) component partition; reused across amount probes. */
+    private static final class LowWidthTemplate<K> {
+        final K target;
+        final boolean materialDagProjection;
+        final int coupledComponents;
+        final boolean empty;
+        final int rejectedPeakWidth;
+        final int[] componentById;
+        final List<K>[] itemsByComp;
+        final List<CraftPattern<K>>[] patternsByComp;
+        final boolean[] hasComponentByproducts;
+        final int[] widths;
+        final boolean[] hasSpeculativeByproduct;
+        final boolean[] exactEligible;
+        final boolean[] orderedValidation;
+        final boolean[] exactProof;
+        final long optimisticCapacity;
+        final List<K> analysisOrder;
+
+        LowWidthTemplate(
+                K target,
+                boolean materialDagProjection,
+                int coupledComponents,
+                boolean empty,
+                int rejectedPeakWidth,
+                int[] componentById,
+                List<K>[] itemsByComp,
+                List<CraftPattern<K>>[] patternsByComp,
+                boolean[] hasComponentByproducts,
+                int[] widths,
+                boolean[] hasSpeculativeByproduct,
+                boolean[] exactEligible,
+                boolean[] orderedValidation,
+                boolean[] exactProof,
+                long optimisticCapacity,
+                List<K> analysisOrder) {
+            this.target = target;
+            this.materialDagProjection = materialDagProjection;
+            this.coupledComponents = coupledComponents;
+            this.empty = empty;
+            this.rejectedPeakWidth = rejectedPeakWidth;
+            this.componentById = componentById;
+            this.itemsByComp = itemsByComp;
+            this.patternsByComp = patternsByComp;
+            this.hasComponentByproducts = hasComponentByproducts;
+            this.widths = widths;
+            this.hasSpeculativeByproduct = hasSpeculativeByproduct;
+            this.exactEligible = exactEligible;
+            this.orderedValidation = orderedValidation;
+            this.exactProof = exactProof;
+            this.optimisticCapacity = optimisticCapacity;
+            this.analysisOrder = analysisOrder;
+        }
+
+        static <K> LowWidthTemplate<K> empty(K target, boolean materialDagProjection, int coupledComponents) {
+            return new LowWidthTemplate<>(target, materialDagProjection, coupledComponents,
+                    true, -1, null, null, null, null, null, null, null, null, null, 0L, List.of());
+        }
+
+        static <K> LowWidthTemplate<K> rejected(
+                K target, boolean materialDagProjection, int coupledComponents, int peakWidth) {
+            return new LowWidthTemplate<>(target, materialDagProjection, coupledComponents,
+                    true, peakWidth, null, null, null, null, null, null, null, null, null, 0L, List.of());
+        }
+
+        boolean matches(K queryTarget, boolean queryProjection, int queryCoupledComponents) {
+            return this.coupledComponents == queryCoupledComponents
+                    && this.materialDagProjection == queryProjection
+                    && this.target.equals(queryTarget);
         }
     }
 
