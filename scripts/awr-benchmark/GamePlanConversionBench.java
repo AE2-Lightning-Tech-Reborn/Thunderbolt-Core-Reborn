@@ -12,6 +12,7 @@ import appeng.crafting.inv.ListCraftingInventory;
 import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
 import com.mojang.serialization.MapCodec;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
 import java.lang.management.ManagementFactory;
 import java.util.HashMap;
@@ -29,6 +30,7 @@ import net.minecraft.world.level.Level;
 /** Game-object fixtures matching FastCraftingPlannerPlanConversionTest, without game startup. */
 public final class GamePlanConversionBench {
     private static volatile Object sink;
+    private static String scenarioPrefix = "";
     private static final com.sun.management.ThreadMXBean ALLOCATION =
             (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
 
@@ -36,6 +38,7 @@ public final class GamePlanConversionBench {
 
     public static void main(String[] args) throws Throwable {
         boolean skipProjection = args.length > 0 && args[0].equals("skip-projection");
+        if (args.length > 0 && !skipProjection) scenarioPrefix = args[0];
         for (int depth : new int[] {1, 8}) {
             var patterns = new HashMap<AEKey, List<IPatternDetails>>();
             var graphBuilder = CraftGraph.<AEKey>builder();
@@ -75,8 +78,16 @@ public final class GamePlanConversionBench {
             }, count);
             var internal = CraftPlannerV2.plan(graphBuilder.stock(keys[depth], stock).build(), keys[0], 1);
             var lookup = MethodHandles.privateLookupIn(FastCraftingPlanner.class, MethodHandles.lookup());
-            var computeBytes = lookup.findStatic(FastCraftingPlanner.class, "computeBytes",
-                    MethodType.methodType(long.class, CraftPlan.class, Map.class, Map.class));
+            MethodHandle byteCalculator;
+            try {
+                byteCalculator = MethodHandles.insertArguments(lookup.findStatic(
+                        FastCraftingPlanner.class, "computeBytes", MethodType.methodType(
+                                long.class, CraftPlan.class, Map.class, Map.class, boolean.class)), 3, false);
+            } catch (NoSuchMethodException baseline) {
+                byteCalculator = lookup.findStatic(FastCraftingPlanner.class, "computeBytes",
+                        MethodType.methodType(long.class, CraftPlan.class, Map.class, Map.class));
+            }
+            var computeBytes = byteCalculator;
             var convert = lookup.findStatic(FastCraftingPlanner.class, "toAe2Plan",
                     MethodType.methodType(appeng.crafting.CraftingPlan.class, AEKey.class, long.class,
                             CraftPlan.class, boolean.class, boolean.class, Map.class, long.class,
@@ -90,11 +101,43 @@ public final class GamePlanConversionBench {
                         Set.of(), new ChildCraftingSimulationState(network), null);
             }, 1);
         }
+        runAlternatives();
+    }
+
+    private static void runAlternatives() throws Throwable {
+        AEKey output = new TestKey("alternative-target");
+        AEKey raw = new TestKey("alternative-raw");
+        AEKey other = new TestKey("alternative-other");
+        var first = new FakePattern(output, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(raw, 1))});
+        var second = new FakePattern(output, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(other, 2))});
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.insert(raw, 100, Actionable.MODULATE);
+        inventory.insert(other, 100, Actionable.MODULATE);
+        var network = new ChildCraftingSimulationState(inventory);
+        var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getCraftingFor" -> output.equals(arguments[0]) ? List.of(first, second) : List.of();
+                    case "getCraftables" -> Set.of(output);
+                    case "canEmitFor" -> false;
+                    case "getFuzzyCraftable" -> null;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        run("game-alternatives-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                service, network, null, output, 1, false), 1);
+        run("game-alternatives-probes2", () -> {
+            var session = new FastCraftingPlanner.CalculationSession();
+            for (int amount = 1; amount <= 2; amount++) sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, output, amount, false, null, session);
+        }, 2);
     }
 
     @FunctionalInterface private interface Operation { void run() throws Throwable; }
 
     private static void run(String name, Operation operation, int probes) throws Throwable {
+        if (!name.startsWith(scenarioPrefix)) return;
         int batch = 10_000;
         long thread = Thread.currentThread().threadId();
         long warmupStarted = System.nanoTime();

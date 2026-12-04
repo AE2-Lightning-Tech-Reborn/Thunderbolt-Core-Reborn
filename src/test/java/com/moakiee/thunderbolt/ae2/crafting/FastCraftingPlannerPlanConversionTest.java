@@ -343,6 +343,76 @@ class FastCraftingPlannerPlanConversionTest {
         assertFalse(com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports.isPreview(attempt.plan()));
     }
 
+    @ParameterizedTest
+    @CsvSource({"0, 42, 24", "1, 17, 16"})
+    void unusedSiblingInputsAreChargedOnlyWhenTheirOutputIsCrafted(
+            long intermediateStock, long nodeAndFiringBytes, long requestBytes) {
+        var target = new FakePattern(TARGET, new IPatternDetails.IInput[] {new FakeInput(new GenericStack(A, 1))});
+        var selected = new FakePattern(A, new IPatternDetails.IInput[] {new FakeInput(new GenericStack(C, 1))});
+        var unused = new FakePattern(A, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(D, 1)), new FakeInput(new GenericStack(E, 1))});
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(A, intermediateStock, Actionable.MODULATE);
+        inventory.insert(C, 1, Actionable.MODULATE);
+        var attempt = FastCraftingPlanner.tryAttempt(service(Map.of(
+                TARGET, List.of(target), A, List.of(selected, unused))),
+                new ChildCraftingSimulationState(inventory), null, TARGET, 1, false);
+        assertTrue(attempt.handled());
+        assertFalse(attempt.plan().simulation());
+        assertEquals(nodeAndFiringBytes + (long) Math.ceil(
+                (double) requestBytes / A.getType().getAmountPerByte()), attempt.plan().bytes());
+        assertEquals(1L, attempt.plan().patternTimes().get(target));
+        assertEquals(intermediateStock == 0 ? 1L : 0L,
+                attempt.plan().patternTimes().getOrDefault(selected, 0L));
+        assertFalse(attempt.plan().patternTimes().containsKey(unused));
+        assertEquals(1L, attempt.plan().usedItems().get(intermediateStock == 0 ? C : A));
+    }
+
+    @Test
+    void unusedSiblingCountUsesPhysicalIdentityAndIgnoresZeroFirings() throws Exception {
+        var slots = new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(A, 1)), new FakeInput(new GenericStack(B, 1))};
+        var selected = new FakePattern(TARGET, slots);
+        var equalSibling = new FakePattern(TARGET, slots);
+        assertEquals(selected, equalSibling);
+        Set<IPatternDetails> sources = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        sources.add(selected);
+        sources.add(equalSibling);
+        var first = new CraftPattern<>(TARGET, 1, List.of(CraftInput.of(A, 1)), selected);
+        var second = new CraftPattern<>(TARGET, 1, List.of(CraftInput.of(B, 1)), selected);
+        var zero = new CraftPattern<>(TARGET, 1, List.of(CraftInput.of(A, 1)), equalSibling);
+        var internal = new CraftPlan<>(true, true, Map.of(first, 1L, second, 1L, zero, 0L),
+                Map.of(), Map.of(), Map.of(), Map.of(TARGET, 2L, A, 1L, B, 1L), 3, false);
+        Method count = FastCraftingPlanner.class.getDeclaredMethod(
+                "unusedAlternativeNodeCount", CraftPlan.class, Map.class);
+        count.setAccessible(true);
+        assertEquals(2L, count.invoke(null, internal, Map.of(TARGET, sources)));
+        assertEquals(0L, count.invoke(null, internal, Map.of(TARGET, Set.of(selected))));
+        assertEquals(0L, count.invoke(null, internal, Map.of(A, sources)));
+        var allSelected = new CraftPlan<>(true, true, Map.of(first, 1L, second, 1L, zero, 1L),
+                Map.of(), Map.of(), Map.of(), internal.grossDemand(), 3, false);
+        assertEquals(0L, count.invoke(null, allSelected, Map.of(TARGET, sources)));
+    }
+
+    @Test
+    void unusableSiblingStillContributesItsDeclaredInputNode() {
+        var target = new FakePattern(TARGET, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(A, 1))});
+        var selected = new FakePattern(A, new IPatternDetails.IInput[] {
+                new FakeInput(new GenericStack(C, 1))});
+        var unusable = new FakePattern(A, new IPatternDetails.IInput[] {new FakeInput()});
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(C, 1, Actionable.MODULATE);
+        var attempt = FastCraftingPlanner.tryAttempt(service(Map.of(
+                TARGET, List.of(target), A, List.of(selected, unusable))),
+                new ChildCraftingSimulationState(inventory), null, TARGET, 1, false);
+        assertTrue(attempt.handled());
+        assertFalse(attempt.plan().simulation());
+        assertEquals(34L + (long) Math.ceil(24.0 / A.getType().getAmountPerByte()), attempt.plan().bytes());
+        assertEquals(1L, attempt.plan().patternTimes().get(selected));
+        assertFalse(attempt.plan().patternTimes().containsKey(unusable));
+    }
+
     private static appeng.api.networking.crafting.ICraftingService service(
             Map<AEKey, List<IPatternDetails>> patterns) {
         return service(patterns, Set.of());
