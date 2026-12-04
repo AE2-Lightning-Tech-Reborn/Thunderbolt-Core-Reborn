@@ -79,7 +79,8 @@ $commonOrderCp = Get-Content -Raw build/planner-compare/current/classpath.txt
 $commonOrderClasses = 'build/common-order-bench-classes'
 New-Item -ItemType Directory -Path $commonOrderClasses -Force | Out-Null
 & "$env:JAVA_HOME/bin/javac.exe" --release 21 -proc:none -cp $commonOrderCp -d $commonOrderClasses `
-    scripts/awr-benchmark/CommonOrdersBench.java scripts/awr-benchmark/GamePlanConversionBench.java
+    scripts/awr-benchmark/CommonOrdersBench.java scripts/awr-benchmark/GamePlanConversionBench.java `
+    scripts/awr-benchmark/MaterialFootprintBench.java
 
 & "$env:JAVA_HOME/bin/java.exe" -Xmx3g -Xbatch -XX:ActiveProcessorCount=1 `
     -cp "$commonOrderClasses;$commonOrderCp" `
@@ -90,3 +91,5 @@ New-Item -ItemType Directory -Path $commonOrderClasses -Force | Out-Null
 ```
 
 `CommonOrdersBench` accepts an optional scenario prefix (such as `chain8-` or `midstock-`, with an optional `desc` second argument to reverse `midstock-` depths) to select matching fixtures. `GamePlanConversionBench` also includes two-source, two-candidate fuzzy, intermediate-stock (`game-midstock-`), combination-enumeration (`game-combos-`), byproduct (`game-byproducts-`), and catalog-scaling (`game-catalog`) fixtures, with complete multi-amount sequences; each sequence starts a new calculation session so repeated measurements do not exhaust a shared search budget. An optional scenario prefix, such as `game-alternatives`, `game-fuzzy`, `game-midstock-`, `game-combos-`, `game-byproducts-`, or `game-catalog`, selects matching rows (a second `desc` argument reverses catalog sizes). `GamePlanConversionBench skip-projection` skips projection only in its isolated conversion fixture for the documented experiment; complete `tryAttempt` measurements always execute the supplied revision's production code. Filter JSON scenario rows when the game libraries also write console logging.
+
+`MaterialFootprintBench.java` uses the same classpath and JSON batch format to measure the indexed material-equivalence build. It covers 1, 8, 1,024 and 8,192 outputs with four routes each, with none, half, or all routes excluded by byproducts or container remainders. Before timing, it checks every route's classification and equal ordinary-route signatures, then collects the reused graph so both revisions start with collected objects. Graph construction, validation and that collection are outside the measured build. Batch sizes are 100,000 / 50,000 / 500 / 100 for the four output counts; warmup and sample counts match the game fixtures. An optional prefix such as `footprint-8192-excluded4` selects one case. A positive second argument, such as `4`, multiplies the capacity hint while retaining the same actual routes. Use the public-planner workload suite alongside this isolated measurement; [the continuous optimization record](../../docs/v2-solver-continuous-optimization-progress.zh-CN.md) records both results.

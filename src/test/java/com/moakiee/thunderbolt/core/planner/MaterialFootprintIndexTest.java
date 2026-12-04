@@ -241,6 +241,42 @@ class MaterialFootprintIndexTest {
         assertThrows(UnsupportedOperationException.class, indexed::clear);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void indexedExcludedRoutesReturnReadOnlyEmptyMapAndCheckCancellationBeforePublication() {
+        var byproduct = new CraftPattern<>("target", 1, List.of(CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("side", 1)), null);
+        var returned = new CraftPattern<>("target", 1, List.of(CraftInput.returned("tool", 1)), null);
+        var host = new CraftPattern<>("target", 1, List.of(CraftInput.returnedFrom("tool", 1,
+                new ReusableStockSource("host", "pool"))), null);
+        var routes = List.of(byproduct, returned, host);
+        var graph = CraftGraph.<String>builder().pattern(byproduct).pattern(returned).pattern(host).build();
+        var order = List.of("target", "raw", "side", "tool");
+        var selected = Map.of("target", routes);
+        var ids = Map.of("target", 0, "raw", 1, "side", 2, "tool", 3);
+        List<CraftPattern<String>>[] byId = new List[] {routes, List.of(), List.of(), List.of()};
+        var index = MaterialFootprintIndex.build(graph, order, selected, ids, byId, routes.size());
+        assertTrue(index.isEmpty());
+        assertEquals(MaterialFootprintIndex.build(graph, order, selected), index);
+        assertThrows(UnsupportedOperationException.class, index::clear);
+
+        var exit = new PlanningExitException("attempt ended before empty footprint publication");
+        int[] checkpoints = {0};
+        var context = new PlanningAttemptContext() {
+            @Override public long deadlineNanos() { return Long.MAX_VALUE; }
+            @Override public void checkpoint() {
+                if (++checkpoints[0] == 2) throw exit;
+            }
+            @Override public void report(PlanningDiagnosticSnapshot snapshot) { }
+        };
+        try (var ignored = PlanningCancellation.bind(context)) {
+            assertSame(exit, assertThrows(PlanningExitException.class, () ->
+                    MaterialFootprintIndex.build(graph, order, selected, ids, byId, routes.size())));
+        }
+        assertEquals(2, checkpoints[0]);
+        assertTrue(index.isEmpty());
+    }
+
     private static CraftPattern<String> ordinary(String output, String input) {
         return new CraftPattern<>(output, 1, List.of(CraftInput.of(input, 1)), null);
     }
