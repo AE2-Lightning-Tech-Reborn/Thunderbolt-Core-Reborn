@@ -99,4 +99,51 @@
 - Full 556 普通 + 1 S3 大数请求零 `invalid` / `false-positive` / `error` / `replay-inconclusive`；全量 `./gradlew test` 通过。
 
 ### 结论
-推迟直接原料索引不仅显著降低 ATM 无读取方向开销（`leaves/37246/1` 中位 `-14.09%`、P95 `-18.85%`、分配 `-3.18%`），还避免了多切向重试中未进入递归剪枝方向的重复建表（`recipes-small` 4 笔中位降 `10%–17%`、P95 降 `23%–43%`、分配降 `3.2%–4.1%`），S3 `warehouse/25963/1` 与 S4 百万件订单 P95 均无退步，验收合入。
+推迟直接原料索引不仅显著降低 ATM 无读取方向开销（`leaves/37246/1` 中位 `-14.09%`、P95 `-18.85%`、分配 `-3.18%`），还避免了多切向重试中未进入递归剪枝方向的重复建表（`recipes-small` 4 笔中位降 `10%–17%`、P95 降 `23%–43%`、分配降 `3.2%–4.1%`），S3 `warehouse/25963/1` 与 S4 百万件订单 P95 均无退步，验收合入（提交 `f03ea19`）。
+
+---
+
+## 阶段 3：稀疏修复与大数诊断分别按样本评估
+
+### 3a. 稀疏修复位图扫描（`LinearRepairWorkspace.runSweep`）—— 量化后不合入
+
+在 Core 12 全部 12 笔请求上插桩统计 `allocationRepair` 与 `runSweep` 的真实轮数、页分配、槽访问与正需求密度：
+
+| 数据集 | 修复调用数 | 总扫描轮数 | `runSweep` 累计耗时 (ms) | 已分配页 / 总页 | 访问槽数 | 正需求槽数 | 正需求密度 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `recipes-atm` / `recipes-nast` / `batch-frontier` | 0 | 0 | 0.00 | — | 0 | 0 | — |
+| `stress-layered-s3` | 1 | 64 | 54.56 | 704 / 704 | 42,880 | 42,787 | **99.8%** |
+| `stress-tag-contention-s3` | 14 | 132 | 24.74 | 528 / 528 | 25,476 | 25,476 | **100.0%** |
+| `stress-byproduct-mesh-s3` | 3 | 192 | 81.82 | 2,688 / 2,688 | 159,936 | 159,936 | **100.0%** |
+| `stress-feedback-rings-s3` | 16 | 27 | 13.59 | 454 / 454 | 28,279 | 14,662 | **51.8%** |
+| `stress-exact-cover-s3` | 2 | 65 | 18.74 | 130 / 130 | 4,875 | 4,875 | **100.0%** |
+| `industrial-pack-s3`（3 笔，总 ~7,030 ms） | 41 | 2,397 | 343.15 | 19,787 / 24,951 | 1,174,820 | 352,799 | **30.0%** |
+
+- 结论：除未进入修复的请求外，结构图正需求密度高达 `51.8%–100.0%`，工业 S3 全部修复扫描仅占总耗时 `4.9%` 且每 64 槽页平均有 `19.2` 个正需求槽（属于密集页，空槽跳过节省量低于 1 ms）。不满足“修复本身占时且多数槽位空闲”的前提，**保留现有顺序页扫描，不引入位图复杂度**。
+
+### 3b. 精确诊断减少短配方分配（`planExactDiagnostic` / `ExactDiagnosticPlanner`）
+
+#### 1. 基线三阶段拆解（工业 S3 量子计算机 `exact-frontier/25967/9223372036854775809`，JDK 21，预热后稳定轮）
+- **阶段 A（`planDetailed` 准备 `PreparedGraph`）**：`1,802–2,200 ms`，`440 MiB`
+- **阶段 B1（`planExactDiagnostic` 构造全图 `reusable` Map）**：`39–41 ms`，`63.6 MiB`（全图 264,443 条配方中 182,023 条无副产物却全部构造 `HashSet` 与 `Set.copyOf`）
+- **阶段 B2（`ExactDiagnosticPlanner.plan`，实际执行 2,917 条配方）**：`96–114 ms`，`134.3 MiB`（`buildCapacity` 与 `supported` 为全图 264,443 条配方逐条分配 `HashMap`，0/1 候选复制 `ArrayList`，多路线排序在比较器中反复调用 `supported`）
+- **阶段 C（`BigExecutionProgram.certify` 执行证书）**：`642–664 ms`，`1,964 MiB`（`verified=false`）
+
+#### 2. 改动摘要
+- [CraftPlannerV2.java](../src/main/java/com/moakiee/thunderbolt/core/crafting/planner/CraftPlannerV2.java)：`planExactDiagnostic` 直接将 `prepared.suppressedPositiveFeedbackOutputs` 传给 `ExactDiagnosticPlanner`，省去全图 26.4 万条配方的 `reusable` 映射构建。
+- [ExactDiagnosticPlanner.java](../src/main/java/com/moakiee/thunderbolt/core/crafting/planner/ExactDiagnosticPlanner.java)：
+  - 0 与 1 候选直接处理，不复制 `ArrayList`、不排序；2 候选直接比较，3+ 候选预计算排序分数并按原索引稳定降序排序，首路执行后其余路线按更新后的需求、余量与私有库存动态重算可执行次数。
+  - `buildCapacity` 与 `supported` 对短配方（`<= 8` 输入槽）采用零分配重复普通输入合并，仅在 `> 8` 槽时按需创建 `HashMap`；容量/支持度归零提前返回；不向 `capacity` 写入零条目，仅在发生余量扣减时更新 `surplus`；无 bootstrap 预留的副产物省略多余 `BigInteger` 运算。
+- [ExactDiagnosticPlannerTest.java](../src/test/java/com/moakiee/thunderbolt/core/crafting/planner/ExactDiagnosticPlannerTest.java)：补充同键多路线同分保序、首路扣料后次路动态重算、短/长配方重复普通输入槽及私有种子扣减测试。
+
+#### 3. 性能验收（相对阶段 2 `f03ea19`，工业 S3 量子计算机 `2^63 + 1`，JDK 21，全 P-core，独立 JVM A/B/B/A）
+
+| 口径 | 阶段 2 中位 (ms) | 阶段 3b 中位 (ms) | 中位变化 | 阶段 2 P95 (ms) | 阶段 3b P95 (ms) | P95 变化 | 阶段 2 分配 (MiB) | 阶段 3b 分配 (MiB) | 分配变化 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 纯 `planExactDiagnostic`（B1+B2，2 预热 + 5 测量 × A/B/B/A） | 125.11 | 49.50 | **-60.4%** | 131.09 | 56.70 | **-56.8%** | 193.68 | 24.68 | **-87.3%** |
+| 端到端 `AwrBigBench`（`BigCraftingPlanner.plan`，1 预热 + 3 测量 × A/B/B/A） | 2,851.46 | 2,653.78 | **-6.93%** | 3,355.47 | 3,051.68 | **-9.05%** | 2,024.76 | 1,944.62 | **-3.96%** |
+
+- 正确性与回归：S3 `2^63 + 1` 订单的 `firings`、`usedStock`、`missing`、`grossDemand` 与 `incomplete` 哈希指纹（`f555e522ce669df9`）在 A/B 间 100% 比特级一致；全量 `./gradlew test` 与工具链自检全部通过。
+
+### 结论
+阶段 3a 经实测不满足稀疏前提予以放弃；阶段 3b 将精确诊断核心阶段分配压缩 **-87.3%**、耗时压缩 **-60.4%**，并带动端到端 S3 `2^63 + 1` 中位耗时 **-6.93%**、P95 **-9.05%**、分配 **-3.96%**，验收合入。

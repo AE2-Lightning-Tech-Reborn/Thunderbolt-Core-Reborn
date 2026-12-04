@@ -607,19 +607,9 @@ public final class CraftPlannerV2<K> {
             return new ExactCraftPlan<>(Map.of(), Map.of(), Map.of(target, amount),
                     Map.of(target, amount), true);
         }
-        Map<CraftPattern<K>, Set<K>> reusable = new IdentityHashMap<>();
-        for (var candidates : prepared.patternsByOutput.values()) {
-            for (var pattern : candidates) {
-                Set<K> keys = new HashSet<>();
-                for (var output : pattern.byproducts()) {
-                    if (!prepared.suppressedPositiveFeedbackOutputs
-                            .getOrDefault(pattern, Set.of()).contains(output.key())) keys.add(output.key());
-                }
-                reusable.put(pattern, Set.copyOf(keys));
-            }
-        }
         return new ExactDiagnosticPlanner<>(graph, prepared.byproductSchedule.order(),
-                prepared.patternsByOutput, reusable, prepared.linearContainerBootstrapReserves, emitted)
+                prepared.patternsByOutput, prepared.suppressedPositiveFeedbackOutputs,
+                prepared.linearContainerBootstrapReserves, emitted)
                 .plan(target, amount, prepared.seedOrdered || !prepared.cutOutputs.isEmpty()
                         || prepared.contendedOutputCount > 0);
     }

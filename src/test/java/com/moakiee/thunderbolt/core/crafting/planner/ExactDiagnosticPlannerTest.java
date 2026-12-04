@@ -243,4 +243,62 @@ class ExactDiagnosticPlannerTest {
         assertEquals(expected.firingsByOutput, actualFirings);
         return plan;
     }
+
+    @Test
+    void multiRouteTieOrderDynamicRecomputationByproductsAndPrivateSeedsRemainExact() {
+        // 1. Tie-breaking preserves original registration order and dynamically recomputes shared stock
+        //    after the first selected route fires.
+        CraftPattern<String> r1 = new CraftPattern<>("T", 1, List.of(CraftInput.of("shared", 2), CraftInput.of("a", 1)), "r1");
+        CraftPattern<String> r2 = new CraftPattern<>("T", 1, List.of(CraftInput.of("shared", 2), CraftInput.of("b", 1)), "r2");
+        CraftPattern<String> r3 = new CraftPattern<>("T", 1, List.of(CraftInput.of("c", 1)), "r3");
+        var graph = CraftGraph.<String>builder()
+                .pattern(r1).pattern(r2).pattern(r3)
+                .stock("shared", 6) // supports 3 firings of r1 OR 3 of r2; after r1 takes 6, r2 must drop to 0!
+                .stock("a", 10)
+                .stock("b", 10)
+                .stock("c", 2)
+                .build();
+        var plan = solve(graph, "T", BigInteger.valueOf(7));
+        // Order: r1 (score 3), r2 (score 3, tie keeps r1 first), r3 (score 2).
+        // r1 fires 3 -> consumes shared=6, a=3. remaining=4.
+        // r2 recomputed with shared=0 -> supported=0 (must NOT reuse stale score 3!).
+        // r3 recomputed with c=2 -> fires 2, remaining=2.
+        // fallback fires r1 for remaining 2 -> total r1=5, missing shared=4.
+        assertEquals(BigInteger.valueOf(5), plan.firings().get(r1));
+        assertNull(plan.firings().get(r2));
+        assertEquals(BigInteger.valueOf(2), plan.firings().get(r3));
+        assertEquals(Map.of("shared", BigInteger.valueOf(4)), plan.missing());
+
+        // 2. Duplicate normal input slots in both short (<= 8) and wide (> 8) patterns.
+        CraftPattern<String> dupShort = new CraftPattern<>("D", 1,
+                List.of(CraftInput.of("iron", 2), CraftInput.of("iron", 3)), "dup-short");
+        var dupWideInputs = new java.util.ArrayList<CraftInput<String>>();
+        for (int i = 0; i < 10; i++) dupWideInputs.add(CraftInput.of(i % 2 == 0 ? "iron" : "coal", 1));
+        CraftPattern<String> dupWide = new CraftPattern<>("D", 1, dupWideInputs, "dup-wide");
+        var dupGraph = CraftGraph.<String>builder()
+                .pattern(dupShort).pattern(dupWide)
+                .stock("iron", 15).stock("coal", 20).build();
+        var dupPlan = solve(dupGraph, "D", BigInteger.valueOf(4));
+        // dupShort needs 5 iron/firing -> supports 3; dupWide needs 5 iron + 5 coal -> supports 3.
+        // Tie preserves dupShort first -> fires 3 (uses 15 iron), remaining=1; dupWide recomputed=0; fallback dupShort +1.
+        assertEquals(BigInteger.valueOf(4), dupPlan.firings().get(dupShort));
+        assertNull(dupPlan.firings().get(dupWide));
+        assertEquals(Map.of("iron", BigInteger.valueOf(5)), dupPlan.missing());
+
+        // 3. Private seed deduction after first route dynamically updates subsequent candidate eligibility.
+        var source = new com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource("host", "pool");
+        CraftPattern<String> s1 = new CraftPattern<>("S", 1,
+                List.of(CraftInput.returnedFrom("seed", 1, source), CraftInput.of("x", 1)), "s1");
+        CraftPattern<String> s2 = new CraftPattern<>("S", 1,
+                List.of(CraftInput.returnedFrom("seed", 2, source), CraftInput.of("y", 1)), "s2");
+        var seedGraph = CraftGraph.<String>builder()
+                .pattern(s1).pattern(s2)
+                .reusableStock("host", "seed", 1)
+                .reusableStockRoute(source, "seed", List.of("seed"))
+                .stock("x", 3).stock("y", 10).build();
+        var seedPlan = solve(seedGraph, "S", BigInteger.valueOf(5));
+        assertEquals(BigInteger.valueOf(5), seedPlan.firings().get(s1));
+        assertNull(seedPlan.firings().get(s2));
+        assertEquals(Map.of("x", BigInteger.valueOf(2)), seedPlan.missing());
+    }
 }

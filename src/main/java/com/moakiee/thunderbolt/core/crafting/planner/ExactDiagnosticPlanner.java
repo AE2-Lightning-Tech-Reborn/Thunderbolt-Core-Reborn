@@ -1,7 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.math.BigInteger;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -16,10 +16,11 @@ import java.util.Set;
  */
 final class ExactDiagnosticPlanner<K> {
     private static final BigInteger ZERO = BigInteger.ZERO;
+    private static final int SMALL_INPUT_LIMIT = 8;
     private final CraftGraph<K> graph;
     private final List<K> order;
     private final Map<K, List<CraftPattern<K>>> patterns;
-    private final Map<CraftPattern<K>, Set<K>> reusableByproducts;
+    private final Map<CraftPattern<K>, Set<K>> suppressedByproducts;
     private final Map<CraftPattern<K>, Map<K, Long>> bootstrap;
     private final Set<K> emitted;
     private final Map<K, BigInteger> capacity = new HashMap<>();
@@ -35,12 +36,12 @@ final class ExactDiagnosticPlanner<K> {
 
     ExactDiagnosticPlanner(CraftGraph<K> graph, List<K> order,
             Map<K, List<CraftPattern<K>>> patterns,
-            Map<CraftPattern<K>, Set<K>> reusableByproducts,
+            Map<CraftPattern<K>, Set<K>> suppressedByproducts,
             Map<CraftPattern<K>, Map<K, Long>> bootstrap, Set<K> emitted) {
         this.graph = graph;
         this.order = order;
         this.patterns = patterns;
-        this.reusableByproducts = reusableByproducts;
+        this.suppressedByproducts = suppressedByproducts;
         this.bootstrap = bootstrap;
         this.emitted = emitted;
         graph.reusableStock().forEach((key, value) -> privateLeft.put(key, BigInteger.valueOf(value)));
@@ -49,37 +50,110 @@ final class ExactDiagnosticPlanner<K> {
     ExactCraftPlan<K> plan(K target, BigInteger amount, boolean incomplete) {
         buildCapacity();
         need.put(target, amount);
-        for (K key : order) {
+        for (int idx = 0, orderLen = order.size(); idx < orderLen; idx++) {
             PlanningCancellation.check();
-            BigInteger requested = get(need, key);
-            if (requested.signum() == 0) continue;
+            K key = order.get(idx);
+            BigInteger requested = need.get(key);
+            if (requested == null || requested.signum() == 0) continue;
             gross.put(key, requested);
-            BigInteger fromSurplus = requested.min(get(surplus, key));
-            surplus.put(key, get(surplus, key).subtract(fromSurplus));
-            BigInteger remaining = requested.subtract(fromSurplus);
-            BigInteger fromStock = emitted.contains(key) ? remaining : remaining.min(graph.exactStock(key));
-            if (fromStock.signum() > 0) used.put(key, fromStock);
-            remaining = remaining.subtract(fromStock);
+            BigInteger remaining = requested;
+            if (!surplus.isEmpty()) {
+                BigInteger availSurplus = surplus.get(key);
+                if (availSurplus != null && availSurplus.signum() > 0) {
+                    BigInteger fromSurplus = remaining.min(availSurplus);
+                    BigInteger left = availSurplus.subtract(fromSurplus);
+                    if (left.signum() == 0) surplus.remove(key);
+                    else surplus.put(key, left);
+                    remaining = remaining.subtract(fromSurplus);
+                }
+            }
+            if (remaining.signum() > 0) {
+                BigInteger fromStock = emitted.contains(key) ? remaining : remaining.min(graph.exactStock(key));
+                if (fromStock.signum() > 0) {
+                    used.put(key, fromStock);
+                    remaining = remaining.subtract(fromStock);
+                }
+            }
             if (remaining.signum() == 0) continue;
-            List<CraftPattern<K>> candidates = new ArrayList<>(patterns.getOrDefault(key, List.of()));
-            if (candidates.isEmpty()) {
+            List<CraftPattern<K>> rawCandidates = patterns.get(key);
+            if (rawCandidates == null || rawCandidates.isEmpty()) {
                 missing.put(key, remaining);
                 continue;
             }
-            BigInteger demand = remaining;
-            candidates.sort((a, b) -> supported(b, demand, true).compareTo(supported(a, demand, true)));
-            for (CraftPattern<K> pattern : candidates) {
-                if (remaining.signum() == 0) break;
-                BigInteger times = supported(pattern, remaining, true);
-                if (times.signum() == 0) continue;
-                BigInteger allocated = times.multiply(pattern.exactOutputAmount()).min(remaining);
-                fire(pattern, times, allocated);
-                remaining = remaining.subtract(allocated);
+            int candCount = rawCandidates.size();
+            if (candCount == 1) {
+                CraftPattern<K> only = rawCandidates.get(0);
+                BigInteger times = supported(only, remaining, true);
+                if (times.signum() > 0) {
+                    BigInteger allocated = times.multiply(only.exactOutputAmount()).min(remaining);
+                    fire(only, times, allocated);
+                    remaining = remaining.subtract(allocated);
+                }
+                if (remaining.signum() > 0) {
+                    fire(only, ceilDiv(remaining, only.exactOutputAmount()), remaining);
+                }
+                continue;
+            }
+            if (candCount == 2) {
+                CraftPattern<K> p0 = rawCandidates.get(0);
+                CraftPattern<K> p1 = rawCandidates.get(1);
+                BigInteger s0 = supported(p0, remaining, true);
+                BigInteger s1 = supported(p1, remaining, true);
+                CraftPattern<K> first, second;
+                BigInteger firstScore, secondScore;
+                if (s0.compareTo(s1) >= 0) {
+                    first = p0; firstScore = s0;
+                    second = p1; secondScore = s1;
+                } else {
+                    first = p1; firstScore = s1;
+                    second = p0; secondScore = s0;
+                }
+                if (firstScore.signum() > 0) {
+                    BigInteger allocated = firstScore.multiply(first.exactOutputAmount()).min(remaining);
+                    fire(first, firstScore, allocated);
+                    remaining = remaining.subtract(allocated);
+                    if (remaining.signum() > 0) {
+                        BigInteger times = supported(second, remaining, true);
+                        if (times.signum() > 0) {
+                            BigInteger alloc2 = times.multiply(second.exactOutputAmount()).min(remaining);
+                            fire(second, times, alloc2);
+                            remaining = remaining.subtract(alloc2);
+                        }
+                    }
+                }
+                if (remaining.signum() > 0) {
+                    // As in V2's diagnostic fallback, keep one concrete route and propagate its
+                    // entire shortfall to leaves. Never loop over individual recipe executions.
+                    fire(first, ceilDiv(remaining, first.exactOutputAmount()), remaining);
+                }
+                continue;
+            }
+            BigInteger[] scores = new BigInteger[candCount];
+            Integer[] indices = new Integer[candCount];
+            for (int i = 0; i < candCount; i++) {
+                scores[i] = supported(rawCandidates.get(i), remaining, true);
+                indices[i] = i;
+            }
+            Arrays.sort(indices, (ia, ib) -> scores[ib].compareTo(scores[ia]));
+            int firstIdx = indices[0];
+            if (scores[firstIdx].signum() > 0) {
+                boolean stateChanged = false;
+                for (int i = 0; i < candCount; i++) {
+                    if (remaining.signum() == 0) break;
+                    int idxCand = indices[i];
+                    CraftPattern<K> pattern = rawCandidates.get(idxCand);
+                    BigInteger times = stateChanged ? supported(pattern, remaining, true) : scores[idxCand];
+                    if (times.signum() == 0) continue;
+                    BigInteger allocated = times.multiply(pattern.exactOutputAmount()).min(remaining);
+                    fire(pattern, times, allocated);
+                    remaining = remaining.subtract(allocated);
+                    stateChanged = true;
+                }
             }
             if (remaining.signum() > 0) {
                 // As in V2's diagnostic fallback, keep one concrete route and propagate its
                 // entire shortfall to leaves. Never loop over individual recipe executions.
-                CraftPattern<K> route = candidates.get(0);
+                CraftPattern<K> route = rawCandidates.get(firstIdx);
                 fire(route, ceilDiv(remaining, route.exactOutputAmount()), remaining);
             }
         }
@@ -105,73 +179,149 @@ final class ExactDiagnosticPlanner<K> {
                 continue;
             }
             BigInteger total = graph.exactStock(key);
-            for (CraftPattern<K> pattern : patterns.getOrDefault(key, List.of())) {
-                BigInteger bound = null; // Explicit infinity, never a large finite sentinel.
-                Map<K, BigInteger> perFiring = new HashMap<>();
-                for (CraftInput<K> input : pattern.inputs()) {
-                    if (unlimited.contains(input.key())) continue;
-                    BigInteger available = get(capacity, input.key());
-                    if (input.reusableStockSource() != null) {
-                        for (K actual : graph.reusableStockCandidates(input.reusableStockSource(), input.key())) {
-                            available = available.add(BigInteger.valueOf(graph.reusableStock(
-                                    input.reusableStockSource().storageScope(), actual)));
-                        }
+            List<CraftPattern<K>> keyPatterns = patterns.get(key);
+            if (keyPatterns != null) {
+                boolean becameUnlimited = false;
+                for (int p = 0, pLen = keyPatterns.size(); p < pLen; p++) {
+                    CraftPattern<K> pattern = keyPatterns.get(p);
+                    BigInteger bound = patternCapacityBound(pattern);
+                    if (bound == null) {
+                        unlimited.add(key);
+                        becameUnlimited = true;
+                        break;
                     }
-                    if (!input.returned()) {
-                        perFiring.merge(input.key(), input.exactAmount(), BigInteger::add);
-                        BigInteger candidate = available.divide(perFiring.get(input.key()));
-                        bound = bound == null ? candidate : bound.min(candidate);
-                    } else if (input.uses() == CraftInput.INFINITE_USES) {
-                        if (available.compareTo(input.exactAmount()) < 0) bound = ZERO;
-                    } else {
-                        BigInteger candidate = available.divide(input.exactAmount())
-                                .multiply(BigInteger.valueOf(input.uses()));
-                        bound = bound == null ? candidate : bound.min(candidate);
+                    if (bound.signum() > 0) {
+                        total = checked(total.add(bound.multiply(pattern.exactOutputAmount())));
                     }
                 }
-                if (bound == null) {
-                    unlimited.add(key);
-                    break;
-                }
-                total = checked(total.add(bound.multiply(pattern.exactOutputAmount())));
+                if (becameUnlimited) continue;
             }
-            capacity.put(key, total);
+            if (total.signum() > 0) {
+                capacity.put(key, total);
+            }
         }
+    }
+
+    private BigInteger patternCapacityBound(CraftPattern<K> pattern) {
+        List<CraftInput<K>> inputs = pattern.inputs();
+        int sLen = inputs.size();
+        BigInteger bound = null; // Explicit infinity, never a large finite sentinel.
+        Map<K, BigInteger> perFiring = null;
+        for (int s = 0; s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
+            K inKey = input.key();
+            if (unlimited.contains(inKey)) continue;
+            BigInteger available = get(capacity, inKey);
+            if (input.reusableStockSource() != null) {
+                for (K actual : graph.reusableStockCandidates(input.reusableStockSource(), inKey)) {
+                    available = available.add(BigInteger.valueOf(graph.reusableStock(
+                            input.reusableStockSource().storageScope(), actual)));
+                }
+            }
+            if (!input.returned()) {
+                if (available.signum() == 0) {
+                    return ZERO;
+                }
+                BigInteger perUnit;
+                if (sLen <= SMALL_INPUT_LIMIT) {
+                    perUnit = cumulativeNormalAmount(inputs, s, inKey, input.exactAmount());
+                } else {
+                    if (perFiring == null) perFiring = new HashMap<>();
+                    perUnit = perFiring.merge(inKey, input.exactAmount(), BigInteger::add);
+                }
+                BigInteger candidate = available.divide(perUnit);
+                if (candidate.signum() == 0) return ZERO;
+                bound = bound == null ? candidate : bound.min(candidate);
+            } else if (input.uses() == CraftInput.INFINITE_USES) {
+                if (available.compareTo(input.exactAmount()) < 0) return ZERO;
+            } else {
+                if (available.signum() == 0) return ZERO;
+                BigInteger candidate = available.divide(input.exactAmount())
+                        .multiply(BigInteger.valueOf(input.uses()));
+                if (candidate.signum() == 0) return ZERO;
+                bound = bound == null ? candidate : bound.min(candidate);
+            }
+        }
+        return bound;
     }
 
     private BigInteger supported(CraftPattern<K> pattern, BigInteger demand, boolean reserved) {
         BigInteger limit = ceilDiv(demand, pattern.exactOutputAmount());
-        Map<K, BigInteger> perFiring = new HashMap<>();
-        for (CraftInput<K> input : pattern.inputs()) {
-            if (unlimited.contains(input.key())) continue;
+        if (limit.signum() == 0) return ZERO;
+        List<CraftInput<K>> inputs = pattern.inputs();
+        int sLen = inputs.size();
+        Map<K, BigInteger> perFiring = null;
+        for (int s = 0; s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
+            K inKey = input.key();
+            if (unlimited.contains(inKey)) continue;
             // Earlier selected recipes can supply a substitute solely as a byproduct. Its
             // standalone capacity is zero, but the live surplus must still win over a missing
             // encoded template when choosing a same-id conversion route.
-            BigInteger available = get(capacity, input.key()).add(get(surplus, input.key()));
-            if (reserved) available = available.subtract(get(need, input.key())).max(ZERO);
+            BigInteger available = get(capacity, inKey);
+            if (!surplus.isEmpty()) {
+                BigInteger sup = surplus.get(inKey);
+                if (sup != null && sup.signum() > 0) available = available.add(sup);
+            }
+            if (reserved) {
+                BigInteger req = need.get(inKey);
+                if (req != null && req.signum() > 0) {
+                    available = available.subtract(req);
+                    if (available.signum() <= 0) available = ZERO;
+                }
+            }
             if (input.reusableStockSource() != null) {
-                for (K actual : graph.reusableStockCandidates(input.reusableStockSource(), input.key())) {
-                    available = available.add(privateLeft.getOrDefault(new ReusableStockKey<>(
-                            input.reusableStockSource().storageScope(), actual), ZERO));
+                for (K actual : graph.reusableStockCandidates(input.reusableStockSource(), inKey)) {
+                    BigInteger priv = privateLeft.get(new ReusableStockKey<>(
+                            input.reusableStockSource().storageScope(), actual));
+                    if (priv != null && priv.signum() > 0) available = available.add(priv);
                 }
             }
             if (!input.returned()) {
-                perFiring.merge(input.key(), input.exactAmount(), BigInteger::add);
-                limit = limit.min(available.divide(perFiring.get(input.key())));
+                if (available.signum() == 0) return ZERO;
+                BigInteger perUnit;
+                if (sLen <= SMALL_INPUT_LIMIT) {
+                    perUnit = cumulativeNormalAmount(inputs, s, inKey, input.exactAmount());
+                } else {
+                    if (perFiring == null) perFiring = new HashMap<>();
+                    perUnit = perFiring.merge(inKey, input.exactAmount(), BigInteger::add);
+                }
+                BigInteger cap = available.divide(perUnit);
+                if (cap.signum() == 0) return ZERO;
+                limit = limit.min(cap);
             } else if (input.uses() == CraftInput.INFINITE_USES) {
                 if (available.compareTo(input.exactAmount()) < 0) return ZERO;
             } else {
-                limit = limit.min(available.divide(input.exactAmount()).multiply(BigInteger.valueOf(input.uses())));
+                if (available.signum() == 0) return ZERO;
+                BigInteger cap = available.divide(input.exactAmount())
+                        .multiply(BigInteger.valueOf(input.uses()));
+                if (cap.signum() == 0) return ZERO;
+                limit = limit.min(cap);
             }
         }
         return limit;
+    }
+
+    /** Zero-allocation cumulative per-firing normal amount for short patterns ({@code <= 8} slots). */
+    private static <K> BigInteger cumulativeNormalAmount(
+            List<CraftInput<K>> inputs, int slot, K key, BigInteger currentAmount) {
+        BigInteger total = currentAmount;
+        for (int prev = 0; prev < slot; prev++) {
+            CraftInput<K> earlier = inputs.get(prev);
+            if (!earlier.returned() && earlier.key().equals(key)) {
+                total = total.add(earlier.exactAmount());
+            }
+        }
+        return total;
     }
 
     private void fire(CraftPattern<K> pattern, BigInteger times, BigInteger allocated) {
         BigInteger previous = fired.getOrDefault(pattern, ZERO);
         BigInteger total = checked(previous.add(times));
         fired.put(pattern, total);
-        for (CraftInput<K> input : pattern.inputs()) {
+        List<CraftInput<K>> inputs = pattern.inputs();
+        for (int i = 0, len = inputs.size(); i < len; i++) {
+            CraftInput<K> input = inputs.get(i);
             BigInteger required = input.unitsForExact(total).subtract(input.unitsForExact(previous));
             if (input.returned() && input.uses() == CraftInput.INFINITE_USES) {
                 Object scope = input.reusableStockSource() == null ? this : input.reusableStockSource().poolScope();
@@ -191,15 +341,27 @@ final class ExactDiagnosticPlanner<K> {
             }
             if (required.signum() > 0) add(need, input.key(), required);
         }
-        Map<K, Long> reserves = bootstrap.getOrDefault(pattern, Map.of());
-        for (CraftOutput<K> output : pattern.byproducts()) {
-            if (!reusableByproducts.getOrDefault(pattern, Set.of()).contains(output.key())) continue;
-            BigInteger reserve = BigInteger.valueOf(reserves.getOrDefault(output.key(), 0L));
-            BigInteger withheld = reserve.subtract(output.exactAmount().multiply(previous)).max(ZERO);
-            BigInteger supply = output.exactAmount().multiply(times).subtract(withheld).max(ZERO);
-            add(surplus, output.key(), supply);
+        List<CraftOutput<K>> byproducts = pattern.byproducts();
+        if (!byproducts.isEmpty()) {
+            Set<K> suppressed = suppressedByproducts.get(pattern);
+            Map<K, Long> reserves = bootstrap.get(pattern);
+            for (int i = 0, len = byproducts.size(); i < len; i++) {
+                CraftOutput<K> output = byproducts.get(i);
+                if (suppressed != null && suppressed.contains(output.key())) continue;
+                long reserveLong = reserves == null ? 0L : reserves.getOrDefault(output.key(), 0L);
+                BigInteger supply;
+                if (reserveLong == 0L) {
+                    supply = output.exactAmount().multiply(times);
+                } else {
+                    BigInteger reserve = BigInteger.valueOf(reserveLong);
+                    BigInteger withheld = reserve.subtract(output.exactAmount().multiply(previous)).max(ZERO);
+                    supply = output.exactAmount().multiply(times).subtract(withheld).max(ZERO);
+                }
+                add(surplus, output.key(), supply);
+            }
         }
-        add(surplus, pattern.output(), pattern.exactOutputAmount().multiply(times).subtract(allocated));
+        BigInteger extra = pattern.exactOutputAmount().multiply(times).subtract(allocated);
+        if (extra.signum() > 0) add(surplus, pattern.output(), extra);
     }
 
     static BigInteger ceilDiv(BigInteger value, BigInteger divisor) {
