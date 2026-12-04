@@ -188,6 +188,7 @@ public final class CraftPlannerV2<K> {
         private PrimaryInputIndex<K> primaryInputIndex;
         private PrimaryInputIndex.DeterministicOrdinaryDag<K> deterministicOrdinaryDag;
         private boolean deterministicOrdinaryDagUsed;
+        boolean deterministicOrdinaryDagCompleted;
         boolean requireFullPreparation;
         private ProducibleRouteOrder.StructuralIndex<K> structuralIndex;
         private CycleAnalysis<K> cycleAnalysis;
@@ -689,6 +690,7 @@ public final class CraftPlannerV2<K> {
             int reachableWork, PlanningSession<K> session) {
         long started = System.nanoTime();
         session.conservativeRingOptimalPlan = null;
+        session.deterministicOrdinaryDagCompleted = false;
         session.validateOwner(graph, target);
         int fallbackLimit = fallbackWorkBudget(reachableWork);
         if (amount <= 0) {
@@ -708,6 +710,7 @@ public final class CraftPlannerV2<K> {
                     long linearNanos = Math.max(0L, now - linearStarted);
                     boolean reused = session.deterministicOrdinaryDagUsed;
                     session.deterministicOrdinaryDagUsed = true;
+                    session.deterministicOrdinaryDagCompleted = !fast.feasible();
                     return new PlanningResult<>(fast, deterministicDiagnostics(
                             reachableWork, searchWorkBudget, fallbackLimit,
                             deterministicDag.keys.length, deterministicDag.patternCount,
@@ -979,10 +982,10 @@ public final class CraftPlannerV2<K> {
     }
 
     /**
-     * Direct topological demand sweep for a strictly layered, single-route ordinary DAG admitted
+     * Direct topological demand sweep for an acyclic, single-route ordinary DAG admitted
      * during entry scanning. Writes only private local arrays and publishes a plan only when every
-     * raw leaf is covered from stock and every quantity and intermediate value stays below
-     * {@link Sat#SAT}. Any shortfall or saturation falls back cleanly to the general planner.
+     * quantity and intermediate value stays below {@link Sat#SAT}. Uncovered raw leaves form
+     * a replenishment witness for the same recipe counts; saturation falls back to general planning.
      */
     @SuppressWarnings("unchecked")
     private static <K> CraftPlan<K> tryDeterministicOrdinaryDag(
@@ -997,9 +1000,6 @@ public final class CraftPlannerV2<K> {
             return new CraftPlan<>(true, true, Map.of(), single, Map.of(), Map.of(), single, 1, false);
         }
         CraftPattern<K>[] patterns = dag.patterns;
-        if (patterns[0] == null) {
-            return null;
-        }
         Object[] keys = dag.keys;
         int n = keys.length;
         int[] inputStarts = dag.inputStarts;
@@ -1032,9 +1032,10 @@ public final class CraftPlannerV2<K> {
                 d -= fromStock;
                 if (d == 0L) continue;
             }
-            CraftPattern<K> pattern = patterns[i];
+            CraftPattern<K> pattern = i < patterns.length ? patterns[i] : null;
             if (pattern == null) {
-                return null;
+                return finishDeterministicOrdinaryShortage(graph, target, amount, dag,
+                        need, used, fired, step, i, d, done, usedCount, firedCount, onlyUsedIdx);
             }
             long outAmt = pattern.outputAmount();
             if (outAmt >= Sat.SAT) return null;
@@ -1090,6 +1091,116 @@ public final class CraftPlannerV2<K> {
             }
         }
         return new CraftPlan<>(true, true, firedMap, usedMap, Map.of(), Map.of(), grossMap, done, false);
+    }
+
+    /** Continues the same sweep after its first leaf deficit; covered orders never enter here. */
+    @SuppressWarnings("unchecked")
+    private static <K> CraftPlan<K> finishDeterministicOrdinaryShortage(
+            CraftGraph<K> graph, K target, long amount, PrimaryInputIndex.DeterministicOrdinaryDag<K> dag,
+            long[] need, long[] used, long[] fired, int missingStep, int missingId, long deficit,
+            int done, int usedCount, int firedCount, int onlyUsedIdx) {
+        Object[] keys = dag.keys;
+        int n = keys.length;
+        CraftPattern<K>[] patterns = dag.patterns;
+        int[] inputStarts = dag.inputStarts;
+        int[] inputKeyIds = dag.inputKeyIds;
+        int[] topoOrder = dag.topoOrder;
+        Map<K, Long> missing = new HashMap<>();
+        missing.put((K) keys[missingId], deficit);
+
+        for (int step = missingStep + 1; step < n; step++) {
+            if ((step & 255) == 0 && step > 0) PlanningCancellation.check();
+            int i = topoOrder == null ? step : topoOrder[step];
+            long d = need[i];
+            if (d <= 0L) continue;
+            if (d >= Sat.SAT) return null;
+            done++;
+            K key = (K) keys[i];
+            long stock = graph.stock(key);
+            if (stock > 0L) {
+                long fromStock = Math.min(d, stock);
+                if (used == null) used = new long[n];
+                used[i] = fromStock;
+                usedCount++;
+                onlyUsedIdx = i;
+                d -= fromStock;
+                if (d == 0L) continue;
+            }
+            CraftPattern<K> pattern = i < patterns.length ? patterns[i] : null;
+            if (pattern == null) {
+                missing.put(key, d);
+                continue;
+            }
+            long outAmt = pattern.outputAmount();
+            if (outAmt >= Sat.SAT) return null;
+            long times = Sat.ceilDiv(d, outAmt);
+            if (times <= 0L || times >= Sat.SAT || Sat.mul(times, outAmt) >= Sat.SAT) return null;
+            fired[i] = times;
+            firedCount++;
+            List<CraftInput<K>> inputs = pattern.inputs();
+            int inStart = inputStarts[i];
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                if ((s & 4095) == 0 && s > 0) PlanningCancellation.check();
+                long inAmt = inputs.get(s).amount();
+                if (inAmt >= Sat.SAT) return null;
+                long req = Sat.mul(inAmt, times);
+                if (req >= Sat.SAT) return null;
+                int inId = inputKeyIds[inStart + s];
+                long nextNeed = Sat.add(need[inId], req);
+                if (nextNeed >= Sat.SAT) return null;
+                need[inId] = nextNeed;
+            }
+        }
+
+        {
+            // The missing witness must also execute with the caller's exact input quantities.
+            // Validate only after a shortage so covered orders keep their bounded-arithmetic path.
+            for (int i = 0; i < n; i++) {
+                if ((i & 255) == 0) PlanningCancellation.check();
+                if (fired[i] == 0L) continue;
+                var inputs = patterns[i].inputs();
+                for (int s = 0; s < inputs.size(); s++) {
+                    if ((s & 4095) == 0 && s > 0) PlanningCancellation.check();
+                    var input = inputs.get(s);
+                    var exact = input.exactAmount();
+                    if (exact.bitLength() > 62 || exact.longValue() != input.amount()) return null;
+                }
+            }
+        }
+
+        Map<CraftPattern<K>, Long> firedMap;
+        if (firedCount == 0) {
+            firedMap = Map.of();
+        } else {
+            firedMap = new IdentityHashMap<>(firedCount);
+            for (int i = 0; i < n; i++) {
+                long t = fired[i];
+                if (t > 0L) firedMap.put(patterns[i], t);
+            }
+        }
+        Map<K, Long> usedMap;
+        if (usedCount == 0) {
+            usedMap = Map.of();
+        } else if (usedCount == 1) {
+            usedMap = Map.of((K) keys[onlyUsedIdx], used[onlyUsedIdx]);
+        } else {
+            usedMap = HashMap.newHashMap(usedCount);
+            for (int i = 0; i < n; i++) {
+                long u = used[i];
+                if (u > 0L) usedMap.put((K) keys[i], u);
+            }
+        }
+        Map<K, Long> grossMap;
+        if (done == 1) {
+            grossMap = Map.of(target, amount);
+        } else {
+            grossMap = HashMap.newHashMap(done);
+            for (int i = 0; i < n; i++) {
+                long g = need[i];
+                if (g > 0L) grossMap.put((K) keys[i], g);
+            }
+        }
+        return new CraftPlan<>(true, false, firedMap, usedMap, Map.of(), missing, grossMap, done, false);
     }
 
     private static PlanningDiagnostics deterministicDiagnostics(

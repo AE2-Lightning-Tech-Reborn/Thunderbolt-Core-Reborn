@@ -11,6 +11,9 @@ import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.Random;
 import java.util.concurrent.CancellationException;
 import org.junit.jupiter.api.Test;
 
@@ -160,7 +163,7 @@ class DeterministicOrdinaryDagFastPathTest {
         builder.stock("L6", 200);
         CraftGraph<String> graph = builder.build();
 
-        // Sequence 1: feasible -> feasible (reused fast path) -> shortage (falls back) -> feasible
+        // Every admitted probe completes without constructing a PreparedGraph.
         var session = new CraftPlannerV2.PlanningSession<String>();
         var r1 = CraftPlannerV2.planDetailed(graph, "L0", 1, session);
         assertTrue(r1.plan().feasible());
@@ -177,13 +180,162 @@ class DeterministicOrdinaryDagFastPathTest {
 
         var r3 = CraftPlannerV2.planDetailed(graph, "L0", 4, session);
         assertFalse(r3.plan().feasible());
-        assertFalse(preparedMap(session).isEmpty(), "shortage must fall back to full path");
+        assertTrue(preparedMap(session).isEmpty());
         assertPlansEqual(planForcingFull(graph, "L0", 4).plan(), r3.plan());
         assertEquals(Map.of("L6", 56L), r3.plan().missing());
+        assertEquals(7, r3.plan().itemsProcessed());
+        assertEquals(0, r3.diagnostics().consumedSearchBudget());
+        assertFalse(r3.plan().budgetExhausted());
 
         var r4 = CraftPlannerV2.planDetailed(graph, "L0", 2, session);
         assertTrue(r4.plan().feasible());
         assertPlansEqual(planForcingFull(graph, "L0", 2).plan(), r4.plan());
+    }
+
+    @Test
+    void missingLeafBeyondProducerArrayCapacityCompletesAndReplays() throws Exception {
+        for (int depth : new int[] {16, 32, 64}) {
+            var builder = CraftGraph.<String>builder();
+            for (int i = 0; i < depth; i++)
+                builder.pattern("L" + i, 1, List.of(CraftInput.of("L" + (i + 1), 1)));
+            var graph = builder.build();
+            var session = new CraftPlannerV2.PlanningSession<String>();
+            var result = CraftPlannerV2.planDetailed(graph, "L0", 1, session);
+            assertPlansEqual(planForcingFull(graph, "L0", 1).plan(), result.plan());
+            assertEquals(Map.of("L" + depth, 1L), result.plan().missing());
+            assertTrue(preparedMap(session).isEmpty());
+            assertReplays(graph, "L0", 1, result.plan());
+        }
+    }
+
+    @Test
+    void cancellationDuringSweepDoesNotPublishPartialWorkToNextProbe() {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < 512; i++)
+            builder.pattern("L" + i, 1, List.of(CraftInput.of("L" + (i + 1), 1)));
+        var graph = builder.stock("L512", 1).build();
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        var original = CraftPlannerV2.planDetailed(graph, "L0", 1, session).plan();
+        var context = new PlanningAttemptContext() {
+            private int sweepChecks;
+            @Override public long deadlineNanos() { return Long.MAX_VALUE; }
+            @Override public void report(PlanningDiagnosticSnapshot snapshot) {}
+            @Override public void checkpoint() {
+                boolean sweeping = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
+                        frame.getMethodName().equals("tryDeterministicOrdinaryDag")));
+                if (sweeping && ++sweepChecks == 2) throw new CancellationException("sweep cancelled");
+            }
+        };
+        try (var ignored = PlanningCancellation.bind(context)) {
+            assertThrows(CancellationException.class, () -> CraftPlannerV2.planDetailed(graph, "L0", 2, session));
+        }
+        var next = CraftPlannerV2.planDetailed(graph, "L0", 2, session).plan();
+        assertEquals(Map.of("L512", 1L), next.missing());
+        assertPlansEqual(planForcingFull(graph, "L0", 2).plan(), next);
+        assertTrue(original.feasible());
+        assertTrue(original.missing().isEmpty());
+        assertEquals(Map.of("L512", 1L), original.usedStock());
+    }
+
+    @Test
+    void andesiteSharedRawShortageMatchesFullAndReplaysAfterSupply() throws Exception {
+        var graph = CraftGraph.<String>builder()
+                .pattern("andesite", 2, List.of(CraftInput.of("cobblestone", 1), CraftInput.of("diorite", 1)))
+                .pattern("diorite", 2, List.of(CraftInput.of("cobblestone", 2), CraftInput.of("quartz", 2)))
+                .pattern("quartz", 1, List.of(CraftInput.of("quartz-ore", 1)))
+                .stock("cobblestone", 2).stock("quartz-ore", 2).build();
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        var result = CraftPlannerV2.planDetailed(graph, "andesite", 1, session);
+        assertFalse(result.plan().feasible());
+        assertEquals(Map.of("cobblestone", 1L), result.plan().missing());
+        assertEquals(Map.of("andesite", 1L, "diorite", 1L, "cobblestone", 3L,
+                "quartz", 2L, "quartz-ore", 2L), result.plan().grossDemand());
+        assertEquals(BigInteger.valueOf(4), result.plan().executionCount());
+        assertEquals(5, result.plan().itemsProcessed());
+        assertPlansEqual(planForcingFull(graph, "andesite", 1).plan(), result.plan());
+        assertTrue(preparedMap(session).isEmpty());
+        assertNull(session.searchWorkBudget);
+        assertReplays(graph, "andesite", 1, result.plan());
+
+        var exact = CraftPlannerV2.planExactDiagnostic(graph, "andesite",
+                BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE), session, Set.of());
+        assertFalse(preparedMap(session).isEmpty());
+        assertFalse(exact.missing().isEmpty());
+    }
+
+    @Test
+    void rawTargetShortageCompletesWithoutPreparation() throws Exception {
+        var graph = CraftGraph.<String>builder().stock("raw", 2).build();
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        var result = CraftPlannerV2.planDetailed(graph, "raw", 5, session);
+        assertPlansEqual(planForcingFull(graph, "raw", 5).plan(), result.plan());
+        assertEquals(Map.of("raw", 3L), result.plan().missing());
+        assertEquals(Map.of("raw", 2L), result.plan().usedStock());
+        assertEquals(1, result.plan().itemsProcessed());
+        assertTrue(preparedMap(session).isEmpty());
+        assertReplays(graph, "raw", 5, result.plan());
+    }
+
+    @Test
+    void singleRouteRandomDagsMatchFullAndRetainSupplementedWitness() throws Exception {
+        var random = new Random(20261204);
+        for (int trial = 0; trial < 150; trial++) {
+            var builder = CraftGraph.<String>builder();
+            for (int i = 0; i < 8; i++) {
+                builder.stock("K" + i, random.nextInt(9));
+                if (i < 6) {
+                    var inputs = new ArrayList<CraftInput<String>>();
+                    for (int s = 0; s < 3; s++)
+                        inputs.add(CraftInput.of("K" + (i + 1 + random.nextInt(7 - i)), 1 + random.nextInt(4)));
+                    builder.pattern("K" + i, 1 + random.nextInt(4), inputs);
+                }
+            }
+            var graph = builder.build();
+            var session = new CraftPlannerV2.PlanningSession<String>();
+            var plan = CraftPlannerV2.planDetailed(graph, "K0", 7, session).plan();
+            assertPlansEqual(planForcingFull(graph, "K0", 7).plan(), plan);
+            assertTrue(preparedMap(session).isEmpty());
+            assertReplays(graph, "K0", 7, plan);
+        }
+    }
+
+    @Test
+    void shortageThenSaturationThenSuccessPreservesSpentBudgetAndEarlierPlans() throws Exception {
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("raw", 2))).stock("raw", 3).build();
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        var missing = CraftPlannerV2.planDetailed(graph, "T", 2, session);
+        assertTrue(preparedMap(session).isEmpty());
+        CraftPlannerV2.planDetailed(graph, "T", Sat.SAT, session);
+        assertFalse(preparedMap(session).isEmpty());
+        var budget = session.searchWorkBudget;
+        assertTrue(budget.tryConsume(3));
+        int remaining = budget.remaining;
+        var success = CraftPlannerV2.planDetailed(graph, "T", 1, session);
+        assertTrue(success.plan().feasible());
+        assertSame(budget, session.searchWorkBudget);
+        assertEquals(remaining, budget.remaining);
+        assertEquals(0, success.diagnostics().consumedSearchBudget());
+        assertFalse(success.plan().budgetExhausted());
+        assertEquals(Map.of("raw", 1L), missing.plan().missing());
+        assertEquals(Map.of("raw", 3L), missing.plan().usedStock());
+        assertEquals(Map.of("T", 2L, "raw", 4L), missing.plan().grossDemand());
+    }
+
+    @Test
+    void inexactInputsAndSaturationAfterFirstMissingStillFallBack() throws Exception {
+        var inexact = new CraftInput<>("raw", 1, false, CraftInput.INFINITE_USES,
+                null, null, BigInteger.valueOf(2));
+        for (var graph : List.of(
+                CraftGraph.<String>builder().pattern("T", 1, List.of(inexact)).build(),
+                CraftGraph.<String>builder()
+                        .pattern("T", 1, List.of(CraftInput.of("raw", 1), CraftInput.of("M", 1)))
+                        .pattern("M", 1, List.of(CraftInput.of("huge", Sat.SAT))).build())) {
+            var session = new CraftPlannerV2.PlanningSession<String>();
+            var result = CraftPlannerV2.planDetailed(graph, "T", 1, session);
+            assertFalse(preparedMap(session).isEmpty());
+            assertPlansEqual(planForcingFull(graph, "T", 1).plan(), result.plan());
+        }
     }
 
     @Test
@@ -297,12 +449,38 @@ class DeterministicOrdinaryDagFastPathTest {
         assertEquals(expected.usedReusableStock(), actual.usedReusableStock());
         assertEquals(expected.missing(), actual.missing());
         assertEquals(expected.grossDemand(), actual.grossDemand());
-        assertEquals(expected.itemsProcessed(), actual.itemsProcessed());
+        if (expected.feasible()) assertEquals(expected.itemsProcessed(), actual.itemsProcessed());
+        assertEquals(expected.executionCount(), actual.executionCount());
         assertEquals(expected.budgetExhausted(), actual.budgetExhausted());
         assertEquals(expected.firings().size(), actual.firings().size());
         for (var entry : expected.firings().entrySet()) {
             assertEquals(entry.getValue(), actual.firings().get(entry.getKey()));
         }
+    }
+
+    private static void assertReplays(CraftGraph<String> graph, String target, long amount, CraftPlan<String> plan) {
+        var inventory = new HashMap<String, BigInteger>();
+        plan.usedStock().forEach((key, count) -> inventory.put(key, BigInteger.valueOf(count)));
+        plan.missing().forEach((key, count) -> inventory.merge(key, BigInteger.valueOf(count), BigInteger::add));
+        var pending = new HashMap<>(plan.firings());
+        while (!pending.isEmpty()) {
+            boolean progress = false;
+            for (var entry : new ArrayList<>(pending.entrySet())) {
+                var consumed = new HashMap<String, BigInteger>();
+                for (var input : entry.getKey().inputs()) consumed.merge(input.key(),
+                        input.exactAmount().multiply(BigInteger.valueOf(entry.getValue())), BigInteger::add);
+                if (consumed.entrySet().stream().anyMatch(e ->
+                        inventory.getOrDefault(e.getKey(), BigInteger.ZERO).compareTo(e.getValue()) < 0)) continue;
+                consumed.forEach((key, count) -> inventory.merge(key, count.negate(), BigInteger::add));
+                inventory.merge(entry.getKey().output(), entry.getKey().exactOutputAmount()
+                        .multiply(BigInteger.valueOf(entry.getValue())), BigInteger::add);
+                pending.remove(entry.getKey());
+                progress = true;
+            }
+            assertTrue(progress, "supplemented firings must execute from the original stock draws");
+        }
+        assertTrue(inventory.getOrDefault(target, BigInteger.ZERO).compareTo(BigInteger.valueOf(amount)) >= 0);
+        assertTrue(CraftPlannerV2.plan(graph.withAdditionalStock(plan.missing()), target, amount).feasible());
     }
 
     @SuppressWarnings("unchecked")
