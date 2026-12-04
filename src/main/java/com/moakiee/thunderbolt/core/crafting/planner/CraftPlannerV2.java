@@ -417,8 +417,8 @@ public final class CraftPlannerV2<K> {
     private IdentityHashMap<CraftPattern<K>, Long> capacityScoreByPattern = new IdentityHashMap<>();
     private Map<K, List<CraftPattern<K>>> capacityOrderByOutput = Map.of();
     private CapacityRouteOrder<K> capacityOrderScratch;
-    /** Per-firing unavoidable ordinary raw inputs, aggregated by consumable rather than pattern slot. */
-    private Map<CraftPattern<K>, Map<K, Long>> directRawConsumablesByPattern = Map.of();
+    /** Per-firing unavoidable ordinary raw inputs, lazily built per prepared orientation. */
+    private Map<CraftPattern<K>, Map<K, Long>> directRawConsumablesByPattern;
     /**
      * Learned lower bounds keyed by the consumable and exact rollback-restored availability state.
      * The value is the smallest quantity already proven unavailable in that state, so the proof is
@@ -1738,7 +1738,6 @@ public final class CraftPlannerV2<K> {
             indexSeedOrderedDependencyCone(order);
             this.capacity = capacityFromOrder(order, items.size());
             indexCapacityOrder();
-            indexDirectRawConsumables();
             ByproductSchedule<K> compiledByproductSchedule = lowWidthByproductSchedule(order);
             preparedGraph = snapshotPreparedGraph(order, items, compiledByproductSchedule);
             diagnostics.recordCompilation(preparedGraph, System.nanoTime() - compileStarted);
@@ -2372,7 +2371,6 @@ public final class CraftPlannerV2<K> {
                 capacity,
                 capacityScoreByPattern,
                 capacityOrderByOutput,
-                directRawConsumablesByPattern,
                 byproductSchedule,
                 patternCount,
                 inputCount,
@@ -4677,6 +4675,14 @@ public final class CraftPlannerV2<K> {
     }
 
     private void indexDirectRawConsumables() {
+        directRawConsumablesByPattern = buildDirectRawConsumables(
+                orderPatternsById, orderItemToId, patternsByOutput);
+    }
+
+    private static <K> Map<CraftPattern<K>, Map<K, Long>> buildDirectRawConsumables(
+            List<CraftPattern<K>>[] orderPatternsById,
+            Map<K, Integer> orderItemToId,
+            Map<K, List<CraftPattern<K>>> patternsByOutput) {
         Map<CraftPattern<K>, Map<K, Long>> rawInputs = new IdentityHashMap<>();
         if (orderPatternsById != null && orderItemToId != null) {
             List<CraftPattern<K>>[] byId = orderPatternsById;
@@ -4720,8 +4726,7 @@ public final class CraftPlannerV2<K> {
                     }
                 }
             }
-            directRawConsumablesByPattern = java.util.Collections.unmodifiableMap(rawInputs);
-            return;
+            return rawInputs.isEmpty() ? Map.of() : java.util.Collections.unmodifiableMap(rawInputs);
         }
         for (List<CraftPattern<K>> patterns : patternsByOutput.values()) {
             PlanningCancellation.check();
@@ -4757,7 +4762,7 @@ public final class CraftPlannerV2<K> {
                 }
             }
         }
-        directRawConsumablesByPattern = java.util.Collections.unmodifiableMap(rawInputs);
+        return rawInputs.isEmpty() ? Map.of() : java.util.Collections.unmodifiableMap(rawInputs);
     }
 
     private List<CraftPattern<K>> capacityOrder(K key) {
@@ -8904,7 +8909,14 @@ public final class CraftPlannerV2<K> {
      * craftable intermediates keep their normal reservation and recursive-search semantics.
      */
     private boolean hasProvenDirectConsumableShortfall(CraftPattern<K> pattern, long demand) {
-        Map<K, Long> direct = directRawConsumablesByPattern.get(pattern);
+        Map<CraftPattern<K>, Map<K, Long>> index = directRawConsumablesByPattern;
+        if (index == null) {
+            index = preparedGraph != null
+                    ? preparedGraph.directRawConsumables()
+                    : buildDirectRawConsumables(orderPatternsById, orderItemToId, patternsByOutput);
+            directRawConsumablesByPattern = index;
+        }
+        Map<K, Long> direct = index.get(pattern);
         if (direct == null || direct.isEmpty()) return false;
         long times = Sat.ceilDiv(demand, pattern.outputAmount());
         for (Map.Entry<K, Long> entry : direct.entrySet()) {
@@ -10995,7 +11007,7 @@ public final class CraftPlannerV2<K> {
         private final Map<K, Long> capacity;
         private final IdentityHashMap<CraftPattern<K>, Long> capacityScoreByPattern;
         private final Map<K, List<CraftPattern<K>>> capacityOrderByOutput;
-        private final Map<CraftPattern<K>, Map<K, Long>> directRawConsumablesByPattern;
+        private Map<CraftPattern<K>, Map<K, Long>> directRawConsumablesByPattern;
         private Map<CraftPattern<K>, Integer> materialFootprintByPattern;
         /** Lazy per-order-id static feature caches (never trigger materialFootprints eagerly). */
         private byte[] contendedById;
@@ -11040,7 +11052,6 @@ public final class CraftPlannerV2<K> {
                 Map<K, Long> capacity,
                 IdentityHashMap<CraftPattern<K>, Long> capacityScoreByPattern,
                 Map<K, List<CraftPattern<K>>> capacityOrderByOutput,
-                Map<CraftPattern<K>, Map<K, Long>> directRawConsumablesByPattern,
                 ByproductSchedule<K> byproductSchedule,
                 int patternCount,
                 int inputCount,
@@ -11069,7 +11080,6 @@ public final class CraftPlannerV2<K> {
             this.capacity = capacity;
             this.capacityScoreByPattern = capacityScoreByPattern;
             this.capacityOrderByOutput = capacityOrderByOutput;
-            this.directRawConsumablesByPattern = directRawConsumablesByPattern;
             this.byproductSchedule = byproductSchedule;
             this.patternCount = patternCount;
             this.inputCount = inputCount;
@@ -11306,6 +11316,17 @@ public final class CraftPlannerV2<K> {
                         replayOrder, items, patternsByOutput, capacityOrderByOutput, patternCount,
                         baseIds, baseIt, basePats, baseCapOrd);
                 recursiveIndex = cached;
+            }
+            return cached;
+        }
+
+        private Map<CraftPattern<K>, Map<K, Long>> directRawConsumables() {
+            Map<CraftPattern<K>, Map<K, Long>> cached = directRawConsumablesByPattern;
+            if (cached == null) {
+                // Defer direct raw-consumable indexing until recursive pruning first reads it;
+                // publish only after the full orientation scan completes so cancellation stays retryable.
+                cached = buildDirectRawConsumables(patternsById, itemToId, patternsByOutput);
+                directRawConsumablesByPattern = cached;
             }
             return cached;
         }

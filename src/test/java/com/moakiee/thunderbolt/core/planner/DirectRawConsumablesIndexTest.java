@@ -2,7 +2,9 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -187,6 +189,80 @@ class DirectRawConsumablesIndexTest {
         try (var ignored = PlanningCancellation.bind(context)) {
             assertSame(exit, assertThrows(PlanningExitException.class, () -> index(graph, selected)));
         }
+    }
+
+    @Test
+    void lazyBuildStaysNullDuringLinearSuccessAndPublishesCompletedTableOnFirstShortfallCheck() throws Exception {
+        // M uses an unchanged catalyst so exact flow defers to recursive search once shared stock contends.
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("M", 1), CraftInput.of("N", 1)))
+                .pattern("M", 1, List.of(CraftInput.of("shared", 1), CraftInput.returned("cat", 1)))
+                .pattern("M", 1, List.of(CraftInput.of("rawB", 1), CraftInput.returned("cat", 1)))
+                .pattern("N", 1, List.of(CraftInput.of("shared", 1)))
+                .stock("shared", 4)
+                .stock("cat", 1)
+                .build();
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        session.optimizeFeasible = false;
+
+        assertTrue(CraftPlannerV2.planDetailed(graph, "T", 2, session).plan().feasible());
+        Object prepared = onlyPrepared(session);
+        assertNull(field(prepared, "directRawConsumablesByPattern"),
+                "linear success must defer direct raw-consumable indexing");
+
+        // Demand 4 stays within optimistic target capacity (4) yet fails linear/repair, entering recursive pruning.
+        var recursiveResult = CraftPlannerV2.planDetailed(graph, "T", 4, session);
+        assertFalse(recursiveResult.plan().feasible());
+        Map<?, ?> built = field(prepared, "directRawConsumablesByPattern");
+        assertNotNull(built, "first recursive pruning check must publish the orientation index");
+        assertEquals(3, built.size());
+        assertThrows(UnsupportedOperationException.class, built::clear);
+
+        // Subsequent probe on the same orientation reuses the exact published table.
+        assertFalse(CraftPlannerV2.planDetailed(graph, "T", 3, session).plan().feasible());
+        assertSame(built, field(prepared, "directRawConsumablesByPattern"));
+    }
+
+    @Test
+    void cancelledLazyBuildDoesNotPublishAndEmptyBuiltTableIsCached() throws Exception {
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.returned("catA", 1)))
+                .pattern("T", 1, List.of(CraftInput.returned("catB", 1)))
+                .stock("catA", 1)
+                .build();
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        session.optimizeFeasible = false;
+        assertTrue(CraftPlannerV2.planDetailed(graph, "T", 1, session).plan().feasible());
+        Object prepared = onlyPrepared(session);
+        assertNull(field(prepared, "directRawConsumablesByPattern"));
+
+        var build = prepared.getClass().getDeclaredMethod("directRawConsumables");
+        build.setAccessible(true);
+        try (var ignored = PlanningCancellation.limitOptionalWork(0)) {
+            var failure = assertThrows(InvocationTargetException.class, () -> build.invoke(prepared));
+            assertTrue(failure.getCause() instanceof PlanningCancellation.OptionalWorkLimit);
+        }
+        assertNull(field(prepared, "directRawConsumablesByPattern"),
+                "cancelled lazy build must leave orientation unbuilt");
+
+        var built = (Map<?, ?>) build.invoke(prepared);
+        assertNotNull(built);
+        assertTrue(built.isEmpty());
+        assertSame(built, field(prepared, "directRawConsumablesByPattern"));
+        assertSame(built, build.invoke(prepared));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T field(Object target, String name) throws Exception {
+        var f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return (T) f.get(target);
+    }
+
+    private static Object onlyPrepared(CraftPlannerV2.PlanningSession<?> session) throws Exception {
+        Map<?, ?> map = field(session, "preparedByOrientation");
+        assertEquals(1, map.size());
+        return map.values().iterator().next();
     }
 
     /** Group the original slots, then sum exactly; do not use the implementation's Sat.add. */
