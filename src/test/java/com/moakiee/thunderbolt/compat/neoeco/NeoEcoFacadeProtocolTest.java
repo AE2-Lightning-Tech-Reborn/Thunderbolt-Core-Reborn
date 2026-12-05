@@ -75,6 +75,14 @@ class NeoEcoFacadeProtocolTest {
                 .getMethod("register", ResourceLocation.class, int.class, adapterType), null, OPTIMIZATION, 100, adapter);
     }
 
+    /** The 1.21.1-aligned NeoECOAE layout moved the calculator into fastpath.state. */
+    private static Class<?> statefulCalculator() throws ClassNotFoundException {
+        try { return loader.loadClass(ECO + "grid.crafting.execution.fastpath.state.ECOStatefulBatchCalculator"); }
+        catch (ClassNotFoundException relocated) {
+            return loader.loadClass(ECO + "crafting.execution.fastpath.ECOStatefulBatchCalculator");
+        }
+    }
+
     @AfterAll static void close() throws Exception { if (loader != null) loader.close(); }
 
     @Test void realFacadeCommitsOnlyTheAllocatedBatchAndPreservesJobAndUnitInputs() throws Exception {
@@ -214,7 +222,7 @@ class NeoEcoFacadeProtocolTest {
                 case "eco$prepareFastPath" -> {
                     var context = args[0];
                     contextJob = (UUID) call(context.getClass().getMethod("craftingJobId"), context);
-                    var stateful = loader.loadClass(ECO + "crafting.execution.fastpath.ECOStatefulBatchCalculator");
+                    var stateful = statefulCalculator();
                     yield preparation.getConstructor(long.class, stateful, boolean.class, Predicate.class)
                             .newInstance(capacity, null, false, (Predicate<Object>) batch -> {
                                 try {

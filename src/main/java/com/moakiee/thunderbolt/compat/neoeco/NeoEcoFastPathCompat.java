@@ -51,12 +51,21 @@ public final class NeoEcoFastPathCompat {
 
     private static Optional<Method> cancellationApi() {
         try {
-            var lifecycle = Class.forName(
-                    "cn.dancingsnow.neoecoae.crafting.execution.worker.ECOCraftingJobLifecycle",
-                    false, NeoEcoFastPathCompat.class.getClassLoader());
+            var lifecycle = lifecycleType(NeoEcoFastPathCompat.class.getClassLoader());
             return Optional.of(lifecycle.getMethod("cancelAndRecover", Level.class, UUID.class));
         } catch (ReflectiveOperationException | LinkageError unavailable) {
             return Optional.empty();
+        }
+    }
+
+    // NeoECOAE's 1.21.1-aligned layout moved the lifecycle into grid.crafting.execution.worker.lifecycle.
+    private static Class<?> lifecycleType(ClassLoader loader) throws ClassNotFoundException {
+        try {
+            return Class.forName("cn.dancingsnow.neoecoae.grid.crafting.execution.worker.lifecycle.ECOCraftingJobLifecycle",
+                    false, loader);
+        } catch (ClassNotFoundException relocated) {
+            return Class.forName("cn.dancingsnow.neoecoae.crafting.execution.worker.ECOCraftingJobLifecycle",
+                    false, loader);
         }
     }
 

@@ -1,4 +1,4 @@
-package cn.dancingsnow.neoecoae.crafting.execution.fastpath;
+package cn.dancingsnow.neoecoae.grid.crafting.execution.fastpath;
 
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.stacks.AEItemKey;

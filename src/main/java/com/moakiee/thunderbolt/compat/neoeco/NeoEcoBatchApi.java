@@ -16,7 +16,9 @@ import org.jetbrains.annotations.Nullable;
 /** Links the Forge concrete-input protocol without loading NeoECO on installations lacking it. */
 final class NeoEcoBatchApi {
     private static final String API = "cn.dancingsnow.neoecoae.api.me.";
-    private static final String EXECUTION = "cn.dancingsnow.neoecoae.crafting.execution.";
+    // NeoECOAE's 1.21.1-aligned layout moved execution classes under grid.crafting.execution.
+    private static final String EXECUTION = "cn.dancingsnow.neoecoae.grid.crafting.execution.";
+    private static final String LEGACY_EXECUTION = "cn.dancingsnow.neoecoae.crafting.execution.";
     private final Class<?> capacityType;
     private final Method capacity, push, findParallel, parallelCapacity, parallelPush;
     private final Constructor<?> contextConstructor;
@@ -29,7 +31,7 @@ final class NeoEcoBatchApi {
     private NeoEcoBatchApi(ClassLoader loader) throws ReflectiveOperationException {
         capacityType = Class.forName(API + "ECOBatchCapacityProvider", false, loader);
         var context = Class.forName(API + "ECOBatchDispatchContext", false, loader);
-        var execution = Class.forName(EXECUTION + "fastpath.ECOExtractedPatternExecution", false, loader);
+        var execution = execution("fastpath.ECOExtractedPatternExecution", "fastpath.ECOExtractedPatternExecution", loader);
         contextConstructor = context.getConstructor(IPatternDetails.class, List.class, List.class, List.class,
                 Level.class, UUID.class);
         reconstruct = execution.getMethod("fromProviderPush", IPatternDetails.class, KeyCounter[].class, Level.class);
@@ -42,7 +44,7 @@ final class NeoEcoBatchApi {
         Method find = null, slots = null, parallelSubmit = null;
         boolean receipts = false;
         try {
-            var receipt = Class.forName(EXECUTION + "batch.ECOBatchAdmission", false, loader);
+            var receipt = execution("batch.provider.ECOBatchAdmission", "batch.ECOBatchAdmission", loader);
             submit = capacityType.getMethod("eco$pushBatchAdmission", context, long.class);
             state = receipt.getMethod("status");
             count = receipt.getMethod("acceptedCrafts");
@@ -175,6 +177,15 @@ final class NeoEcoBatchApi {
         if (!state.equals("ACCEPTED") || count <= 0 || count > offered)
             throw new IllegalStateException("Invalid or indeterminate NeoECO ownership receipt");
         return new Receipt(count, again);
+    }
+
+    private static Class<?> execution(String current, String legacy, ClassLoader loader)
+            throws ClassNotFoundException {
+        try {
+            return Class.forName(EXECUTION + current, false, loader);
+        } catch (ClassNotFoundException relocated) {
+            return Class.forName(LEGACY_EXECUTION + legacy, false, loader);
+        }
     }
 
     static KeyCounter[] cloneInputs(KeyCounter[] template, long copies) {

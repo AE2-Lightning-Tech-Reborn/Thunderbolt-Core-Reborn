@@ -147,7 +147,7 @@ class NeoEcoNativeContractTest {
     @Test void missingDispatchAndEmptyContextsDeclineBeforeOwnershipTransfers() throws Exception {
         fixture.set("missingDispatch", true);
         assertThrows(IllegalArgumentException.class, () -> fixture.exact(BigInteger.TEN, fixture.inputs()));
-        fixture.loader.loadClass(ECO + "crafting.execution.fastpath.ECOExtractedPatternExecution")
+        fixture.loader.loadClass(ECO + "grid.crafting.execution.fastpath.ECOExtractedPatternExecution")
                 .getField("emptyOutputs").set(null, true);
         assertNull(fixture.exact(BigInteger.TEN, fixture.inputs()));
         assertEquals(1, fixture.get("preparations"));
@@ -168,7 +168,7 @@ class NeoEcoNativeContractTest {
     }
 
     @Test void nativeCancellationRetainsIdentityAndContainsOptionalFailure() throws Exception {
-        var lifecycle = fixture.loader.loadClass(ECO + "crafting.execution.worker.ECOCraftingJobLifecycle");
+        var lifecycle = fixture.loader.loadClass(ECO + "grid.crafting.execution.worker.lifecycle.ECOCraftingJobLifecycle");
         fixture.cancel();
         assertEquals(fixture.job, lifecycle.getField("job").get(null));
         lifecycle.getField("failure").set(null, new IllegalStateException("worker unavailable"));

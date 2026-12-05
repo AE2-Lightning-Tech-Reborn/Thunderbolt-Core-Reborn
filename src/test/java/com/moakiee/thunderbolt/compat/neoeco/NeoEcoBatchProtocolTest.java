@@ -40,6 +40,14 @@ class NeoEcoBatchProtocolTest {
         assertNotNull(api, "Actual NeoECO protocol must link");
         assertInstanceOf(NeoEcoBatchAdapter.class, NeoEcoFastPathCompat.loadAdapter(loader));
     }
+    /** The 1.21.1-aligned NeoECOAE layout moved the receipt into batch.provider. */
+    private static Class<?> admissionType() throws ClassNotFoundException {
+        try { return loader.loadClass("cn.dancingsnow.neoecoae.grid.crafting.execution.batch.provider.ECOBatchAdmission"); }
+        catch (ClassNotFoundException relocated) {
+            return loader.loadClass("cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchAdmission");
+        }
+    }
+
     @AfterAll static void close() throws Exception { if (loader != null) loader.close(); }
 
     @Test void nativeContextIsPerCopyAndLiveCapacityCanShrinkBeforeCommit() throws Exception {
@@ -176,7 +184,7 @@ class NeoEcoBatchProtocolTest {
     }
 
     private static void requireReceipts() throws Exception {
-        try { loader.loadClass("cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchAdmission"); }
+        try { admissionType(); }
         catch (ClassNotFoundException oldProtocol) { Assumptions.abort("Atomic boolean NeoECO protocol"); }
     }
 
@@ -268,7 +276,7 @@ class NeoEcoBatchProtocolTest {
             pushes++;
             if (pushFailure) throw new IllegalStateException("ownership uncertain");
             if (method.getReturnType() == boolean.class) return state.equals("ACCEPTED");
-            var receipt = loader.loadClass("cn.dancingsnow.neoecoae.crafting.execution.batch.ECOBatchAdmission");
+            var receipt = admissionType();
             return switch (state) {
                 case "ACCEPTED" -> receipt.getMethod("accepted", long.class, boolean.class)
                         .invoke(null, Math.min(accept, offered), again);
