@@ -70,8 +70,19 @@ class BigExecutionProgramTest {
     void cyclicFallbackKeepsWorkLimitAndDoesNotPublishPartialCertificate() {
         var counts = reverseChain(640, N);
         counts.put(new CraftPattern<>("seed", 2, List.of(CraftInput.of("seed", 1)), null), BigInteger.ONE);
-        // A self-dependent producer retains the bounded general sweep algorithm.
-        assertTrue(BigExecutionProgram.certify(counts, Map.of("p0", N, "seed", BigInteger.ONE)).isEmpty());
+        // An unseeded self-dependent producer retains the bounded general sweep algorithm.
+        assertTrue(BigExecutionProgram.certify(counts, Map.of("p0", N)).isEmpty());
+    }
+
+    @Test
+    void suppliedSeedKeepsAnIndependentDeepChainInDependencyOrder() {
+        var counts = reverseChain(640, N);
+        counts.put(new CraftPattern<>("seed", 2, List.of(CraftInput.of("seed", 1)), null), BigInteger.ONE);
+        var program = BigExecutionProgram.certify(counts, Map.of("p0", N, "seed", BigInteger.ONE))
+                .orElseThrow();
+        assertCounts(program, counts);
+        assertEquals(Map.of("p0", N, "seed", BigInteger.ONE), program.required());
+        assertEquals(Map.of("p0", N.negate(), "p640", N, "seed", BigInteger.ONE), program.delta());
     }
 
     @Test
@@ -91,6 +102,29 @@ class BigExecutionProgramTest {
     }
 
     @Test
+    void catalyticCycleSpanningTwoSweepsCertifiesWithoutExpandingTheOrder() {
+        var make = new CraftPattern<>("product", 1,
+                List.of(CraftInput.of("seed0", 1), CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("seed1", 1)), null);
+        var second = new CraftPattern<>("seed2", 1, List.of(CraftInput.of("seed1", 1)), null);
+        var third = new CraftPattern<>("seed3", 1, List.of(CraftInput.of("seed2", 1)), null);
+        var reset = new CraftPattern<>("seed0", 1, List.of(CraftInput.of("seed3", 1)), null);
+        var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
+        for (var recipe : List.of(make, third, second, reset)) counts.put(recipe, N);
+        var before = new LinkedHashMap<>(counts);
+        var stock = Map.of("seed0", BigInteger.ONE, "raw", N);
+        var program = BigExecutionProgram.certify(counts, stock).orElseThrow();
+        assertCounts(program, counts);
+        assertEquals(before, counts);
+        assertEquals(stock, program.required());
+        assertEquals(Map.of("raw", N.negate(), "product", N), program.delta());
+        assertTrue(program.blocks().size() <= 4);
+        assertTrue(BigExecutionProgram.certify(counts,
+                Map.of("seed0", BigInteger.ONE, "raw", N.subtract(BigInteger.ONE))).isEmpty());
+        assertTrue(BigExecutionProgram.certify(counts, Map.of("raw", N)).isEmpty());
+    }
+
+    @Test
     void cancellationDoesNotConsumeCountsOrInventory() {
         var counts = reverseChain(8, N);
         var before = new LinkedHashMap<>(counts);
@@ -105,6 +139,44 @@ class BigExecutionProgramTest {
         assertEquals(before, counts);
         assertEquals(Map.of("p0", N), supplied);
         assertTrue(BigExecutionProgram.certify(counts, supplied).isPresent());
+    }
+
+    @Test
+    void supportedHandlesZeroLimitUnitLimitExactConsumptionAndMultiInputShortfall() {
+        var multi = new CraftPattern<>("out", 1, List.of(
+                CraftInput.of("a", 1),
+                CraftInput.of("b", 3),
+                CraftInput.returned("cat", 2),
+                CraftInput.of("c", 5)), null);
+        var arcs = BigExecutionProgram.arcs(multi);
+        var fullStock = Map.of(
+                "a", BigInteger.valueOf(100),
+                "b", BigInteger.valueOf(19),
+                "cat", BigInteger.valueOf(2),
+                "c", BigInteger.valueOf(40));
+        assertEquals(BigInteger.ZERO, BigExecutionProgram.supported(arcs, fullStock, BigInteger.ZERO));
+        assertEquals(BigInteger.ONE, BigExecutionProgram.supported(arcs, fullStock, BigInteger.ONE));
+        assertEquals(BigInteger.valueOf(6), BigExecutionProgram.supported(arcs, fullStock, BigInteger.valueOf(50)));
+
+        var shortLast = Map.of(
+                "a", BigInteger.valueOf(100),
+                "b", BigInteger.valueOf(19),
+                "cat", BigInteger.valueOf(2),
+                "c", BigInteger.valueOf(4));
+        assertEquals(BigInteger.ZERO, BigExecutionProgram.supported(arcs, shortLast, BigInteger.valueOf(50)));
+
+        // Non-trivial net delta (-delta != required): input 5, byproduct 3 -> net -2, req 5.
+        // With stock 11: 1 + (11 - 5) / 2 = 4.
+        var partialReturn = new CraftPattern<>("p", 1, List.of(CraftInput.of("x", 5)),
+                List.of(CraftOutput.of("x", 3)), null);
+        var prArcs = BigExecutionProgram.arcs(partialReturn);
+        assertEquals(BigInteger.valueOf(4),
+                BigExecutionProgram.supported(prArcs, Map.of("x", BigInteger.valueOf(11)), BigInteger.valueOf(10)));
+        assertEquals(BigInteger.ONE,
+                BigExecutionProgram.supported(prArcs, Map.of("x", BigInteger.valueOf(6)), BigInteger.valueOf(10)));
+        assertEquals(BigInteger.ZERO,
+                BigExecutionProgram.supported(prArcs, Map.of("x", BigInteger.valueOf(4)), BigInteger.valueOf(10)));
+        assertSame(prArcs, BigExecutionProgram.repeat(prArcs, BigInteger.ONE));
     }
 
     @Test
@@ -310,5 +382,186 @@ class BigExecutionProgramTest {
             BigExecutionProgram.apply(bulk, block.delta(), BigInteger.ONE);
             assertEquals(stock, bulk);
         }
+    }
+
+    @Test
+    void multiRawOverflowSharedChainCertifiesAndReplaysAcrossStockAndScaleCases() {
+        BigInteger maxLong = BigInteger.valueOf(Long.MAX_VALUE);
+        BigInteger mainN = BigInteger.valueOf(1_000_001L);
+        var main = multiRawFormula(mainN);
+        assertEquals(new BigInteger("68630445995260364883"), main.p0Demand);
+        assertEquals(new BigInteger("17157611498815091221"), main.p0Batches);
+        assertEquals(new BigInteger("51472834496445273663"), main.rawStock.get("iron"));
+        assertEquals(new BigInteger("85788057494075456105"), main.rawStock.get("copper"));
+        assertEquals(new BigInteger("120103280491705638547"), main.rawStock.get("silicon"));
+
+        // 1. N = 1,000,001 with exact sufficient stock.
+        var exactResult = planMultiRaw(mainN, main.rawStock);
+        assertTrue(exactResult.verified());
+        assertTrue(exactResult.executable());
+        assertTrue(exactResult.missing().isEmpty());
+        assertEquals(main.rawStock, exactResult.program().required());
+        assertMultiRawProgramFirings(exactResult.program(), main.firingsByOutput);
+        assertEquals(
+                Map.of("T", mainN, "P0", BigInteger.ONE),
+                batchReplayMultiRawOriginalOrder(main.rawStock, main.firingsByOutput));
+        assertEquals(
+                Map.of("T", mainN, "P0", BigInteger.ONE),
+                batchReplayProgram(exactResult.program(), main.rawStock));
+
+        // 2. Same request, copper short by 1: certified order with diagnostic supplement, not executable.
+        var copperShort = new LinkedHashMap<>(main.rawStock);
+        copperShort.put("copper", main.rawStock.get("copper").subtract(BigInteger.ONE));
+        var shortResult = planMultiRaw(mainN, copperShort);
+        assertTrue(shortResult.verified());
+        assertFalse(shortResult.executable());
+        assertEquals(Map.of("copper", BigInteger.ONE), shortResult.missing());
+        assertEquals(main.rawStock, shortResult.program().required());
+        assertMultiRawProgramFirings(shortResult.program(), main.firingsByOutput);
+        var supplemented = new LinkedHashMap<>(copperShort);
+        supplemented.merge("copper", BigInteger.ONE, BigInteger::add);
+        assertEquals(
+                Map.of("T", mainN, "P0", BigInteger.ONE),
+                batchReplayMultiRawOriginalOrder(supplemented, main.firingsByOutput));
+        assertEquals(
+                Map.of("T", mainN, "P0", BigInteger.ONE),
+                batchReplayProgram(shortResult.program(), supplemented));
+
+        // 3. Same request, empty stock.
+        var emptyResult = planMultiRaw(mainN, Map.of());
+        assertTrue(emptyResult.verified());
+        assertFalse(emptyResult.executable());
+        assertEquals(main.rawStock, emptyResult.missing());
+        assertEquals(main.rawStock, emptyResult.program().required());
+        emptyResult.missing().values().forEach(amount -> assertTrue(amount.compareTo(maxLong) > 0));
+
+        // 4. N = 1 and N = 2^63 + 1 stocked by formula.
+        for (BigInteger order : List.of(BigInteger.ONE, BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE))) {
+            var expected = multiRawFormula(order);
+            var result = planMultiRaw(order, expected.rawStock);
+            assertTrue(result.verified());
+            assertTrue(result.executable());
+            assertTrue(result.missing().isEmpty());
+            assertEquals(expected.rawStock, result.program().required());
+            assertMultiRawProgramFirings(result.program(), expected.firingsByOutput);
+            BigInteger expectedLeftoverP0 = expected.p0Batches.multiply(BigInteger.valueOf(4)).subtract(expected.p0Demand);
+            assertEquals(BigInteger.ONE, expectedLeftoverP0);
+            assertEquals(
+                    Map.of("T", order, "P0", expectedLeftoverP0),
+                    batchReplayMultiRawOriginalOrder(expected.rawStock, expected.firingsByOutput));
+            assertEquals(
+                    Map.of("T", order, "P0", expectedLeftoverP0),
+                    batchReplayProgram(result.program(), expected.rawStock));
+        }
+    }
+
+    private record MultiRawFormula(
+            BigInteger p0Demand,
+            BigInteger p0Batches,
+            Map<String, BigInteger> rawStock,
+            Map<String, BigInteger> firingsByOutput) {}
+
+    private static MultiRawFormula multiRawFormula(BigInteger n) {
+        BigInteger nine = BigInteger.valueOf(9);
+        BigInteger threeN = n.multiply(BigInteger.valueOf(3));
+        BigInteger p0Demand = threeN.multiply(nine.pow(14));
+        BigInteger p0Batches = p0Demand.add(BigInteger.valueOf(3)).divide(BigInteger.valueOf(4));
+        var rawStock = new LinkedHashMap<String, BigInteger>();
+        rawStock.put("iron", p0Batches.multiply(BigInteger.valueOf(3)));
+        rawStock.put("copper", p0Batches.multiply(BigInteger.valueOf(5)));
+        rawStock.put("silicon", p0Batches.multiply(BigInteger.valueOf(7)));
+        var firings = new LinkedHashMap<String, BigInteger>();
+        firings.put("P0", p0Batches);
+        for (int i = 1; i <= 14; i++) {
+            firings.put("P" + i, threeN.multiply(nine.pow(14 - i)));
+        }
+        firings.put("A", n);
+        firings.put("B", n);
+        firings.put("T", n);
+        return new MultiRawFormula(p0Demand, p0Batches, Map.copyOf(rawStock), Map.copyOf(firings));
+    }
+
+    private static BigCraftingPlanner.Result<String> planMultiRaw(
+            BigInteger n, Map<String, BigInteger> stock) {
+        var builder = CraftGraph.<String>builder()
+                .pattern("P0", 4, List.of(
+                        CraftInput.of("iron", 3),
+                        CraftInput.of("copper", 5),
+                        CraftInput.of("silicon", 7)));
+        for (int i = 1; i <= 14; i++) {
+            builder.pattern("P" + i, 1, List.of(CraftInput.of("P" + (i - 1), 9)));
+        }
+        builder.pattern("A", 1, List.of(CraftInput.of("P14", 1)))
+                .pattern("B", 1, List.of(CraftInput.of("P14", 2)))
+                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)));
+        stock.forEach(builder::stockExact);
+        return BigCraftingPlanner.plan(builder.build(), "T", n, stock);
+    }
+
+    private static void assertMultiRawProgramFirings(
+            BigExecutionProgram<String> program, Map<String, BigInteger> expectedByOutput) {
+        var actual = new LinkedHashMap<String, BigInteger>();
+        for (var block : program.blocks()) {
+            for (var step : block.steps()) {
+                actual.merge(step.recipe().output(), step.copies().multiply(block.repetitions()), BigInteger::add);
+            }
+        }
+        assertEquals(18, actual.size());
+        assertEquals(expectedByOutput, actual);
+    }
+
+    /** Independent batch replay over the 18 original recipes in P0..P14, A, B, T order. */
+    private static Map<String, BigInteger> batchReplayMultiRawOriginalOrder(
+            Map<String, BigInteger> initialStock, Map<String, BigInteger> firings) {
+        var pool = new HashMap<>(initialStock);
+        BigInteger k = firings.get("P0");
+        consume(pool, "iron", k.multiply(BigInteger.valueOf(3)));
+        consume(pool, "copper", k.multiply(BigInteger.valueOf(5)));
+        consume(pool, "silicon", k.multiply(BigInteger.valueOf(7)));
+        pool.merge("P0", k.multiply(BigInteger.valueOf(4)), BigInteger::add);
+        for (int i = 1; i <= 14; i++) {
+            BigInteger count = firings.get("P" + i);
+            consume(pool, "P" + (i - 1), count.multiply(BigInteger.valueOf(9)));
+            pool.merge("P" + i, count, BigInteger::add);
+        }
+        BigInteger a = firings.get("A");
+        consume(pool, "P14", a);
+        pool.merge("A", a, BigInteger::add);
+        BigInteger b = firings.get("B");
+        consume(pool, "P14", b.multiply(BigInteger.TWO));
+        pool.merge("B", b, BigInteger::add);
+        BigInteger t = firings.get("T");
+        consume(pool, "A", t);
+        consume(pool, "B", t);
+        pool.merge("T", t, BigInteger::add);
+        pool.values().removeIf(v -> v.signum() == 0);
+        return pool;
+    }
+
+    /** Independent batch replay walking the returned BigExecutionProgram blocks directly. */
+    private static Map<String, BigInteger> batchReplayProgram(
+            BigExecutionProgram<String> program, Map<String, BigInteger> initialStock) {
+        var pool = new HashMap<>(initialStock);
+        for (var block : program.blocks()) {
+            assertEquals(BigInteger.ONE, block.repetitions());
+            for (var step : block.steps()) {
+                var recipe = step.recipe();
+                for (var input : recipe.inputs()) {
+                    consume(pool, input.key(), input.exactAmount().multiply(step.copies()));
+                }
+                pool.merge(recipe.output(), recipe.exactOutputAmount().multiply(step.copies()), BigInteger::add);
+                for (var out : recipe.byproducts()) {
+                    pool.merge(out.key(), out.exactAmount().multiply(step.copies()), BigInteger::add);
+                }
+            }
+        }
+        pool.values().removeIf(v -> v.signum() == 0);
+        return pool;
+    }
+
+    private static void consume(Map<String, BigInteger> pool, String key, BigInteger amount) {
+        BigInteger remaining = pool.getOrDefault(key, BigInteger.ZERO).subtract(amount);
+        assertTrue(remaining.signum() >= 0, () -> "underflow for " + key + ": " + remaining);
+        pool.put(key, remaining);
     }
 }
