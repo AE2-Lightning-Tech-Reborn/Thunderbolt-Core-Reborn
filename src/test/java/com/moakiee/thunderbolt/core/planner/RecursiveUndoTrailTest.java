@@ -214,6 +214,31 @@ class RecursiveUndoTrailTest {
         }
     }
 
+    @Test
+    void directConsumableShortfallUsesCurrentPoolsAndRestoredQuantities() throws Exception {
+        var fixture = new Fixture();
+        var pattern = new CraftPattern<>("T", 2,
+                List.of(CraftInput.of("raw", 3), CraftInput.of("raw", 4)), null);
+        fixture.directRawRequirements(pattern, Map.of("raw", 7L));
+        fixture.put(fixture.map("stockLeft"), "raw", 8L);
+        assertFalse(fixture.shortfall(pattern, 1));
+        assertTrue(fixture.shortfall(pattern, 3));
+        assertTrue(fixture.shortfall(pattern, 3));
+        assertFalse(fixture.shortfall(pattern, 1));
+        int mark = fixture.size();
+        fixture.put(fixture.map("stockLeft"), "raw", 6L);
+        assertTrue(fixture.shortfall(pattern, 1));
+        fixture.put(fixture.map("bpPool"), "raw", 2L);
+        assertFalse(fixture.shortfall(pattern, 1));
+        fixture.rollback(mark);
+        assertEquals(8L, fixture.map("stockLeft").get("raw"));
+        assertTrue(fixture.map("bpPool").isEmpty());
+        assertFalse(fixture.shortfall(pattern, 1));
+        assertTrue(fixture.shortfall(pattern, 3));
+        fixture.put(fixture.map("bpPool"), "raw", Sat.SAT);
+        assertFalse(fixture.shortfall(pattern, Sat.SAT));
+    }
+
     private static Object member(Object target, String name) throws Exception {
         var field = target.getClass().getDeclaredField(name);
         field.setAccessible(true);
@@ -261,6 +286,15 @@ class RecursiveUndoTrailTest {
 
         void addFallbackMissing(String key, long value) throws Exception {
             method("addMissing", int.class, Object.class, long.class).invoke(planner, -1, key, value);
+        }
+
+        void directRawRequirements(CraftPattern<?> pattern, Map<String, Long> requirements) throws Exception {
+            field("directRawConsumablesByPattern").set(planner, Map.of(pattern, requirements));
+        }
+
+        boolean shortfall(CraftPattern<?> pattern, long demand) throws Exception {
+            return (boolean) method("hasProvenDirectConsumableShortfall", CraftPattern.class, long.class)
+                    .invoke(planner, pattern, demand);
         }
 
         long[] pools() throws Exception {
