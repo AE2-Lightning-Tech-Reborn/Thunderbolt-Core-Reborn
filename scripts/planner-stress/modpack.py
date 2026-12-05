@@ -15,7 +15,17 @@ sys.dont_write_bytecode = True
 import generate
 
 SCHEMA = 2
-SIZES = {1: (8, 12, 8), 2: (20, 24, 12), 3: (40, 32, 16), 4: (64, 48, 16)}
+SIZES = {1: (8, 12, 8), 2: (20, 24, 12), 3: (40, 32, 16), 4: (40, 48, 16)}
+MAX_LONG = (1 << 63) - 1
+BIG_ORDER_AMOUNT = (1 << 63) + 1
+BIG_ORDER_TARGET = "endgame/quantum-computer"
+BIG_ORDER_STOCK = "exact-frontier"
+BIG_ORDER_CHECKS = (
+    "electronics/plant-02/tier--1/material-00",
+    "electronics/plant-02/tier--1/material-01",
+    "electronics/plant-02/tier--1/material-02",
+    "utility/energy-cell",
+)
 TARGETS = ("power-grid", "processor-array", "chemical-reactor", "storage-network",
            "fusion-coil", "factory-controller", "orbital-frame", "quantum-computer")
 DOMAINS = ("metallurgy", "petrochem", "electronics", "engineering")
@@ -206,8 +216,8 @@ class Pack:
         return blocks
 
 
-def prefix_summary(recipes, blocks, target, amount):
-    """Sparse exact prefix proof; no planner routines or per-firing expansion."""
+def prefix_flow(recipes, blocks, target, amount):
+    """Sparse exact prefix proof returning (required, net, cost)."""
     required, net, cost = Counter(), Counter(), 0
 
     def append(need, change, next_need, next_change):
@@ -233,7 +243,30 @@ def prefix_summary(recipes, blocks, target, amount):
         append(required, net, block_need, {key: value * repeat for key, value in change.items()})
     if net[target] < amount:
         raise ValueError("witness failed to produce the requested target")
-    return {key: value for key, value in required.items() if value > 0}, cost
+    return ({key: value for key, value in required.items() if value > 0},
+            {key: value for key, value in net.items() if value != 0}, cost)
+
+
+def prefix_summary(recipes, blocks, target, amount):
+    """Sparse exact prefix proof; no planner routines or per-firing expansion."""
+    required, _, cost = prefix_flow(recipes, blocks, target, amount)
+    return required, cost
+
+
+def repeat_witness(recipes, blocks, target, repeat_count):
+    """Repeat an entire ordered single-unit witness N times using exact prefix deficit."""
+    if repeat_count <= 0:
+        raise ValueError("nonpositive repeat count")
+    single_required, single_net, single_cost = prefix_flow(recipes, blocks, target, 1)
+    required = {}
+    for key in single_required.keys() | single_net.keys():
+        value = single_required.get(key, 0) + max(0, -(repeat_count - 1) * single_net.get(key, 0))
+        if value > 0:
+            required[key] = value
+    net = {key: value * repeat_count for key, value in single_net.items() if value != 0}
+    if net.get(target, 0) < repeat_count:
+        raise ValueError("repeated witness failed to produce requested target")
+    return required, net, single_cost * repeat_count
 
 
 def graph_structure(workload, targets):
@@ -372,13 +405,41 @@ def write_pack(pack, directory, amounts):
                 proof.update(witness_cost=cold_cost if stock == "cold-start" else cost,
                              witness=saved_blocks(cold_blocks if stock == "cold-start" else blocks))
             oracles[f"{stock}/{handles[target]}/{amount}"] = proof
-    return {"dataset": w.name, "family": "industrial-pack", "scale": pack.scale, "seed": pack.seed,
+    case = {"dataset": w.name, "family": "industrial-pack", "scale": pack.scale, "seed": pack.seed,
             "dimensions": {"plants": pack.modules, "materials_per_plant": pack.width, "tiers": pack.depth},
             "awr_sha256": digest, "counts": counts, "profiles": profiles, "query_oracles": oracles,
             "targets": [{"target": handles[key], "name": key, "amounts": list(amounts)} for key in pack.targets],
             "energy_potential": {str(handles[key]): value for key, value in energy.items() if value},
             "mass_potential": {str(handles[key]): value for key, value in w.potential.items()},
             "structure": graph_structure(w, pack.targets)}
+    if pack.scale == 3 and BIG_ORDER_TARGET in pack.targets and 1 in amounts:
+        single_blocks = proofs[(BIG_ORDER_TARGET, 1)][0]
+        big_required, big_net, big_cost = repeat_witness(recipes, single_blocks, BIG_ORDER_TARGET, BIG_ORDER_AMOUNT)
+        if BIG_ORDER_TARGET in big_required or big_net.get(BIG_ORDER_TARGET) != BIG_ORDER_AMOUNT:
+            raise ValueError("invalid repeated big-number witness")
+        big_stock = {str(handles[key]): str(value)
+                     for key, value in sorted(big_required.items(), key=lambda item: handles[item[0]])}
+        stock_filename = f"{w.name}.stock.{BIG_ORDER_STOCK}.tsv"
+        (directory / stock_filename).write_text(
+            "# handle\tamount\n" + "".join(f"{key}\t{value}\n" for key, value in big_stock.items()), encoding="utf-8")
+        target_handle = handles[BIG_ORDER_TARGET]
+        witness_checks = {str(handles[key]): str(big_required[key])
+                          for key in BIG_ORDER_CHECKS if key in handles and key in big_required}
+        case["big_requests"] = [{
+            "key": f"{BIG_ORDER_STOCK}/{target_handle}/{BIG_ORDER_AMOUNT}",
+            "stock_name": BIG_ORDER_STOCK,
+            "stock_file": stock_filename,
+            "target": target_handle,
+            "name": BIG_ORDER_TARGET,
+            "amount": str(BIG_ORDER_AMOUNT),
+            "witness_ref": f"frontier/{target_handle}/1",
+            "expected": "feasible",
+            "witness_cost": str(big_cost),
+            "witness_exceeds_long_items": sum(value > MAX_LONG for value in big_required.values()),
+            "witness_checks": witness_checks,
+            "stock": big_stock,
+        }]
+    return case
 
 
 def validate_case(case, graph):
@@ -413,6 +474,37 @@ def validate_case(case, graph):
                 raise ValueError(f"{key}: invalid resource-cut certificate")
         else:
             raise ValueError("unknown oracle classification")
+    seen_big = set()
+    for big in case.get("big_requests", ()):
+        key = big["key"]
+        if key in seen_big:
+            raise ValueError(f"{key}: duplicate big request")
+        seen_big.add(key)
+        expected_key = f"{big['stock_name']}/{big['target']}/{big['amount']}"
+        if key != expected_key:
+            raise ValueError(f"{key}: key does not match request fields")
+        amount_text = big["amount"]
+        if not isinstance(amount_text, str) or not amount_text.isdigit() or int(amount_text) <= 0 or str(int(amount_text)) != amount_text:
+            raise ValueError(f"{key}: invalid decimal amount")
+        amount = int(amount_text)
+        oracle = case["query_oracles"].get(big["witness_ref"])
+        if not oracle or oracle.get("expected") != "feasible":
+            raise ValueError(f"{key}: missing or infeasible witness reference {big.get('witness_ref')}")
+        blocks = [(b["repeat"], [(str(r), n) for r, n in b["steps"]]) for b in oracle["witness"]]
+        required, net, cost = repeat_witness(recipes, blocks, str(big["target"]), amount)
+        if net.get(str(big["target"])) != amount:
+            raise ValueError(f"{key}: repeated witness net target mismatch")
+        if str(big["target"]) in big["stock"]:
+            raise ValueError(f"{key}: target stock must be zero")
+        if {k: str(v) for k, v in required.items()} != big["stock"]:
+            raise ValueError(f"{key}: exact big stock does not match repeated witness")
+        if str(cost) != big["witness_cost"]:
+            raise ValueError(f"{key}: big witness cost mismatch")
+        if sum(v > MAX_LONG for v in required.values()) != big["witness_exceeds_long_items"]:
+            raise ValueError(f"{key}: big witness exceeds-long count mismatch")
+        for check_handle, check_amount in big.get("witness_checks", {}).items():
+            if str(required.get(check_handle, 0)) != check_amount:
+                raise ValueError(f"{key}: witness check mismatch for handle {check_handle}")
 
 
 def main():

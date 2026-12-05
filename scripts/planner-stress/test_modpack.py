@@ -132,6 +132,49 @@ class ModpackChecks(unittest.TestCase):
             self.assertEqual(summary["queries"]["pack/warehouse/1/1"]["classification"], {"missed-known-feasible": 1})
             self.assertEqual(summary["queries"]["pack/warehouse/2/1"]["classification"], {"certified-shortage": 1})
 
+    def test_s3_big_request_repeats_witness_and_validates_against_normalized_graph(self):
+        pack = modpack.Pack(3, 20261108, dimensions=(4, 8, 3))
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            case = modpack.write_pack(pack, directory, (1, 37))
+            self.assertEqual(len(case["big_requests"]), 1)
+            big = case["big_requests"][0]
+            self.assertEqual(big["amount"], str(modpack.BIG_ORDER_AMOUNT))
+            self.assertEqual(big["name"], modpack.BIG_ORDER_TARGET)
+            self.assertNotIn(str(big["target"]), big["stock"])
+            self.assertGreater(big["witness_exceeds_long_items"], 0)
+            stock_path = directory / big["stock_file"]
+            self.assertTrue(stock_path.is_file())
+            parsed = {k: v for line in stock_path.read_text(encoding="utf-8").splitlines()
+                      if line and not line.startswith("#") for k, v in [line.split("\t")]}
+            self.assertEqual(parsed, big["stock"])
+            if self.reader is not None:
+                adapter = run.load_adapter()
+                Graph = adapter.load_reader(self.reader)
+                graph = Graph(str(directory / f"{case['dataset']}.awr")).prepare()
+                modpack.validate_case(case, graph)
+                for failure in ("stock", "cost", "check"):
+                    broken = copy.deepcopy(case)
+                    entry = broken["big_requests"][0]
+                    if failure == "stock":
+                        first_key = next(iter(entry["stock"]))
+                        entry["stock"][first_key] = str(int(entry["stock"][first_key]) - 1)
+                    elif failure == "cost":
+                        entry["witness_cost"] = str(int(entry["witness_cost"]) + 1)
+                    else:
+                        first_check = next(iter(entry["witness_checks"]))
+                        entry["witness_checks"][first_check] = "1"
+                    with self.subTest(failure=failure), self.assertRaises(ValueError):
+                        modpack.validate_case(broken, graph)
+
+    def test_classify_big_separates_shortage_unverified_timeout_and_replay_failure(self):
+        self.assertEqual(run.classify_big({"status": "missing", "feasible": False}, "feasible"), "missed-known-feasible")
+        self.assertEqual(run.classify_big({"status": "unverified", "feasible": False}, "feasible"), "unverified")
+        self.assertEqual(run.classify_big({"status": "timeout", "feasible": False}, "feasible"), "timeout")
+        self.assertEqual(run.classify_big({"status": "replay-failed", "feasible": False}, "feasible"), "replay-failed")
+        self.assertEqual(run.classify_big({"status": "ok", "feasible": True, "replay": "prefix_underflow"}, "feasible"), "replay-failed")
+        self.assertEqual(run.classify_big({"status": "ok", "feasible": True, "replay": "pass"}, "feasible"), "solved")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -54,7 +54,105 @@ public final class TestAwrBench {
         reject(new Recipe(1, 1, 1, new long[][]{{1, 2}}, new long[][]{{0, 1}}));
         reject(new Recipe(4, 1, 0, new long[][]{{2, 1}}, new long[][]{{0, 1}}));
         checkSelection();
-        System.out.println("PASS AWR adapter: legacy, weighted multi-output anchors, summed physical firings, tags, replay, malformed input");
+        checkBigBench();
+        System.out.println("PASS AWR adapter: legacy, weighted multi-output anchors, summed physical firings, tags, replay, big-bench, malformed input");
+    }
+
+    static void checkBigBench() throws Exception {
+        BigInteger hugeN = BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE);
+        // Recipe 0: 3 raw0 + 1 state3 -> 1 prod1 + 1 state2 (cost 2)
+        // Recipe 1: 1 state2 -> 1 state3 (cost 1)
+        // Recipe 2: 2 prod1 -> 1 target4 (cost 5)
+        var path = Files.createTempFile("awr-big-test-", ".bin");
+        AwrBench.InputGraph bigGraph;
+        try {
+            try (var out = new DataOutputStream(Files.newOutputStream(path))) {
+                out.writeInt(AwrBench.NORMALIZED_MAGIC); out.writeInt(AwrBench.NORMALIZED_VERSION);
+                out.writeInt(5); out.writeInt(5); out.writeInt(3);
+                // r0: out=1 (amt 1, cost 2), byproduct 2 (amt 1), inputs: 0 (amt 3), 3 (amt 1)
+                out.writeInt(1); out.writeLong(1); out.writeInt(2); out.writeInt(1);
+                out.writeInt(2); out.writeLong(1);
+                out.writeInt(2); out.writeInt(0); out.writeLong(3); out.writeInt(3); out.writeLong(1);
+                // r1: out=3 (amt 1, cost 1), byproduct 0, inputs: 2 (amt 1)
+                out.writeInt(3); out.writeLong(1); out.writeInt(1); out.writeInt(0);
+                out.writeInt(1); out.writeInt(2); out.writeLong(1);
+                // r2: out=4 (amt 1, cost 5), byproduct 0, inputs: 1 (amt 2)
+                out.writeInt(4); out.writeLong(1); out.writeInt(5); out.writeInt(0);
+                out.writeInt(1); out.writeInt(1); out.writeLong(2);
+            }
+            bigGraph = AwrBench.readGraph(path);
+        } finally {
+            Files.deleteIfExists(path);
+        }
+        BigInteger rawNeeded = hugeN.multiply(BigInteger.valueOf(6));
+        BigInteger expectedCost = hugeN.multiply(BigInteger.valueOf(11));
+        var exactStock = Map.of(0, rawNeeded, 3, BigInteger.ONE);
+        var stockPath = Files.createTempFile("awr-big-stock-", ".tsv");
+        try {
+            Files.writeString(stockPath, "# handle\tamount\n1\t" + rawNeeded + "\n4\t1\n");
+            var loaded = AwrBigBench.readExactStock(stockPath, bigGraph.nItems());
+            check(loaded.equals(exactStock), "exact BigInteger stock round-trip");
+            var witness = new AwrBigBench.WitnessSpec(
+                    List.of(
+                            new AwrBigBench.WitnessBlock(BigInteger.TWO, List.of(
+                                    new AwrBigBench.WitnessStep(0, BigInteger.ONE),
+                                    new AwrBigBench.WitnessStep(1, BigInteger.ONE))),
+                            new AwrBigBench.WitnessBlock(BigInteger.ONE, List.of(
+                                    new AwrBigBench.WitnessStep(2, BigInteger.ONE)))),
+                    Map.of(0, rawNeeded, 3, BigInteger.ONE),
+                    1,
+                    expectedCost);
+            var req = new AwrBigBench.BigRequest("exact/5/" + hugeN, "exact", stockPath, 4, "target", hugeN, "ref", witness);
+            AwrBigBench.verifyWitness(bigGraph, req, loaded);
+
+            var badStock = Map.of(0, rawNeeded.subtract(BigInteger.ONE), 3, BigInteger.ONE);
+            boolean rejected = false;
+            try { AwrBigBench.verifyWitness(bigGraph, req, badStock); }
+            catch (IllegalStateException expected) { rejected = true; }
+            check(rejected, "verifyWitness rejects truncated big stock");
+
+            // Test AwrBigBench.run on a DAG with exact stock > Long.MAX_VALUE.
+            var dagPath = Files.createTempFile("awr-big-dag-", ".bin");
+            AwrBench.InputGraph dag;
+            try {
+                try (var out = new DataOutputStream(Files.newOutputStream(dagPath))) {
+                    out.writeInt(AwrBench.NORMALIZED_MAGIC); out.writeInt(AwrBench.NORMALIZED_VERSION);
+                    out.writeInt(3); out.writeInt(3); out.writeInt(2);
+                    // r0: out=1 (amt 1, cost 3), inputs: 0 (amt 5)
+                    out.writeInt(1); out.writeLong(1); out.writeInt(3); out.writeInt(0);
+                    out.writeInt(1); out.writeInt(0); out.writeLong(5);
+                    // r1: out=2 (amt 1, cost 7), inputs: 1 (amt 2)
+                    out.writeInt(2); out.writeLong(1); out.writeInt(7); out.writeInt(0);
+                    out.writeInt(1); out.writeInt(1); out.writeLong(2);
+                }
+                dag = AwrBench.readGraph(dagPath);
+            } finally {
+                Files.deleteIfExists(dagPath);
+            }
+            BigInteger dagRaw = hugeN.multiply(BigInteger.TEN);
+            var dagStock = Map.of(0, dagRaw);
+            var builder = CraftGraph.<Integer>builder();
+            dag.recipes().forEach(builder::pattern);
+            dagStock.forEach(builder::stockExact);
+            var dagReq = new AwrBigBench.BigRequest("exact/3/" + hugeN, "exact", stockPath, 2, "dag-target", hugeN, "ref", null);
+            var okRow = AwrBigBench.run(dag, builder.build(), dagStock, dagReq, 10_000_000_000L);
+            check("ok".equals(okRow.get("status")) && Boolean.TRUE.equals(okRow.get("feasible"))
+                    && "pass".equals(okRow.get("replay"))
+                    && Integer.valueOf(1).equals(okRow.get("exceeds_long_stock_items"))
+                    && hugeN.multiply(BigInteger.valueOf(13)).toString().equals(okRow.get("cost")),
+                    "big DAG exact run & replay: " + okRow);
+
+            var shortStock = Map.of(0, dagRaw.subtract(BigInteger.ONE));
+            var shortBuilder = CraftGraph.<Integer>builder();
+            dag.recipes().forEach(shortBuilder::pattern);
+            shortStock.forEach(shortBuilder::stockExact);
+            var shortRow = AwrBigBench.run(dag, shortBuilder.build(), shortStock, dagReq, 10_000_000_000L);
+            check("missing".equals(shortRow.get("status")) && Boolean.FALSE.equals(shortRow.get("feasible"))
+                    && Boolean.TRUE.equals(shortRow.get("verified")) && Boolean.FALSE.equals(shortRow.get("executable")),
+                    "big DAG shortage classification: " + shortRow);
+        } finally {
+            Files.deleteIfExists(stockPath);
+        }
     }
 
     static void checkSelection() {

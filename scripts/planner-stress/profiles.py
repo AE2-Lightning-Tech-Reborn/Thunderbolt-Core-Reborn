@@ -25,11 +25,14 @@ def load_selection(path=HERE / "optimization-v1.json"):
     for entry in selection["datasets"]:
         name = entry["dataset"]
         keys = [query["key"] for query in entry["queries"]]
-        if name in datasets or not keys or len(set(keys)) != len(keys):
+        big_keys = [query["key"] for query in entry.get("big_queries", ())]
+        if name in datasets or not keys or len(set(keys)) != len(keys) or len(set(big_keys)) != len(big_keys):
             raise ValueError(f"{name}: duplicate dataset, empty or duplicate queries")
         datasets[name] = entry
     if sum(len(entry["queries"]) for entry in datasets.values()) != selection["query_count"]:
         raise ValueError("selection query count mismatch")
+    if sum(len(entry.get("big_queries", ())) for entry in datasets.values()) != selection.get("big_query_count", 0):
+        raise ValueError("selection big query count mismatch")
     return selection, datasets
 
 
@@ -59,6 +62,23 @@ def select_queries(entry, targets, stocks, awr_hash):
         stock, target, amount = query["key"].split("/")
         if stock not in stocks or targets.get(f"{target}/{amount}") != query["name"]:
             raise ValueError(f"{entry['dataset']}: selected query missing or renamed: {query}")
+        selected.append(query["key"])
+    return selected
+
+
+def select_big_queries(entry, big_requests, awr_hash):
+    by_key = {item["key"]: item for item in big_requests}
+    if len(by_key) != len(big_requests):
+        raise ValueError("duplicate big request keys in suite case")
+    if entry is None:
+        return [item["key"] for item in big_requests]
+    if entry["awr_sha256"] != awr_hash:
+        raise ValueError(f"{entry['dataset']}: selection AWR fingerprint mismatch")
+    selected = []
+    for query in entry.get("big_queries", ()):
+        item = by_key.get(query["key"])
+        if item is None or item["name"] != query["name"] or item["witness_ref"] != query["witness_ref"]:
+            raise ValueError(f"{entry['dataset']}: selected big query missing or mismatched: {query}")
         selected.append(query["key"])
     return selected
 
