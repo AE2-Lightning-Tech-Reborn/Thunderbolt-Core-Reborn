@@ -61,10 +61,16 @@ final class FeasibleConsumptionOptimizer {
 
     /** Ordinary candidates are optional; all quantity probes of a calculation share these limits. */
     static final long PRIMARY_MAX_NANOS = 150_000_000L;
+    private static final long LARGE_PRIMARY_MAX_NANOS = 500_000_000L;
     static final int PRIMARY_MAX_WORK = 1_048_576;
     private static final int PRIMARY_MAX_SCAN_ROWS = 4_194_304;
     static final int PRIMARY_MIN_GRAPH_WORK = 4_096;
     static final int PRIMARY_MAX_REGION_WORK = 32_768;
+
+    static long primaryNanos(int reachableWork) {
+        return Math.min(LARGE_PRIMARY_MAX_NANOS,
+                Math.max(PRIMARY_MAX_NANOS, reachableWork * 1_500L));
+    }
 
     record PrimaryResult<K>(CraftPlan<K> plan, CraftGraph<K> graph,
             int keys, int patterns, int inputs, int choices, boolean directStock) {

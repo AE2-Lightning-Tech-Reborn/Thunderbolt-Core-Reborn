@@ -757,7 +757,7 @@ public final class CraftPlannerV2<K> {
         // Pure ordinary graphs retain their established first-pass route and batch choices.
         if (session.optimizeFeasible && graph.hasByproducts()
                 && reachableWork > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK && amount < Sat.SAT) {
-            long allowance = Math.min(FeasibleConsumptionOptimizer.PRIMARY_MAX_NANOS - session.primaryPolicyNanos,
+            long allowance = Math.min(FeasibleConsumptionOptimizer.primaryNanos(reachableWork) - session.primaryPolicyNanos,
                     PlanningCancellation.remainingNanos(Long.MAX_VALUE) / 8);
             int workAllowance = Math.min(FeasibleConsumptionOptimizer.PRIMARY_MAX_WORK - session.primaryPolicyWork,
                     Math.min(session.searchWorkBudget.remaining / 2,
