@@ -223,6 +223,44 @@ class FeedbackPreprocessingTest {
         }
     }
 
+    @Test
+    void analyzeAllWithSuppliedReadOnlyRankMapMatchesDefaultAcrossAcyclicAndCyclicGraphs() {
+        var random = new Random(2026113001L);
+        var reusable = new ReusableStockSource(new Object(), new Object());
+        for (int sample = 0; sample < 250; sample++) {
+            int size = 3 + random.nextInt(6);
+            var order = new ArrayList<Integer>();
+            var selected = new HashMap<Integer, List<CraftPattern<Integer>>>();
+            for (int output = 0; output < size; output++) {
+                order.add(output);
+                var local = new ArrayList<CraftPattern<Integer>>();
+                for (int route = random.nextInt(3); route > 0; route--) {
+                    int key = random.nextInt(size);
+                    CraftInput<Integer> input = switch (random.nextInt(6)) {
+                        case 0 -> CraftInput.returned(key, 1);
+                        case 1 -> CraftInput.finiteUse(key, 1, 2);
+                        case 2 -> CraftInput.returnedFrom(key, 1, reusable);
+                        case 3 -> CraftInput.consumedReturning(key, 1, random.nextInt(size));
+                        default -> CraftInput.of(key, 1);
+                    };
+                    List<CraftOutput<Integer>> side = random.nextBoolean() ? List.of()
+                            : List.of(CraftOutput.of(random.nextInt(size), 1));
+                    local.add(new CraftPattern<>(output, 1, List.of(input), side, null));
+                }
+                selected.put(output, local);
+            }
+            Collections.shuffle(order, random);
+            var rankMap = new HashMap<Integer, Integer>();
+            for (int i = 0; i < order.size(); i++) rankMap.put(order.get(i), i);
+            var readOnlyRank = Collections.unmodifiableMap(rankMap);
+
+            var expected = ConservativeFeedbackAnalysis.analyzeAll(order, selected);
+            var actual = ConservativeFeedbackAnalysis.analyzeAll(order, selected, readOnlyRank);
+
+            assertEquals(expected, actual, "sample=" + sample);
+        }
+    }
+
     /** Tiny-graph transitive closure is independent of the production DFS/SCC and rank proof. */
     private static Set<Set<Integer>> reachableCycles(
             int size, List<CraftPattern<Integer>> patterns) {

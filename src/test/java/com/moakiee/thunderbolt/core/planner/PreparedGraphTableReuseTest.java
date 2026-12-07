@@ -200,7 +200,9 @@ class PreparedGraphTableReuseTest {
     @Test
     void inventoryProjectionAndSeparateSessionCompileTheirOwnStockSensitiveTables() throws Exception {
         var graph = CraftGraph.<String>builder()
-                .pattern("T", 1, List.of(CraftInput.of("raw", 1))).stock("raw", 8).build();
+                .pattern("T", 1, List.of(CraftInput.of("raw", 1)))
+                .pattern("T", 1, List.of(CraftInput.of("alt", 1)))
+                .stock("raw", 8).build();
         var limited = graph.withStockLimits(Map.of("raw", 2L));
         var originalSession = PreparedGraphTableReuseTest.<String>session();
         var limitedSession = PreparedGraphTableReuseTest.<String>session();
@@ -229,6 +231,41 @@ class PreparedGraphTableReuseTest {
         assertTrue(CraftPlannerV2.planDetailed(graph, "T", 8, originalSession).plan().feasible());
         assertSame(original, onlyPrepared(originalSession));
         assertEquals(8L, originalCapacity.get("T"));
+    }
+
+    @Test
+    void lowWidthTemplateIsCachedAcrossAmountProbesAndMatchesFreshPlans() throws Exception {
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("shared", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("altA", 1)))
+                .pattern("B", 1, List.of(CraftInput.of("shared", 1)))
+                .pattern("B", 1, List.of(CraftInput.of("altB", 1)))
+                .stock("shared", 4).stock("altA", 2).stock("altB", 3).build();
+        var session = PreparedGraphTableReuseTest.<String>session();
+        // Amount 2 succeeds on linear pass without touching lowWidthTemplate.
+        assertTrue(CraftPlannerV2.planDetailed(graph, "T", 2, session).plan().feasible());
+        Object prepared = onlyPrepared(session);
+        assertNull(field(prepared, "coupledLowWidthTemplate"));
+
+        // Amount 4 fails the greedy linear pass (A consumes all 4 shared, leaving B with only 3 altB),
+        // triggers low-width analysis, and publishes the reusable template.
+        var four = CraftPlannerV2.planDetailed(graph, "T", 4, session);
+        assertTrue(four.plan().feasible());
+        assertEquals(CraftPlannerV2.planDetailed(graph, "T", 4, session()).plan(), four.plan());
+        Object template = field(prepared, "coupledLowWidthTemplate");
+        Object decisions = field(prepared, "lowWidthDecisions");
+        assertNotNull(template);
+        assertNotNull(decisions);
+
+        // Subsequent shortage/feasible probes on the same session reuse the exact same template.
+        for (long amount : new long[] {5, 6, 3, 7}) {
+            var reused = CraftPlannerV2.planDetailed(graph, "T", amount, session);
+            var fresh = CraftPlannerV2.planDetailed(graph, "T", amount, session());
+            assertEquals(fresh.plan(), reused.plan(), "amount=" + amount);
+            assertSame(template, field(prepared, "coupledLowWidthTemplate"));
+            assertSame(decisions, field(prepared, "lowWidthDecisions"));
+        }
     }
 
     private static <K> PlanningResult<K> assertProbeMatchesFresh(

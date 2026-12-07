@@ -124,6 +124,25 @@ class ByproductScheduleMetadataTest {
         assertTrue(result.order().indexOf("P") < result.order().indexOf("R"));
     }
 
+    @Test
+    void singletonAndUpgradedByproductSetsRemainImmutableAndDeduplicateByValue() throws Exception {
+        var singleDup = new CraftPattern<>("P1", 1, List.of(CraftInput.of("R", 1)),
+                List.of(CraftOutput.of(new String("B1"), 1), CraftOutput.of(new String("B1"), 2)), "single-dup");
+        var multi = new CraftPattern<>("P2", 1, List.of(CraftInput.of("R", 1)),
+                List.of(CraftOutput.of("B1", 1), CraftOutput.of("B2", 1), CraftOutput.of(new String("B1"), 1)),
+                "multi");
+        var graph = CraftGraph.<String>builder().pattern(singleDup).pattern(multi).build();
+        var result = schedule(graph, List.of("B1", "B2", "P1", "P2", "R"));
+
+        Set<String> s1 = result.reusable().get(singleDup);
+        Set<String> s2 = result.reusable().get(multi);
+        assertEquals(Set.of("B1"), s1);
+        assertEquals(Set.of("B1", "B2"), s2);
+        assertThrows(UnsupportedOperationException.class, () -> s1.add("X"));
+        assertThrows(UnsupportedOperationException.class, () -> s2.add("X"));
+        assertThrows(UnsupportedOperationException.class, () -> result.reusable().put(singleDup, Set.of()));
+    }
+
     private static CraftPattern<String> container() {
         return new CraftPattern<>("P", 1,
                 List.of(CraftInput.consumedReturning("full", 1, "empty")), "drain");

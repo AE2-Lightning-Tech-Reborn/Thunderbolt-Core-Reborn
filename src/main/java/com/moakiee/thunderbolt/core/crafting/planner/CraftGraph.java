@@ -59,6 +59,10 @@ public final class CraftGraph<K> {
         return patternsByOutput.getOrDefault(key, List.of());
     }
 
+    Iterable<List<CraftPattern<K>>> outputRoutes() {
+        return patternsByOutput.values();
+    }
+
     /** Available amount of {@code key} in the snapshot (0 if none). */
     public BigInteger exactStock(K key) {
         return exactStock.getOrDefault(key, BigInteger.ZERO).max(BigInteger.ZERO);
@@ -116,7 +120,9 @@ public final class CraftGraph<K> {
 
     /** Read-only recipe projection over exactly the same inventory snapshot. */
     CraftGraph<K> withPatterns(Map<K, List<CraftPattern<K>>> selected) {
-        var frozen = new HashMap<K, List<CraftPattern<K>>>();
+        var frozen = selected.size() > 16
+                ? HashMap.<K, List<CraftPattern<K>>>newHashMap(selected.size())
+                : new HashMap<K, List<CraftPattern<K>>>();
         boolean selectedByproducts = false;
         boolean selectedHostFeedbackSeeds = false;
         boolean selectedTagConversions = false;

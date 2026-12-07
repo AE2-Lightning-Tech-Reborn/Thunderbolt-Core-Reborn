@@ -118,6 +118,175 @@ class ProducibleRouteOrderTest {
         }
     }
 
+    @Test void sharedStructuralIndexMatchesIndependentRankingForBothStockSeedingModes() {
+        var random = new Random(2026113005L);
+        BiPredicate<CraftPattern<Integer>, CraftInput<Integer>> dependency = (p, in) -> !in.returned();
+        boolean sawDistinctSeededOrders = false;
+        for (int sample = 0; sample < 600; sample++) {
+            int n = 3 + random.nextInt(18);
+            var builder = CraftGraph.<Integer>builder();
+            var distances = new HashMap<Integer, Integer>();
+            for (int k = 0; k < n; k++) {
+                if (random.nextBoolean()) builder.stock(k, 1 + random.nextInt(3));
+                distances.put(k, random.nextInt(n));
+                int routes = random.nextInt(5);
+                for (int p = 0; p < routes; p++) {
+                    var inputs = new ArrayList<CraftInput<Integer>>();
+                    int slots = random.nextInt(5);
+                    for (int i = 0; i < slots; i++) {
+                        int input = random.nextInt(n);
+                        inputs.add(random.nextBoolean() ? CraftInput.returned(input, 1) : CraftInput.of(input, 1));
+                    }
+                    builder.pattern(new CraftPattern<>(k, 1, inputs, null));
+                }
+            }
+            var graph = builder.build();
+            var structural = ProducibleRouteOrder.buildStructuralIndex(graph, 0, distances);
+            var seeded = ProducibleRouteOrder.rankWithMembership(graph, structural, distances, true, dependency);
+            var unseeded = ProducibleRouteOrder.rankWithMembership(graph, structural, distances, false, dependency);
+
+            var expectedSeeded = ProducibleRouteOrder.rankWithMembership(graph, 0, distances, true, dependency);
+            var expectedUnseeded = ProducibleRouteOrder.rankWithMembership(graph, 0, distances, false, dependency);
+
+            assertEquals(expectedSeeded.ordinals(), seeded.ordinals(), "seeded sample=" + sample);
+            assertEquals(expectedSeeded.cycleMembers(), seeded.cycleMembers(), "seeded cycles sample=" + sample);
+            assertEquals(expectedUnseeded.ordinals(), unseeded.ordinals(), "unseeded sample=" + sample);
+            assertEquals(expectedUnseeded.cycleMembers(), unseeded.cycleMembers(), "unseeded cycles sample=" + sample);
+            assertSame(structural.cycleMembers(), seeded.cycleMembers());
+            assertSame(structural.cycleMembers(), unseeded.cycleMembers());
+            if (!seeded.ordinals().equals(unseeded.ordinals())) sawDistinctSeededOrders = true;
+        }
+        assertTrue(sawDistinctSeededOrders, "test corpus must exercise distinct stockSeeded=true/false orders");
+    }
+
+    @Test void indexedSccAndOrdinalRetentionMatchesSetAndMapSemanticsExactly() {
+        var random = new Random(2026120104L);
+        BiPredicate<CraftPattern<Integer>, CraftInput<Integer>> dependency = (p, in) -> !in.returned();
+        int retainedChecks = 0, rejectedChecks = 0, unrankedChecks = 0;
+        for (int sample = 0; sample < 600; sample++) {
+            int n = 3 + random.nextInt(18);
+            var builder = CraftGraph.<Integer>builder();
+            var distances = new HashMap<Integer, Integer>();
+            for (int k = 0; k < n; k++) {
+                if (random.nextInt(4) == 0) builder.stock(k, 1 + random.nextInt(3));
+                distances.put(k, random.nextInt(n));
+                int routes = random.nextInt(5);
+                for (int p = 0; p < routes; p++) {
+                    var inputs = new ArrayList<CraftInput<Integer>>();
+                    int slots = 1 + random.nextInt(4);
+                    for (int i = 0; i < slots; i++) {
+                        int input = random.nextInt(n);
+                        inputs.add(random.nextInt(5) == 0
+                                ? CraftInput.returned(input, 1) : CraftInput.of(input, 1));
+                    }
+                    var pattern = new CraftPattern<>(k, 1, inputs, null);
+                    builder.pattern(pattern);
+                    if (random.nextInt(10) == 0) builder.pattern(pattern);
+                }
+            }
+            var graph = builder.build();
+            var structural = ProducibleRouteOrder.buildStructuralIndex(graph, 0, distances);
+            var index = structural.index();
+            int[] sccIds = structural.cycleComponentIds();
+            Map<Integer, Set<Integer>> cycleMembers = structural.cycleMembers();
+
+            for (boolean seeded : new boolean[] {false, true}) {
+                var indexed = ProducibleRouteOrder.rankIndexed(graph, structural, distances, seeded, dependency);
+                var mapped = ProducibleRouteOrder.rankWithMembership(graph, structural, distances, seeded, dependency);
+                assertEquals(mapped.ordinals().size(), indexed.rankedCount(), "count sample=" + sample);
+
+                for (int k = 0; k < index.keys.size(); k++) {
+                    Integer key = index.keys.get(k);
+                    int scc = sccIds[k];
+                    Set<Integer> members = cycleMembers.get(key);
+                    assertEquals(members != null && !members.isEmpty(), scc >= 0, "scc presence");
+                    if (scc < 0) continue;
+                    int ownOrd = indexed.ordinals()[k];
+                    Integer ownObj = mapped.ordinals().get(key);
+                    assertEquals(ownObj == null ? -1 : ownObj.intValue(), ownOrd);
+                    if (ownOrd < 0) unrankedChecks++;
+
+                    var routes = graph.patternsFor(key);
+                    int patBase = index.patternStarts[k];
+                    assertEquals(routes.size(), index.patternStarts[k + 1] - patBase);
+                    for (int pi = 0; pi < routes.size(); pi++) {
+                        var pattern = routes.get(pi);
+                        // Reference map/set check
+                        boolean expected = true;
+                        for (var in : pattern.inputs()) {
+                            if (!dependency.test(pattern, in)) continue;
+                            if (!members.contains(in.key())) continue;
+                            Integer dep = mapped.ordinals().get(in.key());
+                            if (ownObj == null || dep == null || dep.intValue() >= ownObj.intValue()) {
+                                expected = false;
+                                break;
+                            }
+                        }
+                        // Indexed int[] check
+                        boolean actual = true;
+                        int start = index.inputStarts[patBase + pi];
+                        int end = index.inputStarts[patBase + pi + 1];
+                        for (int at = start, slot = 0; at < end; at++, slot++) {
+                            if (!dependency.test(pattern, pattern.inputs().get(slot))) continue;
+                            int inKey = index.inputKeys[at];
+                            if (sccIds[inKey] != scc) continue;
+                            int dep = indexed.ordinals()[inKey];
+                            if (ownOrd < 0 || dep < 0 || dep >= ownOrd) {
+                                actual = false;
+                                break;
+                            }
+                        }
+                        assertEquals(expected, actual, "sample=" + sample + " seeded=" + seeded + " key=" + key);
+                        if (actual) retainedChecks++; else rejectedChecks++;
+                    }
+                }
+            }
+        }
+        assertTrue(retainedChecks > 0 && rejectedChecks > 0 && unrankedChecks > 0);
+    }
+
+    @Test void sharedEntryScanIndexAndDistanceFastPathMatchIndependentRanking() {
+        var rng = new Random(2026120111L);
+        BiPredicate<CraftPattern<Integer>, CraftInput<Integer>> dependency = (p, in) -> !in.returned();
+        int upgradedCount = 0;
+        for (int sample = 0; sample < 60; sample++) {
+            int n = 40 + rng.nextInt(30);
+            var builder = CraftGraph.<Integer>builder();
+            for (int k = 0; k < n; k++) {
+                if (rng.nextInt(4) == 0) builder.stock(k, 1 + rng.nextInt(3));
+                int routes = 2 + rng.nextInt(3);
+                for (int r = 0; r < routes; r++) {
+                    var inputs = new ArrayList<CraftInput<Integer>>();
+                    int slots = 1 + rng.nextInt(3);
+                    for (int s = 0; s < slots; s++) {
+                        int inKey = rng.nextInt(n);
+                        inputs.add(rng.nextInt(6) == 0 ? CraftInput.returned(inKey, 1) : CraftInput.of(inKey, 1));
+                    }
+                    var pat = new CraftPattern<>(k, 1, inputs, null);
+                    builder.pattern(pat);
+                    if (rng.nextInt(15) == 0) builder.pattern(pat);
+                }
+            }
+            var graph = builder.build();
+            var scan = PrimaryInputIndex.scanReachable(graph, 0, 100_000);
+            if (scan.index() == null) continue;
+            upgradedCount++;
+            var structural = ProducibleRouteOrder.buildStructuralIndex(scan.index());
+            Map<Integer, Integer> bfsDistances = new HashMap<>(scan.distances());
+            for (boolean seeded : new boolean[] {true, false}) {
+                // Fast path: distances == index.distancesMap()
+                var fast = ProducibleRouteOrder.rankWithMembership(
+                        graph, structural, scan.distances(), seeded, dependency);
+                // Independent path: fresh PrimaryInputIndex + copied HashMap distances
+                var independent = ProducibleRouteOrder.rankWithMembership(
+                        graph, 0, bfsDistances, seeded, dependency);
+                assertEquals(independent.ordinals(), fast.ordinals(), "sample=" + sample + " seeded=" + seeded);
+                assertEquals(independent.cycleMembers(), fast.cycleMembers(), "sample=" + sample + " seeded=" + seeded);
+            }
+        }
+        assertTrue(upgradedCount >= 40, "expected most cyclic medium graphs to exercise upgraded shared index");
+    }
+
     private record Label(int key, int tier, int level, int distance, int stable) {}
 
     /** Deliberately quadratic reference: rescan every recipe after selecting each next key. */

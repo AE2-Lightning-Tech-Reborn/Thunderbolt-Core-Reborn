@@ -1,0 +1,301 @@
+{
+  "schema": 1,
+  "id": "optimization-v1",
+  "query_count": 52,
+  "big_query_count": 1,
+  "datasets": [
+    {
+      "dataset": "recipes-vanilla",
+      "awr_sha256": "8bd1e983507b136deb56302a66f586952547832644498483cbe1f756a3cb7c4b",
+      "queries": [
+        {
+          "key": "leaves/1227/100000",
+          "name": "Warped Sign"
+        },
+        {
+          "key": "none/97/1",
+          "name": "Black Carpet"
+        },
+        {
+          "key": "random20/247/1",
+          "name": "Cobblestone Stairs"
+        },
+        {
+          "key": "random20/247/100000",
+          "name": "Cobblestone Stairs"
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-small",
+      "awr_sha256": "6552eb0b44dd0fd51f868440d23f427c8bb87ccb563364dd84274985caa75484",
+      "queries": [
+        {
+          "key": "random20/2089/1",
+          "name": "White Candle"
+        },
+        {
+          "key": "random20/142/100000",
+          "name": "Block of Bamboo"
+        },
+        {
+          "key": "leaves/504/100000",
+          "name": "Cosmic Replicating Factory"
+        },
+        {
+          "key": "none/376/1",
+          "name": "Chemical Oxidizer"
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-nast",
+      "awr_sha256": "5c6222b0005fdfc20c86e722cc207d06fbd6b51145bc720045ca9cd5b30de5b4",
+      "queries": [
+        {
+          "key": "leaves/1073/1",
+          "name": "Blasting Upgrade"
+        },
+        {
+          "key": "random20/1073/100000",
+          "name": "Blasting Upgrade"
+        },
+        {
+          "key": "none/3891/1",
+          "name": "Ender Star"
+        },
+        {
+          "key": "none/3891/100000",
+          "name": "Ender Star"
+        },
+        {
+          "key": "random20/3360/1",
+          "name": "Dirty Osmium Dust"
+        },
+        {
+          "key": "random20/3360/100000",
+          "name": "Dirty Osmium Dust"
+        },
+        {
+          "key": "leaves/11686/1",
+          "name": "Voidflame Fuel"
+        },
+        {
+          "key": "leaves/11686/100000",
+          "name": "Voidflame Fuel"
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-atm",
+      "awr_sha256": "f9b86268b28a237d12540da957c4861f47a64fe5019e893f87361cb1080de0ff",
+      "queries": [
+        {
+          "key": "random20/4520/1",
+          "name": "Cika Fancy Crafter"
+        },
+        {
+          "key": "random20/4520/100000",
+          "name": "Cika Fancy Crafter"
+        },
+        {
+          "key": "leaves/37246/1",
+          "name": "Bucket of Molten Crimson Steel"
+        },
+        {
+          "key": "leaves/37246/100000",
+          "name": "Bucket of Molten Crimson Steel"
+        },
+        {
+          "key": "none/24721/1",
+          "name": "Glyph of Contingency: Fall"
+        },
+        {
+          "key": "none/24721/100000",
+          "name": "Glyph of Contingency: Fall"
+        },
+        {
+          "key": "leaves/15302/1",
+          "name": "Crimson Planks Lower Base Roof"
+        },
+        {
+          "key": "random20/15302/100000",
+          "name": "Crimson Planks Lower Base Roof"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-layered-s3-seed20261106",
+      "awr_sha256": "ec49b820374e490f7816c4e61f18142590d888d9e4ee57ab634664c96071ee06",
+      "queries": [
+        {
+          "key": "witness/673/257",
+          "name": "stress-layered-s3-seed20261106"
+        },
+        {
+          "key": "buffered/673/257",
+          "name": "stress-layered-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-batch-frontier-s3-seed20261106",
+      "awr_sha256": "87f0bc095338585af8417720f3dd652c9c4c9176db196872a52b19c53367fa09",
+      "queries": [
+        {
+          "key": "witness/2/4093",
+          "name": "stress-batch-frontier-s3-seed20261106"
+        },
+        {
+          "key": "buffered/2/4093",
+          "name": "stress-batch-frontier-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-tag-contention-s3-seed20261106",
+      "awr_sha256": "918845793db151d1781d515d763344e1a550ec4fb02d5528ca8105d51da85482",
+      "queries": [
+        {
+          "key": "witness/129/127",
+          "name": "stress-tag-contention-s3-seed20261106"
+        },
+        {
+          "key": "resource-cut/129/127",
+          "name": "stress-tag-contention-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-byproduct-mesh-s3-seed20261106",
+      "awr_sha256": "eb66853d807d1b857245d4667b723e1473187e51efb7d0ee67a3c2de581fa25d",
+      "queries": [
+        {
+          "key": "witness/833/191",
+          "name": "stress-byproduct-mesh-s3-seed20261106"
+        },
+        {
+          "key": "buffered/833/191",
+          "name": "stress-byproduct-mesh-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-feedback-rings-s3-seed20261106",
+      "awr_sha256": "dd2a9577cf284d1ca56f28b9de0bf986e0f301f98afaf076a533b4974773e4e8",
+      "queries": [
+        {
+          "key": "witness/1060/211",
+          "name": "stress-feedback-rings-s3-seed20261106"
+        },
+        {
+          "key": "buffered/1060/211",
+          "name": "stress-feedback-rings-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-exact-cover-s3-seed20261106",
+      "awr_sha256": "0f73b84cc4a049e441c8a0401972ecbf891c4e9065a3617fd3bf9510bca39502",
+      "queries": [
+        {
+          "key": "witness/75/1",
+          "name": "stress-exact-cover-s3-seed20261106"
+        },
+        {
+          "key": "resource-cut/75/1",
+          "name": "stress-exact-cover-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "industrial-pack-s1-seed20261108",
+      "awr_sha256": "69db6a3a291b02d25de79b1c4c9af969929ca790faceb8b06e600f2a9f43b983",
+      "queries": [
+        {
+          "key": "frontier/1027/1",
+          "name": "endgame/fusion-coil"
+        },
+        {
+          "key": "warehouse/1031/1",
+          "name": "endgame/quantum-computer"
+        },
+        {
+          "key": "cold-start/1032/4096",
+          "name": "endgame/storage-network"
+        },
+        {
+          "key": "power-cut/1025/4096",
+          "name": "endgame/chemical-reactor"
+        }
+      ]
+    },
+    {
+      "dataset": "industrial-pack-s3-seed20261108",
+      "awr_sha256": "b3c74ee2d29abacd3dfc803619ebbf22ba152bdbbc4b27697c8c1f762182d4d8",
+      "queries": [
+        {
+          "key": "frontier/25965/4096",
+          "name": "endgame/power-grid"
+        },
+        {
+          "key": "frontier/25966/1",
+          "name": "endgame/processor-array"
+        },
+        {
+          "key": "warehouse/25961/4096",
+          "name": "endgame/chemical-reactor"
+        },
+        {
+          "key": "warehouse/25963/1",
+          "name": "endgame/fusion-coil"
+        },
+        {
+          "key": "cold-start/25964/4096",
+          "name": "endgame/orbital-frame"
+        },
+        {
+          "key": "cold-start/25962/1",
+          "name": "endgame/factory-controller"
+        },
+        {
+          "key": "power-cut/25963/4096",
+          "name": "endgame/fusion-coil"
+        },
+        {
+          "key": "power-cut/25968/4096",
+          "name": "endgame/storage-network"
+        }
+      ],
+      "big_queries": [
+        {
+          "key": "exact-frontier/25967/9223372036854775809",
+          "name": "endgame/quantum-computer",
+          "witness_ref": "frontier/25967/1"
+        }
+      ]
+    },
+    {
+      "dataset": "industrial-pack-s4-seed20261108",
+      "awr_sha256": "d9e20a12493eb9938a6eedbc0bab55a11d274525986f57a30ca6c06c0988a5e4",
+      "queries": [
+        {
+          "key": "frontier/38925/1000000",
+          "name": "endgame/power-grid"
+        },
+        {
+          "key": "warehouse/38927/1000000",
+          "name": "endgame/quantum-computer"
+        },
+        {
+          "key": "cold-start/38922/4096",
+          "name": "endgame/factory-controller"
+        },
+        {
+          "key": "power-cut/38928/1000000",
+          "name": "endgame/storage-network"
+        }
+      ]
+    }
+  ]
+}

@@ -10,10 +10,14 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.function.Function;
 
 /** Offline AWR adapter. Compile against the current checkout; no native solver or game startup. */
 public final class AwrBench {
     record Query(int target, String name, long amount) {}
+    record Request(String stock, Query query) {}
     record PhysicalRecipe(int id, List<CraftInput<Integer>> inputs,
                           List<CraftOutput<Integer>> outputs, int executionCost) {
         PhysicalRecipe {
@@ -26,10 +30,29 @@ public final class AwrBench {
     static final int NORMALIZED_MAGIC = -0x415752;
     static final int NORMALIZED_VERSION = 2;
     static final Gson JSON = new Gson();
+    static final com.sun.management.ThreadMXBean ALLOCATION = allocationBean();
+
+    static com.sun.management.ThreadMXBean allocationBean() {
+        var bean = java.lang.management.ManagementFactory.getThreadMXBean();
+        if (bean instanceof com.sun.management.ThreadMXBean allocation
+                && allocation.isThreadAllocatedMemorySupported()) {
+            if (!allocation.isThreadAllocatedMemoryEnabled()) allocation.setThreadAllocatedMemoryEnabled(true);
+            return allocation;
+        }
+        return null;
+    }
+
+    static long allocatedBytes() {
+        return ALLOCATION == null ? -1L : ALLOCATION.getThreadAllocatedBytes(Thread.currentThread().threadId());
+    }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) throw new IllegalArgumentException("usage: AwrBench config.json");
-        JsonObject config = JSON.fromJson(Files.readString(Path.of(args[0])), JsonObject.class);
+        if (args.length < 1) throw new IllegalArgumentException("usage: AwrBench config.json [config2.json ...]");
+        for (String arg : args) runConfig(Path.of(arg));
+    }
+
+    static void runConfig(Path configPath) throws Exception {
+        JsonObject config = JSON.fromJson(Files.readString(configPath), JsonObject.class);
         Path output = Path.of(config.get("output_path").getAsString());
         String policy = config.get("target_stock_policy").getAsString();
         if (!policy.equals("additional") && !policy.equals("available"))
@@ -42,6 +65,10 @@ public final class AwrBench {
         long loadStart = System.nanoTime();
         InputGraph input = readGraph(Path.of(config.get("input_path").getAsString()));
         List<Query> queries = readQueries(Path.of(config.get("targets_path").getAsString()), input.nItems);
+        List<Request> requests = selectRequests(config, queries);
+        int workers = config.has("request_workers") ? config.get("request_workers").getAsInt() : 1;
+        if (workers < 1) throw new IllegalArgumentException("request_workers must be positive");
+        workers = Math.min(workers, requests.size());
         var stocks = new LinkedHashMap<String, Map<Integer, Long>>();
         var graphs = new LinkedHashMap<String, CraftGraph<Integer>>();
         for (var entry : config.getAsJsonObject("stock_paths").entrySet()) {
@@ -60,31 +87,67 @@ public final class AwrBench {
             if (key.toString().startsWith("thunderbolt.")) properties.put(key.toString(), value.toString());
         });
         config.add("overrides", JSON.toJsonTree(properties));
-        config.addProperty("query_count_per_pass", queries.size() * stocks.size());
+        config.addProperty("query_count_per_pass", requests.size());
         config.addProperty("physical_recipe_count", input.originals.size());
         config.addProperty("projected_pattern_count", input.recipes.size());
         Files.createDirectories(output.getParent());
-        try (var out = new PrintWriter(Files.newBufferedWriter(output, StandardCharsets.UTF_8))) {
+        Function<Request, Map<String, Object>> plan = r ->
+                run(input, graphs.get(r.stock), stocks.get(r.stock), r.query, policy, limitNanos);
+        try (var pool = workers > 1 ? Executors.newFixedThreadPool(workers) : null;
+             var out = new PrintWriter(Files.newBufferedWriter(output, StandardCharsets.UTF_8))) {
             out.println(JSON.toJson(config));
             for (int pass = -warmup; pass < repeats; pass++) {
                 int done = 0;
-                for (var group : graphs.entrySet()) for (Query query : queries) {
-                    Map<String, Object> row = run(input, group.getValue(), stocks.get(group.getKey()), query, policy, limitNanos);
+                var pending = new ArrayDeque<Future<Map<String, Object>>>();
+                int submitted = 0;
+                for (Request request : requests) {
+                    Query query = request.query;
+                    Map<String, Object> row;
+                    if (pool == null) {
+                        row = plan.apply(request);
+                    } else {
+                        // Bound retained plans and emit on one thread in frozen request order.
+                        while (pending.size() < workers && submitted < requests.size()) {
+                            Request next = requests.get(submitted++);
+                            pending.addLast(pool.submit(() -> plan.apply(next)));
+                        }
+                        row = pending.removeFirst().get();
+                    }
                     row.put("type", pass < 0 ? "warmup" : "query");
                     row.put("dataset", config.get("dataset").getAsString());
                     row.put("profile", "tb-v2"); row.put("config", "tb-v2");
                     row.put("stage", "-");
-                    row.put("stock", group.getKey()); row.put("target", query.target + 1);
+                    row.put("stock", request.stock); row.put("target", query.target + 1);
                     row.put("name", query.name); row.put("target_name", query.name); row.put("amount", query.amount);
                     row.put("repeat", pass); row.put("warmup", pass < 0);
                     out.println(JSON.toJson(row)); out.flush();
                     if (out.checkError()) throw new IOException("failed writing " + output);
                     if (++done % 8 == 0) System.out.printf("PROGRESS %s pass=%d %d/%d%n",
-                            config.get("dataset").getAsString(), pass, done, queries.size() * stocks.size());
+                            config.get("dataset").getAsString(), pass, done, requests.size());
                 }
             }
         }
         System.out.println("DONE " + output);
+    }
+
+    static List<Request> selectRequests(JsonObject config, List<Query> queries) {
+        var available = new LinkedHashMap<String, Request>();
+        for (String stock : config.getAsJsonObject("stock_paths").keySet()) for (Query query : queries) {
+            String key = stock + "/" + (query.target + 1) + "/" + query.amount;
+            if (available.put(key, new Request(stock, query)) != null)
+                throw new IllegalArgumentException("duplicate query " + key);
+        }
+        if (!config.has("query_selection")) return List.copyOf(available.values());
+        var selected = new ArrayList<Request>();
+        var seen = new HashSet<String>();
+        for (var entry : config.getAsJsonArray("query_selection")) {
+            String key = entry.getAsString();
+            if (!available.containsKey(key) || !seen.add(key))
+                throw new IllegalArgumentException("unknown or duplicate selected query " + key);
+            selected.add(available.get(key));
+        }
+        if (selected.isEmpty()) throw new IllegalArgumentException("empty query selection");
+        return List.copyOf(selected);
     }
 
     static InputGraph readGraph(Path path) throws IOException {
@@ -202,10 +265,14 @@ public final class AwrBench {
             long effectiveAmount = policy.equals("additional") ? Math.addExact(query.amount, targetStock) : query.amount;
             row.put("effective_amount", effectiveAmount);
             PlanningResult<Integer> result;
+            long allocationStart = allocatedBytes();
             try (var ignored = PlanningCancellation.bind(context)) {
                 result = CraftPlannerV2.planDetailed(graph, query.target, effectiveAmount);
             }
+            long allocationEnd = allocatedBytes();
             row.put("plan_ms", millis(begin));
+            if (allocationStart >= 0 && allocationEnd >= allocationStart)
+                row.put("allocated_bytes", allocationEnd - allocationStart);
             var plan = result.plan();
             row.put("status", plan.feasible() ? "ok" : "missing");
             row.put("planner_feasible", plan.feasible());

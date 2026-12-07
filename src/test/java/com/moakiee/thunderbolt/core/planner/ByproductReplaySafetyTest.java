@@ -171,6 +171,31 @@ class ByproductReplaySafetyTest {
         }
     }
 
+    @Test
+    void siblingByproductPrecedenceAndUnrelatedReachableByproductsPreserveExactOrdering() {
+        // Direct sibling byproduct with duplicate consumer input slots (side listed before its producer A),
+        // plus an unrelated byproduct branch sharing the same reachable byproduct pool.
+        var makeA = new CraftPattern<>("A", 1, List.of(CraftInput.of("ore", 1)),
+                List.of(CraftOutput.of("side", 2)), "makeA");
+        var makeOther = new CraftPattern<>("other", 1, List.of(CraftInput.of("wood", 1)),
+                List.of(CraftOutput.of("ash", 1)), "makeOther");
+        var root = new CraftPattern<>("T", 1,
+                List.of(CraftInput.of("side", 1), CraftInput.of("A", 1),
+                        CraftInput.of("side", 1), CraftInput.of("other", 1)),
+                "root");
+        var graph = CraftGraph.<String>builder()
+                .stock("ore", 1).stock("wood", 1)
+                .pattern(makeA).pattern(makeOther).pattern(root)
+                .build();
+        var plan = CraftPlannerV2.plan(graph, "T", 1);
+        assertTrue(plan.feasible(), () -> plan.toString());
+        assertEquals(1L, plan.firings().get(makeA));
+        assertEquals(1L, plan.firings().get(makeOther));
+        assertEquals(1L, plan.firings().get(root));
+        assertEquals(Map.of("ore", 1L, "wood", 1L), plan.usedStock());
+        assertEveryOrderFinishes(plan, "T", 1);
+    }
+
     /** Independent, deliberately unit-wise exhaustive oracle used only for these tiny fixtures. */
     static void assertEveryOrderFinishes(CraftPlan<String> plan, String target, long amount) {
         var stock = new HashMap<>(plan.usedStock());
