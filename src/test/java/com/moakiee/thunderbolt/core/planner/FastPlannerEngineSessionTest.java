@@ -62,6 +62,19 @@ class FastPlannerEngineSessionTest {
     }
 
     @Test
+    void probingTheSamePlanWithoutBorrowingClearsItsEarlierMetadata() {
+        var plan = plan(false);
+        var context = new Context();
+        try (var session = new FastPlannerEngineSession((amount, simulate) ->
+                FastCraftingPlanner.FastAttempt.handled(plan, amount == 1 ? Map.of() : Map.of(STOCK, 1L)))) {
+            session.attempt(2, false, context);
+            session.attempt(1, false, context);
+            session.finish(plan, context);
+            assertTrue(PlanningMetadataStore.take(plan).isEmpty());
+        }
+    }
+
+    @Test
     void simulationFallbackRetainsMetadataUntilTheSelectedPlanIsFinished() {
         var fallback = plan(true);
         var context = new Context();

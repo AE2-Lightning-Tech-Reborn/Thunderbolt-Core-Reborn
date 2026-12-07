@@ -1,10 +1,15 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Sets;
+
+import com.google.common.collect.Maps;
+
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -15,7 +20,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 import java.util.function.UnaryOperator;
@@ -53,6 +57,7 @@ public final class CraftPlannerV2<K> {
     private static final int MAX_VALIDATED_BYPRODUCT_SEPARATOR = 36;
     // Larger sparse components may reduce to tiny exact kernels. The existing tableau/cell-work
     // gates still apply after integer presolve; this does not admit larger dense relaxations.
+    private static final int[] EMPTY_COMPONENT_ITEMS = new int[0];
     private static final int MAX_LOW_WIDTH_VARIABLES = 384;
     private static final int MAX_LOW_WIDTH_CONSTRAINTS = 512;
     private static final int MAX_LOW_WIDTH_INTEGER_NODES = 64;
@@ -114,6 +119,7 @@ public final class CraftPlannerV2<K> {
         private long primaryPolicyNanos;
         private int primaryPolicyWork;
         private CraftPlan<K> primaryFallback;
+        CraftPlan<K> conservativeRingOptimalPlan;
         int consumptionOptimizationProbes;
         long consumptionOptimizationNanos;
         private int missingRefinementProbes;
@@ -132,6 +138,9 @@ public final class CraftPlannerV2<K> {
         private int materialDagCertificatePrefix;
         private int reachableWorkEstimate;
         private Map<K, Integer> inputDistances;
+        private PrimaryInputIndex<K> primaryInputIndex;
+        private ProducibleRouteOrder.StructuralIndex<K> structuralIndex;
+        private CycleAnalysis<K> cycleAnalysis;
 
         public PlanningSession() {
         }
@@ -155,21 +164,62 @@ public final class CraftPlannerV2<K> {
 
         private int compileReachableGraph(CraftGraph<K> candidateGraph, K candidateTarget) {
             if (reachableWorkEstimate == 0) {
-                var distances = new HashMap<K, Integer>();
-                int[] sizes = new int[3];
-                int work = CraftPlannerV2.reachableWorkEstimate(candidateGraph, candidateTarget, distances, sizes);
-                // Publish only a completed admitted traversal; tiny tables retain compact lookups.
+                var scan = PrimaryInputIndex.scanReachable(
+                        candidateGraph, candidateTarget, MAX_REACHABLE_PLANNING_WORK);
+                int work = scan.work();
+                // Publish only a completed admitted traversal; small/acyclic graphs keep no edge tables.
                 if (work <= MAX_REACHABLE_PLANNING_WORK) {
-                    inputDistances = distances.size() <= 16 ? Map.copyOf(distances)
-                            : java.util.Collections.unmodifiableMap(distances);
-                    consumptionIndex.expectSize(candidateGraph, candidateTarget, distances.size(),
-                            sizes[0], sizes[1], sizes[2]);
-                    primaryIndex.expectSize(candidateGraph, candidateTarget, distances.size(),
-                            sizes[0], sizes[1], 0);
+                    inputDistances = scan.distances();
+                    primaryInputIndex = scan.index();
+                    consumptionIndex.shareEntryIndex(primaryInputIndex);
+                    primaryIndex.shareEntryIndex(primaryInputIndex);
+                    consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
+                            scan.patternCount(), scan.inputCount(), scan.byproductCount());
+                    primaryIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
+                            scan.patternCount(), scan.inputCount(), 0);
                 }
                 reachableWorkEstimate = work;
             }
             return reachableWorkEstimate;
+        }
+
+        private void releaseUnusedEntryIndex() {
+            if (primaryInputIndex == null || structuralIndex != null) return;
+            primaryInputIndex = null;
+            consumptionIndex.shareEntryIndex(null);
+            primaryIndex.shareEntryIndex(null);
+        }
+
+        private PrimaryInputIndex<K> admittedDagIndex() {
+            var index = primaryInputIndex;
+            return index != null && index.keys.size() >= MIN_INDEXED_DAG_ITEMS
+                    && index.distancesMapIfCreated() == inputDistances ? index : null;
+        }
+
+        private PrimaryInputIndex<K> ensurePrimaryInputIndex() {
+            if (primaryInputIndex == null) {
+                primaryInputIndex = PrimaryInputIndex.build(
+                        graph, target, inputDistances == null ? 0 : inputDistances.size());
+            }
+            return primaryInputIndex;
+        }
+
+        private ProducibleRouteOrder.StructuralIndex<K> structuralIndex() {
+            if (structuralIndex == null) {
+                structuralIndex = ProducibleRouteOrder.buildStructuralIndex(ensurePrimaryInputIndex());
+            }
+            return structuralIndex;
+        }
+
+        private CycleAnalysis<K> cycleAnalysis() {
+            if (cycleAnalysis == null) {
+                cycleAnalysis = CycleAnalysis.analyze(graph, structuralIndex());
+            }
+            return cycleAnalysis;
+        }
+
+        private Map<K, Integer> explicitCutStableRank() {
+            return primaryInputIndex == null ? null : primaryInputIndex.unmodifiableKeyIds();
         }
 
         private Map<K, Integer> inputDistances() {
@@ -229,11 +279,16 @@ public final class CraftPlannerV2<K> {
     /** Selects cycle cuts in the order in which routes become producible. */
     private boolean producibilityRanked;
     private boolean producibilityStockSeeded;
-    private final Map<K, Integer> producibilityOrdinal = new HashMap<>();
+    private ProducibleRouteOrder.StructuralIndex<K> producibilityStructuralIndex;
+    private int[] producibilityOrdinals;
+    private int producibilityRankedCount;
+    private Map<K, Integer> producibilityOrdinal = new HashMap<>(0);
     private Map<K, Set<K>> producibilityCycleMembers = Map.of();
     private final Map<K, Set<K>> explicitCutMembers = new HashMap<>();
     private final Map<K, Integer> explicitCutRanks = new HashMap<>();
     private final Map<K, Set<K>> explicitRankMembers = new HashMap<>();
+    private CycleAnalysis<K> explicitCutCycleAnalysis;
+    private Map<K, Integer> explicitCutStableRank;
     /** Shared by every local component, cut-orientation retry, and quantity probe in one session. */
     private final BoundedIntegerLinearSolver.WorkBudget lowWidthWorkBudget;
     private final DiagnosticsCollector diagnostics;
@@ -254,7 +309,8 @@ public final class CraftPlannerV2<K> {
     private boolean independentRawStockCutoff;
     private List<K> activeReplayOrder = List.of();
     private Map<K, Integer> activeReplayRanks;
-    private Set<K> cachedSideOutputChoices;
+    /** Idle demand buffers; nested aggregate boundaries borrow separate buffers. */
+    private AggregateDemands aggregateDemands;
     private final Set<K> cutOutputs = new LinkedHashSet<>();
     private final Map<CraftPattern<K>, Set<K>> suppressedPositiveFeedbackOutputs =
             new IdentityHashMap<>(0);
@@ -286,6 +342,7 @@ public final class CraftPlannerV2<K> {
     private final Set<CraftPattern<K>> craftableConservativeFeedbackPatterns =
             java.util.Collections.newSetFromMap(new IdentityHashMap<>(0));
     private boolean requiresSeedOrderedPlanning;
+    private boolean hasSelfReturnedSeeds;
     /** Ordinary unchanged catalysts may share one seed in the linear pass when no byproduct can feed it. */
     private final Set<K> ordinaryReturnedSeedKeys = new HashSet<>();
     private final Set<K> reachableByproductKeys = new HashSet<>();
@@ -306,6 +363,12 @@ public final class CraftPlannerV2<K> {
     private Set<K> byproductFeedableKeys;
 
     private Map<K, List<CraftPattern<K>>> patternsByOutput = new HashMap<>();
+    /** Compact integer index aligned with {@code preparedGraph.order} ({@code 0..V-1}). */
+    private Object[] orderItems;
+    private Map<K, Integer> orderItemToId;
+    private List<CraftPattern<K>>[] orderPatternsById;
+    private long[] capacityById;
+    private List<CraftPattern<K>>[] capacityOrderById;
     /**
      * Capacity is immutable after the DAG pass. Keep both the score and the stable order so fallback
      * retries do not repeatedly sort the same patterns and re-walk every input from inside TimSort's
@@ -313,6 +376,7 @@ public final class CraftPlannerV2<K> {
      */
     private IdentityHashMap<CraftPattern<K>, Long> capacityScoreByPattern = new IdentityHashMap<>();
     private Map<K, List<CraftPattern<K>>> capacityOrderByOutput = Map.of();
+    private CapacityRouteOrder<K> capacityOrderScratch;
     /** Per-firing unavoidable ordinary raw inputs, aggregated by consumable rather than pattern slot. */
     private Map<CraftPattern<K>, Map<K, Long>> directRawConsumablesByPattern = Map.of();
     private boolean directRawConsumablesIndexed;
@@ -332,7 +396,34 @@ public final class CraftPlannerV2<K> {
 
     // Recursive state is initialized together only when the linear/exact paths need fallback.
     // All writes go through the trail so a branch can be rolled back.
-    private Map<K, Long> bpPool;      // byproduct / surplus supply
+    private static final int REC_ITEM_SHIFT = 6;
+    private static final int REC_ITEM_SIZE = 1 << REC_ITEM_SHIFT;
+    private static final int REC_ITEM_MASK = REC_ITEM_SIZE - 1;
+    private static final int REC_PAT_SHIFT = 8;
+    private static final int REC_PAT_SIZE = 1 << REC_PAT_SHIFT;
+    private static final int REC_PAT_MASK = REC_PAT_SIZE - 1;
+
+    private boolean indexedRecursive;
+    private RecursiveIndex<K> recIndex;
+    private long[][] bpPoolPages;
+    private long[][] stockLeftPages;
+    private long[][] usedStockPages;
+    private long[][] missingPages;
+    private long[][] grossDemandPages;
+    private long[][] reservedSelfSeedsPages;
+    private long[][] firingsPages;
+    private int[][] visitPages;
+    private byte[][] aggregablePages;
+    private int[][] hotCapMemoStampPages;
+    private long[][] hotCapMemoValuePages;
+    private int[][] hotCapEvalStampPages;
+    private int hotCapMemoEpoch;
+    private int hotCapEvalEpoch;
+    private long[] hotRouteScoresScratch;
+    private Map<K, Long> hotCapOverflowMemo;
+    private Set<K> hotCapOverflowEval;
+
+    private Map<K, Long> bpPool;      // byproduct / surplus supply (fallback / reflection test path)
     private Map<K, Long> stockLeft;   // remaining inventory snapshot
     private Map<K, Long> usedStock;   // drawn from inventory
     /** Route-private host borrows that may still be reassigned by the global variant matcher. */
@@ -512,6 +603,7 @@ public final class CraftPlannerV2<K> {
         session.primaryFallback = null;
         var result = OptionalPlanningStages.planDetailed(graph, target, amount, visitCap,
                 searchWorkBudget, reachableWork, session);
+        if (result.plan().feasible()) session.releaseUnusedEntryIndex();
         // Repriced policies can discard useful partial stock. Preserve the established search's
         // incumbent and compare the independent ordinary witness only after its optimization ends.
         var fallback = session.primaryFallback;
@@ -524,6 +616,7 @@ public final class CraftPlannerV2<K> {
             CraftGraph<K> graph, K target, long amount, int visitCap, int searchWorkBudget,
             int reachableWork, PlanningSession<K> session) {
         long started = System.nanoTime();
+        session.conservativeRingOptimalPlan = null;
         int fallbackLimit = fallbackWorkBudget(reachableWork);
         session.bind(
                 graph,
@@ -615,6 +708,7 @@ public final class CraftPlannerV2<K> {
         Map<K, Integer> objectiveDistances = session.inputDistances();
         BoundedIntegerLinearSolver.WorkBudget lowWidthWorkBudget = session.lowWidthWorkBudget;
         int orientationCharge = reachableWork;
+        PrimaryInputIndex<K> dagIndex = session.admittedDagIndex();
         Map<Orientation<K>, PreparedGraph<K>> preparedByOrientation = session.preparedByOrientation;
         List<K> firstOrientation = List.of();
         PreparedGraph<K> firstPrepared =
@@ -637,11 +731,23 @@ public final class CraftPlannerV2<K> {
         firstPlanner.replenishment = session.replenishment;
         firstPlanner.replenishmentCompiled = session.replenishmentCompiled;
         firstPlanner.cutPolicies = session.cutPolicies;
-        CraftPlan<K> first = UnorderedByproductSafety.protect(
-                graph, firstPlanner.run(target, amount, firstOrientation), target, amount);
+        CraftPlan<K> rawFirst = firstPlanner.run(target, amount, firstOrientation, dagIndex);
+        CraftPlan<K> first = UnorderedByproductSafety.protect(graph, rawFirst, target, amount);
         preparedByOrientation.put(new Orientation<>(firstOrientation, false), firstPlanner.preparedGraph);
         if (first.feasible()) {
-            return finishProtected(first, diagnostics, budget, started);
+            return finishProtected(rawFirst, first, diagnostics, budget, started, graph, target, amount, session);
+        }
+        // The original graph still contains all physical routes before the ranked and explicit cuts.
+        if (session.refineMissing && reachableWork <= ConservativeRingSearch.MAX_GRAPH_WORK) {
+            var assembly = ConservativeRingSearch.candidateAssembly(graph, session.primaryInputIndex, target, amount);
+            if (assembly != null) {
+                var rings = ConservativeRingSearch.tryPlanWithCertificate(
+                        graph, session.primaryInputIndex, assembly, amount, budget::tryConsume);
+                if (rings != null) {
+                    if (rings.optimal()) session.conservativeRingOptimalPlan = rings.plan();
+                    return new PlanningResult<>(rings.plan(), diagnostics.finish(started, budget));
+                }
+            }
         }
         CraftPlan<K> baseline = firstPlanner.replenishmentPlan(target, amount);
         session.replenishment = firstPlanner.replenishment;
@@ -654,15 +760,32 @@ public final class CraftPlannerV2<K> {
         if (dagOrdered == null) dagOrdered = firstPlanner.tryMaterialDagOrders(target, amount);
         if (dagOrdered != null) return finishProtected(dagOrdered, diagnostics, budget, started);
         CraftPlan<K> ranked = null;
+        ProducibleRouteOrder.StructuralIndex<K> producibilityStructuralIndex = session.structuralIndex;
         for (boolean stockSeeded : new boolean[] {true, false}) {
             if (firstPlanner.cutOutputs.isEmpty()) break;
             if (!budget.tryConsume(orientationCharge)) break;
-            CraftPlan<K> candidate = producibilityRankedRun(
-                    graph, target, amount, visitCap, budget, lowWidthWorkBudget, diagnostics,
-                    objectiveDistances, preparedByOrientation,
-                    firstPlanner.uncutPositiveFeedbackOutputs, stockSeeded);
+            Orientation<K> key = new Orientation<>(List.of(), false, stockSeeded ? 1 : 2);
+            PreparedGraph<K> prepared = preparedByOrientation.get(key);
+            if (prepared == null && producibilityStructuralIndex == null) {
+                producibilityStructuralIndex = session.structuralIndex();
+            }
+            CraftPlannerV2<K> planner = prepared == null
+                    ? new CraftPlannerV2<>(graph, visitCap, budget, lowWidthWorkBudget, diagnostics)
+                    : new CraftPlannerV2<>(prepared, visitCap, budget, lowWidthWorkBudget, diagnostics);
+            planner.objectiveDistances = objectiveDistances;
+            planner.producibilityRanked = true;
+            planner.producibilityStockSeeded = stockSeeded;
+            planner.producibilityStructuralIndex = producibilityStructuralIndex;
+            planner.uncutPositiveFeedbackOutputs = firstPlanner.uncutPositiveFeedbackOutputs;
+            CraftPlan<K> rawCandidate = planner.run(target, amount, List.of(), dagIndex);
+            if (producibilityStructuralIndex == null) {
+                producibilityStructuralIndex = planner.producibilityStructuralIndex;
+            }
+            preparedByOrientation.putIfAbsent(key, planner.preparedGraph);
+            CraftPlan<K> candidate = UnorderedByproductSafety.protect(graph, rawCandidate, target, amount);
             if (candidate.feasible()) {
-                return finishProtected(candidate, diagnostics, budget, started);
+                return finishProtected(
+                        rawCandidate, candidate, diagnostics, budget, started, graph, target, amount, session);
             }
             if (!candidate.budgetExhausted()) {
                 ranked = ranked == null ? candidate : betterPlan(ranked, candidate, objectiveDistances);
@@ -674,7 +797,8 @@ public final class CraftPlannerV2<K> {
         CraftPlan<K> bestIncomplete = ranked == null ? first : betterPlan(first, ranked, objectiveDistances);
 
         CycleAnalysis<K> cycleAnalysis = firstPlanner.cutOutputs.isEmpty()
-                ? null : CycleAnalysis.analyze(graph, target);
+                ? null : session.cycleAnalysis();
+        Map<K, Integer> explicitCutStableRank = session.explicitCutStableRank();
         boolean orientationCutoff = false;
         int orientationAttempts = 0;
         // Preserve the existing DFS orientations. An explicit incoming-producer cut offers an
@@ -723,12 +847,20 @@ public final class CraftPlannerV2<K> {
                                 diagnostics);
                 planner.objectiveDistances = objectiveDistances;
                 planner.explicitCuts = explicitCuts;
+                if (explicitCuts) {
+                    planner.explicitCutCycleAnalysis = cycleAnalysis;
+                    planner.explicitCutStableRank = explicitCutStableRank;
+                }
                 planner.uncutPositiveFeedbackOutputs = firstPlanner.uncutPositiveFeedbackOutputs;
-                CraftPlan<K> candidate = UnorderedByproductSafety.protect(
-                        graph, planner.run(target, amount, orientation), target, amount);
+                CraftPlan<K> rawCandidate = planner.run(target, amount, orientation, dagIndex);
+                if (explicitCuts && explicitCutStableRank == null) {
+                    explicitCutStableRank = planner.explicitCutStableRank;
+                }
+                CraftPlan<K> candidate = UnorderedByproductSafety.protect(graph, rawCandidate, target, amount);
                 preparedByOrientation.putIfAbsent(new Orientation<>(orientation, explicitCuts), planner.preparedGraph);
                 if (candidate.feasible()) {
-                    return finishProtected(candidate, diagnostics, budget, started);
+                    return finishProtected(
+                            rawCandidate, candidate, diagnostics, budget, started, graph, target, amount, session);
                 }
                 if (candidate.budgetExhausted()) {
                     return finish(
@@ -751,32 +883,6 @@ public final class CraftPlannerV2<K> {
             bestIncomplete = markBudgetExhausted(bestIncomplete);
         }
         return finish(firstPlanner.guaranteeReplenishment(bestIncomplete, target, amount), diagnostics, budget, started, graph, target, amount, session);
-    }
-
-    /**
-     * Rebuilds one whole-graph cycle orientation in producibility order. DFS can encounter a
-     * reverse recipe first and cut every useful producer of a cycle member; this pass keeps the
-     * route that is actually reachable from raw or stocked sources.
-     */
-    private static <K> CraftPlan<K> producibilityRankedRun(
-            CraftGraph<K> graph, K target, long amount, int visitCap, SearchBudget budget,
-            BoundedIntegerLinearSolver.WorkBudget lowWidthWorkBudget, DiagnosticsCollector diagnostics,
-            Map<K, Integer> objectiveDistances, Map<Orientation<K>, PreparedGraph<K>> preparedByOrientation,
-            Map<CraftPattern<K>, Set<K>> uncutPositiveFeedbackOutputs,
-            boolean stockSeeded) {
-        Orientation<K> key = new Orientation<>(List.of(), false, stockSeeded ? 1 : 2);
-        PreparedGraph<K> prepared = preparedByOrientation.get(key);
-        CraftPlannerV2<K> planner = prepared == null
-                ? new CraftPlannerV2<>(graph, visitCap, budget, lowWidthWorkBudget, diagnostics)
-                : new CraftPlannerV2<>(prepared, visitCap, budget, lowWidthWorkBudget, diagnostics);
-        planner.objectiveDistances = objectiveDistances;
-        planner.producibilityRanked = true;
-        planner.producibilityStockSeeded = stockSeeded;
-        planner.uncutPositiveFeedbackOutputs = uncutPositiveFeedbackOutputs;
-        CraftPlan<K> plan = UnorderedByproductSafety.protect(
-                graph, planner.run(target, amount, List.of()), target, amount);
-        preparedByOrientation.putIfAbsent(key, planner.preparedGraph);
-        return plan;
     }
 
     /** Rebuildable primary DAG certificates, independent of optional route-search time. */
@@ -939,9 +1045,9 @@ public final class CraftPlannerV2<K> {
 
     private CraftPlan<K> replenishmentPlan(K target, long amount) {
         if (!replenishmentCompiled) {
-            replenishment = ConservativeReplenishment.compile(graph, preparedGraph.order, patternsByOutput);
-            if (replenishment == null) replenishment = ConservativeReplenishment.compileIgnoringByproducts(
-                    graph, preparedGraph.order, patternsByOutput);
+            replenishment = ConservativeReplenishment.compileOrIgnoreByproducts(
+                    graph, preparedGraph.order, patternsByOutput,
+                    preparedGraph.itemToId, preparedGraph.patternsById);
             cutPolicies = compileCutPolicies(target);
             replenishmentCompiled = true;
         }
@@ -964,7 +1070,10 @@ public final class CraftPlannerV2<K> {
 
     private List<ConservativeReplenishment<K>> compileCutPolicies(K target) {
         if (cutOutputs.isEmpty() || diagnostics.reachableWorkEstimate > 128) return List.of();
-        return SmallDagPolicies.compile(graph, target);
+        CycleAnalysis<K> cycles = planningSession != null
+                ? planningSession.cycleAnalysis()
+                : CycleAnalysis.analyze(graph, target);
+        return SmallDagPolicies.compile(graph, target, cycles);
     }
 
     /** A cheaper diagnosis is retained only if its supplement also makes the stable policy ready. */
@@ -1293,6 +1402,19 @@ public final class CraftPlannerV2<K> {
         return new PlanningResult<>(plan, diagnostics.finish(started, budget));
     }
 
+    private static <K> PlanningResult<K> finishProtected(
+            CraftPlan<K> rawPlan,
+            CraftPlan<K> protectedPlan,
+            DiagnosticsCollector diagnostics,
+            SearchBudget budget,
+            long started, CraftGraph<K> graph, K target, long amount, PlanningSession<K> session) {
+        CraftPlan<K> plan = protectedPlan == rawPlan && protectedPlan.feasible()
+                ? protectedPlan
+                : UnorderedByproductSafety.protect(graph, protectedPlan, target, amount);
+        if (!plan.feasible() && session.primaryFallback != null) plan = session.primaryFallback;
+        return finishProtected(plan, diagnostics, budget, started);
+    }
+
     /**
      * The first planner run remains the ordinary linear/integer path. A bounded conversion-cut retry
      * is charged by the whole reachable graph size, keeping total work near {@code O(E log E)}.
@@ -1364,8 +1486,9 @@ public final class CraftPlannerV2<K> {
                         queue.addLast(input.key());
                     }
                 }
-                for (CraftOutput<K> ignored : pattern.byproducts()) {
-                    work++;
+                int byproductSize = pattern.byproducts().size();
+                if (byproductSize > 0) {
+                    work += byproductSize;
                     if (work > MAX_REACHABLE_PLANNING_WORK) {
                         return MAX_REACHABLE_PLANNING_WORK + 1;
                     }
@@ -1477,6 +1600,10 @@ public final class CraftPlannerV2<K> {
     }
 
     private CraftPlan<K> run(K target, long amount, List<K> priorityRoots) {
+        return run(target, amount, priorityRoots, null);
+    }
+
+    private CraftPlan<K> run(K target, long amount, List<K> priorityRoots, PrimaryInputIndex<K> dagIndex) {
         PlanningCancellation.check();
         diagnostics.recordPlanRun();
         if (amount <= 0) {
@@ -1501,9 +1628,10 @@ public final class CraftPlannerV2<K> {
             // recipe whose input is an ancestor still being expanded (a back-edge), i.e. AE2's
             // "去头尾". The resulting graph facts are frozen and reused by amount probes and any
             // retry of this cycle orientation.
-            items = new LinkedHashSet<>();
-            List<K> postOrder = new ArrayList<>();
-            buildDag(target, priorityRoots, postOrder, items);
+            int dagHint = objectiveDistances.size();
+            items = dagHint > 16 ? Sets.newLinkedHashSetWithExpectedSize(dagHint) : new LinkedHashSet<>();
+            List<K> postOrder = new ArrayList<>(Math.max(16, dagHint));
+            buildDag(target, priorityRoots, postOrder, items, dagIndex);
             // A reverse recipe removed by this DAG cannot amplify the side output any more.
             // Keep suppression for every retained growing return, including unused alternatives.
             suppressedPositiveFeedbackOutputs.clear();
@@ -1518,11 +1646,12 @@ public final class CraftPlannerV2<K> {
             for (int i = postOrder.size() - 1; i >= 0; i--) {
                 order.add(postOrder.get(i));
             }
+            buildOrderIndex(order);
             // Include primary and byproduct material flow in SCC classification before any
             // algebraic pass can treat a returned state as supply. Only proven non-growing marked
             // graphs survive as ordinary feedback components; gain/ambiguous loops are excluded.
             ConservativeFeedbackAnalysis.Analysis<K> feedbackAnalysis =
-                    ConservativeFeedbackAnalysis.analyzeAll(order, patternsByOutput);
+                    ConservativeFeedbackAnalysis.analyzeAll(order, patternsByOutput, orderItemToId);
             conservativeFeedbackComponents = feedbackAnalysis.components();
             canonicalFeedbackFallbackComponents = feedbackAnalysis.fallbacks();
             boolean requiresCraftableFeedbackOrder = false;
@@ -1766,6 +1895,9 @@ public final class CraftPlannerV2<K> {
             }
         }
 
+        CraftPlan<K> unitBatches = tryUnitBatchRecovery(replayOrder, target, amount);
+        if (unitBatches != null) return unitBatches;
+
         if (orderedValidationItems.isEmpty()) {
             // Recursive execution already has exact byproduct ordering. A relaxed aggregate vector
             // that did not pass complete validation must not become a hard recursive quota.
@@ -1778,9 +1910,11 @@ public final class CraftPlannerV2<K> {
 
         // 2) Contended cone only: fall back to the budgeted recursive search (trail + rollback).
         initializeRecursiveExecution();
-        for (K x : items) {
-            PlanningCancellation.check();
-            stockLeft.put(x, graph.stock(x));
+        if (!indexedRecursive) {
+            for (K x : items) {
+                PlanningCancellation.check();
+                stockLeft.put(x, graph.stock(x));
+            }
         }
         int recursiveMark = trail.size();
         int processedAtRecursiveMark = processed;
@@ -1895,7 +2029,7 @@ public final class CraftPlannerV2<K> {
             Map<CraftPattern<K>, Long> baseline, int coupledComponents) {
         // Partitioning is linear graph preparation, not integer search. Keep it under the
         // inherited deadline; cold preparation must not spend the component solver's slice.
-        var relaxed = analyzeLowWidthComponents(schedule, target, amount, baseline, true);
+        var relaxed = analyzeLowWidthComponents(schedule, target, amount, baseline, coupledComponents);
         if (relaxed == null || relaxed.components().size() <= coupledComponents
                 || relaxed.components().stream().anyMatch(c -> !c.exactSolverEligible()
                         || !isPureByproductMaterialComponent(c))) return null;
@@ -1940,7 +2074,8 @@ public final class CraftPlannerV2<K> {
                 var result = solveLowWidthComponent(component, List.of(), witnesses);
                 diagnostics.recordLowWidthResult(result.status(), result.integerNodes());
                 if (result.firings() == null) return null;
-                for (var pattern : component.patterns()) counts.remove(pattern);
+                List<CraftPattern<K>> compPatterns = component.patterns();
+                for (int p = 0, pLen = compPatterns.size(); p < pLen; p++) counts.remove(compPatterns.get(p));
                 counts.putAll(result.firings());
             }
         } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
@@ -1956,27 +2091,80 @@ public final class CraftPlannerV2<K> {
     }
 
     private void initializeRecursiveExecution() {
-        reservedSelfSeeds = new HashMap<>();
         reservedFeedbackSeedOutputs = new HashMap<>();
         reservedFeedbackSeedHostOutputs = new HashMap<>();
-        aggregableMemo = new HashMap<>();
         provenDirectConsumableShortfalls = new HashMap<>();
-        bpPool = new HashMap<>();
-        stockLeft = new HashMap<>();
-        usedStock = new HashMap<>();
         reusableBorrowedDemand = new HashMap<>();
         reusablePrivatePool = new HashMap<>();
         reusablePool = new HashMap<>();
         pinnedExactReusableStock = new HashMap<>();
         usedReusableStock = new HashMap<>();
-        missing = new HashMap<>();
-        grossDemand = new HashMap<>();
-        firings = new IdentityHashMap<>();
         fixedFiringQuota = new IdentityHashMap<>();
         fixedFallbackItems = new HashSet<>();
-        visit = new HashMap<>();
         failedSpeculativeSearches = new HashSet<>();
         trail = new UndoTrail();
+
+        if (preparedGraph != null) {
+            indexedRecursive = true;
+            List<K> baseOrder = activeReplayOrder.isEmpty() ? preparedGraph.order : activeReplayOrder;
+            recIndex = preparedGraph.recursiveIndex(baseOrder);
+            int itemPages = (recIndex.items.length + REC_ITEM_MASK) >>> REC_ITEM_SHIFT;
+            int patPages = (recIndex.patterns.length + REC_PAT_MASK) >>> REC_PAT_SHIFT;
+            bpPoolPages = new long[itemPages][];
+            stockLeftPages = new long[itemPages][];
+            usedStockPages = new long[itemPages][];
+            missingPages = new long[itemPages][];
+            grossDemandPages = new long[itemPages][];
+            reservedSelfSeedsPages = hasSelfReturnedSeeds ? new long[itemPages][] : null;
+            firingsPages = new long[patPages][];
+            visitPages = new int[itemPages][];
+            aggregablePages = new byte[itemPages][];
+            hotCapMemoStampPages = null;
+            hotCapMemoValuePages = null;
+            hotCapEvalStampPages = null;
+            hotCapMemoEpoch = 0;
+            hotCapEvalEpoch = 0;
+            hotCapOverflowMemo = null;
+            hotCapOverflowEval = null;
+            // Keep Map fields lazily null unless an unindexed key/pattern arrives.
+            reservedSelfSeeds = null;
+            aggregableMemo = null;
+            bpPool = null;
+            stockLeft = null;
+            usedStock = null;
+            missing = null;
+            grossDemand = null;
+            firings = null;
+            visit = null;
+        } else {
+            indexedRecursive = false;
+            recIndex = null;
+            bpPoolPages = null;
+            stockLeftPages = null;
+            usedStockPages = null;
+            missingPages = null;
+            grossDemandPages = null;
+            reservedSelfSeedsPages = null;
+            firingsPages = null;
+            visitPages = null;
+            aggregablePages = null;
+            hotCapMemoStampPages = null;
+            hotCapMemoValuePages = null;
+            hotCapEvalStampPages = null;
+            hotCapMemoEpoch = 0;
+            hotCapEvalEpoch = 0;
+            hotCapOverflowMemo = null;
+            hotCapOverflowEval = null;
+            reservedSelfSeeds = new HashMap<>();
+            aggregableMemo = new HashMap<>();
+            bpPool = new HashMap<>();
+            stockLeft = new HashMap<>();
+            usedStock = new HashMap<>();
+            missing = new HashMap<>();
+            grossDemand = new HashMap<>();
+            firings = new IdentityHashMap<>();
+            visit = new HashMap<>();
+        }
     }
 
     private void resetRecursiveExecution(int trailMark, int processedAtMark) {
@@ -1988,18 +2176,65 @@ public final class CraftPlannerV2<K> {
         failedSpeculativeSearches.clear();
     }
 
+    @SuppressWarnings("unchecked")
     private CraftPlan<K> snapshotRecursivePlan() {
-        boolean feasible = missing.isEmpty();
+        if (!indexedRecursive) {
+            boolean feasible = missing.isEmpty();
+            boolean budgetTruncated =
+                    (searchBudget.exhausted() || diagnostics.resolutionExhausted()) && !feasible;
+            return new CraftPlan<>(true, feasible,
+                    new IdentityHashMap<>(firings),
+                    new HashMap<>(usedStock),
+                    new HashMap<>(usedReusableStock),
+                    new HashMap<>(missing),
+                    new HashMap<>(grossDemand),
+                    processed,
+                    budgetTruncated);
+        }
+        boolean feasible = missingTotal == 0L;
         boolean budgetTruncated =
                 (searchBudget.exhausted() || diagnostics.resolutionExhausted()) && !feasible;
+        Map<CraftPattern<K>, Long> firedMap = firings == null
+                ? new IdentityHashMap<>() : new IdentityHashMap<>(firings);
+        CraftPattern<K>[] patterns = recIndex.patterns;
+        for (int p = 0; p < firingsPages.length; p++) {
+            long[] page = firingsPages[p];
+            if (page == null) continue;
+            int base = p << REC_PAT_SHIFT;
+            int limit = Math.min(REC_PAT_SIZE, patterns.length - base);
+            for (int o = 0; o < limit; o++) {
+                long v = page[o];
+                if (v != 0L) firedMap.put(patterns[base + o], v);
+            }
+        }
+        Map<K, Long> usedMap = materializeItemPages(usedStockPages, usedStock);
+        Map<K, Long> missingMap = materializeItemPages(missingPages, missing);
+        Map<K, Long> grossMap = materializeItemPages(grossDemandPages, grossDemand);
         return new CraftPlan<>(true, feasible,
-                new IdentityHashMap<>(firings),
-                new HashMap<>(usedStock),
+                firedMap,
+                usedMap,
                 new HashMap<>(usedReusableStock),
-                new HashMap<>(missing),
-                new HashMap<>(grossDemand),
+                missingMap,
+                grossMap,
                 processed,
                 budgetTruncated);
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<K, Long> materializeItemPages(long[][] pages, Map<K, Long> overflow) {
+        Map<K, Long> result = overflow == null ? new HashMap<>() : new HashMap<>(overflow);
+        Object[] items = recIndex.items;
+        for (int p = 0; p < pages.length; p++) {
+            long[] page = pages[p];
+            if (page == null) continue;
+            int base = p << REC_ITEM_SHIFT;
+            int limit = Math.min(REC_ITEM_SIZE, items.length - base);
+            for (int o = 0; o < limit; o++) {
+                long v = page[o];
+                if (v != 0L) result.put((K) items[base + o], v);
+            }
+        }
+        return result;
     }
 
     /** True when a missing entry still has a producing pattern, i.e. the diagnosis was cut short. */
@@ -2012,13 +2247,43 @@ public final class CraftPlannerV2<K> {
         return false;
     }
 
+    @SuppressWarnings("unchecked")
+    private void buildOrderIndex(List<K> order) {
+        int n = order.size();
+        Object[] itemsArr = new Object[n];
+        Map<K, Integer> idMap = Maps.newHashMapWithExpectedSize(n);
+        List<CraftPattern<K>>[] byId = (List<CraftPattern<K>>[]) new List<?>[n];
+        for (int i = 0; i < n; i++) {
+            K key = order.get(i);
+            itemsArr[i] = key;
+            idMap.put(key, i);
+            List<CraftPattern<K>> ps = patternsByOutput.get(key);
+            if (ps == null) {
+                byId[i] = List.of();
+            } else if (ps.isEmpty()) {
+                List<CraftPattern<K>> empty = List.of();
+                if (ps != empty) patternsByOutput.put(key, empty);
+                byId[i] = empty;
+            } else {
+                List<CraftPattern<K>> frozen = List.copyOf(ps);
+                if (frozen != ps) patternsByOutput.put(key, frozen);
+                byId[i] = frozen;
+            }
+        }
+        this.orderItems = itemsArr;
+        this.orderItemToId = idMap;
+        this.orderPatternsById = byId;
+    }
+
     private PreparedGraph<K> snapshotPreparedGraph(
             List<K> order,
             Set<K> items,
             ByproductSchedule<K> byproductSchedule) {
         // Discovery is finished. Freeze its privately owned table in place instead of rebuilding
         // every hash bucket. Uncut recipe lists already belong to the immutable CraftGraph.
-        patternsByOutput.replaceAll((key, value) -> List.copyOf(value));
+        if (orderPatternsById == null || patternsByOutput.size() > order.size()) {
+            patternsByOutput.replaceAll((key, value) -> List.copyOf(value));
+        }
         patternsByOutput = java.util.Collections.unmodifiableMap(patternsByOutput);
         capacity = java.util.Collections.unmodifiableMap(capacity);
 
@@ -2034,10 +2299,20 @@ public final class CraftPlannerV2<K> {
         int patternCount = 0;
         int inputCount = 0;
         int contended = 0;
-        for (List<CraftPattern<K>> patterns : patternsByOutput.values()) {
-            patternCount += patterns.size();
-            if (patterns.size() > 1) contended++;
-            for (int p = 0; p < patterns.size(); p++) inputCount += patterns.get(p).inputs().size();
+        if (orderPatternsById != null && patternsByOutput.size() == orderPatternsById.length) {
+            for (int i = 0, len = orderPatternsById.length; i < len; i++) {
+                List<CraftPattern<K>> patterns = orderPatternsById[i];
+                int pLen = patterns.size();
+                patternCount += pLen;
+                if (pLen > 1) contended++;
+                for (int p = 0; p < pLen; p++) inputCount += patterns.get(p).inputs().size();
+            }
+        } else {
+            for (List<CraftPattern<K>> patterns : patternsByOutput.values()) {
+                patternCount += patterns.size();
+                if (patterns.size() > 1) contended++;
+                for (int p = 0; p < patterns.size(); p++) inputCount += patterns.get(p).inputs().size();
+            }
         }
 
         return new PreparedGraph<>(
@@ -2046,6 +2321,11 @@ public final class CraftPlannerV2<K> {
                 Set.copyOf(items),
                 Set.copyOf(cutOutputs),
                 patternsByOutput,
+                orderItems,
+                orderItemToId,
+                orderPatternsById,
+                capacityById,
+                capacityOrderById,
                 uncutPositiveFeedbackOutputs,
                 frozenSuppressed,
                 frozenContainerReserves,
@@ -2054,6 +2334,7 @@ public final class CraftPlannerV2<K> {
                 conservativeFeedbackComponents,
                 canonicalFeedbackFallbackComponents,
                 requiresSeedOrderedPlanning,
+                hasSelfReturnedSeeds,
                 Set.copyOf(seedOrderedDependencyCone),
                 capacity,
                 capacityScoreByPattern,
@@ -2078,6 +2359,11 @@ public final class CraftPlannerV2<K> {
     private void loadPreparedGraph(PreparedGraph<K> prepared) {
         cutOutputs.addAll(prepared.cutOutputs);
         patternsByOutput = prepared.patternsByOutput;
+        orderItems = prepared.orderItems;
+        orderItemToId = prepared.itemToId;
+        orderPatternsById = prepared.patternsById;
+        capacityById = prepared.capacityById;
+        capacityOrderById = prepared.capacityOrderById;
         uncutPositiveFeedbackOutputs = prepared.uncutPositiveFeedbackOutputs;
         suppressedPositiveFeedbackOutputs.putAll(prepared.suppressedPositiveFeedbackOutputs);
         linearContainerBootstrapReserves.putAll(prepared.linearContainerBootstrapReserves);
@@ -2092,6 +2378,7 @@ public final class CraftPlannerV2<K> {
             }
         }
         requiresSeedOrderedPlanning = prepared.seedOrdered;
+        hasSelfReturnedSeeds = prepared.hasSelfReturnedSeeds;
         seedOrderedDependencyCone.addAll(prepared.seedOrderedDependencyCone);
         capacity = prepared.capacity;
         // IdentityHashMap.clone copies its backing table without allocating an entry per score.
@@ -2565,17 +2852,39 @@ public final class CraftPlannerV2<K> {
      * <p>This deliberately local guard indexes actual feedback edges; arbitrary SCC coefficient
      * solving remains exclusively in the closed-loop analyzer.
      */
+    private static final class PositiveFeedbackScratch {
+        Object[] inKeys;
+        long[] inAmts;
+        Object[] retKeys;
+        long[] retAmts;
+
+        void ensureInputs() {
+            if (inKeys == null) {
+                inKeys = new Object[8];
+                inAmts = new long[8];
+            }
+        }
+
+        void ensureByproducts() {
+            if (retKeys == null) {
+                retKeys = new Object[4];
+                retAmts = new long[4];
+            }
+        }
+    }
+
     private void identifyPositiveFeedbackByproducts(K target, boolean compiled) {
         if (!graph.hasByproducts()) return;
         // Each output's refill inputs are indexed once for this exact uncut/cut projection.
         // Unrelated alternatives must not be rescanned for every consumer/byproduct pair.
-        Map<K, Map<K, List<FeedbackRefill>>> refillsByInput = new HashMap<>();
+        Map<K, RefillIndex<K>> refillsByInput = new HashMap<>();
+        PositiveFeedbackScratch scratch = new PositiveFeedbackScratch();
         if (compiled && uncutPositiveFeedbackOutputs != null) {
             // A cut only removes refill alternatives. A consumer without a growing return in
             // the original graph cannot acquire one here; recheck only the original witnesses.
             for (CraftPattern<K> consumer : uncutPositiveFeedbackOutputs.keySet()) {
                 PlanningCancellation.check();
-                identifyPositiveFeedbackReturns(consumer, true, refillsByInput);
+                identifyPositiveFeedbackReturns(consumer, true, refillsByInput, scratch);
             }
             return;
         }
@@ -2587,36 +2896,197 @@ public final class CraftPlannerV2<K> {
         while (!queue.isEmpty()) {
             PlanningCancellation.check();
             K output = queue.remove();
-            for (CraftPattern<K> consumer : graph.patternsFor(output)) {
+            var routes = graph.patternsFor(output);
+            for (int r = 0, rSize = routes.size(); r < rSize; r++) {
+                CraftPattern<K> consumer = routes.get(r);
                 PlanningCancellation.check();
-                for (CraftInput<K> input : consumer.inputs()) {
+                var inputs = consumer.inputs();
+                for (int s = 0, sSize = inputs.size(); s < sSize; s++) {
                     PlanningCancellation.check();
-                    if (seen.add(input.key())) queue.add(input.key());
+                    if (seen.add(inputs.get(s).key())) queue.add(inputs.get(s).key());
                 }
-                for (CraftOutput<K> byproduct : consumer.byproducts()) {
+                var byproducts = consumer.byproducts();
+                for (int s = 0, sSize = byproducts.size(); s < sSize; s++) {
                     PlanningCancellation.check();
-                    if (seen.add(byproduct.key())) queue.add(byproduct.key());
+                    if (seen.add(byproducts.get(s).key())) queue.add(byproducts.get(s).key());
                 }
 
-                identifyPositiveFeedbackReturns(consumer, compiled, refillsByInput);
+                identifyPositiveFeedbackReturns(consumer, compiled, refillsByInput, scratch);
             }
         }
     }
 
     private void identifyPositiveFeedbackReturns(CraftPattern<K> consumer, boolean compiled,
-            Map<K, Map<K, List<FeedbackRefill>>> refillsByInput) {
-        if (consumer.byproducts().isEmpty()) return;
+            Map<K, RefillIndex<K>> refillsByInput, PositiveFeedbackScratch scratch) {
+        var byproducts = consumer.byproducts();
+        int bpCount = byproducts.size();
+        if (bpCount == 0) return;
+        var inputs = consumer.inputs();
+        int inputCount = inputs.size();
+        // Zero-allocation fast path: single ordinary input + single byproduct.
+        if (inputCount == 1 && bpCount == 1) {
+            PlanningCancellation.check();
+            CraftInput<K> input = inputs.get(0);
+            if (input.returned() || input.remainder() != null) return;
+            long consumedAmount = input.amount();
+            if (consumedAmount <= 0) return;
+            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
+                    input.key(), key -> feedbackRefills(key, compiled));
+            if (refills.isEmpty()) return;
+            CraftOutput<K> outputEntry = byproducts.get(0);
+            long returnedAmount = outputEntry.amount();
+            if (returnedAmount <= 0) return;
+            K byproduct = outputEntry.key();
+            int slot = refills.findSlot(byproduct);
+            if (slot >= 0) {
+                checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
+            }
+            return;
+        }
+        // Fast path for small recipes: reuse analysis-scoped scratch arrays instead of per-recipe allocation.
+        if (inputCount <= 8) {
+            identifyPositiveFeedbackReturnsSmall(consumer, compiled, refillsByInput, scratch, inputs, inputCount,
+                    byproducts, bpCount);
+            return;
+        }
+        identifyPositiveFeedbackReturnsWide(consumer, compiled, refillsByInput, inputs, inputCount, byproducts, bpCount);
+    }
+
+    private void identifyPositiveFeedbackReturnsSmall(CraftPattern<K> consumer, boolean compiled,
+            Map<K, RefillIndex<K>> refillsByInput, PositiveFeedbackScratch scratch,
+            List<CraftInput<K>> inputs, int inputCount, List<CraftOutput<K>> byproducts, int bpCount) {
+        scratch.ensureInputs();
+        Object[] inKeys = scratch.inKeys;
+        long[] inAmts = scratch.inAmts;
+        int inSize = 0;
+        for (int s = 0; s < inputCount; s++) {
+            PlanningCancellation.check();
+            CraftInput<K> input = inputs.get(s);
+            if (!input.returned() && input.remainder() == null) {
+                K k = input.key();
+                int at = -1;
+                for (int i = 0; i < inSize; i++) {
+                    if (inKeys[i].equals(k)) { at = i; break; }
+                }
+                if (at >= 0) inAmts[at] = Sat.add(inAmts[at], input.amount());
+                else { inKeys[inSize] = k; inAmts[inSize] = input.amount(); inSize++; }
+            }
+        }
+        if (inSize == 0) return;
+        if (bpCount == 1) {
+            checkSingleByproductSmall(consumer, compiled, refillsByInput, inKeys, inAmts, inSize, byproducts.get(0));
+            return;
+        }
+        checkMultiByproductSmall(consumer, compiled, refillsByInput, scratch, inKeys, inAmts, inSize,
+                byproducts, bpCount);
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkSingleByproductSmall(CraftPattern<K> consumer, boolean compiled,
+            Map<K, RefillIndex<K>> refillsByInput, Object[] inKeys, long[] inAmts, int inSize,
+            CraftOutput<K> outputEntry) {
+        K byproduct = outputEntry.key();
+        long returnedAmount = outputEntry.amount();
+        for (int idx = 0; idx < inSize; idx++) {
+            PlanningCancellation.check();
+            K consumedKey = (K) inKeys[idx];
+            long consumedAmount = inAmts[idx];
+            if (consumedAmount <= 0) continue;
+            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
+                    consumedKey, key -> feedbackRefills(key, compiled));
+            if (refills.isEmpty() || returnedAmount <= 0) continue;
+            int slot = refills.findSlot(byproduct);
+            if (slot >= 0) {
+                checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkMultiByproductSmall(CraftPattern<K> consumer, boolean compiled,
+            Map<K, RefillIndex<K>> refillsByInput, PositiveFeedbackScratch scratch,
+            Object[] inKeys, long[] inAmts, int inSize, List<CraftOutput<K>> byproducts, int bpCount) {
+        Object[] retKeys = null;
+        long[] retAmts = null;
+        int retSize = 0;
+        Map<K, Long> returnedMap = null;
+        for (int idx = 0; idx < inSize; idx++) {
+            PlanningCancellation.check();
+            K consumedKey = (K) inKeys[idx];
+            long consumedAmount = inAmts[idx];
+            if (consumedAmount <= 0) continue;
+            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
+                    consumedKey, key -> feedbackRefills(key, compiled));
+            if (refills.isEmpty()) continue;
+            if (retKeys == null && returnedMap == null) {
+                if (bpCount <= 4) {
+                    scratch.ensureByproducts();
+                    retKeys = scratch.retKeys;
+                    retAmts = scratch.retAmts;
+                    retSize = aggregateSmallByproducts(byproducts, bpCount, retKeys, retAmts);
+                } else {
+                    returnedMap = aggregateWideByproducts(byproducts, bpCount);
+                }
+            }
+            if (retKeys != null) {
+                for (int bIdx = 0; bIdx < retSize; bIdx++) {
+                    PlanningCancellation.check();
+                    K byproduct = (K) retKeys[bIdx];
+                    long returnedAmount = retAmts[bIdx];
+                    if (returnedAmount <= 0) continue;
+                    int slot = refills.findSlot(byproduct);
+                    if (slot < 0) continue;
+                    checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
+                }
+            } else {
+                checkPositiveFeedbackReturnsMap(consumer, consumedAmount, returnedMap, refills);
+            }
+        }
+    }
+
+    private int aggregateSmallByproducts(List<CraftOutput<K>> byproducts, int bpCount,
+            Object[] retKeys, long[] retAmts) {
+        int retSize = 0;
+        for (int s = 0; s < bpCount; s++) {
+            PlanningCancellation.check();
+            CraftOutput<K> outputEntry = byproducts.get(s);
+            K bk = outputEntry.key();
+            int at = -1;
+            for (int i = 0; i < retSize; i++) {
+                if (retKeys[i].equals(bk)) { at = i; break; }
+            }
+            if (at >= 0) retAmts[at] = Sat.add(retAmts[at], outputEntry.amount());
+            else { retKeys[retSize] = bk; retAmts[retSize] = outputEntry.amount(); retSize++; }
+        }
+        return retSize;
+    }
+
+    private Map<K, Long> aggregateWideByproducts(List<CraftOutput<K>> byproducts, int bpCount) {
+        Map<K, Long> returnedMap = new LinkedHashMap<>();
+        for (int s = 0; s < bpCount; s++) {
+            PlanningCancellation.check();
+            CraftOutput<K> outputEntry = byproducts.get(s);
+            returnedMap.merge(outputEntry.key(), outputEntry.amount(), Sat::add);
+        }
+        return returnedMap;
+    }
+
+    private void identifyPositiveFeedbackReturnsWide(CraftPattern<K> consumer, boolean compiled,
+            Map<K, RefillIndex<K>> refillsByInput, List<CraftInput<K>> inputs, int inputCount,
+            List<CraftOutput<K>> byproducts, int bpCount) {
         // Aggregate once: scanning the whole input list again for every key makes a wide
         // root quadratic, even when there is no feedback edge to inspect.
         Map<K, Long> ordinaryInputs = new LinkedHashMap<>();
-        for (CraftInput<K> input : consumer.inputs()) {
+        for (int s = 0; s < inputCount; s++) {
             PlanningCancellation.check();
+            CraftInput<K> input = inputs.get(s);
             if (!input.returned() && input.remainder() == null)
                 ordinaryInputs.merge(input.key(), input.amount(), Sat::add);
         }
         Map<K, Long> returnedOutputs = new LinkedHashMap<>();
-        for (CraftOutput<K> outputEntry : consumer.byproducts()) {
+        for (int s = 0; s < bpCount; s++) {
             PlanningCancellation.check();
+            CraftOutput<K> outputEntry = byproducts.get(s);
             returnedOutputs.merge(outputEntry.key(), outputEntry.amount(), Sat::add);
         }
         for (var consumed : ordinaryInputs.entrySet()) {
@@ -2624,72 +3094,302 @@ public final class CraftPlannerV2<K> {
             K consumedKey = consumed.getKey();
             long consumedAmount = consumed.getValue();
             if (consumedAmount <= 0) continue;
-            Map<K, List<FeedbackRefill>> refills = refillsByInput.computeIfAbsent(
+            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
                     consumedKey, key -> feedbackRefills(key, compiled));
             // Join only the smaller key set. Wide multi-output recipes often have few
             // actual refill edges; walking every side output per input is quadratic.
             // Suppression is a membership set, so intersection traversal order is immaterial.
             if (refills.isEmpty()) continue;
-            Set<K> possibleReturns = refills.size() < returnedOutputs.size()
-                    ? refills.keySet() : returnedOutputs.keySet();
-            for (K byproduct : possibleReturns) {
+            checkPositiveFeedbackReturnsMap(consumer, consumedAmount, returnedOutputs, refills);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void checkPositiveFeedbackReturnsMap(CraftPattern<K> consumer, long consumedAmount,
+            Map<K, Long> returnedOutputs, RefillIndex<K> refills) {
+        if (refills.size < returnedOutputs.size()) {
+            Object[] ks = refills.keys;
+            for (int slot = 0, len = ks.length; slot < len; slot++) {
+                K byproduct = (K) ks[slot];
+                if (byproduct == null) continue;
                 PlanningCancellation.check();
                 long returnedAmount = returnedOutputs.getOrDefault(byproduct, 0L);
                 if (returnedAmount <= 0) continue;
-                List<FeedbackRefill> candidates = refills.get(byproduct);
-                if (candidates == null) continue;
-                FeedbackRefill bestRatio = candidates.get(0);
-                // Saturating a common-factor round cannot turn a non-gain into a gain.
-                // The largest exact output/input ratio proves all refills non-growing at once.
-                if (!positiveProductGreater(bestRatio.outputAmount(), returnedAmount,
-                        consumedAmount, bestRatio.inputAmount())) continue;
-                for (FeedbackRefill refill : candidates) {
+                checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
+            }
+        } else {
+            for (var entry : returnedOutputs.entrySet()) {
+                PlanningCancellation.check();
+                long returnedAmount = entry.getValue();
+                if (returnedAmount <= 0) continue;
+                K byproduct = entry.getKey();
+                int slot = refills.findSlot(byproduct);
+                if (slot < 0) continue;
+                checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
+            }
+        }
+    }
+
+    private void checkPositiveFeedbackGain(CraftPattern<K> consumer, K byproduct, long consumedAmount,
+            long returnedAmount, RefillIndex<K> refills, int slot) {
+        long bestIn = refills.firstIn[slot];
+        long bestOut = refills.firstOut[slot];
+        // Saturating a common-factor round cannot turn a non-gain into a gain.
+        // The largest exact output/input ratio proves all refills non-growing at once.
+        if (!positiveProductGreater(bestOut, returnedAmount, consumedAmount, bestIn)) return;
+        PlanningCancellation.check();
+        if (isStrictPositiveFeedbackGain(consumedAmount, returnedAmount, bestIn, bestOut)) {
+            suppressedPositiveFeedbackOutputs
+                    .computeIfAbsent(consumer, ignored -> new LinkedHashSet<>())
+                    .add(byproduct);
+            return; // This is an existence predicate, not a count of gain routes.
+        }
+        RefillOverflow extra = refills.overflow == null ? null : refills.overflow[slot];
+        if (extra == null) return;
+        long[] pairs = extra.pairs;
+        for (int i = 0, end = extra.pairCount << 1; i < end; i += 2) {
+            PlanningCancellation.check();
+            if (isStrictPositiveFeedbackGain(consumedAmount, returnedAmount, pairs[i], pairs[i + 1])) {
+                suppressedPositiveFeedbackOutputs
+                        .computeIfAbsent(consumer, ignored -> new LinkedHashSet<>())
+                        .add(byproduct);
+                return;
+            }
+        }
+    }
+
+    private static boolean isStrictPositiveFeedbackGain(
+            long consumedAmount, long returnedAmount, long refillInput, long refillOutput) {
+        long common = gcd(returnedAmount, refillInput);
+        long consumerBatch = refillInput / common;
+        long refillBatch = returnedAmount / common;
+        long consumedPerRound = Sat.mul(consumedAmount, consumerBatch);
+        long recoveredPerRound = Sat.mul(refillOutput, refillBatch);
+        return recoveredPerRound > consumedPerRound;
+    }
+
+    @SuppressWarnings("unchecked")
+    private RefillIndex<K> feedbackRefills(K output, boolean compiled) {
+        var routes = compiled ? patternsByOutput.getOrDefault(output, List.of()) : graph.patternsFor(output);
+        int rSize = routes.size();
+        if (rSize == 0) return RefillIndex.empty();
+        int initCap;
+        if (rSize == 1) {
+            int inCount = routes.get(0).inputs().size();
+            initCap = inCount <= 2 ? 4 : (inCount <= 5 ? 8 : 16);
+        } else if (rSize <= 4) {
+            initCap = 8;
+        } else if (rSize <= 10) {
+            initCap = 16;
+        } else {
+            initCap = 32;
+        }
+        var index = new RefillIndex<K>(initCap);
+        Object[] smallKeys = null;
+        long[] smallAmts = null;
+        for (int r = 0; r < rSize; r++) {
+            CraftPattern<K> pattern = routes.get(r);
+            PlanningCancellation.check();
+            var inputs = pattern.inputs();
+            int inputCount = inputs.size();
+            long outAmt = pattern.outputAmount();
+            if (inputCount == 1) {
+                PlanningCancellation.check();
+                CraftInput<K> input = inputs.get(0);
+                if (!input.returned() && input.remainder() == null) {
+                    long amount = Sat.add(0L, input.amount());
+                    if (amount > 0) index.add(input.key(), amount, outAmt);
+                }
+            } else if (inputCount <= 8) {
+                if (smallKeys == null) {
+                    smallKeys = new Object[8];
+                    smallAmts = new long[8];
+                }
+                int size = 0;
+                for (int s = 0; s < inputCount; s++) {
                     PlanningCancellation.check();
-                    long refillInput = refill.inputAmount();
-                    long common = gcd(returnedAmount, refillInput);
-                    long consumerBatch = refillInput / common;
-                    long refillBatch = returnedAmount / common;
-                    long consumedPerRound = Sat.mul(consumedAmount, consumerBatch);
-                    long recoveredPerRound = Sat.mul(refill.outputAmount(), refillBatch);
-                    if (recoveredPerRound > consumedPerRound) {
-                        suppressedPositiveFeedbackOutputs
-                                .computeIfAbsent(consumer, ignored -> new LinkedHashSet<>())
-                                .add(byproduct);
-                        break; // This is an existence predicate, not a count of gain routes.
+                    CraftInput<K> input = inputs.get(s);
+                    if (!input.returned() && input.remainder() == null) {
+                        K key = input.key();
+                        long amt = Sat.add(0L, input.amount());
+                        int at = -1;
+                        for (int i = 0; i < size; i++) {
+                            if (smallKeys[i].equals(key)) { at = i; break; }
+                        }
+                        if (at >= 0) smallAmts[at] = Sat.add(smallAmts[at], amt);
+                        else { smallKeys[size] = key; smallAmts[size] = amt; size++; }
                     }
+                }
+                for (int i = 0; i < size; i++) {
+                    long amount = smallAmts[i];
+                    if (amount <= 0) continue;
+                    index.add((K) smallKeys[i], amount, outAmt);
+                }
+            } else {
+                var amounts = new HashMap<K, Long>();
+                for (int s = 0; s < inputCount; s++) {
+                    PlanningCancellation.check();
+                    CraftInput<K> input = inputs.get(s);
+                    if (!input.returned() && input.remainder() == null)
+                        // The former per-key scan saturated from zero, including its first slot.
+                        amounts.merge(input.key(), Sat.add(0L, input.amount()), Sat::add);
+                }
+                for (var entry : amounts.entrySet()) {
+                    long amount = entry.getValue();
+                    if (amount <= 0) continue;
+                    index.add(entry.getKey(), amount, outAmt);
                 }
             }
         }
+        return index.isEmpty() ? RefillIndex.empty() : index;
     }
 
-    private Map<K, List<FeedbackRefill>> feedbackRefills(K output, boolean compiled) {
-        var index = new HashMap<K, List<FeedbackRefill>>();
-        for (CraftPattern<K> pattern : compiled
-                ? patternsByOutput.getOrDefault(output, List.of()) : graph.patternsFor(output)) {
-            PlanningCancellation.check();
-            var amounts = new HashMap<K, Long>();
-            for (CraftInput<K> input : pattern.inputs()) {
-                PlanningCancellation.check();
-                if (!input.returned() && input.remainder() == null)
-                    // The former per-key scan saturated from zero, including its first slot.
-                    amounts.merge(input.key(), Sat.add(0L, input.amount()), Sat::add);
-            }
-            amounts.forEach((key, amount) -> {
-                if (amount <= 0) return;
-                var refills = index.computeIfAbsent(key, ignored -> new ArrayList<>());
-                var refill = new FeedbackRefill(amount, pattern.outputAmount());
-                // Only the maximum ratio must be first. Retain every other batch size: the
-                // maximum-ratio round can saturate while a smaller round remains a strict gain.
-                if (!refills.isEmpty() && positiveProductGreater(refill.outputAmount(),
-                        refills.get(0).inputAmount(), refills.get(0).outputAmount(), amount)) {
-                    refills.add(refills.set(0, refill));
-                } else refills.add(refill);
-            });
+    /**
+     * Compact open-addressing map from refill input key to candidate batch pairs (input, output).
+     * Stores the single / maximum-ratio candidate inline in primitive arrays with zero per-entry
+     * object allocation; additional batches for the same key spill into a paired long[] bucket.
+     */
+    private static final class RefillIndex<K> {
+        private static final RefillIndex<?> EMPTY = new RefillIndex<>();
+
+        Object[] keys;
+        long[] firstIn;
+        long[] firstOut;
+        RefillOverflow[] overflow;
+        int size;
+        private int threshold;
+
+        private RefillIndex() {
+            this.keys = new Object[0];
+            this.firstIn = new long[0];
+            this.firstOut = new long[0];
+            this.size = 0;
+            this.threshold = 0;
         }
-        return index;
+
+        RefillIndex(int capacity) {
+            this.keys = new Object[capacity];
+            this.firstIn = new long[capacity];
+            this.firstOut = new long[capacity];
+            this.threshold = (capacity * 3) >>> 2;
+        }
+
+        @SuppressWarnings("unchecked")
+        static <K> RefillIndex<K> empty() {
+            return (RefillIndex<K>) EMPTY;
+        }
+
+        boolean isEmpty() {
+            return size == 0;
+        }
+
+        int findSlot(K key) {
+            if (size == 0) return -1;
+            Object[] ks = this.keys;
+            int mask = ks.length - 1;
+            int pos = spread(key.hashCode()) & mask;
+            while (true) {
+                Object existing = ks[pos];
+                if (existing == null) return -1;
+                if (existing == key || existing.equals(key)) return pos;
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        void add(K key, long amount, long outAmt) {
+            Object[] ks = this.keys;
+            int mask = ks.length - 1;
+            int pos = spread(key.hashCode()) & mask;
+            while (true) {
+                Object existing = ks[pos];
+                if (existing == null) {
+                    ks[pos] = key;
+                    firstIn[pos] = amount;
+                    firstOut[pos] = outAmt;
+                    if (++size > threshold) grow();
+                    return;
+                }
+                if (existing == key || existing.equals(key)) {
+                    // Only the maximum ratio must stay in firstIn/firstOut. Retain every other
+                    // batch size: the maximum-ratio round can saturate while a smaller round
+                    // remains a strict gain.
+                    long spillIn = amount;
+                    long spillOut = outAmt;
+                    if (positiveProductGreater(outAmt, firstIn[pos], firstOut[pos], amount)) {
+                        spillIn = firstIn[pos];
+                        spillOut = firstOut[pos];
+                        firstIn[pos] = amount;
+                        firstOut[pos] = outAmt;
+                    }
+                    RefillOverflow[] ov = this.overflow;
+                    if (ov == null) {
+                        ov = new RefillOverflow[ks.length];
+                        this.overflow = ov;
+                    }
+                    RefillOverflow bucket = ov[pos];
+                    if (bucket == null) {
+                        ov[pos] = new RefillOverflow(spillIn, spillOut);
+                    } else {
+                        bucket.add(spillIn, spillOut);
+                    }
+                    return;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        private void grow() {
+            Object[] oldKeys = this.keys;
+            long[] oldIn = this.firstIn;
+            long[] oldOut = this.firstOut;
+            RefillOverflow[] oldOv = this.overflow;
+            int newCap = oldKeys.length << 1;
+            int mask = newCap - 1;
+            Object[] newKeys = new Object[newCap];
+            long[] newIn = new long[newCap];
+            long[] newOut = new long[newCap];
+            RefillOverflow[] newOv = oldOv != null ? new RefillOverflow[newCap] : null;
+            for (int i = 0, len = oldKeys.length; i < len; i++) {
+                Object k = oldKeys[i];
+                if (k == null) continue;
+                int pos = spread(k.hashCode()) & mask;
+                while (newKeys[pos] != null) pos = (pos + 1) & mask;
+                newKeys[pos] = k;
+                newIn[pos] = oldIn[i];
+                newOut[pos] = oldOut[i];
+                if (newOv != null) newOv[pos] = oldOv[i];
+            }
+            this.keys = newKeys;
+            this.firstIn = newIn;
+            this.firstOut = newOut;
+            this.overflow = newOv;
+            this.threshold = (newCap * 3) >>> 2;
+        }
+
+        private static int spread(int h) {
+            return h ^ (h >>> 16);
+        }
     }
 
-    private record FeedbackRefill(long inputAmount, long outputAmount) {}
+    private static final class RefillOverflow {
+        long[] pairs;
+        int pairCount;
+
+        RefillOverflow(long inputAmount, long outputAmount) {
+            this.pairs = new long[] { inputAmount, outputAmount };
+            this.pairCount = 1;
+        }
+
+        void add(long inputAmount, long outputAmount) {
+            int pos = pairCount << 1;
+            if (pos == pairs.length) {
+                pairs = Arrays.copyOf(pairs, pos << 1);
+            }
+            pairs[pos] = inputAmount;
+            pairs[pos + 1] = outputAmount;
+            pairCount++;
+        }
+    }
 
     /** Exact unsigned 128-bit product comparison for non-negative long factors. */
     private static boolean positiveProductGreater(long a, long b, long c, long d) {
@@ -2719,10 +3419,13 @@ public final class CraftPlannerV2<K> {
         if (!graph.hasByproducts()) return;
         for (List<CraftPattern<K>> patterns : patternsByOutput.values()) {
             PlanningCancellation.check();
-            for (CraftPattern<K> consumer : patterns) {
+            for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                CraftPattern<K> consumer = patterns.get(p);
                 if (consumer.byproducts().isEmpty()) continue;
                 Map<K, Long> reserves = null;
-                for (CraftInput<K> transition : consumer.inputs()) {
+                var inputs = consumer.inputs();
+                for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                    CraftInput<K> transition = inputs.get(s);
                     K remainder = transition.remainder();
                     if (remainder == null || transition.key().equals(remainder)) continue;
                     long returned = byproductAmount(consumer, remainder);
@@ -2749,10 +3452,13 @@ public final class CraftPlannerV2<K> {
         while (!queue.isEmpty()) {
             PlanningCancellation.check();
             K current = queue.removeFirst();
-            for (CraftPattern<K> pattern : patternsByOutput.getOrDefault(current, List.of())) {
-                for (CraftInput<K> input : pattern.inputs()) {
-                    if (requiredInput.equals(input.key())) return true;
-                    if (seen.add(input.key())) queue.addLast(input.key());
+            var patterns = patternsByOutput.getOrDefault(current, List.of());
+            for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                var inputs = patterns.get(p).inputs();
+                for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                    K key = inputs.get(s).key();
+                    if (requiredInput.equals(key)) return true;
+                    if (seen.add(key)) queue.addLast(key);
                 }
             }
         }
@@ -2769,9 +3475,16 @@ public final class CraftPlannerV2<K> {
             Set<K> states,
             Map<K, List<CraftPattern<K>>> firedByOutput) {
         for (K state : states) {
-            for (CraftPattern<K> producer : firedByOutput.getOrDefault(state, List.of())) {
-                boolean consumesCycleState = producer.inputs().stream()
-                        .anyMatch(input -> states.contains(input.key()));
+            var producers = firedByOutput.getOrDefault(state, List.of());
+            for (int p = 0, pLen = producers.size(); p < pLen; p++) {
+                var inputs = producers.get(p).inputs();
+                boolean consumesCycleState = false;
+                for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                    if (states.contains(inputs.get(s).key())) {
+                        consumesCycleState = true;
+                        break;
+                    }
+                }
                 if (!consumesCycleState) {
                     return true;
                 }
@@ -2779,6 +3492,10 @@ public final class CraftPlannerV2<K> {
         }
         return false;
     }
+
+    // ---- graph construction ------------------------------------------------
+
+    private static final int MIN_INDEXED_DAG_ITEMS = 256;
 
     private static final int GRAY = 1; // on the current DFS path (an ancestor)
     private static final int BLACK = 2; // fully expanded
@@ -2794,7 +3511,119 @@ public final class CraftPlannerV2<K> {
         }
     }
 
+    private static final class IndexedDagFrame<K> {
+        final K node;
+        final List<K> children;
+        final int nodeId;
+        final int start;
+        final int end;
+        int i;
 
+        IndexedDagFrame(K node, int nodeId, List<K> auxiliaryChildren, int start, int size) {
+            this.node = node;
+            this.children = auxiliaryChildren;
+            this.nodeId = nodeId;
+            this.start = start;
+            i = auxiliaryChildren == null ? start : 0;
+            end = auxiliaryChildren == null ? size : auxiliaryChildren.size();
+        }
+    }
+
+    /** Child slices live until their frame exits. Admission IDs only index these work arrays. */
+    private static final class IndexedDag<K> {
+        final PrimaryInputIndex<K> index;
+        final Set<K> items;
+        final byte[] colors;
+        final boolean[] discovered;
+        final int[] seen;
+        private Map<K, Integer> auxiliaryColors;
+        private Set<K> auxiliarySeen;
+        private List<K> auxiliaryChildren;
+        int[] children = new int[32];
+        int start, size, stamp;
+
+        IndexedDag(PrimaryInputIndex<K> index, Set<K> items) {
+            this.index = index;
+            this.items = items;
+            int keys = index.keys.size();
+            colors = new byte[keys];
+            discovered = new boolean[keys];
+            seen = new int[keys];
+        }
+
+        int id(K key) {
+            return index.keyIds.getOrDefault(key, -1);
+        }
+
+        int color(K key, int id) {
+            if (id >= 0) return colors[id];
+            return auxiliaryColors == null ? 0 : auxiliaryColors.getOrDefault(key, 0);
+        }
+
+        void color(K key, int id, int color) {
+            if (id >= 0) {
+                colors[id] = (byte) color;
+            } else {
+                if (auxiliaryColors == null) auxiliaryColors = new HashMap<>();
+                auxiliaryColors.put(key, color);
+            }
+        }
+
+        void discover(K key, int id) {
+            if (id >= 0) {
+                if (discovered[id]) return;
+                discovered[id] = true;
+            }
+            items.add(key);
+        }
+
+        void beginFrame() {
+            start = size;
+            stamp++;
+            auxiliaryChildren = null;
+            if (auxiliarySeen != null) auxiliarySeen.clear();
+        }
+
+        int slotId(K key, int inputStart, int slot) {
+            return inputStart >= 0 ? index.inputKeys[inputStart + slot] : id(key);
+        }
+
+        int patternInputStart(int nodeId, int patternIndex) {
+            return nodeId < 0 ? -1 : index.inputStarts[index.patternStarts[nodeId] + patternIndex];
+        }
+
+        void add(K key, int id) {
+            if (id < 0) {
+                addAuxiliary(key);
+                return;
+            }
+            if (seen[id] == stamp) return;
+            seen[id] = stamp;
+            discover(key, id);
+            if (auxiliaryChildren != null) {
+                auxiliaryChildren.add(key);
+            } else {
+                if (size == children.length) children = Arrays.copyOf(children, size * 2);
+                children[size++] = id;
+            }
+        }
+
+        private void addAuxiliary(K key) {
+            if (auxiliarySeen == null) auxiliarySeen = new HashSet<>();
+            if (!auxiliarySeen.add(key)) return;
+            if (auxiliaryChildren == null) {
+                auxiliaryChildren = new ArrayList<>(size - start + 1);
+                for (int i = start; i < size; i++) auxiliaryChildren.add(index.keys.get(children[i]));
+                size = start;
+            }
+            auxiliaryChildren.add(key);
+            items.add(key);
+        }
+
+        IndexedDagFrame<K> finishFrame(K key, int id) {
+            return new IndexedDagFrame<>(key, id, auxiliaryChildren, start, size);
+        }
+    }
 
     private static final class FixedPatternAllocation<K> {
         private final CraftPattern<K> pattern;
@@ -2835,22 +3664,33 @@ public final class CraftPlannerV2<K> {
      * it is dropped and the input is satisfied from stock/another recipe instead. Each node and edge is
      * touched once → {@code O(n + E)}; iterative (not recursive) so deep graphs can't overflow the stack.
      */
-    private void buildDag(
-            K target,
-            List<K> priorityRoots,
-            List<K> postOrderOut,
-            Set<K> itemsOut) {
-        Map<K, Integer> color = new HashMap<>();
+    private void buildDag(K target, List<K> priorityRoots, List<K> postOrderOut, Set<K> itemsOut,
+            PrimaryInputIndex<K> dagIndex) {
         if (producibilityRanked) rankProducibleRoutes(target);
+        int sizeHint = producibilityRanked && producibilityRankedCount > 0
+                ? producibilityRankedCount
+                : (producibilityRanked && !producibilityOrdinal.isEmpty()
+                        ? producibilityOrdinal.size()
+                        : objectiveDistances.size());
+        if (patternsByOutput.isEmpty() && sizeHint > 16) {
+            patternsByOutput = Maps.newHashMapWithExpectedSize(sizeHint);
+        }
         if (explicitCuts && !priorityRoots.isEmpty()) {
-            CycleAnalysis<K> cycles = CycleAnalysis.analyze(graph, target);
+            CycleAnalysis<K> cycles = explicitCutCycleAnalysis != null
+                    ? explicitCutCycleAnalysis
+                    : CycleAnalysis.analyze(graph, target);
             for (K root : priorityRoots) explicitCutMembers.put(root, cycles.membersOf(root));
             rankExplicitCutComponents(priorityRoots, target);
         }
-        for (K priorityRoot : priorityRoots) {
-            buildDagRoot(priorityRoot, color, postOrderOut, itemsOut);
+        if (dagIndex != null) {
+            buildIndexedDagRoots(target, priorityRoots, postOrderOut, new IndexedDag<>(dagIndex, itemsOut));
+        } else {
+            Map<K, Integer> color = sizeHint > 16 ? Maps.newHashMapWithExpectedSize(sizeHint) : new HashMap<>();
+            for (int i = 0, n = priorityRoots.size(); i < n; i++) {
+                buildDagRoot(priorityRoots.get(i), color, postOrderOut, itemsOut);
+            }
+            buildDagRoot(target, color, postOrderOut, itemsOut);
         }
-        buildDagRoot(target, color, postOrderOut, itemsOut);
     }
 
     /**
@@ -2860,21 +3700,12 @@ public final class CraftPlannerV2<K> {
      * Hyperedge readiness is indexed once; shortest max-input ranks cost O(E + V log V).
      */
     private void rankExplicitCutComponents(List<K> roots, K target) {
-        Map<K, Integer> stableRank = new LinkedHashMap<>();
-        Deque<K> visit = new ArrayDeque<>();
-        stableRank.put(target, 0);
-        visit.add(target);
-        while (!visit.isEmpty()) {
-            PlanningCancellation.check();
-            for (CraftPattern<K> pattern : graph.patternsFor(visit.removeFirst())) {
-                for (CraftInput<K> input : pattern.inputs()) {
-                    if (!stableRank.containsKey(input.key())) {
-                        stableRank.put(input.key(), stableRank.size());
-                        visit.addLast(input.key());
-                    }
-                }
-            }
+        Map<K, Integer> stableRank = explicitCutStableRank;
+        if (stableRank == null) {
+            stableRank = computeExplicitCutStableRank(target);
+            explicitCutStableRank = stableRank;
         }
+        Map<K, Integer> tieBreakRank = stableRank;
         Set<Set<K>> handled = new HashSet<>();
         for (K root : roots) {
             Set<K> members = explicitCutMembers.get(root);
@@ -2889,7 +3720,7 @@ public final class CraftPlannerV2<K> {
                     java.util.Comparator.<Ranked<K>, Boolean>comparing(Ranked::unfunded)
                             .thenComparingInt(Ranked::rank)
                             .thenComparingInt(item -> -objectiveDistances.getOrDefault(item.key(), 0))
-                            .thenComparingInt(item -> stableRank.getOrDefault(item.key(), Integer.MAX_VALUE)));
+                            .thenComparingInt(item -> tieBreakRank.getOrDefault(item.key(), Integer.MAX_VALUE)));
             for (K seed : roots) if (members.contains(seed)) ready.add(new Ranked<>(seed, 0, false));
             for (K output : members) {
                 for (CraftPattern<K> pattern : graph.patternsFor(output)) {
@@ -2930,6 +3761,28 @@ public final class CraftPlannerV2<K> {
         }
     }
 
+    private Map<K, Integer> computeExplicitCutStableRank(K target) {
+        int sizeHint = objectiveDistances.size();
+        Map<K, Integer> stableRank = sizeHint > 16 ? Maps.newHashMapWithExpectedSize(sizeHint) : new HashMap<>();
+        Deque<K> visit = new ArrayDeque<>();
+        stableRank.put(target, 0);
+        visit.add(target);
+        while (!visit.isEmpty()) {
+            PlanningCancellation.check();
+            List<CraftPattern<K>> patterns = graph.patternsFor(visit.removeFirst());
+            for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                List<CraftInput<K>> inputs = patterns.get(p).inputs();
+                for (int i = 0, iLen = inputs.size(); i < iLen; i++) {
+                    K key = inputs.get(i).key();
+                    if (stableRank.putIfAbsent(key, stableRank.size()) == null) {
+                        visit.addLast(key);
+                    }
+                }
+            }
+        }
+        return stableRank;
+    }
+
     /**
      * Hyperedge Kahn order over the whole reachable graph, O(E log V). Sources are tiered: input-free
      * recipes (and, when {@link #producibilityStockSeeded}, stocked raw leaves) first, then stocked
@@ -2938,10 +3791,15 @@ public final class CraftPlannerV2<K> {
      * each member always survives {@link #retainsProducibleRoute}.
      */
     private void rankProducibleRoutes(K target) {
-        var ranked = ProducibleRouteOrder.rankWithMembership(
-                graph, target, objectiveDistances, producibilityStockSeeded, this::ranksAsDependency);
-        producibilityCycleMembers = ranked.cycleMembers();
-        producibilityOrdinal.putAll(ranked.ordinals());
+        if (producibilityStructuralIndex == null) {
+            producibilityStructuralIndex = ProducibleRouteOrder.buildStructuralIndex(
+                    graph, target, objectiveDistances);
+        }
+        var ranked = ProducibleRouteOrder.rankIndexed(
+                graph, producibilityStructuralIndex, objectiveDistances,
+                producibilityStockSeeded, this::ranksAsDependency);
+        producibilityOrdinals = ranked.ordinals();
+        producibilityRankedCount = ranked.rankedCount();
     }
 
     private boolean ranksAsDependency(CraftPattern<K> pattern, CraftInput<K> input) {
@@ -2949,16 +3807,47 @@ public final class CraftPlannerV2<K> {
     }
 
     /** Edges between distinct SCCs cannot close a cycle; inside one, retain only earlier-ranked inputs. */
-    private boolean retainsProducibleRoute(K output, CraftPattern<K> pattern) {
-        Set<K> members = producibilityCycleMembers.getOrDefault(output, Set.of());
-        if (members.isEmpty()) return true;
-        Integer own = producibilityOrdinal.get(output);
+    private boolean retainsProducibleRouteIndexed(
+            CraftPattern<K> pattern,
+            int[] inputKeys,
+            int inputStart,
+            int inputEnd,
+            int[] sccIds,
+            int[] ordinals,
+            int ownScc,
+            int ownOrdinal) {
+        if (!pattern.hasStatefulInputs()) {
+            for (int at = inputStart; at < inputEnd; at++) {
+                int inKey = inputKeys[at];
+                if (sccIds[inKey] != ownScc) continue;
+                int dependency = ordinals[inKey];
+                if (ownOrdinal < 0 || dependency < 0 || dependency >= ownOrdinal) return false;
+            }
+            return true;
+        }
         var inputs = pattern.inputs();
-        for (int slot = 0; slot < inputs.size(); slot++) {
+        for (int at = inputStart, slot = 0; at < inputEnd; at++, slot++) {
+            if (!ranksAsDependency(pattern, inputs.get(slot))) continue;
+            int inKey = inputKeys[at];
+            if (sccIds[inKey] != ownScc) continue;
+            int dependency = ordinals[inKey];
+            if (ownOrdinal < 0 || dependency < 0 || dependency >= ownOrdinal) return false;
+        }
+        return true;
+    }
+
+    /** Fallback map-based check kept for tests that inject producibility maps directly. */
+    private boolean retainsProducibleRoute(
+            CraftPattern<K> pattern, Set<K> members, Integer own) {
+        var inputs = pattern.inputs();
+        boolean hasStateful = pattern.hasStatefulInputs();
+        for (int slot = 0, iLen = inputs.size(); slot < iLen; slot++) {
             CraftInput<K> input = inputs.get(slot);
-            if (!ranksAsDependency(pattern, input) || !members.contains(input.key())) continue;
-            Integer dependency = producibilityOrdinal.get(input.key());
-            if (own == null || dependency == null || dependency >= own) return false;
+            if (hasStateful && !ranksAsDependency(pattern, input)) continue;
+            K key = input.key();
+            if (!members.contains(key)) continue;
+            Integer dependency = producibilityOrdinal.get(key);
+            if (own == null || dependency == null || dependency.intValue() >= own.intValue()) return false;
         }
         return true;
     }
@@ -2990,77 +3879,220 @@ public final class CraftPlannerV2<K> {
         }
     }
 
+    private void buildIndexedDagRoots(K target, List<K> priorityRoots, List<K> postOrder, IndexedDag<K> dag) {
+        for (int i = 0, n = priorityRoots.size(); i < n; i++) {
+            buildIndexedDagRoot(priorityRoots.get(i), postOrder, dag);
+        }
+        buildIndexedDagRoot(target, postOrder, dag);
+    }
+
+    private void buildIndexedDagRoot(K root, List<K> postOrder, IndexedDag<K> dag) {
+        int rootId = dag.id(root);
+        if (dag.color(root, rootId) != 0) return;
+        dag.discover(root, rootId);
+        Deque<IndexedDagFrame<K>> stack = new ArrayDeque<>();
+        stack.push(enterIndexedFrame(root, rootId, dag));
+        while (!stack.isEmpty()) {
+            PlanningCancellation.check();
+            var frame = stack.peek();
+            if (frame.i == frame.end) {
+                dag.color(frame.node, frame.nodeId, BLACK);
+                postOrder.add(frame.node);
+                dag.size = frame.start;
+                stack.pop();
+            } else if (frame.children == null) {
+                int id = dag.children[frame.i++];
+                if (dag.colors[id] == 0) stack.push(enterIndexedFrame(dag.index.keys.get(id), id, dag));
+            } else {
+                K key = frame.children.get(frame.i++);
+                int id = dag.id(key);
+                if (dag.color(key, id) == 0) stack.push(enterIndexedFrame(key, id, dag));
+            }
+        }
+    }
+
+    private IndexedDagFrame<K> enterIndexedFrame(K key, int id, IndexedDag<K> dag) {
+        dag.color(key, id, GRAY);
+        dag.beginFrame();
+        frameFor(key, null, dag.items, dag, id);
+        return dag.finishFrame(key, id);
+    }
+
     private Frame<K> frameFor(K x, Map<K, Integer> color, Set<K> itemsOut) {
+        return frameFor(x, color, itemsOut, null, -1);
+    }
+
+    private Frame<K> frameFor(K x, Map<K, Integer> color, Set<K> itemsOut, IndexedDag<K> indexed, int nodeId) {
         List<CraftPattern<K>> all = graph.patternsFor(x);
-        if (all.isEmpty()) {
+        int allSize = all.size();
+        if (allSize == 0) {
             patternsByOutput.put(x, List.of());
-            return new Frame<>(x, List.of());
+            return indexed == null ? new Frame<>(x, List.of()) : null;
         }
         // Recipe lists in CraftGraph are immutable. Copy only when a cut first changes this list;
         // use the registration position because the same pattern may appear more than once.
         List<CraftPattern<K>> usable = null;
+        K singleChild = null;
         List<K> children = null;
         Set<K> childSet = null;
-        for (int patternIndex = 0; patternIndex < all.size(); patternIndex++) {
+        int[] prodSccIds = null;
+        int[] prodOrdinals = null;
+        int[] prodInputStarts = null;
+        int[] prodInputKeys = null;
+        int prodPatBase = -1;
+        int prodScc = -1;
+        int prodOwnOrd = -1;
+        Set<K> prodMembers = null;
+        Integer prodOwn = null;
+        if (producibilityRanked) {
+            if (producibilityOrdinals != null) {
+                ProducibleRouteOrder.StructuralIndex<K> structural = producibilityStructuralIndex;
+                if (structural != null && structural.hasCycles()) {
+                    PrimaryInputIndex<K> prodIndex = structural.index();
+                    Integer kid = prodIndex.keyIds.get(x);
+                    if (kid != null) {
+                        int k = kid.intValue();
+                        int[] sccIds = structural.cycleComponentIds();
+                        int scc = sccIds[k];
+                        if (scc >= 0) {
+                            prodSccIds = sccIds;
+                            prodOrdinals = producibilityOrdinals;
+                            prodInputStarts = prodIndex.inputStarts;
+                            prodInputKeys = prodIndex.inputKeys;
+                            prodPatBase = prodIndex.patternStarts[k];
+                            prodScc = scc;
+                            prodOwnOrd = prodOrdinals[k];
+                        }
+                    }
+                }
+            } else if (!producibilityCycleMembers.isEmpty()) {
+                prodMembers = producibilityCycleMembers.get(x);
+                if (prodMembers != null && !prodMembers.isEmpty()) {
+                    prodOwn = producibilityOrdinal.get(x);
+                } else {
+                    prodMembers = null;
+                }
+            }
+        }
+        boolean checkProducibleIndexed = prodScc >= 0;
+        boolean checkProducibleMap = !checkProducibleIndexed && prodMembers != null;
+        Set<K> cutMembers = explicitCutMembers.isEmpty() ? null : explicitCutMembers.get(x);
+        Integer cutRank = explicitCutRanks.isEmpty() ? null : explicitCutRanks.get(x);
+        Set<K> rankMembers = cutRank == null ? null : explicitRankMembers.get(x);
+        boolean graphHasByproducts = graph.hasByproducts();
+        boolean hasFeedbackConverters = !feedbackSeedConverters.isEmpty();
+        for (int patternIndex = 0; patternIndex < allSize; patternIndex++) {
             CraftPattern<K> p = all.get(patternIndex);
-            List<CraftOutput<K>> byproducts = p.byproducts();
-            for (int slot = 0; slot < byproducts.size(); slot++) {
-                CraftOutput<K> byproduct = byproducts.get(slot);
-                reachableByproductKeys.add(byproduct.key());
+            if (graphHasByproducts) {
+                List<CraftOutput<K>> byproducts = p.byproducts();
+                for (int slot = 0, bSize = byproducts.size(); slot < bSize; slot++) {
+                    reachableByproductKeys.add(byproducts.get(slot).key());
+                }
             }
-            if (producibilityRanked && !retainsProducibleRoute(x, p)) {
+            if (checkProducibleIndexed) {
+                int pIdx = prodPatBase + patternIndex;
+                if (!retainsProducibleRouteIndexed(
+                        p, prodInputKeys, prodInputStarts[pIdx], prodInputStarts[pIdx + 1],
+                        prodSccIds, prodOrdinals, prodScc, prodOwnOrd)) {
+                    cutOutputs.add(x);
+                    if (usable == null) usable = new ArrayList<>(all.subList(0, patternIndex));
+                    continue;
+                }
+            } else if (checkProducibleMap && !retainsProducibleRoute(p, prodMembers, prodOwn)) {
                 cutOutputs.add(x);
                 if (usable == null) usable = new ArrayList<>(all.subList(0, patternIndex));
                 continue;
             }
-            Set<K> cutMembers = explicitCutMembers.get(x);
-            if (cutMembers != null && p.inputs().stream().anyMatch(input -> !input.returned()
-                    && input.reusableStockSource() == null && cutMembers.contains(input.key()))) {
-                // Cut the incoming cyclic producer, while preserving producers from outside the
-                // SCC. Merely starting DFS here cuts its children and can lose both required arms.
-                cutOutputs.add(x);
-                if (usable == null) usable = new ArrayList<>(all.subList(0, patternIndex));
-                continue;
+            List<CraftInput<K>> inputs = p.inputs();
+            int iSize = inputs.size();
+            boolean hasStateful = p.hasStatefulInputs();
+            if (cutMembers != null) {
+                boolean cutHit = false;
+                for (int slot = 0; slot < iSize; slot++) {
+                    CraftInput<K> input = inputs.get(slot);
+                    if ((!hasStateful || (!input.returned() && input.reusableStockSource() == null))
+                            && cutMembers.contains(input.key())) {
+                        cutHit = true;
+                        break;
+                    }
+                }
+                if (cutHit) {
+                    // Cut the incoming cyclic producer, while preserving producers from outside the
+                    // SCC. Merely starting DFS here cuts its children and can lose both required arms.
+                    cutOutputs.add(x);
+                    if (usable == null) usable = new ArrayList<>(all.subList(0, patternIndex));
+                    continue;
+                }
             }
-            Integer rank = explicitCutRanks.get(x);
-            if (rank != null && p.inputs().stream().anyMatch(input -> !input.returned()
-                    && input.reusableStockSource() == null
-                    && explicitRankMembers.get(x).contains(input.key())
-                    && explicitCutRanks.getOrDefault(input.key(), Integer.MAX_VALUE) >= rank)) {
-                cutOutputs.add(x);
-                if (usable == null) usable = new ArrayList<>(all.subList(0, patternIndex));
-                continue;
+            if (cutRank != null) {
+                int rankVal = cutRank.intValue();
+                boolean rankHit = false;
+                for (int slot = 0; slot < iSize; slot++) {
+                    CraftInput<K> input = inputs.get(slot);
+                    if ((!hasStateful || (!input.returned() && input.reusableStockSource() == null))
+                            && rankMembers.contains(input.key())
+                            && explicitCutRanks.getOrDefault(input.key(), Integer.MAX_VALUE) >= rankVal) {
+                        rankHit = true;
+                        break;
+                    }
+                }
+                if (rankHit) {
+                    cutOutputs.add(x);
+                    if (usable == null) usable = new ArrayList<>(all.subList(0, patternIndex));
+                    continue;
+                }
             }
+            int inputStart = indexed == null ? -1 : indexed.patternInputStart(nodeId, patternIndex);
+            CraftInput<K> firstBackEdge = null;
             List<CraftInput<K>> backEdges = null;
             // Scan every input before cutting: even a rejected route contributes returned-seed
             // metadata from slots after its first back edge.
-            List<CraftInput<K>> inputs = p.inputs();
-            for (int slot = 0; slot < inputs.size(); slot++) {
-                CraftInput<K> in = inputs.get(slot);
-                if (in.returned() && in.uses() == CraftInput.INFINITE_USES) {
-                    if (isSelfReturnedSeed(p, in) || in.reusableStockSource() != null) {
-                        requiresSeedOrderedPlanning = true;
-                    } else {
-                        ordinaryReturnedSeedKeys.add(in.key());
+            if (!hasStateful) {
+                for (int slot = 0; slot < iSize; slot++) {
+                    CraftInput<K> in = inputs.get(slot);
+                    if (isGrayDagInput(in.key(), color, indexed, inputStart, slot)) {
+                        if (firstBackEdge == null) firstBackEdge = in;
+                        else {
+                            if (backEdges == null) backEdges = new ArrayList<>(2);
+                            backEdges.add(in);
+                        }
                     }
                 }
-                if (isSelfReturnedSeed(p, in) || isHostBackedReusableSeed(in)) continue;
-                Integer col = color.get(in.key());
-                if (col != null && col == GRAY) { // input is an ancestor being made -> back-edge, cut it
-                    if (backEdges == null) backEdges = new ArrayList<>(1);
-                    backEdges.add(in);
+            } else {
+                for (int slot = 0; slot < iSize; slot++) {
+                    CraftInput<K> in = inputs.get(slot);
+                    if (in.returned() && in.uses() == CraftInput.INFINITE_USES) {
+                        if (isSelfReturnedSeed(p, in)) {
+                            hasSelfReturnedSeeds = true;
+                            requiresSeedOrderedPlanning = true;
+                        } else if (in.reusableStockSource() != null) {
+                            requiresSeedOrderedPlanning = true;
+                        } else {
+                            ordinaryReturnedSeedKeys.add(in.key());
+                        }
+                    }
+                    if (isSelfReturnedSeed(p, in) || isHostBackedReusableSeed(in)) continue;
+                    if (isGrayDagInput(in.key(), color, indexed, inputStart, slot)) {
+                        if (firstBackEdge == null) firstBackEdge = in;
+                        else {
+                            if (backEdges == null) backEdges = new ArrayList<>(2);
+                            backEdges.add(in);
+                        }
+                    }
                 }
             }
 
-            if (backEdges != null) {
+            if (firstBackEdge != null) {
                 List<FeedbackSeedBootstrap<K>> resolvedBackEdges = null;
                 int resolvedBackEdgeCount = 0;
-                for (CraftInput<K> backEdge : backEdges) {
+                int backEdgeCount = backEdges == null ? 1 : backEdges.size() + 1;
+                for (int b = 0; b < backEdgeCount; b++) {
+                    CraftInput<K> backEdge = b == 0 ? firstBackEdge : backEdges.get(b - 1);
                     List<FeedbackSeedBootstrap<K>> direct =
                             directFeedbackSeedBootstraps(p, backEdge);
                     if (!direct.isEmpty()) {
                         if (resolvedBackEdges == null) {
-                            resolvedBackEdges = new ArrayList<>(backEdges.size());
+                            resolvedBackEdges = new ArrayList<>(backEdgeCount);
                         }
                         resolvedBackEdges.addAll(direct);
                         resolvedBackEdgeCount++;
@@ -3072,60 +4104,158 @@ public final class CraftPlannerV2<K> {
                         break;
                     }
                     if (resolvedBackEdges == null) {
-                        resolvedBackEdges = new ArrayList<>(backEdges.size());
+                        resolvedBackEdges = new ArrayList<>(backEdgeCount);
                     }
                     resolvedBackEdges.add(bootstrap);
                     resolvedBackEdgeCount++;
                 }
-                if (resolvedBackEdgeCount != backEdges.size()) {
+                if (resolvedBackEdgeCount != backEdgeCount) {
                     cutOutputs.add(x);
                     if (usable == null) usable = new ArrayList<>(all.subList(0, patternIndex));
                     continue;
                 }
-                for (FeedbackSeedBootstrap<K> bootstrap : resolvedBackEdges) {
-                    addFeedbackSeedBootstrap(bootstrap);
+                for (int b = 0, bLen = resolvedBackEdges.size(); b < bLen; b++) {
+                    addFeedbackSeedBootstrap(resolvedBackEdges.get(b));
                 }
+                hasFeedbackConverters = !feedbackSeedConverters.isEmpty();
             }
             if (usable != null) usable.add(p);
-            for (int slot = 0; slot < inputs.size(); slot++) {
-                CraftInput<K> in = inputs.get(slot);
-                if (isHostBackedReusableSeed(in) && !isSelfReturnedSeed(p, in)) {
-                    // The snapshot can fund this route, but another dedicated/fuzzy consumer may
-                    // borrow that stock first. Retain a proven converter as a bootstrap-only route
-                    // even though the host-backed edge is absent from the ordinary DAG. Its loop
-                    // state is explicitly withheld by reserveFeedbackSeedOutput; auxiliary inputs
-                    // remain ordinary dependencies and must be acquired before exposing its seed.
-                    for (FeedbackSeedBootstrap<K> bootstrap : feedbackSeedBootstraps(
-                            p, in, graph.patternsFor(in.key()))) {
-                        addFeedbackSeedBootstrap(bootstrap);
-                        itemsOut.add(in.key());
-                        for (CraftInput<K> auxiliary : bootstrap.converter().inputs()) {
-                            if (auxiliary == bootstrap.converterInput()) continue;
-                            if (children == null) children = new ArrayList<>(4);
-                            if (childSet == null && children.size() == 8) childSet = new HashSet<>(children);
-                            if (childSet == null ? !children.contains(auxiliary.key())
-                                    : childSet.add(auxiliary.key())) children.add(auxiliary.key());
-                            itemsOut.add(auxiliary.key());
+            if (indexed != null) {
+                hasFeedbackConverters = collectIndexedDagInputs(
+                        p, inputs, indexed, inputStart, firstBackEdge == null, hasFeedbackConverters);
+                continue;
+            }
+            if (!hasStateful && firstBackEdge == null && !hasFeedbackConverters) {
+                for (int slot = 0; slot < iSize; slot++) {
+                    K key = inputs.get(slot).key();
+                    if (children == null) {
+                        if (singleChild == null) {
+                            singleChild = key;
+                            itemsOut.add(key);
+                        } else if (!singleChild.equals(key)) {
+                            children = new ArrayList<>(4);
+                            children.add(singleChild);
+                            children.add(key);
+                            itemsOut.add(key);
+                        }
+                    } else {
+                        if (childSet == null && children.size() == 8) childSet = new HashSet<>(children);
+                        if (childSet == null ? !children.contains(key) : childSet.add(key)) {
+                            children.add(key);
+                            itemsOut.add(key);
                         }
                     }
                 }
-                if (isSelfReturnedSeed(p, in)
-                        || isHostBackedReusableSeed(in)
-                        || isFeedbackSeed(p, in)
-                        || isFeedbackConverterInput(p, in)) {
-                    continue;
+            } else {
+                for (int slot = 0; slot < iSize; slot++) {
+                    CraftInput<K> in = inputs.get(slot);
+                    if (hasStateful && isHostBackedReusableSeed(in) && !isSelfReturnedSeed(p, in)) {
+                        for (FeedbackSeedBootstrap<K> bootstrap : feedbackSeedBootstraps(
+                                p, in, graph.patternsFor(in.key()))) {
+                            addFeedbackSeedBootstrap(bootstrap);
+                            hasFeedbackConverters = true;
+                            itemsOut.add(in.key());
+                            var auxInputs = bootstrap.converter().inputs();
+                            for (int a = 0, aLen = auxInputs.size(); a < aLen; a++) {
+                                CraftInput<K> auxiliary = auxInputs.get(a);
+                                if (auxiliary == bootstrap.converterInput()) continue;
+                                K auxKey = auxiliary.key();
+                                if (children == null) {
+                                    if (singleChild == null) {
+                                        singleChild = auxKey;
+                                    } else if (!singleChild.equals(auxKey)) {
+                                        children = new ArrayList<>(4);
+                                        children.add(singleChild);
+                                        children.add(auxKey);
+                                    }
+                                } else {
+                                    if (childSet == null && children.size() == 8) childSet = new HashSet<>(children);
+                                    if (childSet == null ? !children.contains(auxKey) : childSet.add(auxKey)) {
+                                        children.add(auxKey);
+                                    }
+                                }
+                                itemsOut.add(auxKey);
+                            }
+                        }
+                    }
+                    if ((hasStateful && (isSelfReturnedSeed(p, in) || isHostBackedReusableSeed(in)))
+                            || isFeedbackSeed(p, in)
+                            || (hasFeedbackConverters && isFeedbackConverterInput(p, in))) {
+                        continue;
+                    }
+                    K key = in.key();
+                    if (children == null) {
+                        if (singleChild == null) {
+                            singleChild = key;
+                            itemsOut.add(key);
+                        } else if (!singleChild.equals(key)) {
+                            children = new ArrayList<>(4);
+                            children.add(singleChild);
+                            children.add(key);
+                            itemsOut.add(key);
+                        }
+                    } else {
+                        if (childSet == null && children.size() == 8) childSet = new HashSet<>(children);
+                        if (childSet == null ? !children.contains(key) : childSet.add(key)) {
+                            children.add(key);
+                            itemsOut.add(key);
+                        }
+                    }
                 }
-                if (children == null) children = new ArrayList<>(4);
-                // Most frames have only a few distinct inputs. Keep their first-seen order in
-                // the final list; wider frames use a set without copying that list at the end.
-                if (childSet == null && children.size() == 8) childSet = new HashSet<>(children);
-                if (childSet == null ? !children.contains(in.key()) : childSet.add(in.key()))
-                    children.add(in.key());
-                itemsOut.add(in.key());
             }
         }
         patternsByOutput.put(x, usable == null ? all : usable);
-        return new Frame<>(x, children == null ? List.of() : children);
+        if (indexed != null) return null;
+        List<K> childList = children != null ? children
+                : singleChild != null ? List.of(singleChild) : List.of();
+        return new Frame<>(x, childList);
+    }
+
+    private boolean isGrayDagInput(K key, Map<K, Integer> color, IndexedDag<K> indexed,
+            int inputStart, int slot) {
+        if (indexed != null) return indexed.color(key, indexed.slotId(key, inputStart, slot)) == GRAY;
+        Integer present = color.get(key);
+        return present != null && present == GRAY;
+    }
+
+    private boolean collectIndexedDagInputs(CraftPattern<K> pattern, List<CraftInput<K>> inputs,
+            IndexedDag<K> dag, int inputStart, boolean noBackEdges, boolean hasConverters) {
+        boolean stateful = pattern.hasStatefulInputs();
+        if (!stateful && noBackEdges && !hasConverters) {
+            for (int slot = 0, size = inputs.size(); slot < size; slot++) {
+                K key = inputs.get(slot).key();
+                dag.add(key, dag.slotId(key, inputStart, slot));
+            }
+            return false;
+        }
+        for (int slot = 0, size = inputs.size(); slot < size; slot++) {
+            var input = inputs.get(slot);
+            boolean selfSeed = stateful && isSelfReturnedSeed(pattern, input);
+            boolean hostSeed = stateful && isHostBackedReusableSeed(input);
+            if (hostSeed && !selfSeed) hasConverters |= discoverIndexedBootstrap(pattern, input, dag);
+            if (selfSeed || hostSeed || isFeedbackSeed(pattern, input)
+                    || (hasConverters && isFeedbackConverterInput(pattern, input))) continue;
+            K key = input.key();
+            dag.add(key, dag.slotId(key, inputStart, slot));
+        }
+        return hasConverters;
+    }
+
+    private boolean discoverIndexedBootstrap(CraftPattern<K> pattern, CraftInput<K> input, IndexedDag<K> dag) {
+        boolean found = false;
+        for (var bootstrap : feedbackSeedBootstraps(pattern, input, graph.patternsFor(input.key()))) {
+            addFeedbackSeedBootstrap(bootstrap);
+            dag.discover(input.key(), dag.id(input.key()));
+            found = true;
+            var converterInputs = bootstrap.converter().inputs();
+            for (int slot = 0, size = converterInputs.size(); slot < size; slot++) {
+                var auxiliary = converterInputs.get(slot);
+                if (auxiliary == bootstrap.converterInput()) continue;
+                K key = auxiliary.key();
+                dag.add(key, dag.id(key));
+            }
+        }
+        return found;
     }
 
     /**
@@ -3143,11 +4273,12 @@ public final class CraftPlannerV2<K> {
             K output = order.get(i);
             boolean affected = directlyRequiresSeedOrder(output);
             if (!affected) {
+                var patterns = patternsByOutput.getOrDefault(output, List.of());
                 outer:
-                for (CraftPattern<K> pattern
-                        : patternsByOutput.getOrDefault(output, List.of())) {
-                    for (CraftInput<K> input : pattern.inputs()) {
-                        if (seedOrderedDependencyCone.contains(input.key())) {
+                for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                    var inputs = patterns.get(p).inputs();
+                    for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                        if (seedOrderedDependencyCone.contains(inputs.get(s).key())) {
                             affected = true;
                             break outer;
                         }
@@ -3162,14 +4293,17 @@ public final class CraftPlannerV2<K> {
 
     /** The exact local conditions that raise the graph-wide seed-order safety gate. */
     private boolean directlyRequiresSeedOrder(K output) {
-        for (CraftPattern<K> pattern
-                : patternsByOutput.getOrDefault(output, List.of())) {
+        var patterns = patternsByOutput.getOrDefault(output, List.of());
+        for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+            CraftPattern<K> pattern = patterns.get(p);
             if (craftableConservativeFeedbackPatterns.contains(pattern)) return true;
             // A converter admitted to bootstrap a contracted loop is still a real dependency
             // when another (ordinary) recipe consumes its output. Its upstream consumers must
             // not enter an aggregate sweep that assumes the feedback edge was cut to a DAG.
             if (feedbackSeedConverters.containsKey(pattern)) return true;
-            for (CraftInput<K> input : pattern.inputs()) {
+            var inputs = pattern.inputs();
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                CraftInput<K> input = inputs.get(s);
                 if (!input.returned() || input.uses() != CraftInput.INFINITE_USES) {
                     continue;
                 }
@@ -3292,8 +4426,33 @@ public final class CraftPlannerV2<K> {
 
     /** cap[X] = stock + max recipe-producible (reverse-topo, byproducts ignored = optimistic upper bound). */
     private Map<K, Long> capacityFromOrder(List<K> order, int sizeHint) {
-        Map<K, Long> cap = new HashMap<>(sizeHint * 2);
-        for (int i = order.size() - 1; i >= 0; i--) {
+        int n = order.size();
+        Map<K, Long> cap = Maps.newHashMapWithExpectedSize(Math.max(n, sizeHint));
+        Map<K, Integer> idMap = orderItemToId;
+        List<CraftPattern<K>>[] byId = orderPatternsById;
+        if (idMap != null && byId != null && byId.length == n) {
+            long[] capArr = new long[n];
+            for (int i = n - 1; i >= 0; i--) {
+                PlanningCancellation.check();
+                @SuppressWarnings("unchecked")
+                K x = (K) orderItems[i];
+                long best = 0L;
+                List<CraftPattern<K>> patterns = byId[i];
+                for (int pIndex = 0, pLen = patterns.size(); pIndex < pLen; pIndex++) {
+                    CraftPattern<K> p = patterns.get(pIndex);
+                    best = Math.max(best, producibleViaIndexed(p, capArr, idMap, cap, null));
+                    if (Sat.isSaturated(best)) {
+                        break;
+                    }
+                }
+                long total = Sat.add(graph.stock(x), best);
+                capArr[i] = total;
+                cap.put(x, total);
+            }
+            this.capacityById = capArr;
+            return cap;
+        }
+        for (int i = n - 1; i >= 0; i--) {
             PlanningCancellation.check();
             K x = order.get(i);
             long best = 0;
@@ -3308,6 +4467,65 @@ public final class CraftPlannerV2<K> {
             cap.put(x, Sat.add(graph.stock(x), best));
         }
         return cap;
+    }
+
+    private long producibleViaIndexed(
+            CraftPattern<K> p,
+            long[] capArr,
+            Map<K, Integer> idMap,
+            Map<K, Long> cap,
+            Map<CraftPattern<K>, Long> memo) {
+        if (memo != null) {
+            Long cached = memo.get(p);
+            if (cached != null) {
+                return cached;
+            }
+        }
+        long bound = Sat.SAT;
+        boolean hasStateful = p.hasStatefulInputs();
+        boolean feedbackSeedsBootstrappable = hasStateful && canBootstrapAllFeedbackSeeds(p, cap);
+        List<CraftInput<K>> inputs = p.inputs();
+        for (int slot = 0, sLen = inputs.size(); slot < sLen; slot++) {
+            CraftInput<K> in = inputs.get(slot);
+            long c;
+            if (hasStateful && in.reusableStockSource() != null) {
+                Integer inId = idMap.get(in.key());
+                c = Sat.add(
+                        graph.reusableStock(in.reusableStockSource(), in.key()),
+                        inId == null ? 0L : capArr[inId.intValue()]);
+                if (feedbackSeedsBootstrappable
+                        && feedbackSeedBootstrap(p, in, cap) != null) {
+                    c = Math.max(c, in.amount());
+                }
+            } else if (hasStateful && isSelfReturnedSeed(p, in)) {
+                c = graph.stock(in.key());
+                Integer inId = idMap.get(in.key());
+                List<CraftPattern<K>> alternatives = inId != null
+                        ? orderPatternsById[inId.intValue()]
+                        : patternsByOutput.getOrDefault(in.key(), List.of());
+                for (int a = 0, aLen = alternatives.size(); a < aLen; a++) {
+                    CraftPattern<K> alternative = alternatives.get(a);
+                    if (alternative == p || hasSelfReturnedSeed(alternative)) continue;
+                    c = Sat.add(c, producibleViaIndexed(alternative, capArr, idMap, cap, memo));
+                    if (c >= in.amount()) break;
+                }
+            } else {
+                Integer inId = idMap.get(in.key());
+                c = inId == null ? 0L : capArr[inId.intValue()];
+            }
+            bound = Math.min(bound, in.firingsFrom(c));
+            if (bound == 0) {
+                if (memo != null) {
+                    memo.put(p, 0L);
+                }
+                return 0;
+            }
+        }
+        long result = Sat.mul(bound, p.outputAmount());
+        if (memo != null) {
+            memo.put(p, result);
+        }
+        return result;
     }
 
     private long producibleVia(CraftPattern<K> p, Map<K, Long> cap) {
@@ -3365,8 +4583,30 @@ public final class CraftPlannerV2<K> {
         return result;
     }
 
+    @SuppressWarnings("unchecked")
     private void indexCapacityOrder() {
         capacityScoreByPattern.clear();
+        if (orderPatternsById != null && orderItems != null) {
+            int n = orderPatternsById.length;
+            List<CraftPattern<K>>[] capOrderByIdArr = (List<CraftPattern<K>>[]) new List<?>[n];
+            Map<K, List<CraftPattern<K>>> orders = new HashMap<>();
+            for (int i = 0; i < n; i++) {
+                PlanningCancellation.check();
+                List<CraftPattern<K>> ps = orderPatternsById[i];
+                if (ps.size() < 2) {
+                    capOrderByIdArr[i] = ps;
+                    continue;
+                }
+                for (int p = 0, pLen = ps.size(); p < pLen; p++) capacityScore(ps.get(p));
+                List<CraftPattern<K>> ordered = List.copyOf(groupedCapacityOrder(
+                        ps, this::capacityScore, this::preexistingStockCapacity));
+                capOrderByIdArr[i] = ordered;
+                orders.put((K) orderItems[i], ordered);
+            }
+            capacityOrderById = capOrderByIdArr;
+            capacityOrderByOutput = java.util.Collections.unmodifiableMap(orders);
+            return;
+        }
         Map<K, List<CraftPattern<K>>> orders = new HashMap<>();
         for (Map.Entry<K, List<CraftPattern<K>>> entry : patternsByOutput.entrySet()) {
             PlanningCancellation.check();
@@ -3387,6 +4627,9 @@ public final class CraftPlannerV2<K> {
         if (cached != null) {
             return cached;
         }
+        if (capacityById != null && orderItemToId != null) {
+            return producibleViaIndexed(pattern, capacityById, orderItemToId, capacity, capacityScoreByPattern);
+        }
         return producibleVia(pattern, capacity, capacityScoreByPattern);
     }
 
@@ -3405,6 +4648,51 @@ public final class CraftPlannerV2<K> {
     private void indexDirectRawConsumables() {
         if (directRawConsumablesIndexed) return;
         Map<CraftPattern<K>, Map<K, Long>> rawInputs = new IdentityHashMap<>();
+        if (orderPatternsById != null && orderItemToId != null) {
+            List<CraftPattern<K>>[] byId = orderPatternsById;
+            Map<K, Integer> idMap = orderItemToId;
+            for (int i = 0, len = byId.length; i < len; i++) {
+                PlanningCancellation.check();
+                List<CraftPattern<K>> patterns = byId[i];
+                for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                    CraftPattern<K> pattern = patterns.get(p);
+                    K firstKey = null;
+                    long firstAmount = 0L;
+                    Map<K, Long> perFiring = null;
+                    List<CraftInput<K>> inputs = pattern.inputs();
+                    for (int slot = 0, sLen = inputs.size(); slot < sLen; slot++) {
+                        CraftInput<K> input = inputs.get(slot);
+                        if (input.returned() || input.reusableStockSource() != null) {
+                            continue;
+                        }
+                        K key = input.key();
+                        Integer iid = idMap.get(key);
+                        if (iid != null && !byId[iid.intValue()].isEmpty()) {
+                            continue;
+                        }
+                        if (perFiring != null) {
+                            perFiring.merge(key, input.amount(), Sat::add);
+                        } else if (firstKey == null) {
+                            firstKey = key;
+                            firstAmount = input.amount();
+                        } else if (firstKey.equals(key)) {
+                            firstAmount = Sat.add(firstAmount, input.amount());
+                        } else {
+                            perFiring = new HashMap<>();
+                            perFiring.put(firstKey, firstAmount);
+                            perFiring.put(key, input.amount());
+                        }
+                    }
+                    if (perFiring != null) {
+                        rawInputs.put(pattern, Map.copyOf(perFiring));
+                    } else if (firstKey != null) {
+                        rawInputs.put(pattern, Map.of(firstKey, firstAmount));
+                    }
+                }
+            }
+            directRawConsumablesByPattern = java.util.Collections.unmodifiableMap(rawInputs);
+            return;
+        }
         for (List<CraftPattern<K>> patterns : patternsByOutput.values()) {
             PlanningCancellation.check();
             for (int p = 0; p < patterns.size(); p++) {
@@ -3446,6 +4734,10 @@ public final class CraftPlannerV2<K> {
     }
 
     private List<CraftPattern<K>> capacityOrder(K key) {
+        if (capacityOrderById != null && orderItemToId != null) {
+            Integer id = orderItemToId.get(key);
+            if (id != null) return capacityOrderById[id.intValue()];
+        }
         return capacityOrderByOutput.getOrDefault(
                 key, patternsByOutput.getOrDefault(key, List.of()));
     }
@@ -3506,6 +4798,15 @@ public final class CraftPlannerV2<K> {
             boolean fixedAllocationFailed) {
     }
 
+    private CraftPlan<K> tryUnitBatchRecovery(List<K> order, K target, long amount) {
+        var session = planningSession;
+        if (session == null || !session.refineMissing || requiresSeedOrderedPlanning || !cutOutputs.isEmpty()
+                || searchBudget.exhausted()
+                || !UnitBatchDagRecovery.admits(graph, target, amount, diagnostics.reachableWorkEstimate)) return null;
+        return UnitBatchDagRecovery.tryPlan(graph, order, target, amount,
+                searchBudget::tryConsume, lowWidthWorkBudget);
+    }
+
     /**
      * Anytime allocation search whose decision variables are ONLY the contended outputs' route
      * allocations. Each iteration is one O(E) aggregation sweep under per-route unit caps; when the
@@ -3523,35 +4824,74 @@ public final class CraftPlannerV2<K> {
             long amount,
             Map<CraftPattern<K>, Long> fixedFirings,
             Set<K> fixedItems) {
+        int orderSize = order.size();
+        PreparedGraph<K> pg = preparedGraph;
+        boolean matchOrder = pg != null && pg.itemToId != null && order == pg.order;
+        boolean matchReplay = !matchOrder && pg != null && pg.itemToId != null
+                && order == pg.byproductSchedule.order();
+        if ((matchOrder || matchReplay) && pg.contendedOutputCount == 0) {
+            return null;
+        }
+        boolean hasFixed = !fixedItems.isEmpty();
         int contended = 0;
-        for (K output : order) {
-            if (!fixedItems.contains(output) && isContendedOutput(output)) {
-                contended++;
+        if (matchOrder) {
+            Object[] itemsArr = pg.orderItems;
+            List<CraftPattern<K>>[] patsById = pg.patternsById;
+            for (int i = 0; i < orderSize; i++) {
+                if (patsById[i].size() < 2) continue;
+                if ((!hasFixed || !fixedItems.contains(itemsArr[i]))
+                        && pg.isContendedOutputByOrderId(i)) {
+                    if (++contended >= 30) break;
+                }
+            }
+        } else if (matchReplay) {
+            Object[] itemsArr = pg.replayItems();
+            List<CraftPattern<K>>[] patsById = pg.replayPatternsById();
+            int[] toOrderId = pg.replayToOrderId();
+            for (int i = 0; i < orderSize; i++) {
+                if (patsById[i].size() < 2) continue;
+                Object key = itemsArr[i];
+                if (hasFixed && fixedItems.contains(key)) continue;
+                int oid = toOrderId == null ? i : toOrderId[i];
+                @SuppressWarnings("unchecked")
+                boolean isCont = oid >= 0
+                        ? pg.isContendedOutputByOrderId(oid)
+                        : isContendedOutput((K) key);
+                if (isCont && ++contended >= 30) break;
+            }
+        } else {
+            for (int i = 0; i < orderSize; i++) {
+                K output = order.get(i);
+                if ((!hasFixed || !fixedItems.contains(output)) && isContendedOutput(output)) {
+                    if (++contended >= 30) break;
+                }
             }
         }
         if (contended == 0) {
             return null; // nothing to reallocate; the plain pass already had the only answer
         }
         int maxIterations = (int) Math.min(64L, 4L + 2L * contended);
-        Map<CraftPattern<K>, Long> caps = new IdentityHashMap<>();
-        Set<CraftPattern<K>> ineffective =
-                java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        LinearRepairWorkspace workspace = new LinearRepairWorkspace(
+                order, matchOrder, matchReplay, fixedFirings, fixedItems);
+        Integer targetIdObj = workspace.itemToId.get(target);
+        if (targetIdObj == null) {
+            return null;
+        }
+        int targetId = targetIdObj.intValue();
         for (int i = 0; i < maxIterations; i++) {
             PlanningCancellation.check();
             if (!searchBudget.tryConsume()) {
                 return null;
             }
             diagnostics.recordDynamicCapacityEvaluation();
-            LinearPassState<K> pass = linearPassState(
-                    order, target, amount, caps, fixedFirings, fixedItems);
-            if (pass.fixedAllocationFailed()) {
+            workspace.runSweep(targetId, amount);
+            if (workspace.fixedAllocationFailed) {
                 return null;
             }
-            if (pass.miss().isEmpty()) {
-                return new CraftPlan<>(true, true, pass.fired(), pass.used(), Map.of(), Map.of(),
-                        pass.gross(), pass.done(), false);
+            if (workspace.dirtyMissCount == 0) {
+                return workspace.toFeasiblePlan();
             }
-            if (!tightenBlamedRoute(pass, caps, ineffective, fixedItems)) {
+            if (!workspace.tightenBlamedRoute()) {
                 return null;
             }
         }
@@ -3559,103 +4899,875 @@ public final class CraftPlannerV2<K> {
     }
 
     /**
-     * Attributes the largest leaf shortfall backward through this sweep's realized demand flow and
-     * tightens the cap of the contended route that pulled the biggest share of it. Blame fractions
-     * are heuristic step sizes only — every resulting allocation is re-validated by the next full
-     * sweep, so precision here affects convergence speed, never correctness.
-     *
-     * @return false when no cap can make further progress
+     * Reusable sparse-paged workspace for {@link #allocationRepair}, borrowing read-only
+     * {@link PreparedGraph} item indices when {@code order} matches and indexing only touched
+     * patterns compactly so large graphs with low active-cone density avoid full-graph allocation.
      */
-    private boolean tightenBlamedRoute(
-            LinearPassState<K> pass,
-            Map<CraftPattern<K>, Long> caps,
-            Set<CraftPattern<K>> ineffective,
-            Set<K> fixedItems) {
-        K shortLeaf = null;
-        long shortfall = 0L;
-        for (Map.Entry<K, Long> entry : pass.miss().entrySet()) {
-            if (entry.getValue() > shortfall) {
-                shortLeaf = entry.getKey();
-                shortfall = entry.getValue();
+    private final class LinearRepairWorkspace {
+        private static final int PAGE_SHIFT = 6;
+        private static final int PAGE_SIZE = 1 << PAGE_SHIFT;
+        private static final int PAGE_MASK = PAGE_SIZE - 1;
+
+        private final List<K> order;
+        private final int itemCount;
+        private final int numPages;
+        private final Object[] items;
+        private final Map<K, Integer> itemToId;
+        private final List<CraftPattern<K>>[] patternsByItem;
+        private final int[] toOrderId;
+        private final long[] capByOrderId;
+        private final boolean hasFixed;
+        private final Set<K> fixedItems;
+        private final Map<CraftPattern<K>, Long> fixedFirings;
+        private final boolean hasBootstrapReserves;
+
+        // Lazy per-item stock cache (64 items/page, -1L = uncached).
+        private final long[][] stockPages;
+
+        // Compact on-demand pattern tables (only patterns actually touched during repair).
+        private int activePatternCount;
+        private CraftPattern<K>[] allPatterns;
+        private int[] patternOutId;
+        private boolean[] patContended;
+        private final IdentityHashMap<CraftPattern<K>, Integer> patternToId;
+        private int[][] patInIds;
+        private int[][] patBpIds;
+        private long[] fired;
+        private long[] allocatedUnits;
+        private boolean[] patDirty;
+        private long[] caps;
+        private boolean[] ineffective;
+        private int[] dirtyPats;
+        private int dirtyPatCount;
+        private int currentAllocItemId = -1;
+        private CapacityRouteOrder<K> repairRouteOrder;
+
+        // Per-sweep sparse paged item arrays, cleared in O(dirty) between iterations.
+        private final long[][] needPages;
+        private long[][] bpPages;
+        private final long[][] usedPages;
+        private long[][] missPages;
+        private final long[][] grossPages;
+        private long[][] returnedSeedReservePages;
+        private final long[] itemDirtyBits;
+        private int[] dirtyItems;
+        private int dirtyItemCount;
+        private int[] dirtyMiss = new int[16];
+        private int dirtyMissCount;
+        private Map<K, Long> extraNeed;
+
+        // Reusable sparse CSR consumer graph and paged blame buffers for tightenBlamedRoute.
+        private int[][] consDegPages;
+        private int[][] consHeadPages;
+        private int[][] consPosPages;
+        private long[] consItemDirtyBits;
+        private int[] dirtyConsItems;
+        private int[] consPat = new int[64];
+        private long[] consUnits = new long[64];
+        private double[][] blamePages;
+        private boolean[] blamePageDirty;
+        private int[] dirtyBlamePages = new int[16];
+        private int dirtyBlamePageCount;
+
+        private int done;
+        private boolean fixedAllocationFailed;
+        private LazyDiagnosticUnitCosts diagnosticUnitCosts;
+
+        @SuppressWarnings("unchecked")
+        private LinearRepairWorkspace(
+                List<K> order,
+                boolean matchOrder,
+                boolean matchReplay,
+                Map<CraftPattern<K>, Long> fixedFirings,
+                Set<K> fixedItems) {
+            this.order = order;
+            this.fixedFirings = fixedFirings;
+            this.fixedItems = fixedItems;
+            this.hasFixed = !fixedItems.isEmpty();
+            this.hasBootstrapReserves = !linearContainerBootstrapReserves.isEmpty();
+
+            if (matchOrder) {
+                PreparedGraph<K> pg = preparedGraph;
+                this.items = pg.orderItems;
+                this.itemToId = pg.itemToId;
+                this.patternsByItem = pg.patternsById;
+                this.toOrderId = null;
+                this.capByOrderId = pg.capacityById;
+                this.itemCount = this.items.length;
+            } else if (matchReplay) {
+                PreparedGraph<K> pg = preparedGraph;
+                this.items = pg.replayItems();
+                this.itemToId = pg.replayItemToId();
+                this.patternsByItem = pg.replayPatternsById();
+                this.toOrderId = pg.replayToOrderId();
+                this.capByOrderId = pg.capacityById;
+                this.itemCount = this.items.length;
+            } else {
+                int n = order.size();
+                this.itemCount = n;
+                this.items = new Object[n];
+                this.itemToId = Maps.newHashMapWithExpectedSize(n);
+                this.patternsByItem = (List<CraftPattern<K>>[]) new List<?>[n];
+                for (int i = 0; i < n; i++) {
+                    K key = order.get(i);
+                    this.items[i] = key;
+                    this.itemToId.put(key, i);
+                    this.patternsByItem[i] = patternsByOutput.getOrDefault(key, List.of());
+                }
+                this.toOrderId = null;
+                this.capByOrderId = null;
             }
-        }
-        if (shortLeaf == null) {
-            return false;
+
+            this.numPages = (this.itemCount + PAGE_MASK) >>> PAGE_SHIFT;
+            this.stockPages = new long[numPages][];
+            this.needPages = new long[numPages][];
+            this.usedPages = new long[numPages][];
+            this.grossPages = new long[numPages][];
+            this.itemDirtyBits = new long[numPages];
+
+            int initItems = Math.min(256, Math.max(64, this.itemCount));
+            this.dirtyItems = new int[initItems];
+            this.dirtyConsItems = new int[initItems];
+            int initPats = Math.min(256, Math.max(64, this.itemCount));
+            this.allPatterns = (CraftPattern<K>[]) new CraftPattern<?>[initPats];
+            this.patternOutId = new int[initPats];
+            this.patContended = new boolean[initPats];
+            this.patternToId = new IdentityHashMap<>(initPats);
+            this.patInIds = new int[initPats][];
+            this.patBpIds = new int[initPats][];
+            this.fired = new long[initPats];
+            this.allocatedUnits = new long[initPats];
+            this.patDirty = new boolean[initPats];
+            this.dirtyPats = new int[initPats];
+            this.caps = new long[initPats];
+            Arrays.fill(this.caps, -1L);
+            this.ineffective = new boolean[initPats];
         }
 
-        // consumers[i] = the fired patterns that demanded item i this sweep, with their unit draw.
-        Map<K, List<Map.Entry<CraftPattern<K>, Long>>> consumers = new HashMap<>();
-        for (Map.Entry<CraftPattern<K>, Long> firing : pass.fired().entrySet()) {
-            CraftPattern<K> r = firing.getKey();
-            for (CraftInput<K> in : r.inputs()) {
-                long units = in.unitsFor(firing.getValue());
-                if (units > 0) {
-                    consumers.computeIfAbsent(in.key(), ignored -> new ArrayList<>())
-                            .add(Map.entry(r, units));
+        private void growPatternArrays() {
+            int oldLen = allPatterns.length;
+            int newLen = oldLen << 1;
+            allPatterns = Arrays.copyOf(allPatterns, newLen);
+            patternOutId = Arrays.copyOf(patternOutId, newLen);
+            patContended = Arrays.copyOf(patContended, newLen);
+            patInIds = Arrays.copyOf(patInIds, newLen);
+            patBpIds = Arrays.copyOf(patBpIds, newLen);
+            fired = Arrays.copyOf(fired, newLen);
+            allocatedUnits = Arrays.copyOf(allocatedUnits, newLen);
+            patDirty = Arrays.copyOf(patDirty, newLen);
+            caps = Arrays.copyOf(caps, newLen);
+            Arrays.fill(caps, oldLen, newLen, -1L);
+            ineffective = Arrays.copyOf(ineffective, newLen);
+        }
+
+        private int ensurePatternId(CraftPattern<K> r, int outId) {
+            Integer existing = patternToId.get(r);
+            if (existing != null) return existing.intValue();
+            int pid = activePatternCount++;
+            if (pid == allPatterns.length) growPatternArrays();
+            allPatterns[pid] = r;
+            patternOutId[pid] = outId;
+            patContended[pid] = isContendedItem(outId);
+            patternToId.put(r, pid);
+            return pid;
+        }
+
+        @SuppressWarnings("unchecked")
+        private long stockOf(int id) {
+            int pIdx = id >>> PAGE_SHIFT;
+            int off = id & PAGE_MASK;
+            long[] page = stockPages[pIdx];
+            if (page == null) {
+                page = new long[PAGE_SIZE];
+                Arrays.fill(page, -1L);
+                stockPages[pIdx] = page;
+            }
+            long v = page[off];
+            if (v < 0L) {
+                v = graph.stock((K) items[id]);
+                page[off] = v;
+            }
+            return v;
+        }
+
+        @SuppressWarnings("unchecked")
+        private long capOf(int id) {
+            if (capByOrderId != null) {
+                int oid = toOrderId == null ? id : toOrderId[id];
+                if (oid >= 0) return capByOrderId[oid];
+            }
+            return capacity.getOrDefault((K) items[id], 0L);
+        }
+
+        @SuppressWarnings("unchecked")
+        private boolean isContendedItem(int id) {
+            if (hasFixed && fixedItems.contains(items[id])) return false;
+            if (patternsByItem[id].size() < 2) return false;
+            if (capByOrderId != null) {
+                int oid = toOrderId == null ? id : toOrderId[id];
+                if (oid >= 0) return preparedGraph.isContendedOutputByOrderId(oid);
+            }
+            return isContendedOutput((K) items[id]);
+        }
+
+        private long getNeed(int id) {
+            long[] page = needPages[id >>> PAGE_SHIFT];
+            return page == null ? 0L : page[id & PAGE_MASK];
+        }
+
+        private void markItemDirty(int id) {
+            int pIdx = id >>> PAGE_SHIFT;
+            long bit = 1L << (id & PAGE_MASK);
+            if ((itemDirtyBits[pIdx] & bit) == 0L) {
+                itemDirtyBits[pIdx] |= bit;
+                if (dirtyItemCount == dirtyItems.length) {
+                    dirtyItems = Arrays.copyOf(dirtyItems, dirtyItemCount << 1);
+                }
+                dirtyItems[dirtyItemCount++] = id;
+            }
+        }
+
+        private void markPatDirty(int pid) {
+            if (!patDirty[pid]) {
+                patDirty[pid] = true;
+                if (dirtyPatCount == dirtyPats.length) {
+                    dirtyPats = Arrays.copyOf(dirtyPats, dirtyPatCount << 1);
+                }
+                dirtyPats[dirtyPatCount++] = pid;
+            }
+        }
+
+        private void resetSweep() {
+            for (int i = 0; i < dirtyItemCount; i++) {
+                int id = dirtyItems[i];
+                int pIdx = id >>> PAGE_SHIFT;
+                int off = id & PAGE_MASK;
+                long[] p;
+                if ((p = needPages[pIdx]) != null) p[off] = 0L;
+                if (bpPages != null && (p = bpPages[pIdx]) != null) p[off] = 0L;
+                if ((p = usedPages[pIdx]) != null) p[off] = 0L;
+                if (missPages != null && (p = missPages[pIdx]) != null) p[off] = 0L;
+                if ((p = grossPages[pIdx]) != null) p[off] = 0L;
+                if (returnedSeedReservePages != null && (p = returnedSeedReservePages[pIdx]) != null) {
+                    p[off] = 0L;
+                }
+                itemDirtyBits[pIdx] &= ~(1L << off);
+            }
+            dirtyItemCount = 0;
+            dirtyMissCount = 0;
+            if (extraNeed != null) extraNeed.clear();
+            for (int i = 0; i < dirtyPatCount; i++) {
+                int pid = dirtyPats[i];
+                fired[pid] = 0L;
+                allocatedUnits[pid] = 0L;
+                patDirty[pid] = false;
+            }
+            dirtyPatCount = 0;
+            done = 0;
+            fixedAllocationFailed = false;
+            diagnosticUnitCosts = null;
+        }
+
+        private void addNeed(int id, K key, long amt) {
+            if (amt <= 0L) return;
+            if (id >= 0) {
+                markItemDirty(id);
+                int pIdx = id >>> PAGE_SHIFT;
+                long[] page = needPages[pIdx];
+                if (page == null) {
+                    page = new long[PAGE_SIZE];
+                    needPages[pIdx] = page;
+                }
+                int off = id & PAGE_MASK;
+                page[off] = Sat.add(page[off], amt);
+            } else {
+                if (extraNeed == null) extraNeed = new HashMap<>();
+                extraNeed.merge(key, amt, Sat::add);
+            }
+        }
+
+        private void addBp(int id, long amt) {
+            if (amt <= 0L || id < 0) return;
+            markItemDirty(id);
+            if (bpPages == null) bpPages = new long[numPages][];
+            int pIdx = id >>> PAGE_SHIFT;
+            long[] page = bpPages[pIdx];
+            if (page == null) {
+                page = new long[PAGE_SIZE];
+                bpPages[pIdx] = page;
+            }
+            int off = id & PAGE_MASK;
+            page[off] = Sat.add(page[off], amt);
+        }
+
+        private void addMiss(int id, long amt) {
+            if (amt <= 0L) return;
+            markItemDirty(id);
+            if (missPages == null) missPages = new long[numPages][];
+            int pIdx = id >>> PAGE_SHIFT;
+            long[] page = missPages[pIdx];
+            if (page == null) {
+                page = new long[PAGE_SIZE];
+                missPages[pIdx] = page;
+            }
+            int off = id & PAGE_MASK;
+            if (page[off] == 0L) {
+                if (dirtyMissCount == dirtyMiss.length) {
+                    dirtyMiss = Arrays.copyOf(dirtyMiss, dirtyMissCount << 1);
+                }
+                dirtyMiss[dirtyMissCount++] = id;
+            }
+            page[off] = Sat.add(page[off], amt);
+        }
+
+        @SuppressWarnings("unchecked")
+        private void runSweep(int targetId, long amount) {
+            resetSweep();
+            addNeed(targetId, null, amount);
+
+            for (int pIdx = 0; pIdx < numPages; pIdx++) {
+                PlanningCancellation.check();
+                long[] needPage = needPages[pIdx];
+                if (needPage == null) continue;
+                int base = pIdx << PAGE_SHIFT;
+                int limit = Math.min(PAGE_SIZE, itemCount - base);
+                for (int o = 0; o < limit; o++) {
+                    long d = needPage[o];
+                    if (d <= 0L) continue;
+                    PlanningCancellation.check();
+                    int i = base + o;
+                    done++;
+                    long[] grossPage = grossPages[pIdx];
+                    if (grossPage == null) {
+                        grossPage = new long[PAGE_SIZE];
+                        grossPages[pIdx] = grossPage;
+                    }
+                    grossPage[o] = d;
+                    K x = (K) items[i];
+                    List<CraftPattern<K>> ps = patternsByItem[i];
+                    boolean fixed = hasFixed && fixedItems.contains(x);
+                    long reservedProduction = fixed
+                            ? minimumPrimaryAllocationByPatterns(ps, fixedFirings) : 0L;
+                    if (bpPages != null) {
+                        long[] bpPage = bpPages[pIdx];
+                        if (bpPage != null) {
+                            long bpAvail = bpPage[o];
+                            long fromBp = Math.min(Math.max(0L, d - reservedProduction), bpAvail);
+                            if (fromBp > 0L) {
+                                bpPage[o] = bpAvail - fromBp;
+                                d -= fromBp;
+                            }
+                        }
+                    }
+                    long fromStock = Math.min(Math.max(0L, d - reservedProduction), stockOf(i));
+                    if (fromStock > 0L) {
+                        long[] usedPage = usedPages[pIdx];
+                        if (usedPage == null) {
+                            usedPage = new long[PAGE_SIZE];
+                            usedPages[pIdx] = usedPage;
+                        }
+                        usedPage[o] = Sat.add(usedPage[o], fromStock);
+                        d -= fromStock;
+                    }
+                    if (d <= 0L) continue;
+
+                    if (fixed) {
+                        long unmet = allocateFixed(i, d, ps);
+                        if (unmet > 0L) {
+                            addMiss(i, unmet);
+                            fixedAllocationFailed = true;
+                        }
+                        continue;
+                    }
+                    if (ps.isEmpty()) {
+                        addMiss(i, d);
+                        continue;
+                    }
+                    allocate(i, d, ps);
                 }
             }
         }
 
-        // Backward blame propagation, leaves toward the target (reverse topological order).
-        Map<K, Double> blameByItem = new HashMap<>();
-        blameByItem.put(shortLeaf, (double) shortfall);
-        CraftPattern<K> blamed = null;
-        double blamedShare = 0.0;
-        List<K> order = activeReplayOrder.isEmpty()
-                ? preparedGraph.order
-                : activeReplayOrder;
-        for (int i = order.size() - 1; i >= 0; i--) {
-            K item = order.get(i);
-            Double blame = blameByItem.get(item);
-            if (blame == null || blame <= 0.0) {
-                continue;
+        private long allocateFixed(int itemId, long demand, List<CraftPattern<K>> patterns) {
+            List<FixedPatternAllocation<K>> selected =
+                    fixedPatternAllocations(demand, patterns, fixedFirings);
+            if (selected.isEmpty()) return demand;
+            for (int i = 0, n = selected.size(); i < n; i++) {
+                FixedPatternAllocation<K> allocation = selected.get(i);
+                int pid = ensurePatternId(allocation.pattern(), itemId);
+                markPatDirty(pid);
+                allocatedUnits[pid] = Sat.add(allocatedUnits[pid], allocation.allocated);
+                fire(itemId, pid, allocation.times(), allocation.allocated);
             }
-            long demand = pass.need().getOrDefault(item, 0L);
-            if (demand <= 0) {
-                continue;
+            return 0L;
+        }
+
+        private void allocate(int itemId, long demand, List<CraftPattern<K>> patterns) {
+            currentAllocItemId = itemId;
+            List<CraftPattern<K>> ordered = patterns.size() < 2
+                    ? patterns : CapacityRouteOrder.smallOrder(patterns, this::capRemainingViaPattern);
+            if (ordered == null) {
+                if (repairRouteOrder == null) repairRouteOrder = new CapacityRouteOrder<>();
+                ordered = repairRouteOrder.repairOrder(
+                        patterns, this::capRemainingViaPattern, this::stockRemainingViaPattern);
             }
-            for (Map.Entry<CraftPattern<K>, Long> consumer
-                    : consumers.getOrDefault(item, List.of())) {
-                CraftPattern<K> r = consumer.getKey();
-                double share = blame * consumer.getValue() / (double) demand;
-                if (share <= 0.0) {
+            long missing = allocateOrdered(itemId, demand, ordered);
+            if (missing > 0L) allocateDiagnosticRoute(itemId, missing, ordered);
+        }
+
+        private long allocateOrdered(int itemId, long d, List<CraftPattern<K>> ordered) {
+            for (int i = 0, n = ordered.size(); i < n; i++) {
+                if (d <= 0L) break;
+                CraftPattern<K> r = ordered.get(i);
+                int pid = ensurePatternId(r, itemId);
+                long p = capRemainingViaPid(pid);
+                long cap = caps[pid];
+                if (cap >= 0L) {
+                    p = Math.min(p, Math.max(0L, cap - allocatedUnits[pid]));
+                }
+                if (p <= 0L) continue;
+                long make = Math.min(d, p);
+                long t = Sat.ceilDiv(make, r.outputAmount());
+                long consumed = Math.min(d, Sat.mul(t, r.outputAmount()));
+                markPatDirty(pid);
+                allocatedUnits[pid] = Sat.add(allocatedUnits[pid], consumed);
+                fire(itemId, pid, t, consumed);
+                d -= consumed;
+            }
+            return d;
+        }
+
+        private void allocateDiagnosticRoute(int itemId, long demand, List<CraftPattern<K>> ordered) {
+            if (diagnosticUnitCosts == null) diagnosticUnitCosts = new LazyDiagnosticUnitCosts(order);
+            int oid = capByOrderId == null ? -1 : (toOrderId == null ? itemId : toOrderId[itemId]);
+            CraftPattern<K> route = oid >= 0 && preparedGraph != null
+                    ? diagnosticRouteForOrderId(oid, demand, ordered, diagnosticUnitCosts)
+                    : diagnosticRoute(demand, ordered, diagnosticUnitCosts);
+            int pid = ensurePatternId(route, itemId);
+            long runs = Sat.ceilDiv(demand, route.outputAmount());
+            markPatDirty(pid);
+            allocatedUnits[pid] = Sat.add(allocatedUnits[pid], demand);
+            fire(itemId, pid, runs, demand);
+        }
+
+        private int[] ensurePatInIds(int pid) {
+            int[] inIds = patInIds[pid];
+            if (inIds == null) {
+                var inputs = allPatterns[pid].inputs();
+                int inLen = inputs.size();
+                inIds = new int[inLen];
+                for (int s = 0; s < inLen; s++) {
+                    Integer id = itemToId.get(inputs.get(s).key());
+                    inIds[s] = id == null ? -1 : id.intValue();
+                }
+                patInIds[pid] = inIds;
+            }
+            return inIds;
+        }
+
+        private int[] ensurePatBpIds(int pid) {
+            int[] bpIds = patBpIds[pid];
+            if (bpIds == null) {
+                CraftPattern<K> r = allPatterns[pid];
+                var byproducts = r.byproducts();
+                int bpLen = byproducts.size();
+                if (bpLen == 0) return null;
+                bpIds = new int[bpLen];
+                for (int b = 0; b < bpLen; b++) {
+                    K bpKey = byproducts.get(b).key();
+                    if (mayReuseByproduct(r, bpKey)) {
+                        Integer id = itemToId.get(bpKey);
+                        bpIds[b] = id == null ? -1 : id.intValue();
+                    } else {
+                        bpIds[b] = -2; // suppressed
+                    }
+                }
+                patBpIds[pid] = bpIds;
+            }
+            return bpIds;
+        }
+
+        private void fire(int outId, int pid, long t, long consumedOwn) {
+            CraftPattern<K> r = allPatterns[pid];
+            long previousFirings = fired[pid];
+            markPatDirty(pid);
+            fired[pid] = Sat.add(previousFirings, t);
+
+            var inputs = r.inputs();
+            int[] inIds = ensurePatInIds(pid);
+            boolean hasStateful = r.hasStatefulInputs();
+            for (int s = 0, sLen = inIds.length; s < sLen; s++) {
+                CraftInput<K> in = inputs.get(s);
+                long amt = in.unitsFor(t);
+                int inId = inIds[s];
+                if (hasStateful
+                        && in.returned()
+                        && in.uses() == CraftInput.INFINITE_USES
+                        && in.reusableStockSource() == null) {
+                    if (inId >= 0) {
+                        if (returnedSeedReservePages == null) {
+                            returnedSeedReservePages = new long[numPages][];
+                        }
+                        int rPageIdx = inId >>> PAGE_SHIFT;
+                        long[] rPage = returnedSeedReservePages[rPageIdx];
+                        if (rPage == null) {
+                            rPage = new long[PAGE_SIZE];
+                            returnedSeedReservePages[rPageIdx] = rPage;
+                        }
+                        int rOff = inId & PAGE_MASK;
+                        long prevReserve = rPage[rOff];
+                        if (amt > prevReserve) {
+                            addNeed(inId, in.key(), amt - prevReserve);
+                            rPage[rOff] = amt;
+                        }
+                    } else {
+                        addNeed(-1, in.key(), amt);
+                    }
+                } else {
+                    addNeed(inId, in.key(), amt);
+                }
+            }
+
+            if (!r.byproducts().isEmpty()) {
+                int[] bpIds = ensurePatBpIds(pid);
+                Map<K, Long> bootstrapReserves = hasBootstrapReserves
+                        ? linearContainerBootstrapReserves.getOrDefault(r, Map.of()) : Map.of();
+                if (!bootstrapReserves.isEmpty()) {
+                    bootstrapReserveScratch.clear();
+                    bootstrapReserveScratch.putAll(bootstrapReserves);
+                    bootstrapReserves = bootstrapReserveScratch;
+                    bootstrapReserves.replaceAll((key, reserve) -> Math.max(
+                            0L, reserve - Math.min(
+                                    reserve, Sat.mul(byproductAmount(r, key), previousFirings))));
+                }
+                var byproducts = r.byproducts();
+                for (int b = 0, bLen = bpIds.length; b < bLen; b++) {
+                    int bpId = bpIds[b];
+                    if (bpId == -2) continue; // suppressed
+                    CraftOutput<K> out = byproducts.get(b);
+                    long produced = Sat.mul(out.amount(), t);
+                    long withheld = bootstrapReserves.isEmpty() ? 0L
+                            : Math.min(produced, bootstrapReserves.getOrDefault(out.key(), 0L));
+                    if (withheld > 0L) {
+                        bootstrapReserves.put(out.key(), bootstrapReserves.get(out.key()) - withheld);
+                    }
+                    if (produced > withheld && bpId >= 0) {
+                        addBp(bpId, produced - withheld);
+                    }
+                }
+            }
+
+            long surplus = Sat.mul(t, r.outputAmount()) - consumedOwn;
+            if (surplus > 0L) {
+                addBp(outId, surplus);
+            }
+        }
+
+        private long capRemainingViaPattern(CraftPattern<K> pattern) {
+            return capRemainingViaPid(ensurePatternId(pattern, currentAllocItemId));
+        }
+
+        private long capRemainingViaPid(int pid) {
+            CraftPattern<K> r = allPatterns[pid];
+            long bound = Sat.SAT;
+            var inputs = r.inputs();
+            int[] inIds = ensurePatInIds(pid);
+            for (int s = 0, sLen = inIds.length; s < sLen; s++) {
+                CraftInput<K> in = inputs.get(s);
+                int inId = inIds[s];
+                long cr;
+                if (inId >= 0) {
+                    cr = Math.max(0L, capOf(inId) - getNeed(inId));
+                } else {
+                    long extra = extraNeed == null ? 0L : extraNeed.getOrDefault(in.key(), 0L);
+                    cr = Math.max(0L, capacity.getOrDefault(in.key(), 0L) - extra);
+                }
+                bound = Math.min(bound, in.firingsFrom(cr));
+                if (bound == 0L) return 0L;
+            }
+            return Sat.mul(bound, r.outputAmount());
+        }
+
+        private long stockRemainingViaPattern(CraftPattern<K> pattern) {
+            int pid = ensurePatternId(pattern, currentAllocItemId);
+            long bound = Sat.SAT;
+            var inputs = pattern.inputs();
+            int[] inIds = ensurePatInIds(pid);
+            for (int s = 0, sLen = inIds.length; s < sLen; s++) {
+                CraftInput<K> in = inputs.get(s);
+                int inId = inIds[s];
+                long remaining;
+                if (inId >= 0) {
+                    remaining = Math.max(0L, stockOf(inId) - getNeed(inId));
+                } else {
+                    long extra = extraNeed == null ? 0L : extraNeed.getOrDefault(in.key(), 0L);
+                    remaining = Math.max(0L, graph.stock(in.key()) - extra);
+                }
+                bound = Math.min(bound, in.firingsFrom(remaining));
+                if (bound == 0L) return 0L;
+            }
+            return Sat.mul(bound, pattern.outputAmount());
+        }
+
+        private void ensureBlameTables() {
+            if (consDegPages == null) {
+                consDegPages = new int[numPages][];
+                consHeadPages = new int[numPages][];
+                consPosPages = new int[numPages][];
+                consItemDirtyBits = new long[numPages];
+                blamePages = new double[numPages][];
+                blamePageDirty = new boolean[numPages];
+            }
+        }
+
+        private void addBlame(int id, double share) {
+            int pIdx = id >>> PAGE_SHIFT;
+            double[] page = blamePages[pIdx];
+            if (page == null) {
+                page = new double[PAGE_SIZE];
+                blamePages[pIdx] = page;
+            }
+            if (!blamePageDirty[pIdx]) {
+                blamePageDirty[pIdx] = true;
+                if (dirtyBlamePageCount == dirtyBlamePages.length) {
+                    dirtyBlamePages = Arrays.copyOf(dirtyBlamePages, dirtyBlamePageCount << 1);
+                }
+                dirtyBlamePages[dirtyBlamePageCount++] = pIdx;
+            }
+            page[id & PAGE_MASK] += share;
+        }
+
+        private boolean tightenBlamedRoute() {
+            int shortLeaf = -1;
+            long shortfall = 0L;
+            for (int i = 0; i < dirtyMissCount; i++) {
+                int id = dirtyMiss[i];
+                long m = missPages[id >>> PAGE_SHIFT][id & PAGE_MASK];
+                if (m > shortfall) {
+                    shortLeaf = id;
+                    shortfall = m;
+                }
+            }
+            if (shortLeaf < 0) return false;
+
+            ensureBlameTables();
+
+            // Build sparse CSR consumers only for items actually demanded by fired patterns this sweep.
+            int dirtyConsCount = 0;
+            int totalEdges = 0;
+            for (int i = 0; i < dirtyPatCount; i++) {
+                int pid = dirtyPats[i];
+                long times = fired[pid];
+                if (times <= 0L) continue;
+                var inputs = allPatterns[pid].inputs();
+                int[] inIds = patInIds[pid];
+                for (int s = 0, sLen = inIds.length; s < sLen; s++) {
+                    int inId = inIds[s];
+                    if (inId < 0) continue;
+                    long units = inputs.get(s).unitsFor(times);
+                    if (units > 0L) {
+                        int pIdx = inId >>> PAGE_SHIFT;
+                        int off = inId & PAGE_MASK;
+                        long bit = 1L << off;
+                        if ((consItemDirtyBits[pIdx] & bit) == 0L) {
+                            consItemDirtyBits[pIdx] |= bit;
+                            if (dirtyConsCount == dirtyConsItems.length) {
+                                dirtyConsItems = Arrays.copyOf(dirtyConsItems, dirtyConsCount << 1);
+                            }
+                            dirtyConsItems[dirtyConsCount++] = inId;
+                        }
+                        int[] degPage = consDegPages[pIdx];
+                        if (degPage == null) {
+                            degPage = new int[PAGE_SIZE];
+                            consDegPages[pIdx] = degPage;
+                            consHeadPages[pIdx] = new int[PAGE_SIZE];
+                            consPosPages[pIdx] = new int[PAGE_SIZE];
+                        }
+                        degPage[off]++;
+                        totalEdges++;
+                    }
+                }
+            }
+            if (totalEdges == 0) return false;
+            if (consPat.length < totalEdges) {
+                int newCap = Math.max(totalEdges, consPat.length << 1);
+                consPat = new int[newCap];
+                consUnits = new long[newCap];
+            }
+            int offset = 0;
+            for (int i = 0; i < dirtyConsCount; i++) {
+                int id = dirtyConsItems[i];
+                int pIdx = id >>> PAGE_SHIFT;
+                int off = id & PAGE_MASK;
+                consHeadPages[pIdx][off] = offset;
+                consPosPages[pIdx][off] = offset;
+                offset += consDegPages[pIdx][off];
+            }
+            for (int i = 0; i < dirtyPatCount; i++) {
+                int pid = dirtyPats[i];
+                long times = fired[pid];
+                if (times <= 0L) continue;
+                var inputs = allPatterns[pid].inputs();
+                int[] inIds = patInIds[pid];
+                for (int s = 0, sLen = inIds.length; s < sLen; s++) {
+                    int inId = inIds[s];
+                    if (inId < 0) continue;
+                    long units = inputs.get(s).unitsFor(times);
+                    if (units > 0L) {
+                        int pos = consPosPages[inId >>> PAGE_SHIFT][inId & PAGE_MASK]++;
+                        consPat[pos] = pid;
+                        consUnits[pos] = units;
+                    }
+                }
+            }
+
+            // Propagate blame once backward across reverse topological order, skipping empty pages.
+            addBlame(shortLeaf, (double) shortfall);
+            for (int pIdx = numPages - 1; pIdx >= 0; pIdx--) {
+                if (!blamePageDirty[pIdx]) continue;
+                int[] degPage = consDegPages[pIdx];
+                if (degPage == null) continue;
+                long[] needPage = needPages[pIdx];
+                if (needPage == null) continue;
+                double[] blamePage = blamePages[pIdx];
+                int[] headPage = consHeadPages[pIdx];
+                int base = pIdx << PAGE_SHIFT;
+                int limit = Math.min(PAGE_SIZE, itemCount - base);
+                for (int o = limit - 1; o >= 0; o--) {
+                    double blame = blamePage[o];
+                    if (blame <= 0.0) continue;
+                    long demand = needPage[o];
+                    if (demand <= 0L) continue;
+                    int deg = degPage[o];
+                    if (deg == 0) continue;
+                    double invDemand = blame / (double) demand;
+                    for (int e = headPage[o], end = e + deg; e < end; e++) {
+                        double share = invDemand * (double) consUnits[e];
+                        if (share <= 0.0) continue;
+                        addBlame(patternOutId[consPat[e]], share);
+                    }
+                }
+            }
+
+            // Pick the highest-blame eligible contended route; if its cap does not tighten,
+            // mark ineffective and select the next candidate without rebuilding consumers/blame.
+            long leafDemand = getNeed(shortLeaf);
+            boolean result = false;
+            while (true) {
+                int blamedPid = -1;
+                double blamedShare = 0.0;
+                for (int pIdx = numPages - 1; pIdx >= 0; pIdx--) {
+                    if (!blamePageDirty[pIdx]) continue;
+                    int[] degPage = consDegPages[pIdx];
+                    if (degPage == null) continue;
+                    long[] needPage = needPages[pIdx];
+                    if (needPage == null) continue;
+                    double[] blamePage = blamePages[pIdx];
+                    int[] headPage = consHeadPages[pIdx];
+                    int base = pIdx << PAGE_SHIFT;
+                    int limit = Math.min(PAGE_SIZE, itemCount - base);
+                    for (int o = limit - 1; o >= 0; o--) {
+                        double blame = blamePage[o];
+                        if (blame <= 0.0) continue;
+                        long demand = needPage[o];
+                        if (demand <= 0L) continue;
+                        int deg = degPage[o];
+                        if (deg == 0) continue;
+                        double invDemand = blame / (double) demand;
+                        for (int e = headPage[o], end = e + deg; e < end; e++) {
+                            int pid = consPat[e];
+                            if (!patContended[pid] || ineffective[pid]) continue;
+                            double share = invDemand * (double) consUnits[e];
+                            if (share > blamedShare) {
+                                blamedPid = pid;
+                                blamedShare = share;
+                            }
+                        }
+                    }
+                }
+                if (blamedPid < 0) {
+                    result = false;
+                    break;
+                }
+                long allocated = allocatedUnits[blamedPid];
+                double contribution = blamedShare / (double) shortfall * (double) leafDemand;
+                long delta = contribution <= 0.0
+                        ? allocated
+                        : (long) Math.ceil((double) shortfall * (double) allocated / contribution);
+                long newCap = Math.max(0L, allocated - Math.max(1L, delta));
+                long existing = caps[blamedPid];
+                if (existing >= 0L && existing <= newCap) {
+                    ineffective[blamedPid] = true;
                     continue;
                 }
-                if (!fixedItems.contains(r.output())
-                        && isContendedOutput(r.output())
-                        && !ineffective.contains(r)
-                        && share > blamedShare) {
-                    blamed = r;
-                    blamedShare = share;
-                }
-                blameByItem.merge(r.output(), share, Double::sum);
+                caps[blamedPid] = newCap;
+                result = true;
+                break;
             }
-        }
-        if (blamed == null) {
-            return false;
+
+            for (int i = 0; i < dirtyConsCount; i++) {
+                int id = dirtyConsItems[i];
+                int pIdx = id >>> PAGE_SHIFT;
+                int off = id & PAGE_MASK;
+                consDegPages[pIdx][off] = 0;
+                consItemDirtyBits[pIdx] &= ~(1L << off);
+            }
+            for (int i = 0; i < dirtyBlamePageCount; i++) {
+                int pIdx = dirtyBlamePages[i];
+                Arrays.fill(blamePages[pIdx], 0.0);
+                blamePageDirty[pIdx] = false;
+            }
+            dirtyBlamePageCount = 0;
+            return result;
         }
 
-        long allocated = pass.allocatedUnits().getOrDefault(blamed, 0L);
-        long leafDemand = pass.need().getOrDefault(shortLeaf, 0L);
-        // contribution of the blamed route to the leaf ≈ (blamedShare/shortfall)·leafDemand;
-        // removing Δ allocation units removes Δ·contribution/allocated leaf units.
-        double contribution = blamedShare / (double) shortfall * (double) leafDemand;
-        long delta = contribution <= 0.0
-                ? allocated
-                : (long) Math.ceil((double) shortfall * (double) allocated / contribution);
-        long newCap = Math.max(0L, allocated - Math.max(1L, delta));
-        Long existing = caps.get(blamed);
-        if (existing != null && existing <= newCap) {
-            ineffective.add(blamed);
-            return tightenBlamedRoute(pass, caps, ineffective, fixedItems);
+        @SuppressWarnings("unchecked")
+        private CraftPlan<K> toFeasiblePlan() {
+            Map<CraftPattern<K>, Long> firedMap = new IdentityHashMap<>(dirtyPatCount);
+            for (int i = 0; i < dirtyPatCount; i++) {
+                int pid = dirtyPats[i];
+                if (fired[pid] > 0L) firedMap.put(allPatterns[pid], fired[pid]);
+            }
+            Map<K, Long> usedMap = Maps.newHashMapWithExpectedSize(dirtyItemCount);
+            Map<K, Long> grossMap = Maps.newHashMapWithExpectedSize(dirtyItemCount);
+            for (int i = 0; i < dirtyItemCount; i++) {
+                int id = dirtyItems[i];
+                int pIdx = id >>> PAGE_SHIFT;
+                int off = id & PAGE_MASK;
+                K key = (K) items[id];
+                long[] usedPage = usedPages[pIdx];
+                if (usedPage != null && usedPage[off] > 0L) usedMap.put(key, usedPage[off]);
+                long[] grossPage = grossPages[pIdx];
+                if (grossPage != null && grossPage[off] > 0L) grossMap.put(key, grossPage[off]);
+            }
+            return new CraftPlan<>(true, true, firedMap, usedMap, Map.of(), Map.of(),
+                    grossMap, done, false);
         }
-        caps.put(blamed, newCap);
-        return true;
     }
 
     private boolean isContendedOutput(K output) {
+        if (preparedGraph != null && orderItemToId != null) {
+            Integer id = orderItemToId.get(output);
+            if (id != null) return preparedGraph.isContendedOutputByOrderId(id.intValue());
+        }
         List<CraftPattern<K>> ps = patternsByOutput.getOrDefault(output, List.of());
-        return ps.size() > 1 && distinctMaterialBranches(capacityOrder(output)).size() > 1;
+        if (ps.size() < 2) return false;
+        var footprints = preparedGraph.materialFootprints();
+        if (footprints.isEmpty()) return true;
+        Integer first = footprints.get(ps.get(0));
+        if (first == null) return true;
+        for (int i = 1, size = ps.size(); i < size; i++) {
+            Integer fp = footprints.get(ps.get(i));
+            if (fp == null || !first.equals(fp)) return true;
+        }
+        return false;
+    }
+
+    private boolean isContendedOutputByOrderId(int orderId, K output) {
+        if (preparedGraph != null && orderId >= 0) {
+            return preparedGraph.isContendedOutputByOrderId(orderId);
+        }
+        return isContendedOutput(output);
     }
 
     /**
@@ -3670,225 +5782,393 @@ public final class CraftPlannerV2<K> {
             K target,
             long amount,
             Map<CraftPattern<K>, Long> baselineFirings) {
-        return analyzeLowWidthComponents(byproductSchedule, target, amount, baselineFirings, false);
+        return analyzeLowWidthComponents(byproductSchedule, target, amount, baselineFirings, -1);
     }
 
+    @SuppressWarnings("unchecked")
     private LowWidthAnalysis<K> analyzeLowWidthComponents(
             ByproductSchedule<K> byproductSchedule, K target, long amount,
-            Map<CraftPattern<K>, Long> baselineFirings, boolean relaxRawStock) {
+            Map<CraftPattern<K>, Long> baselineFirings, int coupledComponents) {
         if (preparedGraph.contendedOutputCount < 1 && !byproductSchedule.hasRelevantByproducts()
                 && !requiresSeedOrderedPlanning) {
             return null;
         }
 
         List<K> analysisOrder = byproductSchedule.order();
-        Set<K> relaxedRaw = new HashSet<>();
-        if (relaxRawStock) {
+        int orderSize = analysisOrder.size();
+        boolean reusePrepared = preparedGraph != null
+                && analysisOrder == preparedGraph.byproductSchedule.order()
+                && preparedGraph.itemToId != null;
+        Map<K, Integer> itemIdMap;
+        List<CraftPattern<K>>[] replayPatterns = null;
+        int[] replayToOrder = null;
+        if (reusePrepared) {
+            itemIdMap = preparedGraph.replayItemToId();
+            replayPatterns = preparedGraph.replayPatternsById();
+            replayToOrder = preparedGraph.replayToOrderId();
+        } else {
+            itemIdMap = Maps.newHashMapWithExpectedSize(orderSize);
+            for (int i = 0; i < orderSize; i++) itemIdMap.put(analysisOrder.get(i), i);
+        }
+
+        boolean[] relaxedRaw = null;
+        boolean hasRelaxedRaw = false;
+        if (coupledComponents >= 0) {
+            relaxedRaw = new boolean[orderSize];
             // A raw key may have one independent row in each relaxed component. Actual shared
             // extraction is checked later in the full vector; generated material still couples.
-            for (K key : analysisOrder)
-                if (patternsByOutput.getOrDefault(key, List.of()).isEmpty()) relaxedRaw.add(key);
-            for (K key : analysisOrder)
-                for (var pattern : patternsByOutput.getOrDefault(key, List.of()))
-                    for (var side : pattern.byproducts()) relaxedRaw.remove(side.key());
+            for (int i = 0; i < orderSize; i++) {
+                List<CraftPattern<K>> routes = replayPatterns != null
+                        ? replayPatterns[i]
+                        : patternsByOutput.getOrDefault(analysisOrder.get(i), List.of());
+                if (routes.isEmpty()) {
+                    relaxedRaw[i] = true;
+                    hasRelaxedRaw = true;
+                }
+            }
+            if (hasRelaxedRaw) {
+                for (int i = 0; i < orderSize; i++) {
+                    var routes = replayPatterns != null
+                            ? replayPatterns[i]
+                            : patternsByOutput.getOrDefault(analysisOrder.get(i), List.of());
+                    for (int p = 0, pSize = routes.size(); p < pSize; p++) {
+                        var byproducts = routes.get(p).byproducts();
+                        for (int s = 0, sSize = byproducts.size(); s < sSize; s++) {
+                            Integer sid = itemIdMap.get(byproducts.get(s).key());
+                            if (sid != null) relaxedRaw[sid.intValue()] = false;
+                        }
+                    }
+                }
+            }
         }
 
         // Stock versus crafting is also a decision when crafting supplies a useful side output.
         // Include its primary consumer ancestors below the target: a stocked wrapper may need to
         // be remade to fund that producer. Independent sibling cones then remain separate exact
         // components instead of being merged merely because each item has only one recipe.
-        Set<K> sideOutputChoices = cachedSideOutputChoices;
-        if (sideOutputChoices == null) {
-            sideOutputChoices = new HashSet<>();
-            if (byproductSchedule.hasRelevantByproducts()) {
-                for (int i = analysisOrder.size() - 1; i >= 0; i--) {
-                    PlanningCancellation.check();
-                    K output = analysisOrder.get(i);
-                    if (output.equals(target)) continue;
-                    for (var pattern : patternsByOutput.getOrDefault(output, List.of())) {
-                        boolean choice = false;
-                        for (var side : pattern.byproducts()) {
-                            if (byproductSchedule.models(pattern, side.key())) {
-                                choice = true;
-                                break;
-                            }
-                        }
-                        if (!choice) for (var input : pattern.inputs()) {
-                            if (sideOutputChoices.contains(input.key())) {
-                                choice = true;
-                                break;
-                            }
-                        }
-                        if (choice) {
-                            sideOutputChoices.add(output);
+        boolean[] sideOutputChoices = null;
+        if (byproductSchedule.hasRelevantByproducts()) {
+            sideOutputChoices = new boolean[orderSize];
+            for (int i = orderSize - 1; i >= 0; i--) {
+                PlanningCancellation.check();
+                K output = analysisOrder.get(i);
+                if (output.equals(target)) continue;
+                var routes = replayPatterns != null
+                        ? replayPatterns[i]
+                        : patternsByOutput.getOrDefault(output, List.of());
+                for (int p = 0, pSize = routes.size(); p < pSize; p++) {
+                    var pattern = routes.get(p);
+                    boolean choice = false;
+                    var byproducts = pattern.byproducts();
+                    for (int s = 0, sSize = byproducts.size(); s < sSize; s++) {
+                        if (byproductSchedule.models(pattern, byproducts.get(s).key())) {
+                            choice = true;
                             break;
                         }
                     }
-                }
-            }
-            // Raw-stock relaxation changes coupling, not these immutable recipe ancestors.
-            cachedSideOutputChoices = sideOutputChoices = Set.copyOf(sideOutputChoices);
-        }
-        Map<K, Integer> decisionByOutput = new HashMap<>();
-        // A bounded material-DAG candidate may need to remake a stocked ancestor to fund an
-        // otherwise unneeded intermediate's useful side output. Include that ancestor's demand
-        // in the same model; freezing it at the baseline would rule out a valid allocation.
-        if (materialDagProjection) decisionByOutput.put(target, 0);
-        for (K output : analysisOrder) {
-            PlanningCancellation.check();
-            // Stock used as finished output can also be needed to start a self-returning route.
-            // Keep that choice with its upstream materials: the stock-first baseline alone cannot
-            // freeze their demand before ordered seed acquisition has decided whether to copy it.
-            boolean choice = isContendedOutput(output) || sideOutputChoices.contains(output);
-            if (!choice && graph.stock(output) > 0L) {
-                for (var pattern : patternsByOutput.getOrDefault(output, List.of())) {
-                    if (hasSelfReturnedSeed(pattern)) {
-                        choice = true;
+                    if (!choice) {
+                        var inputs = pattern.inputs();
+                        for (int s = 0, sSize = inputs.size(); s < sSize; s++) {
+                            Integer iid = itemIdMap.get(inputs.get(s).key());
+                            if (iid != null && sideOutputChoices[iid.intValue()]) {
+                                choice = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (choice) {
+                        sideOutputChoices[i] = true;
                         break;
                     }
                 }
             }
-            if (choice && !decisionByOutput.containsKey(output)) {
-                decisionByOutput.put(output, decisionByOutput.size());
+        }
+        int[] decisionById = new int[orderSize];
+        Arrays.fill(decisionById, -1);
+        int decisionCount = 0;
+        // A bounded material-DAG candidate may need to remake a stocked ancestor to fund an
+        // otherwise unneeded intermediate's useful side output. Include that ancestor's demand
+        // in the same model; freezing it at the baseline would rule out a valid allocation.
+        if (materialDagProjection) {
+            Integer targetId = itemIdMap.get(target);
+            if (targetId != null) decisionById[targetId.intValue()] = decisionCount++;
+        }
+        for (int i = 0; i < orderSize; i++) {
+            PlanningCancellation.check();
+            if (decisionById[i] >= 0) continue;
+            K output = analysisOrder.get(i);
+            // Stock used as finished output can also be needed to start a self-returning route.
+            // Keep that choice with its upstream materials: the stock-first baseline alone cannot
+            // freeze their demand before ordered seed acquisition has decided whether to copy it.
+            boolean seedStockChoice = false;
+            if (hasSelfReturnedSeeds && graph.stock(output) > 0L) {
+                var routes = replayPatterns != null
+                        ? replayPatterns[i]
+                        : patternsByOutput.getOrDefault(output, List.of());
+                for (int p = 0, pSize = routes.size(); p < pSize; p++) {
+                    if (hasSelfReturnedSeed(routes.get(p))) {
+                        seedStockChoice = true;
+                        break;
+                    }
+                }
+            }
+            boolean contended = replayPatterns != null
+                    ? isContendedOutputByOrderId(replayToOrder == null ? i : replayToOrder[i], output)
+                    : isContendedOutput(output);
+            if (contended || (sideOutputChoices != null && sideOutputChoices[i]) || seedStockChoice) {
+                decisionById[i] = decisionCount++;
             }
         }
         // A single material fork can still constrain another fixed branch through shared stock.
         // Solve it in the same global balance model instead of committing locally and replaying the
         // entire plan after a later sibling exposes the conflict.
-        if (decisionByOutput.isEmpty()) {
+        if (decisionCount == 0) {
             if (!byproductSchedule.hasRelevantByproducts()) return null;
             // Even one recipe per item has an allocation choice: using stocked primary output can
             // suppress the recipe whose byproduct another branch needs. Model that shared request.
-            decisionByOutput.put(target, 0);
+            Integer targetId = itemIdMap.get(target);
+            if (targetId != null) decisionById[targetId.intValue()] = decisionCount++;
         }
 
-        IntDisjointSet unions = new IntDisjointSet(decisionByOutput.size());
-        Map<K, Integer> ownerByItem = new HashMap<>(analysisOrder.size() * 2);
-        for (K output : analysisOrder) {
+        IntDisjointSet unions = new IntDisjointSet(decisionCount);
+        int[] ownerById = new int[orderSize];
+        Arrays.fill(ownerById, -1);
+        Map<K, Integer> extraOwnerByItem = null;
+        boolean hasByproducts = byproductSchedule.hasRelevantByproducts();
+        for (int i = 0; i < orderSize; i++) {
             PlanningCancellation.check();
-            Integer owner = ownerByItem.get(output);
-            Integer decision = decisionByOutput.get(output);
-            if (decision != null) {
-                if (owner != null) {
+            int owner = ownerById[i];
+            int decision = decisionById[i];
+            if (decision >= 0) {
+                if (owner >= 0) {
                     unions.union(owner, decision);
                 }
                 owner = decision;
-                ownerByItem.put(output, decision);
+                ownerById[i] = decision;
             }
-            if (owner == null) {
+            if (owner < 0) {
                 continue;
             }
-            var routes = patternsByOutput.getOrDefault(output, List.of());
-            for (int p = 0; p < routes.size(); p++) {
+            var routes = replayPatterns != null
+                    ? replayPatterns[i]
+                    : patternsByOutput.getOrDefault(analysisOrder.get(i), List.of());
+            for (int p = 0, pSize = routes.size(); p < pSize; p++) {
                 CraftPattern<K> pattern = routes.get(p);
                 var inputs = pattern.inputs();
-                for (int slot = 0; slot < inputs.size(); slot++) {
-                    CraftInput<K> input = inputs.get(slot);
-                    if (!relaxedRaw.contains(input.key()))
-                        unionItemOwner(ownerByItem, unions, input.key(), owner);
+                for (int slot = 0, sSize = inputs.size(); slot < sSize; slot++) {
+                    K key = inputs.get(slot).key();
+                    Integer iid = itemIdMap.get(key);
+                    if (iid != null) {
+                        int idx = iid.intValue();
+                        if (relaxedRaw == null || !relaxedRaw[idx]) {
+                            int prev = ownerById[idx];
+                            if (prev < 0) ownerById[idx] = owner;
+                            else unions.union(prev, owner);
+                        }
+                    } else {
+                        if (extraOwnerByItem == null) extraOwnerByItem = new HashMap<>();
+                        unionItemOwner(extraOwnerByItem, unions, key, owner);
+                    }
                 }
-                var byproducts = pattern.byproducts();
-                for (int slot = 0; slot < byproducts.size(); slot++) {
-                    CraftOutput<K> byproduct = byproducts.get(slot);
-                    if (byproductSchedule.models(pattern, byproduct.key())) {
-                        unionItemOwner(ownerByItem, unions, byproduct.key(), owner);
+                if (hasByproducts) {
+                    var byproducts = pattern.byproducts();
+                    for (int slot = 0, sSize = byproducts.size(); slot < sSize; slot++) {
+                        K key = byproducts.get(slot).key();
+                        if (byproductSchedule.models(pattern, key)) {
+                            Integer sid = itemIdMap.get(key);
+                            if (sid != null) {
+                                int idx = sid.intValue();
+                                int prev = ownerById[idx];
+                                if (prev < 0) ownerById[idx] = owner;
+                                else unions.union(prev, owner);
+                            } else {
+                                if (extraOwnerByItem == null) extraOwnerByItem = new HashMap<>();
+                                unionItemOwner(extraOwnerByItem, unions, key, owner);
+                            }
+                        }
                     }
                 }
             }
         }
 
-        Map<K, Integer> componentByItem = new HashMap<>(ownerByItem.size() * 2);
-        Map<Integer, List<K>> itemsByComponent = new HashMap<>();
-        List<Integer> componentSequence = new ArrayList<>();
-        Set<Integer> seenComponents = new HashSet<>();
-        for (K item : analysisOrder) {
+        return buildLowWidthComponents(
+                byproductSchedule,
+                analysisOrder,
+                orderSize,
+                itemIdMap,
+                replayPatterns,
+                relaxedRaw,
+                hasRelaxedRaw,
+                hasByproducts,
+                decisionCount,
+                unions,
+                ownerById,
+                target,
+                amount,
+                baselineFirings,
+                coupledComponents);
+    }
+
+    @SuppressWarnings("unchecked")
+    private LowWidthAnalysis<K> buildLowWidthComponents(
+            ByproductSchedule<K> byproductSchedule,
+            List<K> analysisOrder,
+            int orderSize,
+            Map<K, Integer> itemIdMap,
+            List<CraftPattern<K>>[] replayPatterns,
+            boolean[] relaxedRaw,
+            boolean hasRelaxedRaw,
+            boolean hasByproducts,
+            int decisionCount,
+            IntDisjointSet unions,
+            int[] ownerById,
+            K target,
+            long amount,
+            Map<CraftPattern<K>, Long> baselineFirings,
+            int coupledComponents) {
+        int[] rootToComp = new int[decisionCount];
+        Arrays.fill(rootToComp, -1);
+        int[] componentById = new int[orderSize];
+        Arrays.fill(componentById, -1);
+        int[] compItemCounts = new int[Math.min(decisionCount, orderSize)];
+        int compCount = 0;
+        for (int i = 0; i < orderSize; i++) {
             PlanningCancellation.check();
-            Integer owner = ownerByItem.get(item);
-            if (owner == null) {
+            int owner = ownerById[i];
+            if (owner < 0) {
                 continue;
             }
-            int component = unions.find(owner);
-            componentByItem.put(item, component);
-            itemsByComponent.computeIfAbsent(component, ignored -> new ArrayList<>()).add(item);
-            if (seenComponents.add(component)) {
-                componentSequence.add(component);
+            int root = unions.find(owner);
+            int comp = rootToComp[root];
+            if (comp < 0) {
+                comp = compCount++;
+                rootToComp[root] = comp;
+                if (comp >= compItemCounts.length) {
+                    compItemCounts = Arrays.copyOf(compItemCounts, compItemCounts.length * 2 + 1);
+                }
             }
+            componentById[i] = comp;
+            compItemCounts[comp]++;
         }
 
-        if (!relaxedRaw.isEmpty()) {
-            for (var componentItems : itemsByComponent.values()) {
-                Set<K> needed = new LinkedHashSet<>();
-                for (K key : componentItems)
-                    for (var pattern : patternsByOutput.getOrDefault(key, List.of()))
-                        for (var input : pattern.inputs())
-                            if (relaxedRaw.contains(input.key())) needed.add(input.key());
-                componentItems.addAll(needed);
+        int[] routeCounts = null;
+        if (coupledComponents >= 0) {
+            if (compCount > coupledComponents) {
+                routeCounts = countRelaxedRoutes(
+                        analysisOrder, replayPatterns, componentById, compItemCounts, compCount);
+            }
+            if (routeCounts == null) {
+                recordRejectedRelaxedWidths(byproductSchedule, analysisOrder, itemIdMap,
+                        replayPatterns, componentById, compCount);
+                return null;
             }
         }
+        int[][] compItemIds = new int[compCount][];
+        List<K>[] itemsByComp = (List<K>[]) new List<?>[compCount];
+        int[] compFill = new int[compCount];
+        for (int c = 0; c < compCount; c++) {
+            compItemIds[c] = new int[compItemCounts[c]];
+            itemsByComp[c] = new ArrayList<>(compItemCounts[c]);
+        }
+        for (int i = 0; i < orderSize; i++) {
+            int comp = componentById[i];
+            if (comp < 0) continue;
+            compItemIds[comp][compFill[comp]++] = i;
+            itemsByComp[comp].add(analysisOrder.get(i));
+        }
 
-        Map<Integer, List<CraftPattern<K>>> patternsByComponent = new HashMap<>();
-        Map<Integer, Boolean> supportedByComponent = new HashMap<>();
-        Map<Integer, Boolean> orderedValidationByComponent = new HashMap<>();
-        Map<Integer, Boolean> proofByComponent = new HashMap<>();
-        for (Map.Entry<Integer, List<K>> entry : itemsByComponent.entrySet()) {
+        if (hasRelaxedRaw && !appendRelaxedInputs(
+                analysisOrder, itemIdMap, replayPatterns, relaxedRaw, compItemIds, itemsByComp)) {
+            recordRejectedRelaxedWidths(byproductSchedule, analysisOrder, itemIdMap,
+                    replayPatterns, componentById, compCount);
+            return null;
+        }
+
+        List<CraftPattern<K>>[] patternsByComp = (List<CraftPattern<K>>[]) new List<?>[compCount];
+        boolean[] supportedByComp = new boolean[compCount];
+        boolean[] orderedValidationByComp = new boolean[compCount];
+        boolean[] proofByComp = new boolean[compCount];
+        Set<K> unsafeItems = byproductSchedule.unsafeItems();
+        boolean hasUnsafe = !unsafeItems.isEmpty();
+        boolean hasSuppressed = !suppressedPositiveFeedbackOutputs.isEmpty();
+        boolean hasBootstraps = !feedbackSeedBootstraps.isEmpty();
+        boolean hasConverters = !feedbackSeedConverters.isEmpty();
+        for (int c = 0; c < compCount; c++) {
             PlanningCancellation.check();
-            List<CraftPattern<K>> componentPatterns = new ArrayList<>();
+            int[] ids = compItemIds[c];
+            List<CraftPattern<K>> componentPatterns = routeCounts == null
+                    ? new ArrayList<>() : new ArrayList<>(routeCounts[c]);
             boolean supported = true;
             boolean orderedValidation = false;
             boolean exactProof = true;
-            for (K output : entry.getValue()) {
-                if (byproductSchedule.unsafeItems().contains(output)) {
+            for (int idx = 0, idLen = ids.length; idx < idLen; idx++) {
+                int itemId = ids[idx];
+                K output = analysisOrder.get(itemId);
+                if (hasUnsafe && unsafeItems.contains(output)) {
                     // Unsafe byproduct precedences are deliberately not credited. A solved vector is
                     // still sound, but failure of that conservative model is not an infeasibility proof;
                     // only the recursive executor may validate the resulting fixed firing vector.
                     orderedValidation = true;
                     exactProof = false;
                 }
-                List<CraftPattern<K>> outputPatterns =
-                        patternsByOutput.getOrDefault(output, List.of());
-                componentPatterns.addAll(outputPatterns);
-                for (CraftPattern<K> pattern : outputPatterns) {
-                    if (byproductSchedule.hasSpeculativeByproduct(pattern)) {
+                List<CraftPattern<K>> outputPatterns = replayPatterns != null
+                        ? replayPatterns[itemId]
+                        : patternsByOutput.getOrDefault(output, List.of());
+                int pLen = outputPatterns.size();
+                if (pLen == 0) continue;
+                if (routeCounts == null) componentPatterns.addAll(outputPatterns);
+                for (int p = 0; p < pLen; p++) {
+                    CraftPattern<K> pattern = outputPatterns.get(p);
+                    if (routeCounts != null) componentPatterns.add(pattern);
+                    if (hasByproducts && byproductSchedule.hasSpeculativeByproduct(pattern)) {
                         orderedValidation = true;
                         exactProof = false;
                     }
-                    if (suppressedPositiveFeedbackOutputs.containsKey(pattern)
-                            || feedbackSeedBootstraps.containsKey(pattern)
-                            || feedbackSeedConverters.containsKey(pattern)) {
+                    if ((hasSuppressed && suppressedPositiveFeedbackOutputs.containsKey(pattern))
+                            || (hasBootstraps && feedbackSeedBootstraps.containsKey(pattern))
+                            || (hasConverters && feedbackSeedConverters.containsKey(pattern))) {
                         orderedValidation = true;
                         exactProof = false;
                     }
-                    for (CraftInput<K> input : pattern.inputs()) {
-                        if (input.returned()
-                                && input.uses() != CraftInput.INFINITE_USES) {
-                            // Production durability chains are normalized to ordinary use-currency
-                            // edges by FastCraftingPlanner. Keep the core finite-use fallback outside
-                            // this matrix until it has its own ceil(x / uses) auxiliary variable.
-                            supported = false;
-                        }
-                        if (input.returned() || input.remainder() != null
-                                || input.reusableStockSource() != null) {
-                            orderedValidation = true;
-                            exactProof = false;
+                    if (pattern.hasStatefulInputs()) {
+                        var inputs = pattern.inputs();
+                        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                            CraftInput<K> input = inputs.get(s);
+                            if (input.returned()
+                                    && input.uses() != CraftInput.INFINITE_USES) {
+                                // Production durability chains are normalized to ordinary use-currency
+                                // edges by FastCraftingPlanner. Keep the core finite-use fallback outside
+                                // this matrix until it has its own ceil(x / uses) auxiliary variable.
+                                supported = false;
+                            }
+                            if (input.returned() || input.remainder() != null
+                                    || input.reusableStockSource() != null) {
+                                orderedValidation = true;
+                                exactProof = false;
+                            }
                         }
                     }
                 }
             }
-            patternsByComponent.put(entry.getKey(), componentPatterns);
-            supportedByComponent.put(entry.getKey(), supported);
-            orderedValidationByComponent.put(entry.getKey(), orderedValidation);
-            proofByComponent.put(entry.getKey(), exactProof);
+            patternsByComp[c] = componentPatterns;
+            supportedByComp[c] = supported;
+            orderedValidationByComp[c] = orderedValidation;
+            proofByComp[c] = exactProof;
         }
 
         // Firings outside a component are deterministic prefix work. Their consumption is fixed
         // boundary demand; reusable byproducts they emit are fixed boundary supply. Keeping these as
         // separate non-negative maps avoids signed saturation and makes unused excess harmless.
-        Map<Integer, Map<K, Long>> externalDemandByComponent = new HashMap<>();
-        Map<Integer, Map<K, Long>> externalSupplyByComponent = new HashMap<>();
-        Integer targetComponent = componentByItem.get(target);
-        if (targetComponent != null) {
-            externalDemandByComponent.computeIfAbsent(targetComponent, ignored -> new HashMap<>())
-                    .merge(target, amount, Sat::add);
+        Map<K, Long>[] externalDemandByComp = (Map<K, Long>[]) new Map<?, ?>[compCount];
+        Map<K, Long>[] externalSupplyByComp = (Map<K, Long>[]) new Map<?, ?>[compCount];
+        Integer targetIdObj = itemIdMap.get(target);
+        if (targetIdObj != null) {
+            int targetComp = componentById[targetIdObj.intValue()];
+            if (targetComp >= 0) {
+                Map<K, Long> dm = externalDemandByComp[targetComp];
+                if (dm == null) externalDemandByComp[targetComp] = dm = new HashMap<>();
+                dm.merge(target, amount, Sat::add);
+            }
         }
         for (Map.Entry<CraftPattern<K>, Long> firing : baselineFirings.entrySet()) {
             PlanningCancellation.check();
@@ -3897,60 +6177,100 @@ public final class CraftPlannerV2<K> {
                 continue;
             }
             CraftPattern<K> pattern = firing.getKey();
-            Integer outputComponent = componentByItem.get(pattern.output());
-            for (CraftInput<K> input : pattern.inputs()) {
-                Integer inputComponent = componentByItem.get(input.key());
-                if (inputComponent != null && !inputComponent.equals(outputComponent)) {
-                    externalDemandByComponent
-                            .computeIfAbsent(inputComponent, ignored -> new HashMap<>())
-                            .merge(input.key(), input.unitsFor(times), Sat::add);
+            Integer outIdObj = itemIdMap.get(pattern.output());
+            int outputComp = outIdObj == null ? -1 : componentById[outIdObj.intValue()];
+            var inputs = pattern.inputs();
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                CraftInput<K> input = inputs.get(s);
+                Integer inIdObj = itemIdMap.get(input.key());
+                if (inIdObj != null) {
+                    int inputComp = componentById[inIdObj.intValue()];
+                    if (inputComp >= 0 && inputComp != outputComp) {
+                        Map<K, Long> dm = externalDemandByComp[inputComp];
+                        if (dm == null) externalDemandByComp[inputComp] = dm = new HashMap<>();
+                        dm.merge(input.key(), input.unitsFor(times), Sat::add);
+                    }
                 }
             }
-            for (CraftOutput<K> byproduct : pattern.byproducts()) {
-                if (!byproductSchedule.reuses(pattern, byproduct.key())) {
-                    continue;
-                }
-                Integer suppliedComponent = componentByItem.get(byproduct.key());
-                if (suppliedComponent != null && !suppliedComponent.equals(outputComponent)) {
-                    externalSupplyByComponent
-                            .computeIfAbsent(suppliedComponent, ignored -> new HashMap<>())
-                            .merge(byproduct.key(), Sat.mul(times, byproduct.amount()), Sat::add);
+            if (hasByproducts) {
+                var byproducts = pattern.byproducts();
+                for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                    CraftOutput<K> byproduct = byproducts.get(b);
+                    if (!byproductSchedule.reuses(pattern, byproduct.key())) {
+                        continue;
+                    }
+                    Integer supIdObj = itemIdMap.get(byproduct.key());
+                    if (supIdObj != null) {
+                        int suppliedComp = componentById[supIdObj.intValue()];
+                        if (suppliedComp >= 0 && suppliedComp != outputComp) {
+                            Map<K, Long> sm = externalSupplyByComp[suppliedComp];
+                            if (sm == null) externalSupplyByComp[suppliedComp] = sm = new HashMap<>();
+                            sm.merge(byproduct.key(), Sat.mul(times, byproduct.amount()), Sat::add);
+                        }
+                    }
                 }
             }
         }
 
-        List<LowWidthComponent<K>> components = new ArrayList<>(componentSequence.size());
-        for (int component : componentSequence) {
+        List<LowWidthComponent<K>> components = new ArrayList<>(compCount);
+        int[] boundaryStamp = compCount > 0 ? new int[orderSize] : null;
+        for (int c = 0; c < compCount; c++) {
             PlanningCancellation.check();
-            List<K> items = itemsByComponent.get(component);
-            List<CraftPattern<K>> patterns = patternsByComponent.get(component);
-            Set<K> boundary = new HashSet<>();
+            List<K> items = itemsByComp[c];
+            int[] ids = compItemIds[c];
+            List<CraftPattern<K>> patterns = patternsByComp[c];
+            int curStamp = c + 1;
+            int boundarySize = 0;
             int width = 0;
             boolean hasSpeculativeByproduct = false;
-            IdentityHashMap<CraftPattern<K>, Set<K>> componentByproducts = new IdentityHashMap<>();
-            for (K output : items) {
-                boundary.remove(output);
-                for (CraftPattern<K> pattern
-                        : patternsByOutput.getOrDefault(output, List.of())) {
-                    for (CraftInput<K> input : pattern.inputs()) {
-                        if (Integer.valueOf(component).equals(componentByItem.get(input.key()))) {
-                            boundary.add(input.key());
+            boolean hasComponentByproducts = false;
+            for (int idx = 0, idLen = ids.length; idx < idLen; idx++) {
+                int outId = ids[idx];
+                if (boundaryStamp[outId] == curStamp) {
+                    boundaryStamp[outId] = 0;
+                    boundarySize--;
+                }
+                List<CraftPattern<K>> outPatterns = replayPatterns != null
+                        ? replayPatterns[outId]
+                        : patternsByOutput.getOrDefault(analysisOrder.get(outId), List.of());
+                for (int p = 0, pLen = outPatterns.size(); p < pLen; p++) {
+                    CraftPattern<K> pattern = outPatterns.get(p);
+                    var inputs = pattern.inputs();
+                    for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                        Integer iid = itemIdMap.get(inputs.get(s).key());
+                        if (iid != null) {
+                            int inId = iid.intValue();
+                            if (componentById[inId] == c && boundaryStamp[inId] != curStamp) {
+                                boundaryStamp[inId] = curStamp;
+                                boundarySize++;
+                            }
                         }
                     }
-                    for (CraftOutput<K> byproduct : pattern.byproducts()) {
-                        if (byproductSchedule.models(pattern, byproduct.key())
-                                && Integer.valueOf(component).equals(
-                                        componentByItem.get(byproduct.key()))) {
-                            hasSpeculativeByproduct |=
-                                    byproductSchedule.isSpeculative(pattern, byproduct.key());
-                            boundary.add(byproduct.key());
-                            componentByproducts
-                                    .computeIfAbsent(pattern, ignored -> new HashSet<>())
-                                    .add(byproduct.key());
+                    if (hasByproducts) {
+                        var byproducts = pattern.byproducts();
+                        for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                            K bpKey = byproducts.get(b).key();
+                            if (byproductSchedule.models(pattern, bpKey)) {
+                                Integer sid = itemIdMap.get(bpKey);
+                                if (sid != null) {
+                                    int bpId = sid.intValue();
+                                    if (componentById[bpId] == c) {
+                                        hasComponentByproducts = true;
+                                        if (!hasSpeculativeByproduct
+                                                && byproductSchedule.isSpeculative(pattern, bpKey)) {
+                                            hasSpeculativeByproduct = true;
+                                        }
+                                        if (boundaryStamp[bpId] != curStamp) {
+                                            boundaryStamp[bpId] = curStamp;
+                                            boundarySize++;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                width = Math.max(width, boundary.size());
+                if (boundarySize > width) width = boundarySize;
             }
             diagnostics.recordSeparatorWidth(width);
 
@@ -3960,22 +6280,25 @@ public final class CraftPlannerV2<K> {
             // A wide stock separator alone need not reject a small matrix or a sparse reduction.
             // Components needing ordered validation retain their narrower structural admission.
             boolean exactEligible = !patterns.isEmpty()
-                    && supportedByComponent.getOrDefault(component, false)
+                    && supportedByComp[c]
                     && (width <= MAX_LOW_WIDTH_SEPARATOR || validatedByproductWidth
-                            || !orderedValidationByComponent.getOrDefault(component, true))
+                            || !orderedValidationByComp[c])
                     && patterns.size() <= MAX_LOW_WIDTH_VARIABLES
                     && items.size() <= MAX_LOW_WIDTH_CONSTRAINTS;
+            Map<K, Long> extDemand = externalDemandByComp[c];
+            Map<K, Long> extSupply = externalSupplyByComp[c];
             components.add(new LowWidthComponent<>(
                     List.copyOf(items),
                     List.copyOf(patterns),
-                    Map.copyOf(externalDemandByComponent.getOrDefault(component, Map.of())),
-                    Map.copyOf(externalSupplyByComponent.getOrDefault(component, Map.of())),
-                    freezeByproductMap(componentByproducts),
+                    extDemand == null ? Map.of() : Map.copyOf(extDemand),
+                    extSupply == null ? Map.of() : Map.copyOf(extSupply),
+                    hasComponentByproducts,
+                    hasComponentByproducts ? byproductSchedule : null,
                     width,
                     hasSpeculativeByproduct,
                     exactEligible,
-                    orderedValidationByComponent.getOrDefault(component, false),
-                    proofByComponent.getOrDefault(component, false)));
+                    orderedValidationByComp[c],
+                    proofByComp[c]));
         }
 
         long optimisticCapacity = byproductSchedule.hasRelevantByproducts()
@@ -3983,6 +6306,113 @@ public final class CraftPlannerV2<K> {
                 : optimisticTargetCapacity(analysisOrder, target);
         return new LowWidthAnalysis<>(
                 List.copyOf(components), optimisticCapacity, List.copyOf(analysisOrder));
+    }
+
+    private List<CraftPattern<K>> analysisPatterns(List<K> order, List<CraftPattern<K>>[] replay, int itemId) {
+        return replay == null ? patternsByOutput.getOrDefault(order.get(itemId), List.of()) : replay[itemId];
+    }
+
+    private int[] countRelaxedRoutes(List<K> order, List<CraftPattern<K>>[] replay,
+            int[] componentById, int[] itemCounts, int componentCount) {
+        for (int c = 0; c < componentCount; c++)
+            if (itemCounts[c] > MAX_LOW_WIDTH_CONSTRAINTS) return null;
+        int[] routeCounts = new int[componentCount];
+        for (int item = 0; item < componentById.length; item++) {
+            PlanningCancellation.check();
+            int c = componentById[item];
+            if (c >= 0 && (routeCounts[c] += analysisPatterns(order, replay, item).size()) > MAX_LOW_WIDTH_VARIABLES)
+                return null;
+        }
+        return routeCounts;
+    }
+
+    private boolean appendRelaxedInputs(List<K> order, Map<K, Integer> itemIdMap, List<CraftPattern<K>>[] replay,
+            boolean[] relaxedRaw, int[][] compItemIds, List<K>[] itemsByComp) {
+        int[] rawStamp = new int[order.size()];
+        for (int c = 0; c < compItemIds.length; c++) {
+            PlanningCancellation.check();
+            int[] ids = compItemIds[c];
+            int[] extraIds = collectRelaxedInputs(order, itemIdMap, replay, relaxedRaw, ids, rawStamp, c + 1);
+            if (extraIds == null) return false;
+            if (extraIds.length == 0) continue;
+            int[] merged = Arrays.copyOf(ids, ids.length + extraIds.length);
+            System.arraycopy(extraIds, 0, merged, ids.length, extraIds.length);
+            compItemIds[c] = merged;
+            for (int id : extraIds) itemsByComp[c].add(order.get(id));
+        }
+        return true;
+    }
+
+    private int[] collectRelaxedInputs(List<K> order, Map<K, Integer> itemIdMap, List<CraftPattern<K>>[] replay,
+            boolean[] relaxedRaw, int[] items, int[] rawStamp, int stamp) {
+        int availableRows = MAX_LOW_WIDTH_CONSTRAINTS - items.length;
+        int[] extra = EMPTY_COMPONENT_ITEMS;
+        int size = 0;
+        for (int item : items) {
+            PlanningCancellation.check();
+            var routes = analysisPatterns(order, replay, item);
+            for (int route = 0, routeCount = routes.size(); route < routeCount; route++) {
+                var inputs = routes.get(route).inputs();
+                for (int slot = 0, inputCount = inputs.size(); slot < inputCount; slot++) {
+                    Integer id = itemIdMap.get(inputs.get(slot).key());
+                    if (id == null || !relaxedRaw[id] || rawStamp[id] == stamp) continue;
+                    if (size == availableRows) return null;
+                    if (size == extra.length) extra = Arrays.copyOf(extra, Math.min(availableRows, size * 2 + 8));
+                    extra[size++] = id;
+                    rawStamp[id] = stamp;
+                }
+            }
+        }
+        return size == extra.length ? extra : Arrays.copyOf(extra, size);
+    }
+
+    private void recordRejectedRelaxedWidths(ByproductSchedule<K> schedule, List<K> order,
+            Map<K, Integer> itemIdMap, List<CraftPattern<K>>[] replay, int[] componentById, int componentCount) {
+        // Filtering the analysis order by component gives the same separator sweep. Relaxed raw
+        // leaves have no output routes and never enter the separator.
+        int[] boundaryStamp = new int[order.size()];
+        int[] boundarySize = new int[componentCount];
+        int peak = 0;
+        for (int item = 0; item < componentById.length; item++) {
+            PlanningCancellation.check();
+            int c = componentById[item];
+            if (c < 0) continue;
+            int stamp = c + 1;
+            int width = boundarySize[c];
+            if (boundaryStamp[item] == stamp) {
+                boundaryStamp[item] = 0;
+                width--;
+            }
+            var routes = analysisPatterns(order, replay, item);
+            for (int route = 0, routeCount = routes.size(); route < routeCount; route++) {
+                width += markRelaxedSeparator(routes.get(route), schedule, itemIdMap, componentById, boundaryStamp, stamp);
+            }
+            boundarySize[c] = width;
+            peak = Math.max(peak, width);
+        }
+        diagnostics.recordSeparatorWidth(peak);
+    }
+
+    private int markRelaxedSeparator(CraftPattern<K> pattern, ByproductSchedule<K> schedule,
+            Map<K, Integer> itemIdMap, int[] componentById, int[] boundaryStamp, int stamp) {
+        int added = 0;
+        var inputs = pattern.inputs();
+        for (int s = 0, size = inputs.size(); s < size; s++)
+            added += markSeparatorKey(inputs.get(s).key(), itemIdMap, componentById, boundaryStamp, stamp);
+        var byproducts = pattern.byproducts();
+        for (int s = 0, size = byproducts.size(); s < size; s++) {
+            K key = byproducts.get(s).key();
+            if (schedule.models(pattern, key))
+                added += markSeparatorKey(key, itemIdMap, componentById, boundaryStamp, stamp);
+        }
+        return added;
+    }
+
+    private int markSeparatorKey(K key, Map<K, Integer> itemIdMap, int[] componentById, int[] boundaryStamp, int stamp) {
+        Integer id = itemIdMap.get(key);
+        if (id == null || componentById[id] + 1 != stamp || boundaryStamp[id] == stamp) return 0;
+        boundaryStamp[id] = stamp;
+        return 1;
     }
 
     private static <K> void unionItemOwner(
@@ -4009,11 +6439,36 @@ public final class CraftPlannerV2<K> {
         speculativeItems.clear();
     }
 
+    private static <K> boolean addByproductKey(
+            IdentityHashMap<CraftPattern<K>, Set<K>> map, CraftPattern<K> pattern, K key) {
+        Set<K> existing = map.get(pattern);
+        if (existing == null) {
+            map.put(pattern, Set.of(key));
+            return false;
+        }
+        if (existing instanceof HashSet<K> mutable) {
+            mutable.add(key);
+            return false;
+        }
+        if (existing.contains(key)) {
+            return false;
+        }
+        HashSet<K> upgraded = Sets.newHashSetWithExpectedSize(4);
+        upgraded.add(existing.iterator().next());
+        upgraded.add(key);
+        map.put(pattern, upgraded);
+        return true;
+    }
+
     private static <K> Map<CraftPattern<K>, Set<K>> freezeByproductMap(
-            IdentityHashMap<CraftPattern<K>, Set<K>> mutable) {
-        IdentityHashMap<CraftPattern<K>, Set<K>> frozen = new IdentityHashMap<>();
-        mutable.forEach((pattern, keys) -> frozen.put(pattern, Set.copyOf(keys)));
-        return java.util.Collections.unmodifiableMap(frozen);
+            IdentityHashMap<CraftPattern<K>, Set<K>> mutable, boolean needsFreeze) {
+        if (mutable.isEmpty()) return Map.of();
+        if (needsFreeze) {
+            mutable.replaceAll((pattern, keys) -> keys instanceof HashSet<K>
+                    ? (keys.size() == 1 ? Set.of(keys.iterator().next()) : Set.copyOf(keys))
+                    : keys);
+        }
+        return java.util.Collections.unmodifiableMap(mutable);
     }
 
     /**
@@ -4030,184 +6485,388 @@ public final class CraftPlannerV2<K> {
             return new ByproductSchedule<>(
                     List.copyOf(order), Map.of(), Map.of(), Set.of());
         }
-        Set<K> nodes = new HashSet<>(order);
-        Map<K, LinkedHashSet<K>> consumersByInput = new HashMap<>();
-        List<ByproductLink<K>> candidates = new ArrayList<>();
+        int orderSize = order.size();
+        boolean reuseOrderIndex = orderItemToId != null && orderPatternsById != null
+                && orderPatternsById.length == orderSize
+                && (orderSize == 0 || orderItems[0] == order.get(0));
+        Map<K, Integer> itemIds;
+        if (reuseOrderIndex) {
+            itemIds = orderItemToId;
+        } else {
+            itemIds = Maps.newHashMapWithExpectedSize(orderSize);
+            for (int i = 0; i < orderSize; i++) {
+                itemIds.put(order.get(i), i);
+            }
+        }
+
+        int consCap = Math.max(16, orderSize * 2);
+        int[] consIn = new int[consCap];
+        int[] consOut = new int[consCap];
+        int consCount = 0;
+
+        int candCap = 16;
+        @SuppressWarnings("unchecked")
+        CraftPattern<K>[] candPattern = (CraftPattern<K>[]) new CraftPattern<?>[candCap];
+        int[] candOutId = new int[candCap];
+        int[] candBpId = new int[candCap];
+        int candCount = 0;
+        boolean[] hasBarrier = new boolean[orderSize];
+
         long work = 0L;
-        for (K output : order) {
+        for (int i = 0; i < orderSize; i++) {
             PlanningCancellation.check();
-            for (CraftPattern<K> pattern : patternsByOutput.getOrDefault(output, List.of())) {
+            List<CraftPattern<K>> patterns = reuseOrderIndex
+                    ? orderPatternsById[i]
+                    : patternsByOutput.getOrDefault(order.get(i), List.of());
+            for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
                 if (++work > MAX_BYPRODUCT_SCHEDULE_WORK) {
                     return new ByproductSchedule<>(
                             List.copyOf(order), Map.of(), Map.of(), Set.of());
                 }
-                for (CraftInput<K> input : pattern.inputs()) {
+                CraftPattern<K> pattern = patterns.get(p);
+                var inputs = pattern.inputs();
+                for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
                     if (++work > MAX_BYPRODUCT_SCHEDULE_WORK) {
                         return new ByproductSchedule<>(
                                 List.copyOf(order), Map.of(), Map.of(), Set.of());
                     }
-                    if (nodes.contains(input.key())) {
-                        consumersByInput
-                                .computeIfAbsent(input.key(), ignored -> new LinkedHashSet<>())
-                                .add(output);
+                    Integer inId = itemIds.get(inputs.get(s).key());
+                    if (inId != null) {
+                        if (consCount == consIn.length) {
+                            int newCap = consIn.length << 1;
+                            consIn = Arrays.copyOf(consIn, newCap);
+                            consOut = Arrays.copyOf(consOut, newCap);
+                        }
+                        consIn[consCount] = inId.intValue();
+                        consOut[consCount] = i;
+                        consCount++;
                     }
                 }
-                for (CraftOutput<K> byproduct : pattern.byproducts()) {
+                var byproducts = pattern.byproducts();
+                for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
                     if (++work > MAX_BYPRODUCT_SCHEDULE_WORK) {
                         return new ByproductSchedule<>(
                                 List.copyOf(order), Map.of(), Map.of(), Set.of());
                     }
-                    if (!nodes.contains(byproduct.key())
-                            || output.equals(byproduct.key())
-                            || !mayReuseByproduct(pattern, byproduct.key())) {
-                        continue;
+                    K bpKey = byproducts.get(b).key();
+                    Integer bpIdObj = itemIds.get(bpKey);
+                    if (bpIdObj == null) continue;
+                    int bpId = bpIdObj.intValue();
+                    if (bpId == i || !mayReuseByproduct(pattern, bpKey)) continue;
+                    if (candCount == candPattern.length) {
+                        int newCap = candPattern.length << 1;
+                        candPattern = Arrays.copyOf(candPattern, newCap);
+                        candOutId = Arrays.copyOf(candOutId, newCap);
+                        candBpId = Arrays.copyOf(candBpId, newCap);
                     }
-                    candidates.add(new ByproductLink<>(pattern, output, byproduct.key()));
+                    candPattern[candCount] = pattern;
+                    candOutId[candCount] = i;
+                    candBpId[candCount] = bpId;
+                    candCount++;
+                    hasBarrier[bpId] = true;
                 }
             }
         }
-        if (candidates.isEmpty()) {
+        if (candCount == 0) {
             return new ByproductSchedule<>(
                     List.copyOf(order), Map.of(), Map.of(), Set.of());
         }
 
-        Map<K, ScheduleItem<K>> itemNode = new HashMap<>(order.size() * 2);
-        for (K item : order) {
-            PlanningCancellation.check();
-            itemNode.put(item, new ScheduleItem<>(item));
+        // Assign stable integer node IDs: for each item in order, its barrier (if any) precedes it.
+        int[] barrierNodeOf = new int[orderSize];
+        int[] itemNodeOf = new int[orderSize];
+        int barrierCount = 0;
+        for (int i = 0; i < orderSize; i++) {
+            if (hasBarrier[i]) barrierCount++;
         }
-        Map<K, ByproductBarrier<K>> barrierNode = new HashMap<>();
-        for (ByproductLink<K> candidate : candidates) {
-            barrierNode.computeIfAbsent(candidate.key(), ByproductBarrier::new);
+        int nodeCount = orderSize + barrierCount;
+        int[] itemOfNode = new int[nodeCount];
+        int[] barrierKeyOfNode = new int[nodeCount];
+        int nextNode = 0;
+        for (int i = 0; i < orderSize; i++) {
+            if ((i & 255) == 0) PlanningCancellation.check();
+            if (hasBarrier[i]) {
+                barrierNodeOf[i] = nextNode;
+                itemOfNode[nextNode] = -1;
+                barrierKeyOfNode[nextNode] = i;
+                nextNode++;
+            } else {
+                barrierNodeOf[i] = -1;
+            }
+            itemNodeOf[i] = nextNode;
+            itemOfNode[nextNode] = i;
+            barrierKeyOfNode[nextNode] = -1;
+            nextNode++;
         }
 
-        List<ScheduleNode<K>> scheduleNodes = new ArrayList<>(order.size() + barrierNode.size());
-        for (K item : order) {
-            PlanningCancellation.check();
-            ByproductBarrier<K> barrier = barrierNode.get(item);
-            if (barrier != null) {
-                scheduleNodes.add(barrier);
-            }
-            scheduleNodes.add(itemNode.get(item));
+        // Count raw outgoing degree for CSR construction:
+        // 1) ordinary edges item(out) -> item(in) for out != in (from consOut/consIn)
+        // 2) barrier edges barrier(k) -> item(k) and barrier(k) -> item(consumer)
+        // 3) candidate edges item(out) -> barrier(bp)
+        int[] rawDeg = new int[nodeCount];
+        for (int e = 0; e < consCount; e++) {
+            int inItem = consIn[e];
+            int outItem = consOut[e];
+            if (outItem != inItem) rawDeg[itemNodeOf[outItem]]++;
+            if (hasBarrier[inItem]) rawDeg[barrierNodeOf[inItem]]++;
+        }
+        for (int i = 0; i < orderSize; i++) {
+            if (hasBarrier[i]) rawDeg[barrierNodeOf[i]]++;
+        }
+        for (int c = 0; c < candCount; c++) {
+            rawDeg[itemNodeOf[candOutId[c]]]++;
         }
 
-        Map<ScheduleNode<K>, LinkedHashSet<ScheduleNode<K>>> allEdges = new HashMap<>();
-        for (ScheduleNode<K> node : scheduleNodes) {
-            allEdges.put(node, new LinkedHashSet<>());
-        }
-        for (K output : order) {
-            PlanningCancellation.check();
-            ScheduleItem<K> from = itemNode.get(output);
-            for (CraftPattern<K> pattern : patternsByOutput.getOrDefault(output, List.of())) {
-                for (CraftInput<K> input : pattern.inputs()) {
-                    ScheduleItem<K> to = itemNode.get(input.key());
-                    if (to != null && !output.equals(input.key())) {
-                        allEdges.get(from).add(to);
-                    }
-                }
+        int[] rawHead = new int[nodeCount + 1];
+        for (int u = 0; u < nodeCount; u++) rawHead[u + 1] = rawHead[u] + rawDeg[u];
+        int totalRawEdges = rawHead[nodeCount];
+        int[] writePos = Arrays.copyOf(rawHead, nodeCount);
+        int[] rawTo = new int[totalRawEdges];
+
+        for (int e = 0; e < consCount; e++) {
+            int inItem = consIn[e];
+            int outItem = consOut[e];
+            if (outItem != inItem) {
+                int from = itemNodeOf[outItem];
+                rawTo[writePos[from]++] = itemNodeOf[inItem];
             }
         }
-        for (Map.Entry<K, ByproductBarrier<K>> entry : barrierNode.entrySet()) {
-            PlanningCancellation.check();
-            K key = entry.getKey();
-            ByproductBarrier<K> barrier = entry.getValue();
-            allEdges.get(barrier).add(itemNode.get(key));
-            for (K consumer : consumersByInput.getOrDefault(key, new LinkedHashSet<>())) {
-                allEdges.get(barrier).add(itemNode.get(consumer));
+        for (int i = 0; i < orderSize; i++) {
+            if (hasBarrier[i]) {
+                int bNode = barrierNodeOf[i];
+                rawTo[writePos[bNode]++] = itemNodeOf[i];
             }
         }
-        for (ByproductLink<K> candidate : candidates) {
-            PlanningCancellation.check();
-            allEdges.get(itemNode.get(candidate.output())).add(barrierNode.get(candidate.key()));
+        for (int e = 0; e < consCount; e++) {
+            int inItem = consIn[e];
+            if (hasBarrier[inItem]) {
+                int bNode = barrierNodeOf[inItem];
+                rawTo[writePos[bNode]++] = itemNodeOf[consOut[e]];
+            }
+        }
+        for (int c = 0; c < candCount; c++) {
+            int from = itemNodeOf[candOutId[c]];
+            rawTo[writePos[from]++] = barrierNodeOf[candBpId[c]];
         }
 
-        Map<ScheduleNode<K>, Integer> components = stronglyConnectedComponents(
-                scheduleNodes, PlannerTopology.freezeAdjacency(scheduleNodes, allEdges));
-        Map<Integer, Set<K>> itemsByScc = new HashMap<>();
-        for (K item : order) {
-            PlanningCancellation.check();
-            itemsByScc
-                    .computeIfAbsent(components.get(itemNode.get(item)), ignored -> new HashSet<>())
-                    .add(item);
-        }
+        // Deduplicate outgoing edges per vertex in-place while preserving first-seen neighbor order.
+        int[] head = rawHead;
+        int[] to = rawTo;
+        compactOutgoingEdgesInPlace(nodeCount, head, to);
+
+        int[] scc = tarjanScc(nodeCount, head, to);
 
         IdentityHashMap<CraftPattern<K>, Set<K>> reusable = new IdentityHashMap<>();
         IdentityHashMap<CraftPattern<K>, Set<K>> speculative = new IdentityHashMap<>();
-        Set<K> acceptedKeys = new HashSet<>();
-        Set<K> unsafeItems = new HashSet<>();
-        Set<Integer> unsafeComponents = new HashSet<>();
-        for (ByproductLink<K> candidate : candidates) {
+        boolean reusableNeedsFreeze = false;
+        boolean speculativeNeedsFreeze = false;
+        boolean[] acceptedBarrier = new boolean[orderSize];
+        boolean[] unsafeScc = new boolean[nodeCount];
+        boolean hasUnsafe = false;
+        for (int c = 0; c < candCount; c++) {
             PlanningCancellation.check();
-            int producerScc = components.get(itemNode.get(candidate.output()));
-            if (producerScc == components.get(barrierNode.get(candidate.key()))) {
-                // Many side links can share one SCC through their common consumer. Expand its
-                // membership only once; repeating this union made preprocessing quadratic.
-                if (unsafeComponents.add(producerScc))
-                    unsafeItems.addAll(itemsByScc.getOrDefault(producerScc, Set.of()));
-                speculative.computeIfAbsent(candidate.pattern(), ignored -> new HashSet<>())
-                        .add(candidate.key());
-                // Normal dependencies end at item nodes, so removing an unsafe barrier edge
-                // leaves them intact and preserves the insertion order of all remaining edges.
-                allEdges.get(itemNode.get(candidate.output())).remove(barrierNode.get(candidate.key()));
+            int outItem = candOutId[c];
+            int bpItem = candBpId[c];
+            int producerScc = scc[itemNodeOf[outItem]];
+            if (producerScc == scc[barrierNodeOf[bpItem]]) {
+                unsafeScc[producerScc] = true;
+                hasUnsafe = true;
+                speculativeNeedsFreeze |= addByproductKey(speculative, candPattern[c], order.get(bpItem));
                 continue;
             }
-            reusable.computeIfAbsent(candidate.pattern(), ignored -> new HashSet<>())
-                    .add(candidate.key());
-            acceptedKeys.add(candidate.key());
+            reusableNeedsFreeze |= addByproductKey(reusable, candPattern[c], order.get(bpItem));
+            acceptedBarrier[bpItem] = true;
+        }
+
+        Set<K> unsafeItems = hasUnsafe ? new HashSet<>() : Set.of();
+        if (hasUnsafe) {
+            for (int i = 0; i < orderSize; i++) {
+                if (unsafeScc[scc[itemNodeOf[i]]]) {
+                    unsafeItems.add(order.get(i));
+                }
+            }
         }
         if (reusable.isEmpty()) {
             return new ByproductSchedule<>(
-                    List.copyOf(order), Map.of(), freezeByproductMap(speculative),
-                    Set.copyOf(unsafeItems));
+                    List.copyOf(order), Map.of(),
+                    freezeByproductMap(speculative, speculativeNeedsFreeze),
+                    hasUnsafe ? Set.copyOf(unsafeItems) : Set.of());
         }
 
-        for (var entry : barrierNode.entrySet()) {
+        // Compute indegrees on the pruned graph (dropping intra-SCC item->barrier edges and
+        // all outgoing edges of unaccepted barriers).
+        int[] indegree = new int[nodeCount];
+        for (int u = 0; u < nodeCount; u++) {
+            int bKey = barrierKeyOfNode[u];
+            if (bKey >= 0 && !acceptedBarrier[bKey]) continue;
+            boolean uIsItem = itemOfNode[u] >= 0;
+            int uScc = scc[u];
+            for (int e = head[u], end = head[u + 1]; e < end; e++) {
+                int v = to[e];
+                if (uIsItem && itemOfNode[v] < 0 && uScc == scc[v]) {
+                    to[e] = -1;
+                    continue;
+                }
+                indegree[v]++;
+            }
+        }
+
+        // Stable Kahn topological sort using a primitive int min-heap over stable node IDs.
+        int[] heap = new int[nodeCount];
+        int heapSize = 0;
+        for (int u = 0; u < nodeCount; u++) {
+            if (indegree[u] == 0) {
+                // Inserting u in strictly ascending order already satisfies the min-heap invariant.
+                heap[heapSize++] = u;
+            }
+        }
+        List<K> replayOrder = new ArrayList<>(orderSize);
+        int visitedCount = 0;
+        while (heapSize > 0) {
             PlanningCancellation.check();
-            if (!acceptedKeys.contains(entry.getKey())) allEdges.get(entry.getValue()).clear();
+            int u = heap[0];
+            int last = heap[--heapSize];
+            if (heapSize > 0) {
+                int idx = 0, half = heapSize >>> 1;
+                while (idx < half) {
+                    int child = (idx << 1) + 1;
+                    int right = child + 1;
+                    if (right < heapSize && heap[right] < heap[child]) child = right;
+                    if (last <= heap[child]) break;
+                    heap[idx] = heap[child];
+                    idx = child;
+                }
+                heap[idx] = last;
+            }
+            visitedCount++;
+            int itemIdx = itemOfNode[u];
+            if (itemIdx >= 0) {
+                replayOrder.add(order.get(itemIdx));
+            }
+            int bKey = barrierKeyOfNode[u];
+            if (bKey >= 0 && !acceptedBarrier[bKey]) continue;
+            for (int e = head[u], end = head[u + 1]; e < end; e++) {
+                int v = to[e];
+                if (v >= 0 && --indegree[v] == 0) {
+                    int idx = heapSize++;
+                    while (idx > 0) {
+                        int parent = (idx - 1) >>> 1;
+                        int pv = heap[parent];
+                        if (pv <= v) break;
+                        heap[idx] = pv;
+                        idx = parent;
+                    }
+                    heap[idx] = v;
+                }
+            }
         }
 
-        List<ScheduleNode<K>> scheduled = PlannerTopology.stableTopologicalOrder(
-                scheduleNodes, PlannerTopology.freezeAdjacency(scheduleNodes, allEdges));
-        if (scheduled.size() != scheduleNodes.size()) {
+        if (visitedCount != nodeCount) {
             // Defensive fail-closed path. Normal edges are already acyclic and inter-SCC candidate
             // edges cannot form a cycle, so this should be unreachable unless graph equality changed.
             Set<K> allUnsafe = new HashSet<>(unsafeItems);
             IdentityHashMap<CraftPattern<K>, Set<K>> allSpeculative =
                     new IdentityHashMap<>();
-            for (ByproductLink<K> candidate : candidates) {
-                allUnsafe.add(candidate.output());
-                allUnsafe.add(candidate.key());
-                allSpeculative
-                        .computeIfAbsent(candidate.pattern(), ignored -> new HashSet<>())
-                        .add(candidate.key());
+            boolean allSpeculativeNeedsFreeze = false;
+            for (int c = 0; c < candCount; c++) {
+                K outKey = order.get(candOutId[c]);
+                K bpKey = order.get(candBpId[c]);
+                allUnsafe.add(outKey);
+                allUnsafe.add(bpKey);
+                allSpeculativeNeedsFreeze |= addByproductKey(allSpeculative, candPattern[c], bpKey);
             }
             return new ByproductSchedule<>(
-                    List.copyOf(order), Map.of(), freezeByproductMap(allSpeculative),
+                    List.copyOf(order), Map.of(),
+                    freezeByproductMap(allSpeculative, allSpeculativeNeedsFreeze),
                     Set.copyOf(allUnsafe));
         }
-        List<K> replayOrder = new ArrayList<>(order.size());
-        for (ScheduleNode<K> node : scheduled) {
-            PlanningCancellation.check();
-            if (node instanceof ScheduleItem<?> item) {
-                @SuppressWarnings("unchecked")
-                K key = (K) item.key();
-                replayOrder.add(key);
+        return new ByproductSchedule<>(
+                List.copyOf(replayOrder), freezeByproductMap(reusable, reusableNeedsFreeze),
+                freezeByproductMap(speculative, speculativeNeedsFreeze),
+                hasUnsafe ? Set.copyOf(unsafeItems) : Set.of());
+    }
+
+    /** Compacts and deduplicates CSR outgoing edges in-place, preserving first-seen neighbor order. */
+    static int compactOutgoingEdgesInPlace(int nodeCount, int[] head, int[] to) {
+        int[] stamp = new int[nodeCount];
+        int uniqueEdges = 0;
+        int rowStart = head[0];
+        for (int u = 0; u < nodeCount; u++) {
+            int rowEnd = head[u + 1];
+            head[u] = uniqueEdges;
+            int mark = u + 1;
+            for (int e = rowStart; e < rowEnd; e++) {
+                int v = to[e];
+                if (stamp[v] != mark) {
+                    stamp[v] = mark;
+                    to[uniqueEdges++] = v;
+                }
+            }
+            rowStart = rowEnd;
+        }
+        head[nodeCount] = uniqueEdges;
+        return uniqueEdges;
+    }
+
+    /** Iterative Tarjan SCC on a dense integer CSR graph; returns component ID per vertex. */
+    private static int[] tarjanScc(int n, int[] head, int[] to) {
+        int[] index = new int[n];
+        int[] low = new int[n];
+        int[] scc = new int[n];
+        boolean[] onStack = new boolean[n];
+        int[] tarjanStack = new int[n];
+        int tarjanTop = 0;
+        int[] dfsNode = new int[n];
+        int[] dfsEdge = new int[n];
+        int nextIndex = 1;
+        int nextScc = 0;
+
+        for (int root = 0; root < n; root++) {
+            if (index[root] != 0) continue;
+            int sp = 0;
+            dfsNode[0] = root;
+            dfsEdge[0] = head[root];
+            index[root] = low[root] = nextIndex++;
+            tarjanStack[tarjanTop++] = root;
+            onStack[root] = true;
+
+            while (sp >= 0) {
+                PlanningCancellation.check();
+                int u = dfsNode[sp];
+                int e = dfsEdge[sp];
+                if (e < head[u + 1]) {
+                    dfsEdge[sp] = e + 1;
+                    int v = to[e];
+                    if (index[v] == 0) {
+                        index[v] = low[v] = nextIndex++;
+                        tarjanStack[tarjanTop++] = v;
+                        onStack[v] = true;
+                        sp++;
+                        dfsNode[sp] = v;
+                        dfsEdge[sp] = head[v];
+                    } else if (onStack[v] && index[v] < low[u]) {
+                        low[u] = index[v];
+                    }
+                } else {
+                    if (low[u] == index[u]) {
+                        while (true) {
+                            int w = tarjanStack[--tarjanTop];
+                            onStack[w] = false;
+                            scc[w] = nextScc;
+                            if (w == u) break;
+                        }
+                        nextScc++;
+                    }
+                    sp--;
+                    if (sp >= 0) {
+                        int parent = dfsNode[sp];
+                        if (low[u] < low[parent]) low[parent] = low[u];
+                    }
+                }
             }
         }
-        return new ByproductSchedule<>(
-                List.copyOf(replayOrder), freezeByproductMap(reusable),
-                freezeByproductMap(speculative), Set.copyOf(unsafeItems));
+        return scc;
     }
-
-
-
-    /** Iterative Kosaraju pass: linear in the local item and material-edge counts. */
-    static <K> Map<K, Integer> stronglyConnectedComponents(
-            List<K> nodes, Map<K, List<K>> adjacency) {
-        return PlannerTopology.stronglyConnectedComponents(nodes, adjacency);
-    }
-
-
 
     /** Safe route-summing upper bound; shared stock is deliberately counted more than once. */
     private long optimisticTargetCapacity(List<K> order, K target) {
@@ -4344,16 +7003,35 @@ public final class CraftPlannerV2<K> {
             return LowWidthSolve.unsupported();
         }
 
-        long[][] coefficients = new long[model.items().size()][variableCount];
+        boolean sparseBalances = pureByproductMaterialComponent && variableCount >= 96;
+        int rowCount = model.items().size();
+        var coefficients = new LowWidthRows(rowCount, variableCount, sparseBalances);
+        for (int row = 0; row < rowCount; row++) coefficients.allocate(row);
+        var primaryDemandRows = pureByproductMaterialComponent
+                ? new LowWidthRows(rowCount, variableCount, sparseBalances) : null;
         try {
+            if (primaryDemandRows != null) {
+                for (CraftPattern<K> pattern : model.patterns()) {
+                    Integer row = rowByItem.get(pattern.output());
+                    if (row == null) return LowWidthSolve.unsupported();
+                    if (!primaryDemandRows.hasRow(row)) primaryDemandRows.allocate(row);
+                }
+            }
             for (int variable = 0; variable < patternVariableCount; variable++) {
                 CraftPattern<K> pattern = model.patterns().get(variable);
                 Integer outputRow = rowByItem.get(pattern.output());
                 if (outputRow == null) {
                     return LowWidthSolve.unsupported();
                 }
-                addLowWidthCoefficient(
-                        coefficients, outputRow, variable, pattern.outputAmount());
+                coefficients.add(outputRow, variable, pattern.outputAmount());
+                if (primaryDemandRows != null) {
+                    primaryDemandRows.set(outputRow, variable, -pattern.outputAmount());
+                    if (pattern.outputAmount() != 1L) {
+                        Integer activation = activationByPattern.get(pattern);
+                        if (activation == null) return LowWidthSolve.unsupported();
+                        primaryDemandRows.add(outputRow, activation, pattern.outputAmount() - 1L);
+                    }
+                }
                 for (CraftInput<K> input : pattern.inputs()) {
                     if (input.returned()) {
                         if (input.uses() != CraftInput.INFINITE_USES) {
@@ -4365,8 +7043,13 @@ public final class CraftPlannerV2<K> {
                     if (inputRow == null) {
                         return LowWidthSolve.unsupported();
                     }
-                    addLowWidthCoefficient(
-                            coefficients, inputRow, variable, -input.amount());
+                    long balance = coefficients.add(inputRow, variable, -input.amount());
+                    if (primaryDemandRows != null) {
+                        // The ordinary balance has the opposite sign before any byproduct credit.
+                        // Check the sign change even for a row without a primary producer.
+                        long demand = Math.negateExact(balance);
+                        if (primaryDemandRows.hasRow(inputRow)) primaryDemandRows.set(inputRow, variable, demand);
+                    }
                 }
                 for (CraftOutput<K> byproduct : pattern.byproducts()) {
                     if (!model.reusesByproduct(pattern, byproduct.key())) {
@@ -4376,8 +7059,7 @@ public final class CraftPlannerV2<K> {
                     if (byproductRow == null) {
                         return LowWidthSolve.unsupported();
                     }
-                    addLowWidthCoefficient(
-                            coefficients, byproductRow, variable, byproduct.amount());
+                    coefficients.add(byproductRow, variable, byproduct.amount());
                 }
             }
 
@@ -4388,8 +7070,7 @@ public final class CraftPlannerV2<K> {
                     // order when nothing can consume or produce their key on the network. In that
                     // case the startup constraint below still caps the ordinary reserve by physical
                     // stock, but no material-balance row needs to reserve it from another demand.
-                    addLowWidthCoefficient(
-                            coefficients, row, group.ordinaryReserveVariable, -1L);
+                    coefficients.add(row, group.ordinaryReserveVariable, -1L);
                 }
             }
         } catch (ArithmeticException ignored) {
@@ -4409,8 +7090,7 @@ public final class CraftPlannerV2<K> {
             } catch (ArithmeticException ignored) {
                 return LowWidthSolve.unsupported();
             }
-            constraints.add(new BoundedIntegerLinearSolver.Constraint(
-                    coefficients[row], minimum));
+            constraints.add(coefficients.constraint(row, minimum));
         }
 
         addRawResourceCut(model, constraints, variableCount);
@@ -4418,42 +7098,11 @@ public final class CraftPlannerV2<K> {
         // A route may not fire solely to manufacture a byproduct: each selected route receives at
         // least (times - 1) * outputAmount + 1 units of real primary demand. The activation term is
         // zero for unit recipes and accounts exactly for permitted batch-rounding surplus otherwise.
-        if (pureByproductMaterialComponent) {
-            try {
-                for (K output : model.items()) {
-                    boolean hasProducer = false;
-                    long[] primaryDemand = new long[variableCount];
-                    for (int variable = 0; variable < patternVariableCount; variable++) {
-                        CraftPattern<K> pattern = model.patterns().get(variable);
-                        if (output.equals(pattern.output())) {
-                            hasProducer = true;
-                            long outputAmount = pattern.outputAmount();
-                            primaryDemand[variable] = Math.subtractExact(
-                                    primaryDemand[variable], outputAmount);
-                            if (outputAmount != 1L) {
-                                Integer activation = activationByPattern.get(pattern);
-                                if (activation == null) {
-                                    return LowWidthSolve.unsupported();
-                                }
-                                primaryDemand[activation] = Math.addExact(
-                                        primaryDemand[activation], outputAmount - 1L);
-                            }
-                        }
-                        for (CraftInput<K> input : pattern.inputs()) {
-                            if (!input.returned() && output.equals(input.key())) {
-                                primaryDemand[variable] = Math.addExact(
-                                        primaryDemand[variable], input.amount());
-                            }
-                        }
-                    }
-                    if (hasProducer) {
-                        constraints.add(new BoundedIntegerLinearSolver.Constraint(
-                                primaryDemand,
-                                -model.externalDemand().getOrDefault(output, 0L)));
-                    }
-                }
-            } catch (ArithmeticException ignored) {
-                return LowWidthSolve.unsupported();
+        if (primaryDemandRows != null) {
+            for (int row = 0; row < rowCount; row++) {
+                if (!primaryDemandRows.hasRow(row)) continue;
+                K output = model.items().get(row);
+                constraints.add(primaryDemandRows.constraint(row, -model.externalDemand().getOrDefault(output, 0L)));
             }
         }
 
@@ -4466,19 +7115,13 @@ public final class CraftPlannerV2<K> {
                 Integer patternIndex = patternVariable.get(pattern);
                 if (patternIndex == null) return LowWidthSolve.unsupported();
 
-                long[] activeWhenFired = new long[variableCount];
-                activeWhenFired[activationVariable] = Sat.SAT;
-                activeWhenFired[patternIndex] = -1L;
-                constraints.add(new BoundedIntegerLinearSolver.Constraint(activeWhenFired, 0L));
-
-                long[] firedWhenActive = new long[variableCount];
-                firedWhenActive[patternIndex] = 1L;
-                firedWhenActive[activationVariable] = -1L;
-                constraints.add(new BoundedIntegerLinearSolver.Constraint(firedWhenActive, 0L));
-
-                long[] binary = new long[variableCount];
-                binary[activationVariable] = -1L;
-                constraints.add(new BoundedIntegerLinearSolver.Constraint(binary, -1L));
+                int[] link = {patternIndex, activationVariable};
+                constraints.add(BoundedIntegerLinearSolver.Constraint.sparse(
+                        variableCount, link, new long[] {-1L, Sat.SAT}, 0L));
+                constraints.add(BoundedIntegerLinearSolver.Constraint.sparse(
+                        variableCount, link, new long[] {1L, -1L}, 0L));
+                constraints.add(BoundedIntegerLinearSolver.Constraint.sparse(
+                        variableCount, new int[] {activationVariable}, new long[] {-1L}, -1L));
             }
 
             for (Set<CraftPattern<K>> rejectedSupport : noGoodSupports) {
@@ -4506,13 +7149,16 @@ public final class CraftPlannerV2<K> {
                         java.util.Collections.newSetFromMap(new IdentityHashMap<>());
                 for (SeedActivation<K> requirement : group.requirements) {
                     consumers.add(requirement.pattern());
-                    long[] seed = new long[variableCount];
-                    seed[group.ordinaryReserveVariable] = 1L;
+                    long activation = -requirement.input().amount();
                     if (group.hostReserveVariable >= 0) {
-                        seed[group.hostReserveVariable] = 1L;
+                        constraints.add(BoundedIntegerLinearSolver.Constraint.sparse(variableCount,
+                                new int[] {requirement.activationVariable(), group.ordinaryReserveVariable,
+                                        group.hostReserveVariable}, new long[] {activation, 1L, 1L}, 0L));
+                    } else {
+                        constraints.add(BoundedIntegerLinearSolver.Constraint.sparse(variableCount,
+                                new int[] {requirement.activationVariable(), group.ordinaryReserveVariable},
+                                new long[] {activation, 1L}, 0L));
                     }
-                    seed[requirement.activationVariable()] = -requirement.input().amount();
-                    constraints.add(new BoundedIntegerLinearSolver.Constraint(seed, 0L));
                 }
 
                 // A seed may be made by an acyclic alternative or an already-safe byproduct producer,
@@ -4548,10 +7194,8 @@ public final class CraftPlannerV2<K> {
                                 hostCapacity,
                                 graph.reusableStock(group.key.storageScope(), actual));
                     }
-                    long[] routeCapacity = new long[variableCount];
-                    routeCapacity[group.hostReserveVariable] = -1L;
-                    constraints.add(new BoundedIntegerLinearSolver.Constraint(
-                            routeCapacity, -hostCapacity));
+                    constraints.add(BoundedIntegerLinearSolver.Constraint.sparse(variableCount,
+                            new int[] {group.hostReserveVariable}, new long[] {-1L}, -hostCapacity));
                     hostVariablesByStorage
                             .computeIfAbsent(
                                     group.key.storageScope(), ignored -> new ArrayList<>())
@@ -4665,9 +7309,78 @@ public final class CraftPlannerV2<K> {
         return true;
     }
 
-    private static void addLowWidthCoefficient(
-            long[][] coefficients, int row, int variable, long delta) {
-        coefficients[row][variable] = Math.addExact(coefficients[row][variable], delta);
+    private static final class LowWidthRows {
+        private final long[][] dense;
+        private final SparseCoefficientRow[] sparse;
+        private final int variableCount;
+
+        LowWidthRows(int rowCount, int variableCount, boolean sparse) {
+            this.variableCount = variableCount;
+            this.dense = sparse ? null : new long[rowCount][];
+            this.sparse = sparse ? new SparseCoefficientRow[rowCount] : null;
+        }
+
+        void allocate(int row) {
+            if (dense != null) dense[row] = new long[variableCount];
+            else sparse[row] = new SparseCoefficientRow();
+        }
+
+        boolean hasRow(int row) {
+            return dense != null ? dense[row] != null : sparse[row] != null;
+        }
+
+        long add(int row, int column, long delta) {
+            if (dense == null) return sparse[row].update(column, delta, false);
+            return dense[row][column] = Math.addExact(dense[row][column], delta);
+        }
+
+        void set(int row, int column, long value) {
+            if (dense != null) dense[row][column] = value;
+            else sparse[row].update(column, value, true);
+        }
+
+        BoundedIntegerLinearSolver.Constraint constraint(int row, long minimum) {
+            return dense != null ? new BoundedIntegerLinearSolver.Constraint(dense[row], minimum)
+                    : sparse[row].constraint(variableCount, minimum);
+        }
+    }
+
+    private static final class SparseCoefficientRow {
+        private int[] columns = new int[4];
+        private long[] values = new long[4];
+        private int size;
+
+        long update(int column, long value, boolean replace) {
+            int at;
+            if (size == 0 || column > columns[size - 1]) at = -size - 1;
+            else if (column == columns[size - 1]) at = size - 1;
+            else at = Arrays.binarySearch(columns, 0, size, column);
+            if (at >= 0) return values[at] = replace ? value : Math.addExact(values[at], value);
+            if (value == 0) return 0;
+            at = -at - 1;
+            if (size == columns.length) {
+                columns = Arrays.copyOf(columns, size * 2);
+                values = Arrays.copyOf(values, size * 2);
+            }
+            System.arraycopy(columns, at, columns, at + 1, size - at);
+            System.arraycopy(values, at, values, at + 1, size - at);
+            columns[at] = column;
+            values[at] = value;
+            size++;
+            return value;
+        }
+
+        BoundedIntegerLinearSolver.Constraint constraint(int variables, long minimum) {
+            int count = 0;
+            for (int i = 0; i < size; i++) {
+                if (values[i] == 0) continue;
+                columns[count] = columns[i];
+                values[count] = values[i];
+                count++;
+            }
+            return BoundedIntegerLinearSolver.Constraint.sparse(variables,
+                    Arrays.copyOf(columns, count), Arrays.copyOf(values, count), minimum);
+        }
     }
 
     /**
@@ -4688,6 +7401,36 @@ public final class CraftPlannerV2<K> {
             Map<CraftPattern<K>, Long> capUnits,
             Map<CraftPattern<K>, Long> fixedFirings,
             Set<K> fixedItems) {
+        if (preparedGraph != null && preparedGraph.itemToId != null && preparedGraph.capacityById != null) {
+            if (order == preparedGraph.order) {
+                return linearPassStateIndexed(
+                        order,
+                        preparedGraph.orderItems,
+                        preparedGraph.itemToId,
+                        preparedGraph.patternsById,
+                        null,
+                        preparedGraph.capacityById,
+                        target,
+                        amount,
+                        capUnits,
+                        fixedFirings,
+                        fixedItems);
+            }
+            if (order == preparedGraph.byproductSchedule.order()) {
+                return linearPassStateIndexed(
+                        order,
+                        preparedGraph.replayItems(),
+                        preparedGraph.replayItemToId(),
+                        preparedGraph.replayPatternsById(),
+                        preparedGraph.replayToOrderId(),
+                        preparedGraph.capacityById,
+                        target,
+                        amount,
+                        capUnits,
+                        fixedFirings,
+                        fixedItems);
+            }
+        }
         var diagnosticUnitCosts = new LazyDiagnosticUnitCosts(order);
         Map<K, Long> need = new HashMap<>();
         Map<K, Long> bp = new HashMap<>();       // byproduct / surplus pool
@@ -4769,6 +7512,366 @@ public final class CraftPlannerV2<K> {
                 need, fired, used, miss, gross, allocatedUnits, done, fixedAllocationFailed);
     }
 
+    /** Sparse paged primitive state for one-shot linear sweeps (linearPass / pinned). */
+    private final class PagedLinearState {
+        private final int numPages;
+        private final Map<K, Integer> idMap;
+        private final int[] toOrderId;
+        private final long[] capByOrderId;
+        private final long[][] needPages;
+        private long[][] bpPages;
+        private long[][] seedReservePages;
+        private Map<K, Long> extraNeed;
+        private Map<K, Long> extraSeedReserve;
+        private final Map<CraftPattern<K>, Long> fired;
+        private final Map<CraftPattern<K>, Long> allocatedUnits;
+
+        private PagedLinearState(
+                int size,
+                Map<K, Integer> idMap,
+                int[] toOrderId,
+                long[] capByOrderId,
+                boolean trackAllocated) {
+            this.numPages = (size + REC_ITEM_MASK) >>> REC_ITEM_SHIFT;
+            this.idMap = idMap;
+            this.toOrderId = toOrderId;
+            this.capByOrderId = capByOrderId;
+            this.needPages = new long[numPages][];
+            this.fired = new IdentityHashMap<>();
+            this.allocatedUnits = trackAllocated ? new IdentityHashMap<>() : null;
+        }
+
+        private void addNeedById(int id, long delta) {
+            int p = id >>> REC_ITEM_SHIFT;
+            long[] page = needPages[p];
+            if (page == null) needPages[p] = page = new long[REC_ITEM_SIZE];
+            int o = id & REC_ITEM_MASK;
+            page[o] = Sat.add(page[o], delta);
+        }
+
+        private void addNeed(K key, long delta) {
+            Integer id = idMap.get(key);
+            if (id != null) {
+                addNeedById(id.intValue(), delta);
+            } else {
+                if (extraNeed == null) extraNeed = new HashMap<>();
+                extraNeed.merge(key, delta, Sat::add);
+            }
+        }
+
+        private long getNeed(int id) {
+            long[] page = needPages[id >>> REC_ITEM_SHIFT];
+            return page == null ? 0L : page[id & REC_ITEM_MASK];
+        }
+
+        private void addBpById(int id, long delta) {
+            if (bpPages == null) bpPages = new long[numPages][];
+            int p = id >>> REC_ITEM_SHIFT;
+            long[] page = bpPages[p];
+            if (page == null) bpPages[p] = page = new long[REC_ITEM_SIZE];
+            int o = id & REC_ITEM_MASK;
+            page[o] = Sat.add(page[o], delta);
+        }
+
+        private void addBp(K key, long delta) {
+            Integer id = idMap.get(key);
+            if (id != null) {
+                addBpById(id.intValue(), delta);
+            }
+        }
+
+        private void reserveSeed(K key, long amt) {
+            Integer idObj = idMap.get(key);
+            if (idObj != null) {
+                int id = idObj.intValue();
+                if (seedReservePages == null) seedReservePages = new long[numPages][];
+                int p = id >>> REC_ITEM_SHIFT;
+                long[] page = seedReservePages[p];
+                if (page == null) seedReservePages[p] = page = new long[REC_ITEM_SIZE];
+                int o = id & REC_ITEM_MASK;
+                long prev = page[o];
+                if (amt > prev) {
+                    addNeedById(id, amt - prev);
+                    page[o] = amt;
+                }
+            } else {
+                if (extraSeedReserve == null) extraSeedReserve = new HashMap<>();
+                long prev = extraSeedReserve.getOrDefault(key, 0L);
+                if (amt > prev) {
+                    if (extraNeed == null) extraNeed = new HashMap<>();
+                    extraNeed.merge(key, amt - prev, Sat::add);
+                    extraSeedReserve.put(key, amt);
+                }
+            }
+        }
+
+        private long capRemainingVia(CraftPattern<K> r) {
+            long bound = Sat.SAT;
+            var inputs = r.inputs();
+            for (int slot = 0, sLen = inputs.size(); slot < sLen; slot++) {
+                CraftInput<K> in = inputs.get(slot);
+                K key = in.key();
+                Integer idObj = idMap.get(key);
+                long cap;
+                long reserved;
+                if (idObj != null) {
+                    int id = idObj.intValue();
+                    int oid = toOrderId == null ? id : toOrderId[id];
+                    cap = oid >= 0 ? capByOrderId[oid] : capacity.getOrDefault(key, 0L);
+                    reserved = getNeed(id);
+                } else {
+                    cap = capacity.getOrDefault(key, 0L);
+                    reserved = extraNeed == null ? 0L : extraNeed.getOrDefault(key, 0L);
+                }
+                long cr = Math.max(0L, cap - reserved);
+                bound = Math.min(bound, in.firingsFrom(cr));
+                if (bound == 0L) return 0L;
+            }
+            return Sat.mul(bound, r.outputAmount());
+        }
+
+        private long preexistingStockRemainingCapacity(CraftPattern<K> pattern) {
+            long bound = Sat.SAT;
+            var inputs = pattern.inputs();
+            for (int slot = 0, sLen = inputs.size(); slot < sLen; slot++) {
+                CraftInput<K> input = inputs.get(slot);
+                K key = input.key();
+                Integer idObj = idMap.get(key);
+                long reserved = idObj != null
+                        ? getNeed(idObj.intValue())
+                        : (extraNeed == null ? 0L : extraNeed.getOrDefault(key, 0L));
+                long remaining = Math.max(0L, graph.stock(key) - reserved);
+                bound = Math.min(bound, input.firingsFrom(remaining));
+                if (bound == 0L) return 0L;
+            }
+            return Sat.mul(bound, pattern.outputAmount());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private LinearPassState<K> linearPassStateIndexed(
+            List<K> order,
+            Object[] itemsArr,
+            Map<K, Integer> idMap,
+            List<CraftPattern<K>>[] patternsById,
+            int[] toOrderId,
+            long[] capByOrderId,
+            K target,
+            long amount,
+            Map<CraftPattern<K>, Long> capUnits,
+            Map<CraftPattern<K>, Long> fixedFirings,
+            Set<K> fixedItems) {
+        var diagnosticUnitCosts = new LazyDiagnosticUnitCosts(order);
+        int n = itemsArr.length;
+        boolean hasCaps = !capUnits.isEmpty();
+        boolean hasFixed = !fixedItems.isEmpty();
+        PagedLinearState state = new PagedLinearState(n, idMap, toOrderId, capByOrderId, hasCaps);
+        Map<K, Long> used = new HashMap<>();
+        Map<K, Long> miss = null;
+        Map<K, Long> gross = new HashMap<>();
+        state.addNeed(target, amount);
+        int done = 0;
+        boolean fixedAllocationFailed = false;
+
+        int numPages = state.numPages;
+        long[][] needPages = state.needPages;
+        for (int pIdx = 0; pIdx < numPages; pIdx++) {
+            PlanningCancellation.check();
+            long[] needPage = needPages[pIdx];
+            if (needPage == null) continue;
+            int base = pIdx << REC_ITEM_SHIFT;
+            int limit = Math.min(REC_ITEM_SIZE, n - base);
+            for (int o = 0; o < limit; o++) {
+                long d = needPage[o];
+                if (d <= 0L) continue;
+                PlanningCancellation.check();
+                int id = base + o;
+                K x = (K) itemsArr[id];
+                done++;
+                gross.put(x, d);
+
+                List<CraftPattern<K>> ps = patternsById[id];
+                boolean isFixed = hasFixed && fixedItems.contains(x);
+                long reservedProduction = isFixed ? minimumPrimaryAllocationByPatterns(ps, fixedFirings) : 0L;
+                long[][] bpPages = state.bpPages;
+                if (bpPages != null) {
+                    long[] bpPage = bpPages[pIdx];
+                    if (bpPage != null) {
+                        long bpAvail = bpPage[o];
+                        long fromBp = Math.min(Math.max(0L, d - reservedProduction), bpAvail);
+                        if (fromBp > 0L) {
+                            bpPage[o] = bpAvail - fromBp;
+                            d -= fromBp;
+                        }
+                    }
+                }
+                long fromStock = Math.min(Math.max(0L, d - reservedProduction), graph.stock(x));
+                if (fromStock > 0L) {
+                    used.merge(x, fromStock, Sat::add);
+                    d -= fromStock;
+                }
+                if (d <= 0L) continue;
+
+                if (isFixed) {
+                    long unmet = allocateFixedLinearIndexed(id, ps, d, state, fixedFirings);
+                    if (unmet > 0L) {
+                        if (miss == null) miss = new HashMap<>();
+                        miss.merge(x, unmet, Sat::add);
+                        fixedAllocationFailed = true;
+                    }
+                    continue;
+                }
+
+                if (ps.isEmpty()) {
+                    if (miss == null) miss = new HashMap<>();
+                    miss.merge(x, d, Sat::add);
+                    continue;
+                }
+                allocateLinearIndexed(id, d, ps, state, capUnits, diagnosticUnitCosts);
+            }
+        }
+
+        return new LinearPassState<>(
+                Map.of(),
+                state.fired,
+                used,
+                miss == null ? Map.of() : miss,
+                gross,
+                state.allocatedUnits == null ? Map.of() : state.allocatedUnits,
+                done,
+                fixedAllocationFailed);
+    }
+
+    private long minimumPrimaryAllocationByPatterns(
+            List<CraftPattern<K>> patterns, Map<CraftPattern<K>, Long> quotas) {
+        long required = 0L;
+        for (int i = 0, n = patterns.size(); i < n; i++) {
+            CraftPattern<K> pattern = patterns.get(i);
+            long times = quotas.getOrDefault(pattern, 0L);
+            if (times > 0L) required = Sat.add(required,
+                    Sat.add(Sat.mul(times - 1L, pattern.outputAmount()), 1L));
+        }
+        return required;
+    }
+
+    private long allocateFixedLinearIndexed(
+            int outId,
+            List<CraftPattern<K>> patterns,
+            long demand,
+            PagedLinearState state,
+            Map<CraftPattern<K>, Long> fixedFirings) {
+        List<FixedPatternAllocation<K>> selected =
+                fixedPatternAllocations(demand, patterns, fixedFirings);
+        if (selected.isEmpty()) return demand;
+
+        for (int i = 0, n = selected.size(); i < n; i++) {
+            FixedPatternAllocation<K> allocation = selected.get(i);
+            CraftPattern<K> pattern = allocation.pattern();
+            if (state.allocatedUnits != null) {
+                state.allocatedUnits.merge(pattern, allocation.allocated, Sat::add);
+            }
+            fireLinearIndexed(outId, pattern, allocation.times(), allocation.allocated, state);
+        }
+        return 0L;
+    }
+
+    private void allocateLinearIndexed(
+            int outId,
+            long d,
+            List<CraftPattern<K>> ps,
+            PagedLinearState state,
+            Map<CraftPattern<K>, Long> capUnits,
+            LazyDiagnosticUnitCosts diagnosticUnitCosts) {
+        List<CraftPattern<K>> ordered = ps.size() < 2 ? ps : groupedCapacityOrder(
+                ps,
+                state::capRemainingVia,
+                state::preexistingStockRemainingCapacity);
+        boolean hasCaps = !capUnits.isEmpty();
+
+        for (int i = 0, n = ordered.size(); i < n; i++) {
+            if (d <= 0L) break;
+            CraftPattern<K> r = ordered.get(i);
+            long p = state.capRemainingVia(r);
+            if (hasCaps) {
+                Long cap = capUnits.get(r);
+                if (cap != null) {
+                    p = Math.min(p, Math.max(0L, cap.longValue() - state.allocatedUnits.getOrDefault(r, 0L)));
+                }
+            }
+            if (p <= 0L) continue;
+            long make = Math.min(d, p);
+            long t = Sat.ceilDiv(make, r.outputAmount());
+            long consumed = Math.min(d, Sat.mul(t, r.outputAmount()));
+            if (state.allocatedUnits != null) {
+                state.allocatedUnits.merge(r, consumed, Sat::add);
+            }
+            fireLinearIndexed(outId, r, t, consumed, state);
+            d -= consumed;
+        }
+        if (d > 0L) {
+            CraftPattern<K> r0 = diagnosticRoute(d, ordered, diagnosticUnitCosts);
+            long t = Sat.ceilDiv(d, r0.outputAmount());
+            if (state.allocatedUnits != null) {
+                state.allocatedUnits.merge(r0, d, Sat::add);
+            }
+            fireLinearIndexed(outId, r0, t, d, state);
+        }
+    }
+
+    private void fireLinearIndexed(
+            int outId, CraftPattern<K> r, long t, long consumedOwn, PagedLinearState state) {
+        Long prevObj = state.fired.get(r);
+        long previousFirings = prevObj == null ? 0L : prevObj.longValue();
+        state.fired.put(r, Sat.add(previousFirings, t));
+        var inputs = r.inputs();
+        boolean hasStateful = r.hasStatefulInputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> in = inputs.get(s);
+            long amt = in.unitsFor(t);
+            if (hasStateful
+                    && in.returned()
+                    && in.uses() == CraftInput.INFINITE_USES
+                    && in.reusableStockSource() == null) {
+                state.reserveSeed(in.key(), amt);
+            } else {
+                state.addNeed(in.key(), amt);
+            }
+        }
+        var byproducts = r.byproducts();
+        int bLen = byproducts.size();
+        if (bLen > 0) {
+            Map<K, Long> bootstrapReserves = linearContainerBootstrapReserves.isEmpty()
+                    ? Map.of() : linearContainerBootstrapReserves.getOrDefault(r, Map.of());
+            if (!bootstrapReserves.isEmpty()) {
+                bootstrapReserveScratch.clear();
+                bootstrapReserveScratch.putAll(bootstrapReserves);
+                bootstrapReserves = bootstrapReserveScratch;
+                bootstrapReserves.replaceAll((key, reserve) -> Math.max(
+                        0L, reserve - Math.min(
+                                reserve, Sat.mul(byproductAmount(r, key), previousFirings))));
+            }
+            for (int b = 0; b < bLen; b++) {
+                CraftOutput<K> out = byproducts.get(b);
+                K outKey = out.key();
+                if (mayReuseByproduct(r, outKey)) {
+                    long produced = Sat.mul(out.amount(), t);
+                    long withheld = bootstrapReserves.isEmpty() ? 0L
+                            : Math.min(produced, bootstrapReserves.getOrDefault(outKey, 0L));
+                    if (withheld > 0L) {
+                        bootstrapReserves.put(outKey, bootstrapReserves.get(outKey) - withheld);
+                    }
+                    if (produced > withheld) {
+                        state.addBp(outKey, produced - withheld);
+                    }
+                }
+            }
+        }
+        long surplus = Sat.mul(t, r.outputAmount()) - consumedOwn;
+        if (surplus > 0L) {
+            state.addBpById(outId, surplus);
+        }
+    }
+
     /** Replays one solved component's integer firing vector without reopening its route choices. */
     private long allocateFixedLinear(
             K output,
@@ -4784,7 +7887,8 @@ public final class CraftPlannerV2<K> {
                 fixedPatternAllocations(demand, patterns, fixedFirings);
         if (selected.isEmpty()) return demand;
 
-        for (FixedPatternAllocation<K> allocation : selected) {
+        for (int i = 0, n = selected.size(); i < n; i++) {
+            FixedPatternAllocation<K> allocation = selected.get(i);
             CraftPattern<K> pattern = allocation.pattern();
             allocatedUnits.merge(pattern, allocation.allocated, Sat::add);
             fireLinear(
@@ -4811,7 +7915,8 @@ public final class CraftPlannerV2<K> {
         List<FixedPatternAllocation<K>> selected = new ArrayList<>();
         long minimumAllocated = 0L;
         long totalProduced = 0L;
-        for (CraftPattern<K> pattern : patterns) {
+        for (int i = 0, n = patterns.size(); i < n; i++) {
+            CraftPattern<K> pattern = patterns.get(i);
             long times = quotas.getOrDefault(pattern, 0L);
             if (times <= 0L) continue;
             long produced = Sat.mul(times, pattern.outputAmount());
@@ -4826,7 +7931,8 @@ public final class CraftPlannerV2<K> {
         }
 
         long remainingExtra = demand - minimumAllocated;
-        for (FixedPatternAllocation<K> allocation : selected) {
+        for (int i = 0, n = selected.size(); i < n; i++) {
+            FixedPatternAllocation<K> allocation = selected.get(i);
             long extra = Math.min(
                     remainingExtra, allocation.produced() - allocation.minimumOwn());
             allocation.allocated = Sat.add(allocation.minimumOwn(), extra);
@@ -4838,7 +7944,9 @@ public final class CraftPlannerV2<K> {
     /** Stock and earlier side outputs must not erase the primary demand funding a solved firing. */
     private long minimumPrimaryAllocation(K output, Map<CraftPattern<K>, Long> quotas) {
         long required = 0L;
-        for (CraftPattern<K> pattern : patternsByOutput.getOrDefault(output, List.of())) {
+        var patterns = patternsByOutput.getOrDefault(output, List.of());
+        for (int i = 0, n = patterns.size(); i < n; i++) {
+            CraftPattern<K> pattern = patterns.get(i);
             long times = quotas.getOrDefault(pattern, 0L);
             if (times > 0L) required = Sat.add(required,
                     Sat.add(Sat.mul(times - 1L, pattern.outputAmount()), 1L));
@@ -4859,10 +7967,11 @@ public final class CraftPlannerV2<K> {
                 pattern -> capRemainingVia(pattern, need),
                 pattern -> preexistingStockRemainingCapacity(pattern, need));
 
-        for (CraftPattern<K> r : ordered) {
+        for (int i = 0, n = ordered.size(); i < n; i++) {
             if (d <= 0) {
                 break;
             }
+            CraftPattern<K> r = ordered.get(i);
             long p = capRemainingVia(r, need);
             Long cap = capUnits.get(r);
             if (cap != null) {
@@ -4882,54 +7991,74 @@ public final class CraftPlannerV2<K> {
         // surfaces at raw leaves. Prefer a route component-wise no worse on shared constrained inputs,
         // then use the ordinary downstream raw cost to avoid an arbitrarily inflated missing report.
         if (d > 0) {
-            CraftPattern<K> r0 = diagnosticRoute(d, ordered, need, diagnosticUnitCosts);
+            CraftPattern<K> r0 = diagnosticRoute(d, ordered, diagnosticUnitCosts);
             long t = Sat.ceilDiv(d, r0.outputAmount());
             allocatedUnits.merge(r0, d, Sat::add);
             fireLinear(x, r0, t, d, need, bp, returnedSeedReserve, fired);
         }
     }
 
+    private static final Object[] EMPTY_SHARED_INPUTS = new Object[0];
+
     private CraftPattern<K> diagnosticRoute(
-            long demand, List<CraftPattern<K>> ordered, Map<K, Long> need) {
-        return diagnosticRoute(demand, ordered, need, Map::of);
+            long demand, List<CraftPattern<K>> ordered) {
+        if (ordered.size() <= 1) {
+            return ordered.get(0);
+        }
+        return diagnosticRouteWithShared(demand, ordered, computeSharedDiagnosticInputs(ordered), null);
+    }
+
+    private CraftPattern<K> diagnosticRouteForOrderId(
+            int orderId,
+            long demand,
+            List<CraftPattern<K>> ordered,
+            Supplier<Map<K, Long>> diagnosticUnitCosts) {
+        if (ordered.size() <= 1) {
+            return ordered.get(0);
+        }
+        Object[] shared = preparedGraph.sharedDiagnosticInputsForPatterns(orderId, ordered);
+        return diagnosticRouteWithShared(demand, ordered, shared, diagnosticUnitCosts);
     }
 
     private CraftPattern<K> diagnosticRoute(
             long demand,
             List<CraftPattern<K>> ordered,
-            Map<K, Long> need,
             Supplier<Map<K, Long>> diagnosticUnitCosts) {
         if (ordered.size() <= 1) {
             return ordered.get(0);
         }
-        Map<K, Integer> routeCounts = new HashMap<>();
-        for (CraftPattern<K> pattern : ordered) {
-            Set<K> seen = new HashSet<>();
-            for (CraftInput<K> input : pattern.inputs()) {
-                if (!input.returned() && seen.add(input.key())) {
-                    routeCounts.merge(input.key(), 1, Integer::sum);
-                }
-            }
+        return diagnosticRouteWithShared(
+                demand, ordered, computeSharedDiagnosticInputs(ordered), diagnosticUnitCosts);
+    }
+
+    private CraftPattern<K> diagnosticRouteWithShared(
+            long demand,
+            List<CraftPattern<K>> ordered,
+            Object[] shared,
+            Supplier<Map<K, Long>> diagnosticUnitCosts) {
+        if (shared.length == 0 && diagnosticUnitCosts == null) {
+            return ordered.get(0);
         }
-        Set<K> shared = new HashSet<>();
-        routeCounts.forEach((key, count) -> {
-            if (count > 1) {
-                shared.add(key);
-            }
-        });
         CraftPattern<K> best = ordered.get(0);
-        for (int i = 1; i < ordered.size(); i++) {
+        for (int i = 1, size = ordered.size(); i < size; i++) {
             CraftPattern<K> candidate = ordered.get(i);
-            boolean candidateSharedBetter = !shared.isEmpty()
-                    && projectedSharedBetter(candidate, best, demand, need, shared);
-            boolean bestSharedBetter = !shared.isEmpty()
-                    && projectedSharedBetter(best, candidate, demand, need, shared);
-            if (candidateSharedBetter) {
+            int sharedComparison = shared.length == 0
+                    ? 0
+                    : compareSharedInputs(candidate, best, demand, shared);
+            if (sharedComparison < 0) {
                 best = candidate;
-            } else if (!bestSharedBetter) {
-                Map<K, Long> costs = diagnosticUnitCosts.get();
-                if (diagnosticRawCost(candidate, demand, costs)
-                        < diagnosticRawCost(best, demand, costs)) {
+            } else if (sharedComparison == 0 && diagnosticUnitCosts != null) {
+                long candCost;
+                long bestCost;
+                if (diagnosticUnitCosts instanceof LazyDiagnosticUnitCosts lazy) {
+                    candCost = lazy.rawCost(candidate, demand);
+                    bestCost = lazy.rawCost(best, demand);
+                } else {
+                    Map<K, Long> costs = diagnosticUnitCosts.get();
+                    candCost = diagnosticRawCost(candidate, demand, costs);
+                    bestCost = diagnosticRawCost(best, demand, costs);
+                }
+                if (candCost < bestCost) {
                     best = candidate;
                 }
             }
@@ -4937,18 +8066,199 @@ public final class CraftPlannerV2<K> {
         return best;
     }
 
+    private static <K> Object[] computeSharedDiagnosticInputs(List<CraftPattern<K>> ordered) {
+        int routeCount = ordered.size();
+        if (routeCount < 2) return EMPTY_SHARED_INPUTS;
+        if (routeCount == 2) {
+            var inputs0 = ordered.get(0).inputs();
+            var inputs1 = ordered.get(1).inputs();
+            int len0 = inputs0.size();
+            int len1 = inputs1.size();
+            if (len0 == 0 || len1 == 0) return EMPTY_SHARED_INPUTS;
+            if (len0 <= 8 && len1 <= 8) {
+                Object[] shared = null;
+                int count = 0;
+                for (int i = 0; i < len0; i++) {
+                    CraftInput<K> in0 = inputs0.get(i);
+                    if (in0.returned()) continue;
+                    K key = in0.key();
+                    boolean matched = false;
+                    for (int j = 0; j < len1; j++) {
+                        CraftInput<K> in1 = inputs1.get(j);
+                        if (!in1.returned() && key.equals(in1.key())) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) continue;
+                    boolean dup = false;
+                    for (int k = 0; k < count; k++) {
+                        if (shared[k].equals(key)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        if (shared == null) shared = new Object[Math.min(len0, len1)];
+                        shared[count++] = key;
+                    }
+                }
+                if (count == 0) return EMPTY_SHARED_INPUTS;
+                return count == shared.length ? shared : Arrays.copyOf(shared, count);
+            }
+        }
+        Set<K> seen = new HashSet<>();
+        Set<K> shared = null;
+        for (int route = 0; route < routeCount; route++) {
+            var inputs = ordered.get(route).inputs();
+            int len = inputs.size();
+            Set<K> local = len > 8 ? new HashSet<>() : null;
+            for (int slot = 0; slot < len; slot++) {
+                CraftInput<K> input = inputs.get(slot);
+                if (input.returned()) continue;
+                K key = input.key();
+                if (shared != null && shared.contains(key)) continue;
+                if (local != null) {
+                    if (local.add(key) && !seen.add(key)) {
+                        if (shared == null) shared = new HashSet<>();
+                        shared.add(key);
+                    }
+                    continue;
+                }
+                if (seen.add(key)) continue;
+                // Repeated consumed slots in one recipe count as one route.
+                boolean earlier = false;
+                for (int prior = 0; prior < slot; prior++) {
+                    CraftInput<K> previous = inputs.get(prior);
+                    if (!previous.returned() && previous.key().equals(key)) {
+                        earlier = true;
+                        break;
+                    }
+                }
+                if (!earlier) {
+                    if (shared == null) shared = new HashSet<>();
+                    shared.add(key);
+                }
+            }
+        }
+        return shared == null ? EMPTY_SHARED_INPUTS : shared.toArray();
+    }
+
     /** One linear pass shares this cost sweep only after an unresolved route needs its tie-break. */
     private final class LazyDiagnosticUnitCosts implements Supplier<Map<K, Long>> {
         private final List<K> order;
         private Map<K, Long> costs;
+        private long[] costsById;
+        private Map<K, Integer> costIdMap;
+        private Object[] indexedKeys;
+        private boolean computed;
 
         private LazyDiagnosticUnitCosts(List<K> order) {
             this.order = order;
         }
 
+        private void ensureComputed() {
+            if (computed) return;
+            int n = order.size();
+            long[] arr = new long[n];
+            Arrays.fill(arr, Sat.SAT);
+            boolean hasAny = false;
+            Map<K, Integer> idMap;
+            List<CraftPattern<K>>[] byId = null;
+            Object[] keysArr = null;
+            if (preparedGraph != null && preparedGraph.itemToId != null) {
+                if (order == preparedGraph.order) {
+                    idMap = preparedGraph.itemToId;
+                    byId = preparedGraph.patternsById;
+                    keysArr = preparedGraph.orderItems;
+                } else if (order == preparedGraph.byproductSchedule.order()) {
+                    idMap = preparedGraph.replayItemToId();
+                    byId = preparedGraph.replayPatternsById();
+                    keysArr = preparedGraph.replayItems();
+                } else {
+                    idMap = null;
+                }
+            } else {
+                idMap = null;
+            }
+            if (idMap != null && byId != null && byId.length == n) {
+                for (int i = n - 1; i >= 0; i--) {
+                    order.get(i);
+                    List<CraftPattern<K>> patterns = byId[i];
+                    int pLen = patterns.size();
+                    if (pLen == 0) {
+                        arr[i] = 1L;
+                        hasAny = true;
+                        continue;
+                    }
+                    if (!hasAny) continue;
+                    long best = Sat.SAT;
+                    for (int p = 0; p < pLen; p++) {
+                        best = Math.min(best, diagnosticRawCostIndexed(patterns.get(p), 1L, arr, idMap));
+                    }
+                    if (best < Sat.SAT) {
+                        arr[i] = best;
+                    }
+                }
+                this.indexedKeys = keysArr;
+            } else {
+                idMap = Maps.newHashMapWithExpectedSize(n);
+                for (int i = n - 1; i >= 0; i--) {
+                    K item = order.get(i);
+                    List<CraftPattern<K>> patterns = patternsByOutput.getOrDefault(item, List.of());
+                    int pLen = patterns.size();
+                    if (pLen == 0) {
+                        arr[i] = 1L;
+                        idMap.put(item, i);
+                        hasAny = true;
+                        continue;
+                    }
+                    if (!hasAny) continue;
+                    long best = Sat.SAT;
+                    for (int p = 0; p < pLen; p++) {
+                        best = Math.min(best, diagnosticRawCostIndexed(patterns.get(p), 1L, arr, idMap));
+                    }
+                    if (best < Sat.SAT) {
+                        arr[i] = best;
+                        idMap.put(item, i);
+                    }
+                }
+                this.indexedKeys = null;
+            }
+            this.costsById = hasAny ? arr : null;
+            this.costIdMap = idMap;
+            if (!hasAny) this.costs = Map.of();
+            this.computed = true;
+        }
+
+        private long rawCost(CraftPattern<K> pattern, long demand) {
+            ensureComputed();
+            if (costsById == null) return Sat.SAT;
+            return diagnosticRawCostIndexed(pattern, demand, costsById, costIdMap);
+        }
+
         @Override
+        @SuppressWarnings("unchecked")
         public Map<K, Long> get() {
-            if (costs == null) costs = diagnosticUnitCosts(order);
+            if (costs != null) return costs;
+            ensureComputed();
+            if (costsById == null) {
+                costs = Map.of();
+                return costs;
+            }
+            Map<K, Long> materialized = Maps.newHashMapWithExpectedSize(costIdMap.size());
+            if (indexedKeys != null) {
+                for (int i = 0, len = costsById.length; i < len; i++) {
+                    long c = costsById[i];
+                    if (c < Sat.SAT) materialized.put((K) indexedKeys[i], c);
+                }
+            } else {
+                for (Map.Entry<K, Integer> entry : costIdMap.entrySet()) {
+                    long c = costsById[entry.getValue().intValue()];
+                    if (c < Sat.SAT) materialized.put(entry.getKey(), c);
+                }
+            }
+            costs = materialized;
             return costs;
         }
     }
@@ -4960,23 +8270,33 @@ public final class CraftPlannerV2<K> {
      * cannot be represented by an additive raw cost.
      */
     private Map<K, Long> diagnosticUnitCosts(List<K> order) {
-        Map<K, Long> costs = new HashMap<>(order.size() * 2);
-        for (int i = order.size() - 1; i >= 0; i--) {
-            K item = order.get(i);
-            List<CraftPattern<K>> patterns = patternsByOutput.getOrDefault(item, List.of());
-            if (patterns.isEmpty()) {
-                costs.put(item, 1L);
-                continue;
-            }
-            long best = Sat.SAT;
-            for (CraftPattern<K> pattern : patterns) {
-                best = Math.min(best, diagnosticRawCost(pattern, 1L, costs));
-            }
-            if (best < Sat.SAT) {
-                costs.put(item, best);
-            }
+        return new LazyDiagnosticUnitCosts(order).get();
+    }
+
+    private long diagnosticRawCostIndexed(
+            CraftPattern<K> pattern, long demand, long[] costsById, Map<K, Integer> idMap) {
+        if (!pattern.byproducts().isEmpty()) {
+            return Sat.SAT;
         }
-        return costs;
+        long firings = Sat.ceilDiv(demand, pattern.outputAmount());
+        long total = 0L;
+        var inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
+            if (input.returned() || input.remainder() != null) {
+                return Sat.SAT;
+            }
+            Integer id = idMap.get(input.key());
+            if (id == null) {
+                return Sat.SAT;
+            }
+            long unitCost = costsById[id.intValue()];
+            if (unitCost >= Sat.SAT) {
+                return Sat.SAT;
+            }
+            total = Sat.add(total, Sat.mul(input.unitsFor(firings), unitCost));
+        }
+        return total;
     }
 
     private long diagnosticRawCost(
@@ -4986,7 +8306,9 @@ public final class CraftPlannerV2<K> {
         }
         long firings = Sat.ceilDiv(demand, pattern.outputAmount());
         long total = 0L;
-        for (CraftInput<K> input : pattern.inputs()) {
+        var inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
             if (input.returned() || input.remainder() != null) {
                 return Sat.SAT;
             }
@@ -4999,38 +8321,36 @@ public final class CraftPlannerV2<K> {
         return total;
     }
 
-    private boolean projectedSharedBetter(
+    /**
+     * Compare material draws componentwise. The previous comparison used the pair
+     * (max(0, units - available), units), which has exactly the same order as units.
+     */
+    @SuppressWarnings("unchecked")
+    private static <K> int compareSharedInputs(
             CraftPattern<K> candidate,
             CraftPattern<K> current,
             long demand,
-            Map<K, Long> need,
-            Set<K> shared) {
-        boolean strict = false;
-        for (K key : shared) {
-            long available = Math.max(
-                    0L,
-                    capacity.getOrDefault(key, graph.stock(key)) - need.getOrDefault(key, 0L));
+            Object[] shared) {
+        boolean less = false;
+        boolean more = false;
+        for (int i = 0, len = shared.length; i < len; i++) {
+            K key = (K) shared[i];
             long candidateUnits = routeInputUnits(candidate, key, demand);
             long currentUnits = routeInputUnits(current, key, demand);
-            long candidateMissing = Math.max(0L, candidateUnits - available);
-            long currentMissing = Math.max(0L, currentUnits - available);
-            if (candidateMissing > currentMissing
-                    || (candidateMissing == currentMissing && candidateUnits > currentUnits)) {
-                return false;
-            }
-            if (candidateMissing < currentMissing
-                    || (candidateMissing == currentMissing && candidateUnits < currentUnits)) {
-                strict = true;
-            }
+            less |= candidateUnits < currentUnits;
+            more |= candidateUnits > currentUnits;
+            if (less && more) return 0;
         }
-        return strict;
+        return less ? -1 : more ? 1 : 0;
     }
 
     private static <K> long routeInputUnits(
             CraftPattern<K> pattern, K key, long outputDemand) {
         long firings = Sat.ceilDiv(outputDemand, pattern.outputAmount());
         long total = 0L;
-        for (CraftInput<K> input : pattern.inputs()) {
+        var inputs = pattern.inputs();
+        for (int slot = 0; slot < inputs.size(); slot++) {
+            CraftInput<K> input = inputs.get(slot);
             if (!input.returned() && input.key().equals(key)) {
                 total = Sat.add(total, input.unitsFor(firings));
             }
@@ -5044,7 +8364,9 @@ public final class CraftPlannerV2<K> {
                             Map<CraftPattern<K>, Long> fired) {
         long previousFirings = fired.getOrDefault(r, 0L);
         fired.merge(r, t, Sat::add);
-        for (CraftInput<K> in : r.inputs()) {
+        var inputs = r.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> in = inputs.get(s);
             long amt = in.unitsFor(t); // closed form: normal=amount·t, catalyst=amount, finite-use=amount·ceil(t/uses)
             if (in.returned()
                     && in.uses() == CraftInput.INFINITE_USES
@@ -5058,7 +8380,8 @@ public final class CraftPlannerV2<K> {
                 need.merge(in.key(), amt, Sat::add);
             }
         }
-        Map<K, Long> bootstrapReserves = linearContainerBootstrapReserves.getOrDefault(r, Map.of());
+        Map<K, Long> bootstrapReserves = linearContainerBootstrapReserves.isEmpty()
+                ? Map.of() : linearContainerBootstrapReserves.getOrDefault(r, Map.of());
         if (!bootstrapReserves.isEmpty()) {
             bootstrapReserveScratch.clear();
             bootstrapReserveScratch.putAll(bootstrapReserves);
@@ -5067,11 +8390,13 @@ public final class CraftPlannerV2<K> {
                     0L, reserve - Math.min(
                             reserve, Sat.mul(byproductAmount(r, key), previousFirings))));
         }
-        for (CraftOutput<K> out : r.byproducts()) {
+        var byproducts = r.byproducts();
+        for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+            CraftOutput<K> out = byproducts.get(b);
             if (mayReuseByproduct(r, out.key())) {
                 long produced = Sat.mul(out.amount(), t);
-                long withheld = Math.min(
-                        produced, bootstrapReserves.getOrDefault(out.key(), 0L));
+                long withheld = bootstrapReserves.isEmpty() ? 0L
+                        : Math.min(produced, bootstrapReserves.getOrDefault(out.key(), 0L));
                 if (withheld > 0) {
                     bootstrapReserves.put(out.key(), bootstrapReserves.get(out.key()) - withheld);
                 }
@@ -5115,115 +8440,14 @@ public final class CraftPlannerV2<K> {
         return Sat.mul(bound, pattern.outputAmount());
     }
 
-    /** A singleton source group allocates its member list only for the second route. */
-    private static final class CapacityGroup<K> {
-        final CraftPattern<K> first;
-        List<CraftPattern<K>> members;
-        long maximum;
-
-        CapacityGroup(CraftPattern<K> first) { this.first = first; }
-
-        void add(CraftPattern<K> pattern) {
-            if (members == null) {
-                members = new ArrayList<>(2);
-                members.add(first);
-            }
-            members.add(pattern);
-        }
-    }
-
-    /**
-     * Orders real recipes by total capacity, but keeps concrete fuzzy expansions of the same source
-     * together and consumes their stocked variants first.
-     */
     private List<CraftPattern<K>> groupedCapacityOrder(
             List<CraftPattern<K>> patterns,
             ToLongFunction<CraftPattern<K>> totalCapacity,
             ToLongFunction<CraftPattern<K>> directStockCapacity) {
-        if (patterns.size() < 2) return patterns;
-        if (patterns.size() <= 8) {
-            // Distinct source identities are singleton groups. Their ordering depends only
-            // on total capacity, and a bounded insertion sort preserves every equal-score tie.
-            boolean separate = true;
-            for (int i = 0; i < patterns.size() && separate; i++) {
-                Object source = patterns.get(i).source();
-                if (source == null) continue;
-                for (int prior = 0; prior < i; prior++)
-                    if (source == patterns.get(prior).source()) { separate = false; break; }
-            }
-            if (separate) {
-                if (patterns.size() == 2) {
-                    CraftPattern<K> first = patterns.get(0), second = patterns.get(1);
-                    return totalCapacity.applyAsLong(first) >= totalCapacity.applyAsLong(second)
-                            ? patterns : List.of(second, first);
-                }
-                if (patterns.size() == 3) {
-                    CraftPattern<K> first = patterns.get(0), second = patterns.get(1), third = patterns.get(2);
-                    long a = totalCapacity.applyAsLong(first), b = totalCapacity.applyAsLong(second);
-                    long c = totalCapacity.applyAsLong(third);
-                    if (a >= b) {
-                        if (b >= c) return patterns;
-                        return a >= c ? List.of(first, third, second) : List.of(third, first, second);
-                    }
-                    if (a >= c) return List.of(second, first, third);
-                    return b >= c ? List.of(second, third, first) : List.of(third, second, first);
-                }
-                @SuppressWarnings("unchecked")
-                CraftPattern<K>[] ordered = (CraftPattern<K>[]) new CraftPattern<?>[patterns.size()];
-                long[] scores = new long[ordered.length];
-                for (int i = 0; i < ordered.length; i++) {
-                    CraftPattern<K> pattern = patterns.get(i);
-                    long score = totalCapacity.applyAsLong(pattern);
-                    int at = i;
-                    while (at > 0 && scores[at - 1] < score) {
-                        ordered[at] = ordered[at - 1]; scores[at] = scores[at - 1]; at--;
-                    }
-                    ordered[at] = pattern; scores[at] = score;
-                }
-                return List.of(ordered);
-            }
-        }
-
-        List<CapacityGroup<K>> groups = new ArrayList<>();
-        IdentityHashMap<Object, CapacityGroup<K>> bySource = new IdentityHashMap<>();
-        for (CraftPattern<K> pattern : patterns) {
-            Object source = pattern.source();
-            CapacityGroup<K> group = source == null ? null : bySource.get(source);
-            if (group == null) {
-                group = new CapacityGroup<>(pattern);
-                groups.add(group);
-                if (source != null) bySource.put(source, group);
-            } else group.add(pattern);
-        }
-
-        for (CapacityGroup<K> group : groups) {
-            if (group.members != null) {
-                group.members.sort((left, right) -> {
-                    int byStock = Long.compare(
-                            directStockCapacity.applyAsLong(right),
-                            directStockCapacity.applyAsLong(left));
-                    return byStock != 0 ? byStock : Long.compare(
-                            totalCapacity.applyAsLong(right), totalCapacity.applyAsLong(left));
-                });
-            }
-        }
-        if (groups.size() > 1) {
-            // Both callers provide read-only scores for the duration of this ordering pass.
-            // Singleton source groups need no member list; each maximum is evaluated once.
-            for (CapacityGroup<K> group : groups) {
-                if (group.members == null) group.maximum = totalCapacity.applyAsLong(group.first);
-                else for (CraftPattern<K> pattern : group.members)
-                    group.maximum = Math.max(group.maximum, totalCapacity.applyAsLong(pattern));
-            }
-            groups.sort((left, right) -> Long.compare(right.maximum, left.maximum));
-        }
-
-        List<CraftPattern<K>> ordered = new ArrayList<>(patterns.size());
-        for (CapacityGroup<K> group : groups) {
-            if (group.members == null) ordered.add(group.first);
-            else ordered.addAll(group.members);
-        }
-        return ordered;
+        var small = CapacityRouteOrder.smallOrder(patterns, totalCapacity);
+        if (small != null) return small;
+        if (capacityOrderScratch == null) capacityOrderScratch = new CapacityRouteOrder<>();
+        return capacityOrderScratch.freeze(patterns, totalCapacity, directStockCapacity);
     }
 
     private long lget(Map<K, Long> m, K k) {
@@ -5242,12 +8466,14 @@ public final class CraftPlannerV2<K> {
         if (d <= 0) {
             return 0;
         }
-        bump(grossDemand, x, d);
-        reserveSelfSeed(x);
-        reserveFeedbackSeedOutput(x, d);
-        long reservedProduction = fixedFallbackItems.contains(x)
+        int xId = indexedRecursive ? recItemId(x) : -1;
+        bumpGrossDemand(xId, x, d);
+        if (hasSelfReturnedSeeds) reserveSelfSeed(xId, x);
+        if (!feedbackSeedBootstraps.isEmpty()) reserveFeedbackSeedOutput(xId, x, d);
+        boolean isFixed = !fixedFallbackItems.isEmpty() && fixedFallbackItems.contains(x);
+        long reservedProduction = isFixed
                 ? minimumPrimaryAllocation(x, fixedFiringQuota) : 0L;
-        d -= drawPools(x, Math.max(0L, d - reservedProduction));
+        d -= drawPools(xId, x, Math.max(0L, d - reservedProduction));
         if (d <= 0) {
             return 0;
         }
@@ -5256,17 +8482,17 @@ public final class CraftPlannerV2<K> {
         // parent may roll this branch back and try another route; never invalidate unrelated nodes.
         // Exact firing quotas still require recursive input acquisition and must obey it as well.
         if (depth >= MAX_OBTAIN_DEPTH) {
-            if (commitFailure) addMissing(x, d);
+            if (commitFailure) addMissing(xId, x, d);
             return d;
         }
 
-        if (fixedFallbackItems.contains(x)) {
+        if (isFixed) {
             return obtainFixedComponent(x, d, commitFailure);
         }
 
         List<CraftPattern<K>> ps = patternsByOutput.getOrDefault(x, List.of());
         if (ps.isEmpty()) {
-            if (commitFailure) addMissing(x, d);
+            if (commitFailure) addMissing(xId, x, d);
             return d;
         }
 
@@ -5274,7 +8500,7 @@ public final class CraftPlannerV2<K> {
         // aggregation instead of per-edge recursion. Recursion multiplies obtain() calls by the
         // number of root-to-node paths (exponential when a deep chain's tiers share nodes), so the
         // recursive search below is reserved for genuinely contended nodes.
-        if (isAggregable(x)) {
+        if (isAggregable(xId, x)) {
             return obtainAggregate(x, d, commitFailure);
         }
 
@@ -5308,8 +8534,7 @@ public final class CraftPlannerV2<K> {
             return unmet;
         }
 
-        List<CraftPattern<K>> ordered = capacityOrder(x);
-        List<CraftPattern<K>> distinctBranches = distinctMaterialBranches(ordered);
+        List<CraftPattern<K>> distinctBranches = distinctMaterialBranchesForItem(x);
         if (distinctBranches.size() == 1) {
             // There is no materially different alternative to discover. Commit the representative
             // once instead of speculatively expanding it, rolling it back, and expanding it again.
@@ -5327,14 +8552,15 @@ public final class CraftPlannerV2<K> {
             return commitFailure ? commitBudgetFallback(x, d) : d;
         }
 
-        int v = visit.getOrDefault(x, 0);
+        int v = getVisit(xId, x);
         if (v >= visitCap) {
             diagnostics.recordHotNodeVisit();
             return obtainHot(x, d, commitFailure, failureKey);
         }
-        visit.put(x, v + 1);
+        setVisit(xId, x, v + 1);
 
-        for (CraftPattern<K> r : distinctBranches) {
+        for (int i = 0, n = distinctBranches.size(); i < n; i++) {
+            CraftPattern<K> r = distinctBranches.get(i);
             if (hasProvenDirectConsumableShortfall(r, d)) {
                 continue;
             }
@@ -5455,7 +8681,9 @@ public final class CraftPlannerV2<K> {
     }
 
     private static <K> boolean hasInfiniteReturnedSeed(CraftPattern<K> pattern) {
-        for (CraftInput<K> input : pattern.inputs()) {
+        var inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
             if (input.returned() && input.uses() == CraftInput.INFINITE_USES) {
                 return true;
             }
@@ -5474,7 +8702,8 @@ public final class CraftPlannerV2<K> {
         if (searchBudget.exhausted()) {
             return commitFailure ? commitBestEffort(distinctBranches, x, d) : d;
         }
-        for (CraftPattern<K> route : distinctBranches) {
+        for (int i = 0, n = distinctBranches.size(); i < n; i++) {
+            CraftPattern<K> route = distinctBranches.get(i);
             if (hasProvenDirectConsumableShortfall(route, d)) {
                 continue;
             }
@@ -5507,24 +8736,146 @@ public final class CraftPlannerV2<K> {
      * semantics. Sorting is stable, so equal estimates preserve the caller-defined preference order.
      */
     private List<CraftPattern<K>> hotRouteOrder(K x) {
-        List<CraftPattern<K>> routes =
-                new ArrayList<>(distinctMaterialBranches(capacityOrder(x)));
-        if (routes.size() < 2) {
-            return routes;
+        List<CraftPattern<K>> cached = distinctMaterialBranchesForItem(x);
+        int count = cached.size();
+        if (count < 2) {
+            return cached;
         }
-
-        Map<K, Long> currentCapacity = new HashMap<>();
-        Map<CraftPattern<K>, Long> scores = new IdentityHashMap<>();
-        for (CraftPattern<K> route : routes) {
-            scores.put(route, currentCapacityVia(
-                    route, currentCapacity, new HashSet<>()));
+        long[] scores = ensureHotRouteScores(count);
+        int memoEpoch = prepareHotCapMemoEpoch();
+        boolean alreadyDescending = true;
+        for (int i = 0; i < count; i++) {
+            int evalEpoch = prepareHotCapEvalEpoch();
+            long score = currentCapacityVia(cached.get(i), memoEpoch, evalEpoch);
             if (searchBudget.exhausted()) {
-                return routes;
+                return cached;
+            }
+            scores[i] = score;
+            if (i > 0 && score > scores[i - 1]) {
+                alreadyDescending = false;
             }
         }
-        routes.sort((left, right) ->
-                Long.compare(scores.get(right), scores.get(left)));
-        return routes;
+        if (alreadyDescending) {
+            return cached;
+        }
+        return sortHotRoutesDescending(cached, scores, count);
+    }
+
+    private long[] ensureHotRouteScores(int count) {
+        long[] scores = hotRouteScoresScratch;
+        if (scores == null || scores.length < count) {
+            scores = new long[Math.max(16, count)];
+            hotRouteScoresScratch = scores;
+        }
+        return scores;
+    }
+
+    private int prepareHotCapMemoEpoch() {
+        if (hotCapOverflowMemo != null && !hotCapOverflowMemo.isEmpty()) {
+            hotCapOverflowMemo.clear();
+        }
+        if (!indexedRecursive) {
+            return 0;
+        }
+        if (hotCapMemoStampPages == null) {
+            int itemPages = (recIndex.items.length + REC_ITEM_MASK) >>> REC_ITEM_SHIFT;
+            hotCapMemoStampPages = new int[itemPages][];
+            hotCapMemoValuePages = new long[itemPages][];
+            hotCapEvalStampPages = new int[itemPages][];
+        }
+        int next = ++hotCapMemoEpoch;
+        if (next == 0) {
+            clearStampPages(hotCapMemoStampPages);
+            hotCapMemoEpoch = 1;
+            return 1;
+        }
+        return next;
+    }
+
+    private int prepareHotCapEvalEpoch() {
+        if (hotCapOverflowEval != null && !hotCapOverflowEval.isEmpty()) {
+            hotCapOverflowEval.clear();
+        }
+        if (!indexedRecursive) {
+            return 0;
+        }
+        int next = ++hotCapEvalEpoch;
+        if (next == 0) {
+            clearStampPages(hotCapEvalStampPages);
+            hotCapEvalEpoch = 1;
+            return 1;
+        }
+        return next;
+    }
+
+    private static void clearStampPages(int[][] pages) {
+        if (pages == null) return;
+        for (int i = 0; i < pages.length; i++) {
+            if (pages[i] != null) Arrays.fill(pages[i], 0);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static <K> List<CraftPattern<K>> sortHotRoutesDescending(
+            List<CraftPattern<K>> cached, long[] scores, int count) {
+        CraftPattern<K>[] arr = (CraftPattern<K>[]) new CraftPattern<?>[count];
+        for (int i = 0; i < count; i++) {
+            arr[i] = cached.get(i);
+        }
+        if (count <= 32) {
+            for (int i = 1; i < count; i++) {
+                CraftPattern<K> route = arr[i];
+                long score = scores[i];
+                int j = i - 1;
+                while (j >= 0 && scores[j] < score) {
+                    arr[j + 1] = arr[j];
+                    scores[j + 1] = scores[j];
+                    j--;
+                }
+                arr[j + 1] = route;
+                scores[j + 1] = score;
+            }
+            return Arrays.asList(arr);
+        }
+        return mergeSortHotRoutesDescending(arr, scores, count);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <K> List<CraftPattern<K>> mergeSortHotRoutesDescending(
+            CraftPattern<K>[] arr, long[] scores, int count) {
+        CraftPattern<K>[] tmpArr = (CraftPattern<K>[]) new CraftPattern<?>[count];
+        long[] tmpScores = new long[count];
+        CraftPattern<K>[] srcA = arr;
+        CraftPattern<K>[] dstA = tmpArr;
+        long[] srcS = scores;
+        long[] dstS = tmpScores;
+        for (int width = 1; width < count; width <<= 1) {
+            for (int left = 0; left < count; left += width << 1) {
+                int mid = Math.min(left + width, count);
+                int right = Math.min(left + (width << 1), count);
+                int l = left, r = mid, out = left;
+                while (l < mid && r < right) {
+                    if (srcS[l] >= srcS[r]) {
+                        dstA[out] = srcA[l];
+                        dstS[out++] = srcS[l++];
+                    } else {
+                        dstA[out] = srcA[r];
+                        dstS[out++] = srcS[r++];
+                    }
+                }
+                while (l < mid) {
+                    dstA[out] = srcA[l];
+                    dstS[out++] = srcS[l++];
+                }
+                while (r < right) {
+                    dstA[out] = srcA[r];
+                    dstS[out++] = srcS[r++];
+                }
+            }
+            CraftPattern<K>[] swapA = srcA; srcA = dstA; dstA = swapA;
+            long[] swapS = srcS; srcS = dstS; dstS = swapS;
+        }
+        return Arrays.asList(srcA);
     }
 
     /**
@@ -5537,22 +8888,21 @@ public final class CraftPlannerV2<K> {
      * craftable intermediates keep their normal reservation and recursive-search semantics.
      */
     private boolean hasProvenDirectConsumableShortfall(CraftPattern<K> pattern, long demand) {
+        Map<K, Long> direct = directRawConsumablesByPattern.get(pattern);
+        if (direct == null || direct.isEmpty()) return false;
         long times = Sat.ceilDiv(demand, pattern.outputAmount());
-        Map<K, Long> directRaw = directRawConsumableCache.get(pattern);
-        if (directRaw == null && !directRawConsumableCache.containsKey(pattern)) {
-            directRaw = directRawConsumables(pattern);
-            directRawConsumableCache.put(pattern, directRaw);
-        }
-        for (Map.Entry<K, Long> entry : directRaw.entrySet()) {
+        for (Map.Entry<K, Long> entry : direct.entrySet()) {
             long required = Sat.mul(entry.getValue(), times);
+            K key = entry.getKey();
             ConsumableProofState<K> state =
-                    new ConsumableProofState<>(entry.getKey(), availabilityState);
+                    new ConsumableProofState<>(key, availabilityState);
             Long unavailableFrom = provenDirectConsumableShortfalls.get(state);
             if (unavailableFrom != null && required >= unavailableFrom) {
                 return true;
             }
+            int id = indexedRecursive ? recItemId(key) : -1;
             long available = Sat.add(
-                    get(stockLeft, entry.getKey()), get(bpPool, entry.getKey()));
+                    getStockLeft(id, key), getBpPool(id, key));
             if (available < required) {
                 provenDirectConsumableShortfalls.merge(state, required, Math::min);
                 return true;
@@ -5587,18 +8937,20 @@ public final class CraftPlannerV2<K> {
 
     private long currentCapacityVia(
             CraftPattern<K> pattern,
-            Map<K, Long> memo,
-            Set<K> evaluating) {
+            int memoEpoch,
+            int evalEpoch) {
         diagnostics.recordDynamicCapacityEvaluation();
         if (!searchBudget.tryConsume()) {
             return 0L;
         }
         long bound = Sat.SAT;
-        for (CraftInput<K> input : pattern.inputs()) {
+        var inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
             if (input.returned() || input.reusableStockSource() != null) {
                 return capacityScore(pattern);
             }
-            long available = currentCapacity(input.key(), memo, evaluating);
+            long available = currentCapacity(input.key(), memoEpoch, evalEpoch);
             bound = Math.min(bound, input.firingsFrom(available));
             if (bound == 0) {
                 return 0L;
@@ -5607,25 +8959,83 @@ public final class CraftPlannerV2<K> {
         return Sat.mul(bound, pattern.outputAmount());
     }
 
-    private long currentCapacity(
-            K key,
-            Map<K, Long> memo,
-            Set<K> evaluating) {
-        Long cached = memo.get(key);
-        if (cached != null) {
-            return cached;
+    private long currentCapacity(K key, int memoEpoch, int evalEpoch) {
+        int id = indexedRecursive ? recItemId(key) : -1;
+        if (id < 0) {
+            return currentCapacityOverflow(key, memoEpoch, evalEpoch);
         }
+        int page = id >>> REC_ITEM_SHIFT;
+        int off = id & REC_ITEM_MASK;
+        int[] ms = hotCapMemoStampPages[page];
+        if (ms != null && ms[off] == memoEpoch) {
+            return hotCapMemoValuePages[page][off];
+        }
+        long immediate = Sat.add(getStockLeft(id, key), getBpPool(id, key));
+        int[] es = hotCapEvalStampPages[page];
+        if (es != null && es[off] == evalEpoch) {
+            return immediate;
+        }
+        if (es == null) {
+            es = new int[REC_ITEM_SIZE];
+            hotCapEvalStampPages[page] = es;
+        }
+        es[off] = evalEpoch;
+        long bestCrafted = 0L;
+        List<CraftPattern<K>> patterns = id < recIndex.patternsByItemId.length
+                ? recIndex.patternsByItemId[id]
+                : patternsByOutput.getOrDefault(key, List.of());
+        for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+            bestCrafted = Math.max(
+                    bestCrafted,
+                    currentCapacityVia(patterns.get(p), memoEpoch, evalEpoch));
+            if (searchBudget.exhausted()) {
+                es[off] = 0;
+                return immediate;
+            }
+            if (Sat.isSaturated(bestCrafted)) {
+                break;
+            }
+        }
+        es[off] = 0;
+        long result = Sat.add(immediate, bestCrafted);
+        storeHotCapMemo(page, off, memoEpoch, result);
+        return result;
+    }
 
-        long immediate = Sat.add(get(stockLeft, key), get(bpPool, key));
+    private void storeHotCapMemo(int page, int off, int memoEpoch, long result) {
+        int[] ms = hotCapMemoStampPages[page];
+        if (ms == null) {
+            ms = new int[REC_ITEM_SIZE];
+            hotCapMemoStampPages[page] = ms;
+            hotCapMemoValuePages[page] = new long[REC_ITEM_SIZE];
+        }
+        ms[off] = memoEpoch;
+        hotCapMemoValuePages[page][off] = result;
+    }
+
+    private long currentCapacityOverflow(K key, int memoEpoch, int evalEpoch) {
+        Map<K, Long> memo = hotCapOverflowMemo;
+        if (memo != null) {
+            Long cached = memo.get(key);
+            if (cached != null) {
+                return cached.longValue();
+            }
+        }
+        long immediate = Sat.add(getStockLeft(-1, key), getBpPool(-1, key));
+        Set<K> evaluating = hotCapOverflowEval;
+        if (evaluating == null) {
+            evaluating = new HashSet<>();
+            hotCapOverflowEval = evaluating;
+        }
         if (!evaluating.add(key)) {
             return immediate;
         }
         long bestCrafted = 0L;
-        for (CraftPattern<K> pattern
-                : patternsByOutput.getOrDefault(key, List.of())) {
+        List<CraftPattern<K>> patterns = patternsByOutput.getOrDefault(key, List.of());
+        for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
             bestCrafted = Math.max(
                     bestCrafted,
-                    currentCapacityVia(pattern, memo, evaluating));
+                    currentCapacityVia(patterns.get(p), memoEpoch, evalEpoch));
             if (searchBudget.exhausted()) {
                 evaluating.remove(key);
                 return immediate;
@@ -5635,10 +9045,23 @@ public final class CraftPlannerV2<K> {
             }
         }
         evaluating.remove(key);
-
         long result = Sat.add(immediate, bestCrafted);
+        if (memo == null) {
+            memo = new HashMap<>();
+            hotCapOverflowMemo = memo;
+        }
         memo.put(key, result);
         return result;
+    }
+
+    private List<CraftPattern<K>> distinctMaterialBranchesForItem(K x) {
+        if (preparedGraph != null && orderItemToId != null) {
+            Integer id = orderItemToId.get(x);
+            if (id != null) {
+                return preparedGraph.distinctMaterialBranchesByOrderId(id.intValue(), diagnostics);
+            }
+        }
+        return distinctMaterialBranches(capacityOrder(x));
     }
 
     private List<CraftPattern<K>> distinctMaterialBranches(List<CraftPattern<K>> ordered) {
@@ -5667,10 +9090,25 @@ public final class CraftPlannerV2<K> {
      * branching search, so its demand can be folded into an aggregate sweep. Descendants are NOT
      * required to be aggregable — a sweep hands their aggregated demand back to {@link #obtain}.
      */
-    private boolean isAggregable(K y) {
-        if (seedOrderedDependencyCone.contains(y)) {
+    private boolean isAggregable(int id, K y) {
+        if (!seedOrderedDependencyCone.isEmpty() && seedOrderedDependencyCone.contains(y)) {
             return false;
         }
+        if (indexedRecursive && id >= 0) {
+            int p = id >>> REC_ITEM_SHIFT;
+            int o = id & REC_ITEM_MASK;
+            byte[] page = aggregablePages[p];
+            if (page != null) {
+                byte cached = page[o];
+                if (cached != 0) return cached == 2;
+            } else {
+                aggregablePages[p] = page = new byte[REC_ITEM_SIZE];
+            }
+            boolean result = computeAggregable(y);
+            page[o] = (byte) (result ? 2 : 1);
+            return result;
+        }
+        if (aggregableMemo == null) aggregableMemo = new HashMap<>();
         Boolean cached = aggregableMemo.get(y);
         if (cached != null) {
             return cached;
@@ -5688,17 +9126,20 @@ public final class CraftPlannerV2<K> {
         if (ps.isEmpty()) {
             return false; // raw leaf: obtain()'s ordinary path already handles it in O(1)
         }
-        if (ps.size() > 1 && distinctMaterialBranches(capacityOrder(y)).size() > 1) {
+        if (ps.size() > 1 && isContendedOutput(y)) {
             return false;
         }
-        for (CraftPattern<K> r : ps) {
+        for (int p = 0, pSize = ps.size(); p < pSize; p++) {
+            CraftPattern<K> r = ps.get(p);
             if (!r.byproducts().isEmpty()
                     || suppressedPositiveFeedbackOutputs.containsKey(r)
                     || feedbackSeedBootstraps.containsKey(r)
                     || feedbackSeedConverters.containsKey(r)) {
                 return false;
             }
-            for (CraftInput<K> in : r.inputs()) {
+            var inputs = r.inputs();
+            for (int s = 0, sSize = inputs.size(); s < sSize; s++) {
+                CraftInput<K> in = inputs.get(s);
                 if (in.returned() || in.remainder() != null || in.reusableStockSource() != null) {
                     return false;
                 }
@@ -5717,9 +9158,10 @@ public final class CraftPlannerV2<K> {
         if (byproductFeedableKeys == null) {
             Set<K> keys = new HashSet<>();
             for (List<CraftPattern<K>> patterns : patternsByOutput.values()) {
-                for (CraftPattern<K> pattern : patterns) {
-                    for (CraftOutput<K> out : pattern.byproducts()) {
-                        keys.add(out.key());
+                for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                    var byproducts = patterns.get(p).byproducts();
+                    for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                        keys.add(byproducts.get(b).key());
                     }
                 }
             }
@@ -5733,83 +9175,245 @@ public final class CraftPlannerV2<K> {
      * their total demand to {@link #obtain}. Trail-logged mutations keep the sweep rollback-safe.
      * The caller already recorded {@code x}'s gross demand, seed reservations and pool draw.
      */
+    @SuppressWarnings("unchecked")
     private long obtainAggregate(K x, long d, boolean commitFailure) {
         List<K> aggregateOrder = activeReplayOrder.isEmpty()
                 ? preparedGraph.order
                 : activeReplayOrder;
-        Map<K, Integer> ranks = replayRanks();
-        Integer root = ranks.get(x);
-        if (root == null) return 0L;
-        var need = new TreeMap<Integer, Long>();
-        need.put(root, d);
+        boolean directIndexed = indexedRecursive && recIndex != null && recIndex.replayOrder == aggregateOrder;
+        Map<K, Integer> ranks = directIndexed ? recIndex.itemToId : replayRanks();
+        Integer rootObj = ranks.get(x);
+        if (rootObj == null) return 0L;
+        int rootRank = rootObj.intValue();
+        int orderSize = aggregateOrder.size();
+        if (rootRank >= orderSize) return 0L;
+        var need = aggregateDemands;
+        aggregateDemands = need == null ? null : need.next;
+        if (need == null || need.size < orderSize)
+            need = new AggregateDemands(orderSize);
+        need.put(rootRank, d);
+        var inputRankCache = directIndexed ? null : replayInputRanks(ranks);
         long unmet = 0L;
+        boolean hasFixed = !fixedFallbackItems.isEmpty();
+        boolean checkSelfSeeds = hasSelfReturnedSeeds;
+        boolean checkFeedbackBootstraps = !feedbackSeedBootstraps.isEmpty();
         // Visit only demanded rows, in exactly the same order as the full sweep. All parents
         // still contribute before their shared input is expanded; unrelated rows cost no work.
-        while (!need.isEmpty()) {
-            PlanningCancellation.check();
-            var entry = need.pollFirstEntry();
-            int rank = entry.getKey();
-            K y = aggregateOrder.get(rank);
-            long dy = entry.getValue();
-            if (dy <= 0) {
-                continue;
-            }
-            if (!y.equals(x)) {
-                // A boundary owns its pool draw and exact quota reservation. Drawing stock here
-                // first can erase the primary demand that funds a required side output; calling
-                // obtain afterwards also used to record that demand twice.
-                if (fixedFallbackItems.contains(y) || !isAggregable(y)) {
-                    depth++;
-                    long u;
-                    try {
-                        u = obtain(y, dy, commitFailure);
-                    } finally {
-                        depth--;
-                    }
-                    unmet = Sat.add(unmet, u);
-                    if (!commitFailure && (u > 0 || searchBudget.exhausted()
-                            || diagnostics.resolutionExhausted())) {
-                        return unmet;
-                    }
+        try {
+            while (!need.isEmpty()) {
+                PlanningCancellation.check();
+                int rank = need.removeFirst();
+                K y = directIndexed ? (K) recIndex.items[rank] : aggregateOrder.get(rank);
+                long dy = need.take(rank);
+                if (dy <= 0) {
                     continue;
                 }
-                bump(grossDemand, y, dy);
-                reserveSelfSeed(y);
-                reserveFeedbackSeedOutput(y, dy);
-                dy -= drawPools(y, dy);
-                if (dy <= 0) continue;
+                if (rank != rootRank) {
+                    // A boundary owns its pool draw and exact quota reservation. Drawing stock here
+                    // first can erase the primary demand that funds a required side output; calling
+                    // obtain afterwards also used to record that demand twice.
+                    if ((hasFixed && fixedFallbackItems.contains(y))
+                            || !isAggregable(directIndexed ? rank : -1, y)) {
+                        depth++;
+                        long u;
+                        try {
+                            u = obtain(y, dy, commitFailure);
+                        } finally {
+                            depth--;
+                        }
+                        unmet = Sat.add(unmet, u);
+                        if (!commitFailure && (u > 0 || searchBudget.exhausted()
+                                || diagnostics.resolutionExhausted())) {
+                            return unmet;
+                        }
+                        continue;
+                    }
+                    int yId = directIndexed ? rank : (indexedRecursive ? recItemId(y) : -1);
+                    bumpGrossDemand(yId, y, dy);
+                    if (checkSelfSeeds) reserveSelfSeed(yId, y);
+                    if (checkFeedbackBootstraps) reserveFeedbackSeedOutput(yId, y, dy);
+                    dy -= drawPools(yId, y, dy);
+                    if (dy <= 0) continue;
+                }
+                CraftPattern<K> r;
+                int pid;
+                if (directIndexed) {
+                    pid = recIndex.defaultPatternIdByItem[rank];
+                    r = recIndex.patterns[pid];
+                } else {
+                    List<CraftPattern<K>> psy = patternsByOutput.getOrDefault(y, List.of());
+                    r = psy.size() == 1 ? psy.get(0) : capacityOrder(y).get(0);
+                    pid = -1;
+                }
+                if (processed < Integer.MAX_VALUE) {
+                    processed++;
+                }
+                long times = Sat.ceilDiv(dy, r.outputAmount());
+                if (directIndexed) {
+                    bumpFiringById(pid, times);
+                } else {
+                    bumpFiring(r, times);
+                }
+                var inputs = r.inputs();
+                int[] inRanks;
+                if (directIndexed) {
+                    inRanks = recIndex.patternInputRanks[pid];
+                    if (inRanks == null) {
+                        int inLen = inputs.size();
+                        inRanks = new int[inLen];
+                        for (int slot = 0; slot < inLen; slot++) {
+                            Integer next = ranks.get(inputs.get(slot).key());
+                            int nr = next == null ? -1 : next.intValue();
+                            inRanks[slot] = nr < orderSize ? nr : -1;
+                        }
+                        recIndex.patternInputRanks[pid] = inRanks;
+                    }
+                } else {
+                    inRanks = inputRankCache.get(r);
+                    if (inRanks == null) {
+                        int inLen = inputs.size();
+                        inRanks = new int[inLen];
+                        for (int slot = 0; slot < inLen; slot++) {
+                            Integer next = ranks.get(inputs.get(slot).key());
+                            inRanks[slot] = next == null ? -1 : next.intValue();
+                        }
+                        inputRankCache.put(r, inRanks);
+                    }
+                }
+                for (int slot = 0; slot < inRanks.length; slot++) {
+                    int next = inRanks[slot];
+                    // Match the ordered sweep: earlier or omitted rows cannot be revisited.
+                    if (next > rank) need.add(next, inputs.get(slot).unitsFor(times));
+                }
+                long surplus = Sat.mul(times, r.outputAmount()) - dy;
+                if (surplus > 0) {
+                    int yId = directIndexed ? rank : (indexedRecursive ? recItemId(y) : -1);
+                    bumpBpPool(yId, y, surplus);
+                }
             }
-            List<CraftPattern<K>> psy = patternsByOutput.getOrDefault(y, List.of());
-            CraftPattern<K> r = psy.size() == 1 ? psy.get(0) : capacityOrder(y).get(0);
-            if (processed < Integer.MAX_VALUE) {
-                processed++;
-            }
-            long times = Sat.ceilDiv(dy, r.outputAmount());
-            bumpFiring(r, times);
-            for (CraftInput<K> in : r.inputs()) {
-                Integer next = ranks.get(in.key());
-                // Match the ordered sweep: earlier or omitted rows cannot be revisited.
-                if (next != null && next > rank) need.merge(next, in.unitsFor(times), Sat::add);
-            }
-            long surplus = Sat.mul(times, r.outputAmount()) - dy;
-            if (surplus > 0) {
-                bump(bpPool, y, surplus);
-            }
+            return unmet;
+        } finally {
+            need.clear();
+            need.next = aggregateDemands;
+            aggregateDemands = need;
         }
-        return unmet;
+    }
+
+    /** Sparse rank queue; positive amounts also identify ranks already in the primitive int min-heap. */
+    static final class AggregateDemands {
+        private static final int PAGE_SHIFT = 6;
+        private static final int PAGE_MASK = (1 << PAGE_SHIFT) - 1;
+        final int size;
+        final long[][] amounts;
+        private int[] heap = new int[16];
+        private int heapSize;
+        AggregateDemands next;
+
+        AggregateDemands(int size) {
+            this.size = size;
+            // Small nested cones allocate amount pages only for the ranks they actually touch.
+            amounts = new long[(size + PAGE_MASK) >>> PAGE_SHIFT][];
+        }
+
+        private long[] page(int rank) {
+            int index = rank >>> PAGE_SHIFT;
+            long[] page = amounts[index];
+            if (page == null) amounts[index] = page = new long[1 << PAGE_SHIFT];
+            return page;
+        }
+
+        private void pushHeap(int rank) {
+            int i = heapSize++;
+            if (i == heap.length) heap = Arrays.copyOf(heap, i << 1);
+            while (i > 0) {
+                int parent = (i - 1) >>> 1;
+                int pv = heap[parent];
+                if (pv <= rank) break;
+                heap[i] = pv;
+                i = parent;
+            }
+            heap[i] = rank;
+        }
+
+        void put(Integer rank, long amount) { put(rank.intValue(), amount); }
+
+        void put(int rank, long amount) {
+            long[] page = page(rank);
+            int offset = rank & PAGE_MASK;
+            if (page[offset] == 0) pushHeap(rank);
+            page[offset] = amount;
+        }
+
+        void add(Integer rank, long amount) { add(rank.intValue(), amount); }
+
+        void add(int rank, long amount) {
+            long[] page = page(rank);
+            int offset = rank & PAGE_MASK;
+            if (page[offset] == 0) pushHeap(rank);
+            page[offset] = Sat.add(page[offset], amount);
+        }
+
+        boolean isEmpty() { return heapSize == 0; }
+
+        int removeFirst() {
+            int result = heap[0];
+            int last = heap[--heapSize];
+            if (heapSize > 0) {
+                int i = 0, half = heapSize >>> 1;
+                while (i < half) {
+                    int child = (i << 1) + 1;
+                    int right = child + 1;
+                    if (right < heapSize && heap[right] < heap[child]) child = right;
+                    if (last <= heap[child]) break;
+                    heap[i] = heap[child];
+                    i = child;
+                }
+                heap[i] = last;
+            }
+            return result;
+        }
+
+        long take(int rank) {
+            long[] page = amounts[rank >>> PAGE_SHIFT];
+            int offset = rank & PAGE_MASK;
+            long amount = page[offset];
+            page[offset] = 0;
+            return amount;
+        }
+
+        void clear() {
+            // Early speculative failure and cancellation can leave unvisited demands.
+            for (int i = 0; i < heapSize; i++) {
+                int rank = heap[i];
+                amounts[rank >>> PAGE_SHIFT][rank & PAGE_MASK] = 0;
+            }
+            heapSize = 0;
+        }
     }
 
     private Map<K, Integer> replayRanks() {
         if (activeReplayRanks == null) {
             List<K> order = activeReplayOrder.isEmpty() ? preparedGraph.order : activeReplayOrder;
-            var ranks = new HashMap<K, Integer>();
-            for (int i = 0; i < order.size(); i++) {
+            var ranks = Maps.<K, Integer>newHashMapWithExpectedSize(order.size());
+            for (int i = 0, size = order.size(); i < size; i++) {
                 PlanningCancellation.check();
                 ranks.put(order.get(i), i);
             }
             activeReplayRanks = ranks;
+            activeReplayInputRanks = null;
         }
         return activeReplayRanks;
+    }
+
+    private IdentityHashMap<CraftPattern<K>, int[]> activeReplayInputRanks;
+    private Map<K, Integer> activeReplayInputRanksOwner;
+
+    private IdentityHashMap<CraftPattern<K>, int[]> replayInputRanks(Map<K, Integer> ranks) {
+        if (activeReplayInputRanks == null || activeReplayInputRanksOwner != ranks) {
+            activeReplayInputRanks = new IdentityHashMap<>();
+            activeReplayInputRanksOwner = ranks;
+        }
+        return activeReplayInputRanks;
     }
 
     private long commitBudgetFallback(K x, long d) {
@@ -5817,7 +9421,23 @@ public final class CraftPlannerV2<K> {
             addMissing(x, d);
             return d;
         }
-        List<CraftPattern<K>> routes = distinctMaterialBranches(capacityOrder(x));
+        if (preparedGraph != null && orderItemToId != null) {
+            Integer id = orderItemToId.get(x);
+            if (id != null) {
+                int orderId = id.intValue();
+                List<CraftPattern<K>> routes = preparedGraph.distinctMaterialBranchesByOrderId(orderId, diagnostics);
+                if (routes.isEmpty()) {
+                    addMissing(x, d);
+                    return d;
+                }
+                CraftPattern<K> selected = routes.size() == 1
+                        ? routes.get(0)
+                        : diagnosticRouteWithShared(
+                                d, routes, preparedGraph.sharedDiagnosticInputsForDistinct(orderId, routes), null);
+                return fire(x, selected, d, false);
+            }
+        }
+        List<CraftPattern<K>> routes = distinctMaterialBranchesForItem(x);
         if (routes.isEmpty()) {
             addMissing(x, d);
             return d;
@@ -5826,26 +9446,41 @@ public final class CraftPlannerV2<K> {
     }
 
     private long commitBestEffort(List<CraftPattern<K>> ps, K x, long d) {
-        CraftPattern<K> selected = diagnosticRoute(d, ps, Map.of());
+        CraftPattern<K> selected;
+        if (ps.size() <= 1) {
+            selected = ps.get(0);
+        } else if (preparedGraph != null && orderItemToId != null) {
+            Integer id = orderItemToId.get(x);
+            selected = id != null
+                    ? diagnosticRouteWithShared(
+                            d, ps, preparedGraph.sharedDiagnosticInputsForDistinct(id.intValue(), ps), null)
+                    : diagnosticRoute(d, ps);
+        } else {
+            selected = diagnosticRoute(d, ps);
+        }
         return fire(x, selected, d, false);
     }
 
     /** Acquire a sibling producer before the inputs supplied by its reusable side outputs. */
     private List<CraftInput<K>> inputAcquisitionOrder(CraftPattern<K> pattern) {
-        if (pattern.inputs().size() < 2 || reachableByproductKeys.isEmpty()) {
-            return pattern.inputs();
+        var inputs = pattern.inputs();
+        int inLen = inputs.size();
+        if (inLen < 2 || reachableByproductKeys.isEmpty()) {
+            return inputs;
         }
         boolean relevant = false;
-        for (CraftInput<K> input : pattern.inputs()) {
+        for (int s = 0; s < inLen; s++) {
+            CraftInput<K> input = inputs.get(s);
             if (input.returned() || input.reusableStockSource() != null || input.remainder() != null)
-                return pattern.inputs();
+                return inputs;
             relevant |= reachableByproductKeys.contains(input.key())
                     || fixedByproductReplayItems.contains(input.key());
         }
         // Neither a sibling-precedence destination nor a solved replay item can occur here.
-        if (!relevant) return pattern.inputs();
+        if (!relevant) return inputs;
         Map<K, List<CraftInput<K>>> groups = new LinkedHashMap<>();
-        for (CraftInput<K> input : pattern.inputs()) {
+        for (int s = 0; s < inLen; s++) {
+            CraftInput<K> input = inputs.get(s);
             groups.computeIfAbsent(input.key(), ignored -> new ArrayList<>()).add(input);
         }
         Map<K, Set<K>> after = new HashMap<>();
@@ -5859,13 +9494,16 @@ public final class CraftPlannerV2<K> {
                 PlanningCancellation.check();
                 K current = pending.removeFirst();
                 if (!visited.add(current)) continue;
-                if (++work > 4096) return pattern.inputs();
-                for (CraftPattern<K> producer : patternsByOutput.getOrDefault(current, List.of())) {
+                if (++work > 4096) return inputs;
+                var producers = patternsByOutput.getOrDefault(current, List.of());
+                for (int p = 0, pLen = producers.size(); p < pLen; p++) {
+                    CraftPattern<K> producer = producers.get(p);
                     if (fixedFallbackItems.contains(current)
                             && fixedFiringQuota.getOrDefault(producer, 0L) <= 0L) continue;
-                    for (CraftOutput<K> output : producer.byproducts()) {
-                        if (++work > 4096) return pattern.inputs();
-                        K destination = output.key();
+                    var byproducts = producer.byproducts();
+                    for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                        if (++work > 4096) return inputs;
+                        K destination = byproducts.get(b).key();
                         if (!source.equals(destination) && groups.containsKey(destination)
                                 && mayReuseByproduct(producer, destination)
                                 && after.computeIfAbsent(source, ignored -> new LinkedHashSet<>()).add(destination))
@@ -5877,10 +9515,12 @@ public final class CraftPlannerV2<K> {
                             && fixedFallbackItems.contains(current);
                     boolean wrapper = !fixedByproductReplayItems.isEmpty()
                             && !fixedFallbackItems.isEmpty()
-                            && patternsByOutput.getOrDefault(current, List.of()).size() == 1;
+                            && producers.size() == 1;
                     if (selectedComponent || wrapper) {
-                        for (CraftInput<K> input : producer.inputs()) {
-                            if (++work > 4096) return pattern.inputs();
+                        var prodInputs = producer.inputs();
+                        for (int s = 0, sLen = prodInputs.size(); s < sLen; s++) {
+                            if (++work > 4096) return inputs;
+                            CraftInput<K> input = prodInputs.get(s);
                             if (!input.returned() && input.remainder() == null
                                     && input.reusableStockSource() == null) pending.addLast(input.key());
                         }
@@ -5889,17 +9529,27 @@ public final class CraftPlannerV2<K> {
             }
         }
         List<K> baseOrder = new ArrayList<>(groups.keySet());
-        if (baseOrder.stream().anyMatch(fixedByproductReplayItems::contains)) {
+        boolean anyFixedByproduct = false;
+        for (int i = 0, n = baseOrder.size(); i < n; i++) {
+            if (fixedByproductReplayItems.contains(baseOrder.get(i))) {
+                anyFixedByproduct = true;
+                break;
+            }
+        }
+        if (anyFixedByproduct) {
             // The compiled byproduct schedule also includes supplies produced deeper in a sibling
             // cone. A direct-sibling scan alone misses those when exact quotas deliberately keep
             // that cone active despite already stocked intermediate outputs.
             Map<K, Integer> ranks = replayRanks();
             baseOrder.sort(java.util.Comparator.comparingInt(key ->
                     ranks.getOrDefault(key, Integer.MAX_VALUE)));
-        } else if (indegree.isEmpty()) return pattern.inputs();
+        } else if (indegree.isEmpty()) return inputs;
         Deque<K> ready = new ArrayDeque<>();
-        for (K key : baseOrder) if (!indegree.containsKey(key)) ready.addLast(key);
-        List<CraftInput<K>> result = new ArrayList<>(pattern.inputs().size());
+        for (int i = 0, n = baseOrder.size(); i < n; i++) {
+            K key = baseOrder.get(i);
+            if (!indegree.containsKey(key)) ready.addLast(key);
+        }
+        List<CraftInput<K>> result = new ArrayList<>(inLen);
         while (!ready.isEmpty()) {
             K key = ready.removeFirst();
             result.addAll(groups.get(key));
@@ -5909,7 +9559,7 @@ public final class CraftPlannerV2<K> {
         }
         // Sibling cycles still need the existing seed rules. An ordering hint is never an
         // execution proof: fire() obtains every real input before exposing this pattern's outputs.
-        return result.size() == pattern.inputs().size() ? result : pattern.inputs();
+        return result.size() == inLen ? result : inputs;
     }
 
     /**
@@ -5927,7 +9577,9 @@ public final class CraftPlannerV2<K> {
         bumpFiring(r, times);
 
         long inputUnmet = 0;
-        for (CraftInput<K> in : inputAcquisitionOrder(r)) {
+        List<CraftInput<K>> orderedInputs = inputAcquisitionOrder(r);
+        for (int s = 0, sLen = orderedInputs.size(); s < sLen; s++) {
+            CraftInput<K> in = orderedInputs.get(s);
             PlanningCancellation.check();
             long amt = in.unitsFor(times); // closed form per flavour
             long unmet;
@@ -5936,15 +9588,16 @@ public final class CraftPlannerV2<K> {
                 reusableAcquisition = obtainReusableSeed(r, in, amt, search);
                 unmet = reusableAcquisition.unmet();
             } else if (isSelfReturnedSeed(r, in)) {
-                long obtained = drawReservedSelfSeed(in.key(), amt);
+                int inId = indexedRecursive ? recItemId(in.key()) : -1;
+                long obtained = drawReservedSelfSeed(inId, in.key(), amt);
                 if (obtained < amt) {
-                    obtained = Sat.add(obtained, drawPools(in.key(), amt - obtained));
+                    obtained = Sat.add(obtained, drawPools(inId, in.key(), amt - obtained));
                 }
                 long stillNeeded = amt - obtained;
                 unmet = stillNeeded > 0
                         ? craftSelfSeedFromAlternative(in.key(), stillNeeded, r)
                         : 0L;
-                if (!search && unmet > 0) addMissing(in.key(), unmet);
+                if (!search && unmet > 0) addMissing(inId, in.key(), unmet);
             } else {
                 depth++;
                 try {
@@ -5976,7 +9629,8 @@ public final class CraftPlannerV2<K> {
                                     reusableAcquisition.privateReturnable());
                         }
                     } else {
-                        bump(bpPool, in.key(), returned);
+                        int inId = indexedRecursive ? recItemId(in.key()) : -1;
+                        bumpBpPool(inId, in.key(), returned);
                     }
                 }
             }
@@ -5988,11 +9642,15 @@ public final class CraftPlannerV2<K> {
         long produced = Sat.mul(times, r.outputAmount());
         long surplus = produced - d;
         if (surplus > 0) {
-            bump(bpPool, x, surplus);
+            int xId = indexedRecursive ? recItemId(x) : -1;
+            bumpBpPool(xId, x, surplus);
         }
-        for (CraftOutput<K> out : r.byproducts()) {
+        var byproducts = r.byproducts();
+        for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+            CraftOutput<K> out = byproducts.get(b);
             if (mayReuseByproduct(r, out.key())) {
-                bump(bpPool, out.key(), Sat.mul(out.amount(), times));
+                int outId = indexedRecursive ? recItemId(out.key()) : -1;
+                bumpBpPool(outId, out.key(), Sat.mul(out.amount(), times));
             }
         }
         return inputUnmet;
@@ -6040,14 +9698,16 @@ public final class CraftPlannerV2<K> {
             // A normal-network seed is reserved before ordinary demand can consume the same key.
             // Host stock still has priority; this path is only the fallback when the private host
             // could not provide the complete bootstrap state.
-            long reserved = drawReservedSelfSeed(input.key(), remaining);
+            int inId = indexedRecursive ? recItemId(input.key()) : -1;
+            long reserved = drawReservedSelfSeed(inId, input.key(), remaining);
             remaining -= reserved;
             externalExact = reserved;
         }
         if (remaining > 0 && isFeedbackSeed(pattern, input)) {
             // Cutting the converter's back-edge forbids recursive seed fabrication, not drawing
             // an already physical seed from ordinary stock (or an earlier completed producer).
-            long stocked = drawPools(input.key(), remaining);
+            int inId = indexedRecursive ? recItemId(input.key()) : -1;
+            long stocked = drawPools(inId, input.key(), remaining);
             remaining -= stocked;
             externalExact = Sat.add(externalExact, stocked);
             long bootstrapped = consumeFeedbackSeedBootstrap(pattern, input, remaining);
@@ -6313,8 +9973,9 @@ public final class CraftPlannerV2<K> {
     }
 
     private static <K> boolean hasSelfReturnedSeed(CraftPattern<K> pattern) {
-        for (CraftInput<K> input : pattern.inputs()) {
-            if (isSelfReturnedSeed(pattern, input)) return true;
+        var inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            if (isSelfReturnedSeed(pattern, inputs.get(s))) return true;
         }
         return false;
     }
@@ -6379,33 +10040,40 @@ public final class CraftPlannerV2<K> {
     }
 
     /** Holds a self-output catalyst aside before ordinary demand can consume it as finished output. */
-    private void reserveSelfSeed(K key) {
+    private void reserveSelfSeed(int id, K key) {
+        if (!hasSelfReturnedSeeds) return;
         long required = 0L;
-        for (CraftPattern<K> pattern : patternsByOutput.getOrDefault(key, List.of())) {
-            if (fixedFallbackItems.contains(key) && get(fixedFiringQuota, pattern) <= 0L) continue;
-            for (CraftInput<K> input : pattern.inputs()) {
+        var patterns = patternsByOutput.getOrDefault(key, List.of());
+        boolean isFixed = !fixedFallbackItems.isEmpty() && fixedFallbackItems.contains(key);
+        for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+            CraftPattern<K> pattern = patterns.get(p);
+            if (isFixed && get(fixedFiringQuota, pattern) <= 0L) continue;
+            var inputs = pattern.inputs();
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                CraftInput<K> input = inputs.get(s);
                 if (isSelfReturnedSeed(pattern, input)) {
                     required = Math.max(required, reusableSeedShortfall(input));
                 }
             }
         }
-        long alreadyReserved = get(reservedSelfSeeds, key);
+        if (required <= 0L) return;
+        long alreadyReserved = getReservedSelfSeed(id, key);
         long additional = Math.max(0L, required - alreadyReserved);
-        if (additional <= 0) return;
-        long available = get(stockLeft, key);
+        if (additional <= 0L) return;
+        long available = getStockLeft(id, key);
         long held = Math.min(additional, available);
-        if (held > 0) {
-            put(stockLeft, key, available - held);
-            put(reservedSelfSeeds, key, Sat.add(alreadyReserved, held));
+        if (held > 0L) {
+            putStockLeft(id, key, available - held);
+            putReservedSelfSeed(id, key, Sat.add(alreadyReserved, held));
         }
     }
 
-    private long drawReservedSelfSeed(K key, long amount) {
-        long available = get(reservedSelfSeeds, key);
+    private long drawReservedSelfSeed(int id, K key, long amount) {
+        long available = getReservedSelfSeed(id, key);
         long drawn = Math.min(amount, available);
-        if (drawn > 0) {
-            put(reservedSelfSeeds, key, available - drawn);
-            put(usedStock, key, Sat.add(get(usedStock, key), drawn));
+        if (drawn > 0L) {
+            putReservedSelfSeed(id, key, available - drawn);
+            bumpUsedStock(id, key, drawn);
         }
         return drawn;
     }
@@ -6415,8 +10083,9 @@ public final class CraftPlannerV2<K> {
      * feedback loop is the currently preferred way to cover the shortfall. The held item is not charged
      * to {@code usedStock} until the explicit converter actually consumes it.
      */
-    private void reserveFeedbackSeedOutput(K key, long demand) {
-        long immediatelyAvailable = Sat.add(get(bpPool, key), get(stockLeft, key));
+    private void reserveFeedbackSeedOutput(int id, K key, long demand) {
+        if (feedbackSeedBootstraps.isEmpty()) return;
+        long immediatelyAvailable = Sat.add(getBpPool(id, key), getStockLeft(id, key));
         if (demand <= immediatelyAvailable) return;
 
         List<CraftPattern<K>> patterns = patternsByOutput.getOrDefault(key, List.of());
@@ -6427,7 +10096,9 @@ public final class CraftPlannerV2<K> {
 
         Map<FeedbackSeedBootstrap<K>, Long> additionalBySeed = new HashMap<>();
         long totalAdditional = 0L;
-        for (CraftInput<K> seed : preferred.inputs()) {
+        var preferredInputs = preferred.inputs();
+        for (int s = 0, sLen = preferredInputs.size(); s < sLen; s++) {
+            CraftInput<K> seed = preferredInputs.get(s);
             FeedbackSeedBootstrap<K> bootstrap =
                     feedbackSeedBootstrap(preferred, seed);
             if (bootstrap == null) continue;
@@ -6442,7 +10113,7 @@ public final class CraftPlannerV2<K> {
         }
         if (totalAdditional <= 0) return;
         int mark = trail.size();
-        long availableStock = get(stockLeft, key);
+        long availableStock = getStockLeft(id, key);
         for (Map.Entry<FeedbackSeedBootstrap<K>, Long> entry : additionalBySeed.entrySet()) {
             FeedbackSeedBootstrap<K> bootstrap = entry.getKey();
             long additional = entry.getValue();
@@ -6466,7 +10137,7 @@ public final class CraftPlannerV2<K> {
                         Sat.add(get(reservedFeedbackSeedHostOutputs, bootstrap), hostBorrowed));
             }
         }
-        put(stockLeft, key, availableStock);
+        putStockLeft(id, key, availableStock);
     }
 
     /**
@@ -6493,7 +10164,9 @@ public final class CraftPlannerV2<K> {
             rollback(mark);
             return 0L;
         }
-        for (CraftInput<K> auxiliary : bootstrap.converter().inputs()) {
+        var auxInputs = bootstrap.converter().inputs();
+        for (int s = 0, sLen = auxInputs.size(); s < sLen; s++) {
+            CraftInput<K> auxiliary = auxInputs.get(s);
             if (auxiliary == bootstrap.converterInput()) continue;
             long unmet;
             depth++;
@@ -6515,37 +10188,201 @@ public final class CraftPlannerV2<K> {
             put(reservedFeedbackSeedHostOutputs, bootstrap, reservedFromHost - fromHost);
         }
         long fromOrdinaryStock = requiredOutput - fromHost;
+        int outId = indexedRecursive ? recItemId(pattern.output()) : -1;
         if (fromOrdinaryStock > 0) {
-            bump(usedStock, pattern.output(), fromOrdinaryStock);
+            bumpUsedStock(outId, pattern.output(), fromOrdinaryStock);
         }
-        bump(grossDemand, pattern.output(), requiredOutput);
+        bumpGrossDemand(outId, pattern.output(), requiredOutput);
         bumpFiring(bootstrap.converter(), firings);
 
         long produced = Sat.mul(firings, bootstrap.converter().outputAmount());
         long supplied = Math.min(requested, produced);
         long surplus = produced - supplied;
         if (surplus > 0) {
-            bump(bpPool, input.key(), surplus);
+            int inId = indexedRecursive ? recItemId(input.key()) : -1;
+            bumpBpPool(inId, input.key(), surplus);
         }
         return supplied;
     }
 
     /** Draw up to {@code d} of {@code x}: byproduct pool first, then inventory (counted as used stock). */
     private long drawPools(K x, long d) {
+        return drawPools(indexedRecursive ? recItemId(x) : -1, x, d);
+    }
+
+    private long drawPools(int id, K x, long d) {
         long got = 0;
-        long bp = Math.min(d, get(bpPool, x));
-        if (bp > 0) {
-            put(bpPool, x, get(bpPool, x) - bp);
-            got += bp;
-            d -= bp;
+        long bpAvail = getBpPool(id, x);
+        if (bpAvail > 0L) {
+            long bp = Math.min(d, bpAvail);
+            if (bp > 0L) {
+                putBpPool(id, x, bpAvail - bp);
+                got += bp;
+                d -= bp;
+            }
         }
-        long st = Math.min(d, get(stockLeft, x));
-        if (st > 0) {
-            put(stockLeft, x, get(stockLeft, x) - st);
-            put(usedStock, x, Sat.add(get(usedStock, x), st));
-            got += st;
+        if (d > 0L) {
+            long stockAvail = getStockLeft(id, x);
+            if (stockAvail > 0L) {
+                long st = Math.min(d, stockAvail);
+                if (st > 0L) {
+                    putStockLeft(id, x, stockAvail - st);
+                    bumpUsedStock(id, x, st);
+                    got += st;
+                }
+            }
         }
         return got;
+    }
+
+    // ---- trail-logged mutation helpers -----------------------------------------------------------
+
+    private int recItemId(K key) {
+        Integer id = recIndex.itemToId.get(key);
+        return id == null ? -1 : id.intValue();
+    }
+
+    private long getPaged(long[][] pages, int id) {
+        long[] page = pages[id >>> REC_ITEM_SHIFT];
+        return page == null ? 0L : page[id & REC_ITEM_MASK];
+    }
+
+    private long[] ensureItemPage(long[][] pages, int id) {
+        int p = id >>> REC_ITEM_SHIFT;
+        long[] page = pages[p];
+        if (page == null) pages[p] = page = new long[REC_ITEM_SIZE];
+        return page;
+    }
+
+    private long getBpPool(int id, K key) {
+        if (indexedRecursive && id >= 0) return getPaged(bpPoolPages, id);
+        return bpPool == null ? 0L : get(bpPool, key);
+    }
+
+    private void putBpPool(int id, K key, long newVal) {
+        if (indexedRecursive && id >= 0) {
+            long[] page = ensureItemPage(bpPoolPages, id);
+            int o = id & REC_ITEM_MASK;
+            long old = page[o];
+            long oldState = availabilityState;
+            trail.recordSlot(UndoTrail.ARR_BP_POOL, id, old, oldState);
+            availabilityState = ++nextAvailabilityState;
+            page[o] = newVal;
+            return;
+        }
+        if (bpPool == null) bpPool = new HashMap<>();
+        put(bpPool, key, newVal);
+    }
+
+    private void bumpBpPool(int id, K key, long delta) {
+        if (delta == 0L) return;
+        putBpPool(id, key, Sat.add(getBpPool(id, key), delta));
+    }
+
+    private long getStockLeft(int id, K key) {
+        if (indexedRecursive && id >= 0) {
+            int p = id >>> REC_ITEM_SHIFT;
+            int o = id & REC_ITEM_MASK;
+            long[] page = stockLeftPages[p];
+            if (page == null) {
+                page = new long[REC_ITEM_SIZE];
+                Arrays.fill(page, -1L);
+                stockLeftPages[p] = page;
+            }
+            long val = page[o];
+            if (val < 0L) {
+                val = graph.stock(key);
+                page[o] = val;
+            }
+            return val;
+        }
+        return stockLeft == null ? 0L : get(stockLeft, key);
+    }
+
+    private void putStockLeft(int id, K key, long newVal) {
+        if (indexedRecursive && id >= 0) {
+            long old = getStockLeft(id, key); // ensures page exists and old >= 0
+            long oldState = availabilityState;
+            trail.recordSlot(UndoTrail.ARR_STOCK_LEFT, id, old, oldState);
+            availabilityState = ++nextAvailabilityState;
+            stockLeftPages[id >>> REC_ITEM_SHIFT][id & REC_ITEM_MASK] = newVal;
+            return;
+        }
+        if (stockLeft == null) stockLeft = new HashMap<>();
+        put(stockLeft, key, newVal);
+    }
+
+    private void bumpUsedStock(int id, K key, long delta) {
+        if (delta == 0L) return;
+        if (indexedRecursive && id >= 0) {
+            long[] page = ensureItemPage(usedStockPages, id);
+            int o = id & REC_ITEM_MASK;
+            long old = page[o];
+            trail.recordSlot(UndoTrail.ARR_USED_STOCK, id, old, 0L);
+            page[o] = Sat.add(old, delta);
+            return;
+        }
+        if (usedStock == null) usedStock = new HashMap<>();
+        put(usedStock, key, Sat.add(get(usedStock, key), delta));
+    }
+
+    private void bumpGrossDemand(int id, K key, long delta) {
+        if (delta == 0L) return;
+        if (indexedRecursive && id >= 0) {
+            long[] page = ensureItemPage(grossDemandPages, id);
+            int o = id & REC_ITEM_MASK;
+            long old = page[o];
+            trail.recordSlot(UndoTrail.ARR_GROSS_DEMAND, id, old, 0L);
+            page[o] = Sat.add(old, delta);
+            return;
+        }
+        if (grossDemand == null) grossDemand = new HashMap<>();
+        put(grossDemand, key, Sat.add(get(grossDemand, key), delta));
+    }
+
+    private long getReservedSelfSeed(int id, K key) {
+        if (indexedRecursive && id >= 0) {
+            return reservedSelfSeedsPages == null ? 0L : getPaged(reservedSelfSeedsPages, id);
+        }
+        return reservedSelfSeeds == null ? 0L : get(reservedSelfSeeds, key);
+    }
+
+    private void putReservedSelfSeed(int id, K key, long newVal) {
+        if (indexedRecursive && id >= 0) {
+            if (reservedSelfSeedsPages == null) {
+                reservedSelfSeedsPages = new long[bpPoolPages.length][];
+            }
+            long[] page = ensureItemPage(reservedSelfSeedsPages, id);
+            int o = id & REC_ITEM_MASK;
+            long old = page[o];
+            long oldState = availabilityState;
+            trail.recordSlot(UndoTrail.ARR_RESERVED_SELF_SEEDS, id, old, oldState);
+            availabilityState = ++nextAvailabilityState;
+            page[o] = newVal;
+            return;
+        }
+        if (reservedSelfSeeds == null) reservedSelfSeeds = new HashMap<>();
+        put(reservedSelfSeeds, key, newVal);
+    }
+
+    private int getVisit(int id, K key) {
+        if (indexedRecursive && id >= 0) {
+            int[] page = visitPages[id >>> REC_ITEM_SHIFT];
+            return page == null ? 0 : page[id & REC_ITEM_MASK];
+        }
+        return visit == null ? 0 : visit.getOrDefault(key, 0);
+    }
+
+    private void setVisit(int id, K key, int value) {
+        if (indexedRecursive && id >= 0) {
+            int p = id >>> REC_ITEM_SHIFT;
+            int[] page = visitPages[p];
+            if (page == null) visitPages[p] = page = new int[REC_ITEM_SIZE];
+            page[id & REC_ITEM_MASK] = value;
+            return;
+        }
+        if (visit == null) visit = new HashMap<>();
+        visit.put(key, value);
     }
 
     private static <T> long get(Map<T, Long> m, T k) {
@@ -6589,19 +10426,50 @@ public final class CraftPlannerV2<K> {
     }
 
     private void addMissing(K k, long amt) {
+        addMissing(indexedRecursive ? recItemId(k) : -1, k, amt);
+    }
+
+    private void addMissing(int id, K k, long amt) {
         if (amt <= 0) {
             return;
         }
-        put(missing, k, Sat.add(get(missing, k), amt));
+        if (indexedRecursive && id >= 0) {
+            long[] page = ensureItemPage(missingPages, id);
+            int o = id & REC_ITEM_MASK;
+            long oldVal = page[o];
+            trail.recordSlot(UndoTrail.ARR_MISSING, id, oldVal, 0L);
+            page[o] = Sat.add(oldVal, amt);
+        } else {
+            if (missing == null) missing = new HashMap<>();
+            put(missing, k, Sat.add(get(missing, k), amt));
+        }
         long old = missingTotal;
         trail.recordMissingTotal(old);
         missingTotal = Sat.add(missingTotal, amt);
     }
 
     private void bumpFiring(CraftPattern<K> r, long delta) {
+        if (indexedRecursive) {
+            Integer pid = recIndex.patternToId.get(r);
+            if (pid != null) {
+                bumpFiringById(pid.intValue(), delta);
+                return;
+            }
+            if (firings == null) firings = new IdentityHashMap<>();
+        }
         Long old = firings.get(r);
         trail.recordMap(firings, r, old, false, 0L);
         firings.put(r, Sat.add(old == null ? 0L : old, delta));
+    }
+
+    private void bumpFiringById(int pid, long delta) {
+        int p = pid >>> REC_PAT_SHIFT;
+        long[] page = firingsPages[p];
+        if (page == null) firingsPages[p] = page = new long[REC_PAT_SIZE];
+        int o = pid & REC_PAT_MASK;
+        long old = page[o];
+        trail.recordSlot(UndoTrail.ARR_FIRINGS, pid, old, 0L);
+        page[o] = Sat.add(old, delta);
     }
 
     private void rollback(int mark) {
@@ -6615,6 +10483,13 @@ public final class CraftPlannerV2<K> {
         private static final byte MAP = 0;
         private static final byte AVAILABILITY_MAP = 1;
         private static final byte MISSING_TOTAL = 2;
+        private static final byte ARR_BP_POOL = 3;
+        private static final byte ARR_STOCK_LEFT = 4;
+        private static final byte ARR_USED_STOCK = 5;
+        private static final byte ARR_MISSING = 6;
+        private static final byte ARR_GROSS_DEMAND = 7;
+        private static final byte ARR_RESERVED_SELF_SEEDS = 8;
+        private static final byte ARR_FIRINGS = 9;
         private static final int MAX_SEGMENT_CAPACITY = 1024;
 
         private Segment current = new Segment(16, null);
@@ -6632,6 +10507,16 @@ public final class CraftPlannerV2<K> {
             current.oldValues[offset] = old;
             current.oldStates[offset] = state;
             current.kinds[offset] = tracksAvailability ? AVAILABILITY_MAP : MAP;
+            offset++;
+            size++;
+        }
+
+        void recordSlot(byte kind, int slot, long oldVal, long oldState) {
+            ensureCapacity();
+            current.kinds[offset] = kind;
+            current.slots[offset] = slot;
+            current.oldLongs[offset] = oldVal;
+            current.oldStates[offset] = oldState;
             offset++;
             size++;
         }
@@ -6662,28 +10547,58 @@ public final class CraftPlannerV2<K> {
             }
             int index = --offset;
             size--;
+            byte kind = current.kinds[index];
+            long state = current.oldStates[index];
+            if (kind >= ARR_BP_POOL) {
+                int slot = current.slots[index];
+                long oldVal = current.oldLongs[index];
+                switch (kind) {
+                    case ARR_BP_POOL -> {
+                        bpPoolPages[slot >>> REC_ITEM_SHIFT][slot & REC_ITEM_MASK] = oldVal;
+                        availabilityState = state;
+                    }
+                    case ARR_STOCK_LEFT -> {
+                        stockLeftPages[slot >>> REC_ITEM_SHIFT][slot & REC_ITEM_MASK] = oldVal;
+                        availabilityState = state;
+                    }
+                    case ARR_USED_STOCK ->
+                            usedStockPages[slot >>> REC_ITEM_SHIFT][slot & REC_ITEM_MASK] = oldVal;
+                    case ARR_MISSING ->
+                            missingPages[slot >>> REC_ITEM_SHIFT][slot & REC_ITEM_MASK] = oldVal;
+                    case ARR_GROSS_DEMAND ->
+                            grossDemandPages[slot >>> REC_ITEM_SHIFT][slot & REC_ITEM_MASK] = oldVal;
+                    case ARR_RESERVED_SELF_SEEDS -> {
+                        reservedSelfSeedsPages[slot >>> REC_ITEM_SHIFT][slot & REC_ITEM_MASK] = oldVal;
+                        availabilityState = state;
+                    }
+                    case ARR_FIRINGS ->
+                            firingsPages[slot >>> REC_PAT_SHIFT][slot & REC_PAT_MASK] = oldVal;
+                    default -> throw new IllegalStateException("unknown undo kind: " + kind);
+                }
+                return;
+            }
+            if (kind == MISSING_TOTAL) {
+                missingTotal = state;
+                return;
+            }
             var map = (Map<Object, Long>) current.maps[index];
             Object key = current.keys[index];
             Long old = current.oldValues[index];
-            long state = current.oldStates[index];
-            byte kind = current.kinds[index];
             // Rolled-back branches must not remain reachable through reusable array capacity.
             current.maps[index] = null;
             current.keys[index] = null;
             current.oldValues[index] = null;
-            if (kind == MISSING_TOTAL) {
-                missingTotal = state;
-            } else {
-                if (old == null) map.remove(key);
-                else map.put(key, old);
-                if (kind == AVAILABILITY_MAP) availabilityState = state;
-            }
+            if (old == null) map.remove(key);
+            else map.put(key, old);
+            if (kind == AVAILABILITY_MAP) availabilityState = state;
         }
 
         private static final class Segment {
             final Object[] maps;
             final Object[] keys;
             final Long[] oldValues;
+            final int[] slots;
+            final long[] oldLongs;
             final long[] oldStates;
             final byte[] kinds;
             final Segment previous;
@@ -6693,6 +10608,8 @@ public final class CraftPlannerV2<K> {
                 maps = new Object[capacity];
                 keys = new Object[capacity];
                 oldValues = new Long[capacity];
+                slots = new int[capacity];
+                oldLongs = new long[capacity];
                 oldStates = new long[capacity];
                 kinds = new byte[capacity];
                 this.previous = previous;
@@ -6712,27 +10629,89 @@ public final class CraftPlannerV2<K> {
             List<K> replayOrder) {
     }
 
-    private record LowWidthComponent<K>(
-            List<K> items,
-            List<CraftPattern<K>> patterns,
-            Map<K, Long> externalDemand,
-            Map<K, Long> externalSupply,
-            Map<CraftPattern<K>, Set<K>> reusableByproducts,
-            int separatorWidth,
-            boolean hasSpeculativeByproducts,
-            boolean exactSolverEligible,
-            boolean requiresOrderedValidation,
-            boolean infeasibilityProof) {
+    private static final class LowWidthComponent<K> {
+        private final List<K> items;
+        private final List<CraftPattern<K>> patterns;
+        private final Map<K, Long> externalDemand;
+        private final Map<K, Long> externalSupply;
+        private final boolean hasComponentByproducts;
+        private final ByproductSchedule<K> byproductSchedule;
+        private Map<CraftPattern<K>, Set<K>> reusableByproducts;
+        private final int separatorWidth;
+        private final boolean hasSpeculativeByproducts;
+        private final boolean exactSolverEligible;
+        private final boolean requiresOrderedValidation;
+        private final boolean infeasibilityProof;
+
+        private LowWidthComponent(
+                List<K> items,
+                List<CraftPattern<K>> patterns,
+                Map<K, Long> externalDemand,
+                Map<K, Long> externalSupply,
+                boolean hasComponentByproducts,
+                ByproductSchedule<K> byproductSchedule,
+                int separatorWidth,
+                boolean hasSpeculativeByproducts,
+                boolean exactSolverEligible,
+                boolean requiresOrderedValidation,
+                boolean infeasibilityProof) {
+            this.items = items;
+            this.patterns = patterns;
+            this.externalDemand = externalDemand;
+            this.externalSupply = externalSupply;
+            this.hasComponentByproducts = hasComponentByproducts;
+            this.byproductSchedule = byproductSchedule;
+            this.separatorWidth = separatorWidth;
+            this.hasSpeculativeByproducts = hasSpeculativeByproducts;
+            this.exactSolverEligible = exactSolverEligible;
+            this.requiresOrderedValidation = requiresOrderedValidation;
+            this.infeasibilityProof = infeasibilityProof;
+        }
+
+        private List<K> items() { return items; }
+        private List<CraftPattern<K>> patterns() { return patterns; }
+        private Map<K, Long> externalDemand() { return externalDemand; }
+        private Map<K, Long> externalSupply() { return externalSupply; }
+        private int separatorWidth() { return separatorWidth; }
+        private boolean hasSpeculativeByproducts() { return hasSpeculativeByproducts; }
+        private boolean exactSolverEligible() { return exactSolverEligible; }
+        private boolean requiresOrderedValidation() { return requiresOrderedValidation; }
+        private boolean infeasibilityProof() { return infeasibilityProof; }
 
         private boolean reusesByproduct(CraftPattern<K> pattern, K key) {
-            return reusableByproducts.getOrDefault(pattern, Set.of()).contains(key);
+            if (!hasComponentByproducts) return false;
+            Map<CraftPattern<K>, Set<K>> map = reusableByproducts;
+            if (map == null) {
+                map = buildComponentByproducts();
+                reusableByproducts = map;
+            }
+            Set<K> keys = map.get(pattern);
+            return keys != null && keys.contains(key);
+        }
+
+        private Map<CraftPattern<K>, Set<K>> buildComponentByproducts() {
+            Set<K> itemSet = Sets.newHashSetWithExpectedSize(items.size());
+            itemSet.addAll(items);
+            IdentityHashMap<CraftPattern<K>, Set<K>> map = new IdentityHashMap<>();
+            boolean needsFreeze = false;
+            for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
+                CraftPattern<K> pattern = patterns.get(p);
+                var byproducts = pattern.byproducts();
+                for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                    K bpKey = byproducts.get(b).key();
+                    if (byproductSchedule.models(pattern, bpKey) && itemSet.contains(bpKey)) {
+                        needsFreeze |= addByproductKey(map, pattern, bpKey);
+                    }
+                }
+            }
+            return freezeByproductMap(map, needsFreeze);
         }
 
         private boolean reusesByproducts() {
             // Supply emitted by a deterministic pattern just outside this component is still
             // byproduct-sensitive: the fixed vector is valid only if full ordered validation can
             // actually expose that boundary credit before this component consumes it.
-            return !reusableByproducts.isEmpty() || !externalSupply.isEmpty();
+            return hasComponentByproducts || !externalSupply.isEmpty();
         }
     }
 
@@ -6764,7 +10743,9 @@ public final class CraftPlannerV2<K> {
             Set<K> unsafeItems) {
 
         private boolean reuses(CraftPattern<K> pattern, K key) {
-            return reusableByproducts.getOrDefault(pattern, Set.of()).contains(key);
+            if (reusableByproducts.isEmpty()) return false;
+            Set<K> keys = reusableByproducts.get(pattern);
+            return keys != null && keys.contains(key);
         }
 
         private boolean models(CraftPattern<K> pattern, K key) {
@@ -6773,11 +10754,13 @@ public final class CraftPlannerV2<K> {
         }
 
         private boolean isSpeculative(CraftPattern<K> pattern, K key) {
-            return speculativeByproducts.getOrDefault(pattern, Set.of()).contains(key);
+            if (speculativeByproducts.isEmpty()) return false;
+            Set<K> keys = speculativeByproducts.get(pattern);
+            return keys != null && keys.contains(key);
         }
 
         private boolean hasSpeculativeByproduct(CraftPattern<K> pattern) {
-            return !speculativeByproducts.getOrDefault(pattern, Set.of()).isEmpty();
+            return !speculativeByproducts.isEmpty() && speculativeByproducts.containsKey(pattern);
         }
 
         private boolean hasRelevantByproducts() {
@@ -6785,18 +10768,6 @@ public final class CraftPlannerV2<K> {
                     || !speculativeByproducts.isEmpty()
                     || !unsafeItems.isEmpty();
         }
-    }
-
-    private interface ScheduleNode<K> {
-    }
-
-    private record ScheduleItem<K>(K key) implements ScheduleNode<K> {
-    }
-
-    private record ByproductBarrier<K>(K key) implements ScheduleNode<K> {
-    }
-
-    private record ByproductLink<K>(CraftPattern<K> pattern, K output, K key) {
     }
 
     private record LowWidthSolve<K>(
@@ -6819,6 +10790,186 @@ public final class CraftPlannerV2<K> {
             LowWidthComponent<K> component, LowWidthSolve<K> solve) {
     }
 
+    /** Compact integer index for recursive fallback state, built lazily per replay order. */
+    private static final class RecursiveIndex<K> {
+        private final List<K> replayOrder;
+        private final Object[] items;
+        private final Map<K, Integer> itemToId;
+        private final List<CraftPattern<K>>[] patternsByItemId;
+        private final CraftPattern<K>[] patterns;
+        private final IdentityHashMap<CraftPattern<K>, Integer> patternToId;
+        private final int[] defaultPatternIdByItem;
+        private final int[][] patternInputRanks;
+
+        @SuppressWarnings("unchecked")
+        private RecursiveIndex(
+                List<K> replayOrder,
+                Set<K> allItems,
+                Map<K, List<CraftPattern<K>>> patternsByOutput,
+                Map<K, List<CraftPattern<K>>> capacityOrderByOutput,
+                int expectedPatternCount,
+                Map<K, Integer> baseItemToId,
+                Object[] baseItems,
+                List<CraftPattern<K>>[] basePatternsById,
+                List<CraftPattern<K>>[] baseCapacityOrderById) {
+            this.replayOrder = replayOrder;
+            int orderSize = replayOrder.size();
+            boolean reuseBase = baseItemToId != null && baseItems != null
+                    && basePatternsById != null && baseCapacityOrderById != null
+                    && baseItems.length == orderSize;
+            Map<K, Integer> itemMap;
+            ArrayList<K> extraItems = null;
+            ArrayList<K> itemList = null;
+            if (reuseBase) {
+                itemMap = baseItemToId;
+                if (allItems.size() > orderSize) {
+                    for (K key : allItems) {
+                        if (!itemMap.containsKey(key)) {
+                            if (extraItems == null) {
+                                itemMap = new HashMap<>(baseItemToId);
+                                extraItems = new ArrayList<>();
+                            }
+                            itemMap.put(key, orderSize + extraItems.size());
+                            extraItems.add(key);
+                        }
+                    }
+                }
+            } else {
+                itemList = new ArrayList<>(Math.max(orderSize, allItems.size()));
+                itemMap = Maps.newHashMapWithExpectedSize(Math.max(orderSize, allItems.size()));
+                for (int i = 0; i < orderSize; i++) {
+                    K key = replayOrder.get(i);
+                    itemMap.put(key, i);
+                    itemList.add(key);
+                }
+                if (allItems.size() > orderSize) {
+                    for (K key : allItems) {
+                        if (!itemMap.containsKey(key)) {
+                            itemMap.put(key, itemList.size());
+                            itemList.add(key);
+                        }
+                    }
+                }
+            }
+            IdentityHashMap<CraftPattern<K>, Integer> patMap =
+                    new IdentityHashMap<>(Math.max(16, expectedPatternCount));
+            ArrayList<CraftPattern<K>> patList = new ArrayList<>(Math.max(16, expectedPatternCount));
+            if (reuseBase) {
+                for (int i = 0; i < orderSize; i++) {
+                    List<CraftPattern<K>> ps = basePatternsById[i];
+                    for (int p = 0, pLen = ps.size(); p < pLen; p++) {
+                        CraftPattern<K> pattern = ps.get(p);
+                        if (!patMap.containsKey(pattern)) {
+                            patMap.put(pattern, patList.size());
+                            patList.add(pattern);
+                        }
+                        var inputs = pattern.inputs();
+                        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                            K key = inputs.get(s).key();
+                            if (!itemMap.containsKey(key)) {
+                                if (extraItems == null) {
+                                    itemMap = new HashMap<>(baseItemToId);
+                                    extraItems = new ArrayList<>();
+                                }
+                                itemMap.put(key, orderSize + extraItems.size());
+                                extraItems.add(key);
+                            }
+                        }
+                        var byproducts = pattern.byproducts();
+                        for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                            K key = byproducts.get(b).key();
+                            if (!itemMap.containsKey(key)) {
+                                if (extraItems == null) {
+                                    itemMap = new HashMap<>(baseItemToId);
+                                    extraItems = new ArrayList<>();
+                                }
+                                itemMap.put(key, orderSize + extraItems.size());
+                                extraItems.add(key);
+                            }
+                        }
+                    }
+                }
+                if (extraItems == null) {
+                    this.items = baseItems;
+                } else {
+                    Object[] merged = Arrays.copyOf(baseItems, orderSize + extraItems.size());
+                    for (int e = 0, eLen = extraItems.size(); e < eLen; e++) {
+                        merged[orderSize + e] = extraItems.get(e);
+                    }
+                    this.items = merged;
+                }
+            } else {
+                for (List<CraftPattern<K>> ps : patternsByOutput.values()) {
+                    for (int p = 0, pLen = ps.size(); p < pLen; p++) {
+                        CraftPattern<K> pattern = ps.get(p);
+                        if (!patMap.containsKey(pattern)) {
+                            patMap.put(pattern, patList.size());
+                            patList.add(pattern);
+                        }
+                        var inputs = pattern.inputs();
+                        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                            K key = inputs.get(s).key();
+                            if (!itemMap.containsKey(key)) {
+                                itemMap.put(key, itemList.size());
+                                itemList.add(key);
+                            }
+                        }
+                        var byproducts = pattern.byproducts();
+                        for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                            K key = byproducts.get(b).key();
+                            if (!itemMap.containsKey(key)) {
+                                itemMap.put(key, itemList.size());
+                                itemList.add(key);
+                            }
+                        }
+                    }
+                }
+                this.items = itemList.toArray();
+            }
+            this.itemToId = itemMap;
+            if (reuseBase) {
+                this.patternsByItemId = basePatternsById;
+            } else {
+                List<CraftPattern<K>>[] byId = (List<CraftPattern<K>>[]) new List<?>[orderSize];
+                for (int i = 0; i < orderSize; i++) {
+                    byId[i] = patternsByOutput.getOrDefault(replayOrder.get(i), List.of());
+                }
+                this.patternsByItemId = byId;
+            }
+            this.patterns = patList.toArray((CraftPattern<K>[]) new CraftPattern<?>[patList.size()]);
+            this.patternToId = patMap;
+            int[] defaultPid = new int[orderSize];
+            if (reuseBase) {
+                for (int i = 0; i < orderSize; i++) {
+                    List<CraftPattern<K>> ps = basePatternsById[i];
+                    if (ps.isEmpty()) {
+                        defaultPid[i] = -1;
+                    } else {
+                        CraftPattern<K> chosen = ps.size() == 1
+                                ? ps.get(0)
+                                : baseCapacityOrderById[i].get(0);
+                        defaultPid[i] = patMap.get(chosen).intValue();
+                    }
+                }
+            } else {
+                for (int i = 0; i < orderSize; i++) {
+                    K key = replayOrder.get(i);
+                    List<CraftPattern<K>> ps = patternsByOutput.getOrDefault(key, List.of());
+                    if (ps.isEmpty()) {
+                        defaultPid[i] = -1;
+                    } else {
+                        CraftPattern<K> chosen = ps.size() == 1
+                                ? ps.get(0)
+                                : capacityOrderByOutput.getOrDefault(key, ps).get(0);
+                        defaultPid[i] = patMap.get(chosen).intValue();
+                    }
+                }
+            }
+            this.defaultPatternIdByItem = defaultPid;
+            this.patternInputRanks = new int[this.patterns.length][];
+        }
+    }
+
     /** Frozen discovery for one orientation, with thread-confined, lazily published lookup tables. */
     private static final class PreparedGraph<K> {
         private final CraftGraph<K> graph;
@@ -6826,6 +10977,11 @@ public final class CraftPlannerV2<K> {
         private final Set<K> items;
         private final Set<K> cutOutputs;
         private final Map<K, List<CraftPattern<K>>> patternsByOutput;
+        private final Object[] orderItems;
+        private final Map<K, Integer> itemToId;
+        private final List<CraftPattern<K>>[] patternsById;
+        private final long[] capacityById;
+        private final List<CraftPattern<K>>[] capacityOrderById;
         private final Map<CraftPattern<K>, Set<K>> uncutPositiveFeedbackOutputs;
         private final Map<CraftPattern<K>, Set<K>> suppressedPositiveFeedbackOutputs;
         private final Map<CraftPattern<K>, Map<K, Long>> linearContainerBootstrapReserves;
@@ -6835,12 +10991,26 @@ public final class CraftPlannerV2<K> {
         private final List<ConservativeFeedbackAnalysis.FallbackComponent<K>>
                 canonicalFeedbackFallbackComponents;
         private final boolean seedOrdered;
+        private final boolean hasSelfReturnedSeeds;
         private final Set<K> seedOrderedDependencyCone;
         private final Map<K, Long> capacity;
         private final IdentityHashMap<CraftPattern<K>, Long> capacityScoreByPattern;
         private final Map<K, List<CraftPattern<K>>> capacityOrderByOutput;
         private final Map<CraftPattern<K>, Map<K, Long>> directRawConsumablesByPattern;
         private Map<CraftPattern<K>, Integer> materialFootprintByPattern;
+        /** Lazy per-order-id static feature caches (never trigger materialFootprints eagerly). */
+        private byte[] contendedById;
+        private List<CraftPattern<K>>[] distinctBranchesById;
+        private int[] distinctPrunedById;
+        private Object[][] sharedDiagnosticInputsByDistinctId;
+        private Object[][] sharedDiagnosticInputsByPatternId;
+        private final boolean replayOrderMatchesOrder;
+        private Object[] replayItems;
+        private Map<K, Integer> replayItemToId;
+        private List<CraftPattern<K>>[] replayPatternsById;
+        private List<CraftPattern<K>>[] replayCapacityOrderById;
+        private int[] replayToOrderId;
+        private RecursiveIndex<K> recursiveIndex;
         private final ByproductSchedule<K> byproductSchedule;
         private final int patternCount;
         private final int inputCount;
@@ -6852,6 +11022,11 @@ public final class CraftPlannerV2<K> {
                 Set<K> items,
                 Set<K> cutOutputs,
                 Map<K, List<CraftPattern<K>>> patternsByOutput,
+                Object[] orderItems,
+                Map<K, Integer> itemToId,
+                List<CraftPattern<K>>[] patternsById,
+                long[] capacityById,
+                List<CraftPattern<K>>[] capacityOrderById,
                 Map<CraftPattern<K>, Set<K>> uncutPositiveFeedbackOutputs,
                 Map<CraftPattern<K>, Set<K>> suppressedPositiveFeedbackOutputs,
                 Map<CraftPattern<K>, Map<K, Long>> linearContainerBootstrapReserves,
@@ -6861,6 +11036,7 @@ public final class CraftPlannerV2<K> {
                 List<ConservativeFeedbackAnalysis.FallbackComponent<K>>
                         canonicalFeedbackFallbackComponents,
                 boolean seedOrdered,
+                boolean hasSelfReturnedSeeds,
                 Set<K> seedOrderedDependencyCone,
                 Map<K, Long> capacity,
                 IdentityHashMap<CraftPattern<K>, Long> capacityScoreByPattern,
@@ -6875,6 +11051,11 @@ public final class CraftPlannerV2<K> {
             this.items = items;
             this.cutOutputs = cutOutputs;
             this.patternsByOutput = patternsByOutput;
+            this.orderItems = orderItems;
+            this.itemToId = itemToId;
+            this.patternsById = patternsById;
+            this.capacityById = capacityById;
+            this.capacityOrderById = capacityOrderById;
             this.uncutPositiveFeedbackOutputs = uncutPositiveFeedbackOutputs;
             this.suppressedPositiveFeedbackOutputs = suppressedPositiveFeedbackOutputs;
             this.linearContainerBootstrapReserves = linearContainerBootstrapReserves;
@@ -6884,6 +11065,7 @@ public final class CraftPlannerV2<K> {
             this.canonicalFeedbackFallbackComponents =
                     List.copyOf(canonicalFeedbackFallbackComponents);
             this.seedOrdered = seedOrdered;
+            this.hasSelfReturnedSeeds = hasSelfReturnedSeeds;
             this.seedOrderedDependencyCone = seedOrderedDependencyCone;
             this.capacity = capacity;
             this.capacityScoreByPattern = capacityScoreByPattern;
@@ -6893,6 +11075,240 @@ public final class CraftPlannerV2<K> {
             this.patternCount = patternCount;
             this.inputCount = inputCount;
             this.contendedOutputCount = contendedOutputCount;
+            List<K> ro = byproductSchedule.order();
+            boolean sameOrder = orderItems != null && ro.size() == orderItems.length;
+            if (sameOrder) {
+                for (int i = 0, len = ro.size(); i < len; i++) {
+                    if (ro.get(i) != orderItems[i]) {
+                        sameOrder = false;
+                        break;
+                    }
+                }
+            }
+            this.replayOrderMatchesOrder = sameOrder;
+        }
+
+        @SuppressWarnings("unchecked")
+        private void ensureReplayIndex() {
+            if (replayOrderMatchesOrder || replayItemToId != null) return;
+            List<K> ro = byproductSchedule.order();
+            int len = ro.size();
+            Object[] rItems = new Object[len];
+            Map<K, Integer> rIds = Maps.newHashMapWithExpectedSize(len);
+            List<CraftPattern<K>>[] rPatterns = (List<CraftPattern<K>>[]) new List<?>[len];
+            List<CraftPattern<K>>[] rCapOrder = (List<CraftPattern<K>>[]) new List<?>[len];
+            int[] toOrder = new int[len];
+            for (int i = 0; i < len; i++) {
+                K key = ro.get(i);
+                rItems[i] = key;
+                rIds.put(key, i);
+                Integer oid = itemToId != null ? itemToId.get(key) : null;
+                if (oid != null) {
+                    int idx = oid.intValue();
+                    toOrder[i] = idx;
+                    rPatterns[i] = patternsById[idx];
+                    rCapOrder[i] = capacityOrderById != null ? capacityOrderById[idx] : patternsById[idx];
+                } else {
+                    toOrder[i] = -1;
+                    List<CraftPattern<K>> ps = patternsByOutput.getOrDefault(key, List.of());
+                    rPatterns[i] = ps;
+                    rCapOrder[i] = ps.size() < 2 ? ps : capacityOrderByOutput.getOrDefault(key, ps);
+                }
+            }
+            this.replayItems = rItems;
+            this.replayItemToId = rIds;
+            this.replayPatternsById = rPatterns;
+            this.replayCapacityOrderById = rCapOrder;
+            this.replayToOrderId = toOrder;
+        }
+
+        private Object[] replayItems() {
+            if (replayOrderMatchesOrder) return orderItems;
+            ensureReplayIndex();
+            return replayItems;
+        }
+
+        private Map<K, Integer> replayItemToId() {
+            if (replayOrderMatchesOrder) return itemToId;
+            ensureReplayIndex();
+            return replayItemToId;
+        }
+
+        private List<CraftPattern<K>>[] replayPatternsById() {
+            if (replayOrderMatchesOrder) return patternsById;
+            ensureReplayIndex();
+            return replayPatternsById;
+        }
+
+        private List<CraftPattern<K>>[] replayCapacityOrderById() {
+            if (replayOrderMatchesOrder) return capacityOrderById;
+            ensureReplayIndex();
+            return replayCapacityOrderById;
+        }
+
+        private int[] replayToOrderId() {
+            if (replayOrderMatchesOrder) return null;
+            ensureReplayIndex();
+            return replayToOrderId;
+        }
+
+        private boolean isContendedOutputByOrderId(int orderId) {
+            List<CraftPattern<K>> ps = patternsById[orderId];
+            if (ps.size() < 2) return false;
+            byte[] cache = contendedById;
+            if (cache != null) {
+                byte cached = cache[orderId];
+                if (cached != 0) return cached == 2;
+            }
+            Map<CraftPattern<K>, Integer> footprints = materialFootprints();
+            if (footprints.isEmpty()) return true;
+            boolean contended = false;
+            Integer first = footprints.get(ps.get(0));
+            if (first == null) {
+                contended = true;
+            } else {
+                for (int i = 1, size = ps.size(); i < size; i++) {
+                    Integer fp = footprints.get(ps.get(i));
+                    if (fp == null || !first.equals(fp)) {
+                        contended = true;
+                        break;
+                    }
+                }
+            }
+            if (cache == null) {
+                cache = new byte[patternsById.length];
+                contendedById = cache;
+            }
+            cache[orderId] = (byte) (contended ? 2 : 1);
+            return contended;
+        }
+
+        @SuppressWarnings("unchecked")
+        private List<CraftPattern<K>> distinctMaterialBranchesByOrderId(
+                int orderId, DiagnosticsCollector diagnostics) {
+            List<CraftPattern<K>> ordered = capacityOrderById != null
+                    ? capacityOrderById[orderId]
+                    : patternsById[orderId];
+            int size = ordered.size();
+            if (size < 2) return ordered;
+            List<CraftPattern<K>>[] cache = distinctBranchesById;
+            if (cache != null) {
+                List<CraftPattern<K>> cached = cache[orderId];
+                if (cached != null) {
+                    diagnostics.recordEquivalentRoutesPruned(distinctPrunedById[orderId]);
+                    return cached;
+                }
+            }
+            Map<CraftPattern<K>, Integer> footprints = materialFootprints();
+            if (footprints.isEmpty()) return ordered;
+            List<CraftPattern<K>> distinct;
+            if (size <= 16) {
+                int[] seen = new int[size];
+                int seenCount = 0;
+                List<CraftPattern<K>> filtered = null;
+                for (int i = 0; i < size; i++) {
+                    CraftPattern<K> pattern = ordered.get(i);
+                    Integer fpObj = footprints.get(pattern);
+                    boolean keep;
+                    if (fpObj == null) {
+                        keep = true;
+                    } else {
+                        int fp = fpObj.intValue();
+                        keep = true;
+                        for (int j = 0; j < seenCount; j++) {
+                            if (seen[j] == fp) {
+                                keep = false;
+                                break;
+                            }
+                        }
+                        if (keep) seen[seenCount++] = fp;
+                    }
+                    if (keep) {
+                        if (filtered != null) filtered.add(pattern);
+                    } else if (filtered == null) {
+                        filtered = new ArrayList<>(size - 1);
+                        for (int k = 0; k < i; k++) filtered.add(ordered.get(k));
+                    }
+                }
+                distinct = filtered == null ? ordered : List.copyOf(filtered);
+            } else {
+                Set<Integer> seen = Sets.newHashSetWithExpectedSize(size);
+                List<CraftPattern<K>> filtered = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) {
+                    CraftPattern<K> pattern = ordered.get(i);
+                    Integer fp = footprints.get(pattern);
+                    if (fp == null || seen.add(fp)) {
+                        filtered.add(pattern);
+                    }
+                }
+                distinct = filtered.size() == size ? ordered : List.copyOf(filtered);
+            }
+            int pruned = size - distinct.size();
+            if (cache == null) {
+                cache = (List<CraftPattern<K>>[]) new List<?>[patternsById.length];
+                distinctBranchesById = cache;
+                distinctPrunedById = new int[patternsById.length];
+            }
+            cache[orderId] = distinct;
+            distinctPrunedById[orderId] = pruned;
+            diagnostics.recordEquivalentRoutesPruned(pruned);
+            return distinct;
+        }
+
+        private Object[] sharedDiagnosticInputsForDistinct(int orderId, List<CraftPattern<K>> routes) {
+            Object[][] cache = sharedDiagnosticInputsByDistinctId;
+            if (cache != null) {
+                Object[] cached = cache[orderId];
+                if (cached != null) return cached;
+            }
+            Object[] computed = computeSharedDiagnosticInputs(routes);
+            if (cache == null) {
+                cache = new Object[patternsById.length][];
+                sharedDiagnosticInputsByDistinctId = cache;
+            }
+            cache[orderId] = computed;
+            return computed;
+        }
+
+        private Object[] sharedDiagnosticInputsForPatterns(int orderId, List<CraftPattern<K>> routes) {
+            Object[][] cache = sharedDiagnosticInputsByPatternId;
+            if (cache != null) {
+                Object[] cached = cache[orderId];
+                if (cached != null) return cached;
+            }
+            Object[] computed = computeSharedDiagnosticInputs(routes);
+            if (cache == null) {
+                cache = new Object[patternsById.length][];
+                sharedDiagnosticInputsByPatternId = cache;
+            }
+            cache[orderId] = computed;
+            return computed;
+        }
+
+        private RecursiveIndex<K> recursiveIndex(List<K> replayOrder) {
+            RecursiveIndex<K> cached = recursiveIndex;
+            if (cached == null || cached.replayOrder != replayOrder) {
+                Map<K, Integer> baseIds = null;
+                Object[] baseIt = null;
+                List<CraftPattern<K>>[] basePats = null;
+                List<CraftPattern<K>>[] baseCapOrd = null;
+                if (replayOrder == order && itemToId != null) {
+                    baseIds = itemToId;
+                    baseIt = orderItems;
+                    basePats = patternsById;
+                    baseCapOrd = capacityOrderById;
+                } else if (replayOrder == byproductSchedule.order() && itemToId != null) {
+                    baseIds = replayItemToId();
+                    baseIt = replayItems();
+                    basePats = replayPatternsById();
+                    baseCapOrd = replayCapacityOrderById();
+                }
+                cached = new RecursiveIndex<>(
+                        replayOrder, items, patternsByOutput, capacityOrderByOutput, patternCount,
+                        baseIds, baseIt, basePats, baseCapOrd);
+                recursiveIndex = cached;
+            }
+            return cached;
         }
 
         private Map<CraftPattern<K>, Integer> materialFootprints() {

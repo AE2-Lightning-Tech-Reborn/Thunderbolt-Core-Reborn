@@ -3147,4 +3147,51 @@ class CraftPlannerV2Test {
         assertEquals(3L, plan.usedStock().get("gem"));
         assertTrue(plan.missing().isEmpty());
     }
+
+    @Test
+    void sortHotRoutesDescendingIsStrictlyStableForSmallAndLargeFanout() {
+        for (int n : new int[] {6, 48}) {
+            List<CraftPattern<String>> routes = new ArrayList<>(n);
+            long[] scores = new long[n];
+            for (int i = 0; i < n; i++) {
+                routes.add(new CraftPattern<>("T", 1, List.of(CraftInput.of("R" + i, 1)), "r" + i));
+                scores[i] = (i % 5) * 10L;
+            }
+            List<CraftPattern<String>> sorted = CraftPlannerV2.sortHotRoutesDescending(
+                    routes, scores.clone(), n);
+            assertEquals(n, sorted.size());
+            // Reference stable sort descending by original score
+            List<Integer> expectedIdx = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) expectedIdx.add(i);
+            expectedIdx.sort((a, b) -> Long.compare(scores[b], scores[a]));
+            for (int i = 0; i < n; i++) {
+                org.junit.jupiter.api.Assertions.assertSame(routes.get(expectedIdx.get(i)), sorted.get(i),
+                        "stable order mismatch at n=" + n + " index=" + i);
+            }
+        }
+    }
+
+    @Test
+    void hotRouteOrderRefreshesCapacityAcrossPoolChangesAndPreservesTieAndCutoffSemantics() {
+        // Hot intermediate H has two materially distinct routes (from A and from B).
+        // Two parents P1, P2 force H to become hot and re-rank after earlier branch consumes A.
+        CraftPattern<String> hFromA = new CraftPattern<>("H", 1, List.of(CraftInput.of("A", 1)), "hA");
+        CraftPattern<String> hFromB = new CraftPattern<>("H", 1, List.of(CraftInput.of("B", 1)), "hB");
+        CraftPattern<String> hFromC = new CraftPattern<>("H", 1, List.of(CraftInput.of("C", 1)), "hC");
+        CraftPattern<String> target1 = new CraftPattern<>(
+                "T", 1, List.of(CraftInput.of("A", 5), CraftInput.of("H", 2), CraftInput.of("FAIL", 1)), "t1");
+        CraftPattern<String> target2 = new CraftPattern<>(
+                "T", 1, List.of(CraftInput.of("A", 4), CraftInput.of("H", 2)), "t2");
+        CraftGraph<String> graph = CraftGraph.<String>builder()
+                .pattern(hFromA).pattern(hFromB).pattern(hFromC)
+                .pattern(target1).pattern(target2)
+                .stock("A", 4).stock("B", 2).stock("C", 0)
+                .build();
+        CraftPlan<String> plan = CraftPlannerV2.plan(graph, "T", 1);
+        assertTrue(plan.feasible(), plan.toString());
+        assertEquals(2L, firingsOf(plan, hFromB));
+        assertEquals(0L, firingsOf(plan, hFromA));
+        assertEquals(4L, plan.usedStock().get("A"));
+        assertEquals(2L, plan.usedStock().get("B"));
+    }
 }

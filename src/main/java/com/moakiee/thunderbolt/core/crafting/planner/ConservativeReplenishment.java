@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Maps;
+
 import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -16,20 +18,19 @@ import java.util.Map;
  * a catalyst, host-private pool or cut feedback arc as an ordinary consumable.
  */
 final class ConservativeReplenishment<K> {
-    private static final BigInteger EXECUTABLE_LIMIT = BigInteger.valueOf(Sat.SAT);
     private final CraftGraph<K> graph;
     private final List<K> order;
-    private final Map<K, CraftPattern<K>> routes;
+    private final CraftPattern<K>[] routesById;
     private final Map<K, BigInteger> resourceWeights;
     private final BigInteger stockCost;
     private final boolean ignoresByproducts;
 
     private ConservativeReplenishment(
-            CraftGraph<K> graph, List<K> order, Map<K, CraftPattern<K>> routes,
+            CraftGraph<K> graph, List<K> order, CraftPattern<K>[] routesById,
             Map<K, BigInteger> resourceWeights, boolean ignoresByproducts) {
         this.graph = graph;
         this.order = order;
-        this.routes = Map.copyOf(routes);
+        this.routesById = routesById;
         this.resourceWeights = Map.copyOf(resourceWeights);
         this.ignoresByproducts = ignoresByproducts;
         BigInteger stockCost = BigInteger.ZERO;
@@ -56,7 +57,54 @@ final class ConservativeReplenishment<K> {
         return compile(graph, order, patterns, false, true);
     }
 
-    /** Fixed-DAG proposal used by the sparse certificate path; state inputs are certified later. */
+    /**
+     * Single-pass compilation for a prepared orientation: reuses {@code itemToId} and
+     * {@code patternsById} for {@code order}, checks every retained candidate for byproducts, and
+     * computes {@link RawResourcePotential} only when no retained candidate carries byproducts.
+     */
+    @SuppressWarnings("unchecked")
+    static <K> ConservativeReplenishment<K> compileOrIgnoreByproducts(
+            CraftGraph<K> graph, List<K> order, Map<K, List<CraftPattern<K>>> patterns,
+            Map<K, Integer> itemToId, List<CraftPattern<K>>[] patternsById) {
+        int n = order.size();
+        if (itemToId == null || patternsById == null || patternsById.length != n) {
+            ConservativeReplenishment<K> strict = compile(graph, order, patterns, true, false);
+            return strict != null ? strict : compile(graph, order, patterns, false, true);
+        }
+        long[] costs = new long[n];
+        CraftPattern<K>[] routesById = (CraftPattern<K>[]) new CraftPattern<?>[n];
+        boolean sawByproduct = false;
+        for (int i = n - 1; i >= 0; i--) {
+            PlanningCancellation.check();
+            List<CraftPattern<K>> alternatives = patternsById[i];
+            if (alternatives == null || alternatives.isEmpty()) {
+                costs[i] = 1L;
+                continue;
+            }
+            CraftPattern<K> best = null;
+            long bestCost = Long.MAX_VALUE;
+            for (int p = 0, pLen = alternatives.size(); p < pLen; p++) {
+                CraftPattern<K> pattern = alternatives.get(p);
+                if (!pattern.byproducts().isEmpty()) {
+                    sawByproduct = true;
+                }
+                long cost = patternUnitCost(pattern, i, itemToId, costs, true, false);
+                if (cost < 0L) {
+                    return null;
+                }
+                if (best == null || cost < bestCost) {
+                    best = pattern;
+                    bestCost = cost;
+                }
+            }
+            routesById[i] = best;
+            costs[i] = bestCost;
+        }
+        Map<K, BigInteger> weights = sawByproduct ? Map.of() : RawResourcePotential.weights(order, patterns);
+        return new ConservativeReplenishment<>(graph, List.copyOf(order), routesById, weights, sawByproduct);
+    }
+
+    /** Fixed-DAG proposal whose state inputs must be certified by the caller. */
     static <K> ConservativeReplenishment<K> compileIgnoringByproductsWithStateInputs(
             CraftGraph<K> graph, List<K> order, Map<K, List<CraftPattern<K>>> patterns) {
         return compile(graph, order, patterns, false, true, true);
@@ -68,51 +116,82 @@ final class ConservativeReplenishment<K> {
         return compile(graph, order, patterns, resourceBound, ignoreByproducts, false);
     }
 
+    @SuppressWarnings("unchecked")
     private static <K> ConservativeReplenishment<K> compile(
             CraftGraph<K> graph, List<K> order, Map<K, List<CraftPattern<K>>> patterns,
             boolean resourceBound, boolean ignoreByproducts, boolean allowStateInputs) {
-        var position = new HashMap<K, Integer>();
-        for (int i = 0; i < order.size(); i++) position.put(order.get(i), i);
-        var costs = new HashMap<K, Long>();
-        var routes = new HashMap<K, CraftPattern<K>>();
-        for (int i = order.size() - 1; i >= 0; i--) {
+        int n = order.size();
+        Map<K, Integer> position = Maps.newHashMapWithExpectedSize(n);
+        for (int i = 0; i < n; i++) position.put(order.get(i), i);
+        long[] costs = new long[n];
+        CraftPattern<K>[] routesById = (CraftPattern<K>[]) new CraftPattern<?>[n];
+        for (int i = n - 1; i >= 0; i--) {
             PlanningCancellation.check();
             K output = order.get(i);
-            var alternatives = patterns.getOrDefault(output, List.of());
+            List<CraftPattern<K>> alternatives = patterns.getOrDefault(output, List.of());
             if (alternatives.isEmpty()) {
-                costs.put(output, 1L);
+                costs[i] = 1L;
                 continue;
             }
             CraftPattern<K> best = null;
             long bestCost = Long.MAX_VALUE;
-            for (var pattern : alternatives) {
-                if ((!ignoreByproducts && !pattern.byproducts().isEmpty())
-                        || pattern.exactOutputAmount().compareTo(EXECUTABLE_LIMIT) >= 0) return null;
-                long cost = 0L;
-                for (var input : pattern.inputs()) {
-                    if ((!allowStateInputs && input.returned()
-                                    && input.uses() == CraftInput.INFINITE_USES)
-                            || (!ignoreByproducts && input.remainder() != null)
-                            || (!allowStateInputs && input.reusableStockSource() != null)
-                            || input.exactAmount().compareTo(EXECUTABLE_LIMIT) >= 0
-                            || !input.exactAmount().equals(BigInteger.valueOf(input.amount()))
-                            || position.getOrDefault(input.key(), -1) <= i) {
-                        return null;
-                    }
-                    cost = Sat.add(cost, Sat.mul(costs.get(input.key()), input.amount()));
+            for (int p = 0, pLen = alternatives.size(); p < pLen; p++) {
+                CraftPattern<K> pattern = alternatives.get(p);
+                if (!ignoreByproducts && !pattern.byproducts().isEmpty()) {
+                    return null;
                 }
-                // Stable integer cost is only a heuristic; the policy's execution is checked exactly.
-                cost = Sat.ceilDiv(cost, pattern.outputAmount());
+                long cost = patternUnitCost(pattern, i, position, costs, ignoreByproducts, allowStateInputs);
+                if (cost < 0L) {
+                    return null;
+                }
                 if (best == null || cost < bestCost) {
                     best = pattern;
                     bestCost = cost;
                 }
             }
-            routes.put(output, best);
-            costs.put(output, bestCost);
+            routesById[i] = best;
+            costs[i] = bestCost;
         }
-        return new ConservativeReplenishment<>(graph, List.copyOf(order), routes,
+        return new ConservativeReplenishment<>(graph, List.copyOf(order), routesById,
                 resourceBound ? RawResourcePotential.weights(order, patterns) : Map.of(), ignoreByproducts);
+    }
+
+    private static <K> long patternUnitCost(
+            CraftPattern<K> pattern, int outputPos, Map<K, Integer> position, long[] costs,
+            boolean ignoreByproducts, boolean allowStateInputs) {
+        if (!isExecutableOutput(pattern.exactOutputAmount())) {
+            return -1L;
+        }
+        long cost = 0L;
+        List<CraftInput<K>> inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
+            if ((!allowStateInputs && input.returned() && input.uses() == CraftInput.INFINITE_USES)
+                    || (!ignoreByproducts && input.remainder() != null)
+                    || (!allowStateInputs && input.reusableStockSource() != null)
+                    || !isExecutableInput(input.exactAmount(), input.amount())) {
+                return -1L;
+            }
+            Integer posObj = position.get(input.key());
+            if (posObj == null) {
+                return -1L;
+            }
+            int pos = posObj.intValue();
+            if (pos <= outputPos) {
+                return -1L;
+            }
+            cost = Sat.add(cost, Sat.mul(costs[pos], input.amount()));
+        }
+        // Stable integer cost is only a heuristic; the policy's execution is checked exactly.
+        return Sat.ceilDiv(cost, pattern.outputAmount());
+    }
+
+    private static boolean isExecutableOutput(BigInteger exact) {
+        return exact.bitLength() <= 62 && exact.longValue() < Sat.SAT;
+    }
+
+    private static boolean isExecutableInput(BigInteger exact, long bounded) {
+        return bounded < Sat.SAT && exact.bitLength() <= 62 && exact.longValue() == bounded;
     }
 
     boolean ignoresByproducts() { return ignoresByproducts; }
@@ -174,8 +253,9 @@ final class ConservativeReplenishment<K> {
         var gross = new HashMap<K, Long>();
         need.put(target, BigInteger.valueOf(amount));
         int processed = 0;
-        for (K item : order) {
+        for (int i = 0, len = order.size(); i < len; i++) {
             PlanningCancellation.check();
+            K item = order.get(i);
             BigInteger demand = need.getOrDefault(item, BigInteger.ZERO);
             if (demand.signum() <= 0) continue;
             processed++;
@@ -186,7 +266,7 @@ final class ConservativeReplenishment<K> {
             if (drawn.signum() > 0) used.put(item, drawn.longValueExact());
             demand = demand.subtract(drawn);
             if (demand.signum() == 0) continue;
-            var route = routes.get(item);
+            CraftPattern<K> route = routesById[i];
             if (route == null) {
                 missing.put(item, demand.longValueExact());
                 continue;
@@ -226,7 +306,7 @@ final class ConservativeReplenishment<K> {
                     for (var input : selected.inputs()) {
                         BigInteger next = need.getOrDefault(input.key(), BigInteger.ZERO)
                                 .add(requiredUnits(input, selectedTimes));
-                        if (next.compareTo(EXECUTABLE_LIMIT) >= 0) return null;
+                        if (!isExecutableOutput(next)) return null;
                         need.put(input.key(), next);
                     }
                     demand = demand.subtract(largestSupply);
@@ -238,7 +318,7 @@ final class ConservativeReplenishment<K> {
             for (var input : route.inputs()) {
                 BigInteger next = need.getOrDefault(input.key(), BigInteger.ZERO)
                         .add(requiredUnits(input, times));
-                if (next.compareTo(EXECUTABLE_LIMIT) >= 0) return null;
+                if (!isExecutableOutput(next)) return null;
                 need.put(input.key(), next);
             }
         }

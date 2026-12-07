@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import static org.junit.jupiter.api.Assertions.*;
+
 import java.util.*;
 import java.lang.reflect.*;
 import java.util.function.ToLongFunction;
@@ -17,6 +19,9 @@ class CapacityGroupOrderTest {
         var planner = ctor.newInstance(CraftGraph.<Integer>builder().build(), 1, null, null, diag);
         var method = plannerClass.getDeclaredMethod("groupedCapacityOrder", List.class, ToLongFunction.class, ToLongFunction.class);
         method.setAccessible(true);
+        var diagnosticRoute = plannerClass.getDeclaredMethod("diagnosticRoute", long.class, List.class);
+        diagnosticRoute.setAccessible(true);
+        var workspace = new CapacityRouteOrder<Integer>();
         var random = new Random(2026100127L);
         long[] values = {0, 1, 2, 7, 11, Long.MAX_VALUE / 2, Long.MAX_VALUE};
         int samples = 2048;
@@ -57,9 +62,47 @@ class CapacityGroupOrderTest {
             @SuppressWarnings("unchecked")
             var actual = (List<CraftPattern<Integer>>) method.invoke(planner, patterns, capacity, stocked);
             if (!patterns.equals(before) || actual.size() != size) throw new AssertionError("mutation " + sample);
+            var repair = CapacityRouteOrder.smallOrder(patterns, capacity);
+            if (repair == null) repair = workspace.repairOrder(patterns, capacity, stocked);
             for (int i = 0; i < size; i++) {
-                if (actual.get(i) != patterns.get(expected.get(i))) throw new AssertionError("order " + sample + "/" + i);
+                var route = patterns.get(expected.get(i));
+                assertSame(route, actual.get(i));
+                assertSame(route, repair.get(i));
             }
+            if (size > 0) assertSame(actual.get(0), diagnosticRoute.invoke(planner, 1L, repair));
         }
     }
+
+    @Test void repeatedOrderSharesOnlySourceMembershipAndRescoresBothCapacities() {
+        var source = new Object();
+        var a = new CraftPattern<>(99, 1, List.of(), source);
+        var b = new CraftPattern<>(99, 1, List.of(), source);
+        var singleton = new CraftPattern<>(99, 1, List.of(), new Object());
+        var unownedA = new CraftPattern<>(99, 1, List.of(), null);
+        var unownedB = new CraftPattern<>(99, 1, List.of(), null);
+        var routes = List.of(a, singleton, b, unownedA, unownedB, b);
+        var total = new IdentityHashMap<>(Map.of(a, 8L, b, 4L, singleton, 7L, unownedA, 5L, unownedB, 0L));
+        var stock = new IdentityHashMap<>(Map.of(a, 0L, b, 4L, singleton, 0L, unownedA, 0L, unownedB, 0L));
+        var workspace = new CapacityRouteOrder<Integer>();
+
+        var first = workspace.repairOrder(routes, total::get, stock::get);
+        assertSame(workspace, first);
+        assertEquals(List.of(b, b, a, singleton, unownedA, unownedB), first);
+        total.put(a, 1L);
+        total.put(b, 3L);
+        total.put(singleton, 12L);
+        total.put(unownedA, 4L);
+        total.put(unownedB, 4L);
+        stock.put(a, 1L);
+        stock.put(b, 0L);
+        var second = workspace.repairOrder(routes, total::get, stock::get);
+        assertSame(first, second);
+        assertEquals(List.of(singleton, unownedA, unownedB, a, b, b), second);
+
+        var reranked = new CapacityRouteOrder<Integer>();
+        var originalOrder = List.of(singleton, unownedA, unownedB, a, b, b);
+        assertSame(originalOrder, reranked.freeze(originalOrder, total::get, stock::get));
+        assertSame(originalOrder, workspace.repairOrder(originalOrder, total::get, stock::get));
+    }
+
 }

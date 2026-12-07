@@ -216,6 +216,289 @@ class FeasibleCostPropagationTest {
                 reused.propagate(reused.patterns(), true));
     }
 
+    @Test
+    void selfLoopAndGainCycleContractionWithZeroCostTagsProduceValidTightDualBound() throws Exception {
+        // Mirrors ATM's 4-node gain cycle with a zero-cost tag edge plus a self-consuming replication loop.
+        var graph = CraftGraph.<String>builder()
+                .stock("raw", 1000)
+                .pattern("S", 1, List.of(CraftInput.of("raw", 1)))
+                .pattern("S", 3, List.of(CraftInput.of("S", 1), CraftInput.of("raw", 1)))
+                .pattern("S", 2, List.of(CraftInput.of("S", 2), CraftInput.of("raw", 1))) // non-gain self-loop
+                .pattern("A", 8, List.of(CraftInput.of("B", 3)))
+                .pattern("B", 2, List.of(CraftInput.of("C", 1)))
+                .pattern("C", 1, List.of(CraftInput.of("S", 1), CraftInput.of("tagA", 4)))
+                .pattern(CraftPattern.tagConversion("A", "tagA", "tagA"))
+                .pattern(CraftPattern.weighted("A", 1, List.of(CraftInput.of("raw", 1)), List.of(), "boot", 100)) // bootstrap
+                .pattern("T", 1, List.of(CraftInput.of("A", 1)))
+                .build();
+        var harness = new Harness(graph);
+        Object prop = harness.propagate(harness.fullPatterns(), true);
+        assertEquals(true, field(prop, "freeSettled"));
+        double[] cost = (double[]) field(prop, "cost");
+        int sId = harness.keys.indexOf("S");
+        int aId = harness.keys.indexOf("A");
+        int tagAId = harness.keys.indexOf("tagA");
+        int tId = harness.keys.indexOf("T");
+        // S: 1 S + 1 raw -> 3 S has netOut = 2, execCost = 1 => c(S) = 0.5
+        assertEquals(0.5, cost[sId], 1e-9);
+        // 4-cycle: c(A) = (1 + 3*(1 + 1 + 0.5 + 4*c(A))/2) / 8 = (1 + 3.75 + 6*c(A))/8 => 0.25*c(A) = 4.75/8 => c(A) = 2.375
+        assertEquals(2.375, cost[aId], 1e-9);
+        // Zero-cost tag edge must satisfy strict tag <= member with zero tolerance.
+        assertTrue(cost[tagAId] <= cost[aId], "tag cost must not exceed member cost");
+        assertEquals(3.375, cost[tId], 1e-9);
+        long execBound = (Long) field(prop, "execBound");
+        // amount=100, c(T)=3.375 => lower bound ceil(337.5) = 338
+        assertEquals(338L, execBound);
+    }
+
+    @Test
+    void incrementalPriceRaiseMatchesFullRelaxationAcrossRandomGraphs() throws Exception {
+        var rng = new java.util.Random(20261127L);
+        for (int trial = 0; trial < 40; trial++) {
+            var builder = CraftGraph.<String>builder();
+            int nItems = 12;
+            for (int i = 0; i < nItems; i++) {
+                if (i >= nItems - 4 || rng.nextInt(3) == 0) builder.stock("I" + i, 5 + rng.nextInt(50));
+            }
+            for (int i = 0; i < nItems - 2; i++) {
+                int routes = 1 + rng.nextInt(3);
+                for (int r = 0; r < routes; r++) {
+                    int inCount = 1 + rng.nextInt(2);
+                    var inputs = new java.util.ArrayList<CraftInput<String>>();
+                    for (int k = 0; k < inCount; k++) {
+                        int src = Math.min(nItems - 1, i + 1 + rng.nextInt(Math.max(1, nItems - 1 - i)));
+                        inputs.add(CraftInput.of("I" + src, 1 + rng.nextInt(3)));
+                    }
+                    builder.pattern(CraftPattern.weighted("I" + i, 1 + rng.nextInt(4), inputs, List.of(),
+                            "p-" + i + "-" + r, 1 + rng.nextInt(5)));
+                }
+            }
+            // Add a tag edge and a self-consuming replication edge.
+            builder.pattern(CraftPattern.tagConversion("I" + (nItems - 3), "tagX", "tagX"));
+            builder.pattern("I0", 1, List.of(CraftInput.of("tagX", 1)));
+            builder.pattern("I1", 3, List.of(CraftInput.of("I1", 1), CraftInput.of("I" + (nItems - 1), 1)));
+            builder.pattern("T", 1, List.of(CraftInput.of("I0", 1)));
+            var graph = builder.build();
+
+            var harness = new Harness(graph);
+            Object prop = harness.propagate(harness.fullPatterns(), true);
+            set(harness.search, "global", prop);
+            int n = harness.keys.size();
+            Method newCache = harness.search.getClass().getDeclaredMethod("newPolicyCache");
+            newCache.setAccessible(true);
+            Object cache = newCache.invoke(harness.search);
+            Class<?> intBufClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$IntBuf");
+            var intBufCtor = intBufClass.getDeclaredConstructor();
+            intBufCtor.setAccessible(true);
+            Object raised = intBufCtor.newInstance();
+            Method raise = harness.search.getClass().getDeclaredMethod("raise",
+                    double[].class, java.util.Set.class, int.class, intBufClass);
+            raise.setAccessible(true);
+            Method policyInc = harness.search.getClass().getDeclaredMethod("policy",
+                    double[].class, cache.getClass(), intBufClass, boolean.class);
+            policyInc.setAccessible(true);
+            Method policyFull = harness.search.getClass().getDeclaredMethod("policy", double[].class);
+            policyFull.setAccessible(true);
+
+            double[] price = new double[n];
+            policyInc.invoke(harness.search, price, cache, null, true);
+            for (int round = 0; round < FeasibleConsumptionOptimizer.POLICY_ROUNDS - 1; round++) {
+                var overdrawn = new java.util.HashSet<String>();
+                for (int k = 0; k < 2; k++) overdrawn.add("I" + rng.nextInt(nItems));
+                boolean finite = (Boolean) raise.invoke(harness.search, price, overdrawn, round, raised);
+                policyInc.invoke(harness.search, price, cache, raised, finite);
+                double[] incCost = (double[]) field(cache, "cost");
+                // Independent full relaxation from scratch with the same price vector.
+                Method stockCost = harness.search.getClass().getDeclaredMethod("stockCost", double[].class);
+                stockCost.setAccessible(true);
+                double[] fullCost = (double[]) stockCost.invoke(harness.search, (Object) price);
+                Method relax = harness.search.getClass().getDeclaredMethod("relax",
+                        prop.getClass(), double.class, double[].class, int[].class);
+                relax.setAccessible(true);
+                relax.invoke(harness.search, prop, 1.0, fullCost, null);
+                for (int i = 0; i < n; i++) {
+                    if (Double.isInfinite(fullCost[i])) {
+                        assertTrue(Double.isInfinite(incCost[i]), "trial=" + trial + " round=" + round + " key=" + i);
+                    } else {
+                        assertEquals(fullCost[i], incCost[i], Math.max(1e-9, fullCost[i] * 1e-9),
+                                "trial=" + trial + " round=" + round + " key=" + i);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void localWorthwhileMatchesFullPropagateWorthwhileAcrossRegions() throws Exception {
+        var graph = CraftGraph.<String>builder()
+                .stock("raw", 50).stock("mid", 5)
+                .pattern("T", 1, List.of(CraftInput.of("A", 1)))
+                .pattern("T", 2, List.of(CraftInput.of("B", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("mid", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("raw", 2)))
+                .pattern("B", 1, List.of(CraftInput.of("raw", 3)))
+                .pattern("mid", 1, List.of(CraftInput.of("raw", 2)))
+                .pattern("T", 1, List.of(CraftInput.of("absent", 1)))
+                .build();
+        var initial = CraftPlannerV2.planDetailed(graph, "T", 10).plan();
+        var harness = new Harness(graph);
+        set(harness.search, "best", initial);
+        set(harness.search, "availableStock", false);
+        Method propagateStock = harness.search.getClass().getDeclaredMethod("propagateStock");
+        propagateStock.setAccessible(true);
+        propagateStock.invoke(harness.search);
+        Method worthwhile = harness.search.getClass().getDeclaredMethod("worthwhile",
+                Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Prop"));
+        worthwhile.setAccessible(true);
+        Method localWorthwhile = harness.search.getClass().getDeclaredMethod("localWorthwhile", int[].class);
+        localWorthwhile.setAccessible(true);
+        int[] all = harness.patterns();
+        for (int mask = 0; mask < (1 << all.length); mask++) {
+            int count = Integer.bitCount(mask);
+            int[] sub = new int[count];
+            for (int bit = 0, idx = 0; bit < all.length; bit++) if ((mask & (1 << bit)) != 0) sub[idx++] = all[bit];
+            Object prop = harness.propagate(sub, false);
+            boolean expected = (Boolean) field(prop, "targetAvailable") && (Boolean) worthwhile.invoke(harness.search, prop);
+            boolean actual = (Boolean) localWorthwhile.invoke(harness.search, (Object) sub);
+            assertEquals(expected, actual, "mask=" + mask);
+        }
+    }
+
+    @Test
+    void compactConsumerMetaRelaxationMatchesGenericAcrossAllPatternKindsAndTieBreaks() throws Exception {
+        var builder = CraftGraph.<String>builder()
+                .stock("raw", 1000)
+                .stock("raw2", 500)
+                .stock("cat", 1)
+                // META_TAG + tie-break on identical cost
+                .pattern(CraftPattern.tagConversion("raw", "tagRaw", "tag1"))
+                .pattern(CraftPattern.tagConversion("raw", "tagRaw", "tag2"))
+                // META_1IN_1OUT + tie-break
+                .pattern("u1", 1, List.of(CraftInput.of("raw", 1)))
+                .pattern("u1", 1, List.of(CraftInput.of("raw", 1)))
+                // META_1IN_AMT1 (yield > 1)
+                .pattern("decomp", 9, List.of(CraftInput.of("u1", 1)))
+                // META_MULTI_1OUT (1-in amt > 1, and multi-in out == 1)
+                .pattern("comp", 1, List.of(CraftInput.of("decomp", 9)))
+                .pattern("multi1", 1, List.of(CraftInput.of("u1", 1), CraftInput.of("raw2", 2)))
+                .pattern("multi1", 1, List.of(CraftInput.of("decomp", 1), CraftInput.of("raw2", 1)))
+                // META_ORDINARY (multi-in yield > 1, and stateful returned catalyst)
+                .pattern("multi4", 4, List.of(CraftInput.of("u1", 2), CraftInput.of("raw2", 1)))
+                .pattern("catOut", 1, List.of(CraftInput.of("u1", 1), CraftInput.returned("cat", 1)))
+                // META_GENERAL (execCost > 1, self-use replication, 4-node gain cycle)
+                .pattern(CraftPattern.weighted("weighted", 1, List.of(CraftInput.of("raw", 1)), List.of(), "w3", 3))
+                .pattern("self", 1, List.of(CraftInput.of("raw", 1)))
+                .pattern("self", 3, List.of(CraftInput.of("self", 1), CraftInput.of("raw", 1)))
+                .pattern("A", 8, List.of(CraftInput.of("B", 3)))
+                .pattern("B", 2, List.of(CraftInput.of("C", 1)))
+                .pattern("C", 1, List.of(CraftInput.of("self", 1), CraftInput.of("tagA", 4)))
+                .pattern(CraftPattern.tagConversion("A", "tagA", "tagA"))
+                .pattern(CraftPattern.weighted("A", 1, List.of(CraftInput.of("raw", 1)), List.of(), "boot", 100))
+                // Unfired pattern with missing input
+                .pattern("multi1", 1, List.of(CraftInput.of("u1", 1), CraftInput.of("absent", 1)))
+                .pattern("T", 1, List.of(
+                        CraftInput.of("tagRaw", 1), CraftInput.of("comp", 1), CraftInput.of("multi1", 1),
+                        CraftInput.of("multi4", 1), CraftInput.of("catOut", 1), CraftInput.of("weighted", 1),
+                        CraftInput.of("A", 1)));
+        // Pad consumer edge count above CONSUMER_META_MIN_EDGES (4,096) with mixed reachable patterns.
+        for (int i = 0; i < 4_200; i++) {
+            String k = "pad_" + i;
+            builder.pattern(CraftPattern.tagConversion("raw", "padTag_" + i, "pt_" + i));
+            builder.pattern(k, 1, List.of(CraftInput.of("padTag_" + i, 1)));
+            builder.pattern("T", 1, List.of(CraftInput.of(k, 1), CraftInput.of("absent_pad", 1)));
+        }
+        var graph = builder.build();
+        var compact = new Harness(graph);
+        int[] full = compact.fullPatterns();
+        Method fullTopo = compact.index.getClass().getDeclaredMethod("fullTopology");
+        fullTopo.setAccessible(true);
+        assertNotNull(field(fullTopo.invoke(compact.index), "consumerMeta"),
+                "large non-primary index must build compact consumerMeta");
+
+        Method stockBound = compact.search.getClass().getDeclaredMethod("stockBound",
+                Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Prop"));
+        stockBound.setAccessible(true);
+
+        for (boolean available : List.of(true, false)) {
+            var generic = new Harness(graph);
+            set(compact.search, "availableStock", available);
+            set(generic.search, "availableStock", available);
+            Object compactProp = compact.propagate(full, true);
+            assertNotNull(field(compactProp, "consumerMeta"));
+            // Cloned array does not match topology.patterns(), forcing relaxLoopGeneric.
+            Object genericProp = generic.propagate(full.clone(), true);
+            assertNull(field(genericProp, "consumerMeta"));
+            assertPropagationEquals(genericProp, compactProp);
+            assertEquals(stockBound.invoke(generic.search, genericProp),
+                    stockBound.invoke(compact.search, compactProp),
+                    "stockBound available=" + available);
+        }
+    }
+
+    @Test
+    void cancellationInsideCompactRelaxLoopCleansQueuedFlagsForNextPass() throws Exception {
+        var builder = CraftGraph.<String>builder().stock("raw", 1000);
+        builder.pattern("chain_0", 1, List.of(CraftInput.of("raw", 1)));
+        for (int i = 1; i < 5_000; i++) {
+            builder.pattern("chain_" + i, 1, List.of(CraftInput.of("chain_" + (i - 1), 1)));
+        }
+        builder.pattern("T", 1, List.of(CraftInput.of("chain_4999", 1)));
+        var graph = builder.build();
+
+        var harness = new Harness(graph);
+        int[] full = harness.fullPatterns();
+        var canceled = new java.util.concurrent.CancellationException("cancel compact relax");
+        int[] checks = {0};
+        var context = new com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext() {
+            @Override public long deadlineNanos() { return Long.MAX_VALUE; }
+            @Override public void report(com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot snapshot) {}
+            @Override public void checkpoint() {
+                if (++checks[0] == 1) throw canceled;
+            }
+        };
+        Object prop = harness.propagate(full, true);
+        assertNotNull(field(prop, "consumerMeta"));
+        Method relax = harness.search.getClass().getDeclaredMethod("relax", prop.getClass(),
+                double.class, double[].class, int[].class);
+        relax.setAccessible(true);
+        double[] cost = new double[harness.keys.size()];
+        Arrays.fill(cost, Double.POSITIVE_INFINITY);
+        cost[harness.keys.indexOf("raw")] = 0.0;
+        try (var ignored = PlanningCancellation.bind(context)) {
+            var err = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> relax.invoke(harness.search, prop, 1.0, cost, null));
+            assertSame(canceled, err.getCause());
+        }
+        boolean[] queued = (boolean[]) field(harness.search, "relaxationQueued");
+        for (int i = 0; i < queued.length; i++) {
+            assertFalse(queued[i], "stale queued flag at key " + i);
+        }
+        var fresh = new Harness(graph);
+        assertPropagationEquals(fresh.propagate(full.clone(), true), harness.propagate(full, true));
+    }
+
+    @Test
+    void smallGraphsAndPrimaryIndexSkipConsumerMetaAllocation() throws Exception {
+        var smallGraph = CraftGraph.<String>builder().stock("raw", 10)
+                .pattern("T", 1, List.of(CraftInput.of("raw", 1))).build();
+        var smallHarness = new Harness(smallGraph);
+        Method fullTopo = smallHarness.index.getClass().getDeclaredMethod("fullTopology");
+        fullTopo.setAccessible(true);
+        assertNull(field(fullTopo.invoke(smallHarness.index), "consumerMeta"));
+
+        var largeBuilder = CraftGraph.<String>builder().stock("raw", 10);
+        for (int i = 0; i < 4_200; i++) {
+            largeBuilder.pattern("T", 1, List.of(CraftInput.of("raw", 1), CraftInput.of("m_" + i, 1)));
+            largeBuilder.pattern("m_" + i, 1, List.of(CraftInput.of("raw", 1)));
+        }
+        var primaryCache = new FeasibleConsumptionOptimizer.IndexCache<String>(true);
+        Object primaryIndex = primaryCache.get(largeBuilder.build(), "T");
+        Method primaryFullTopo = primaryIndex.getClass().getDeclaredMethod("fullTopology");
+        primaryFullTopo.setAccessible(true);
+        assertNull(field(primaryFullTopo.invoke(primaryIndex), "consumerMeta"),
+                "primaryOnly index must not allocate consumerMeta");
+    }
+
     private static void assertPropagationEquals(Object expected, Object actual) throws Exception {
         for (String name : List.of("patterns", "consumerStart", "consumer", "order", "rank", "first", "argmin", "freeArgmin"))
             assertArrayEquals((int[]) field(expected, name), (int[]) field(actual, name), name);

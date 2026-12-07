@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Maps;
+
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 
 import java.math.BigInteger;
@@ -61,6 +63,10 @@ public final class CraftGraph<K> {
         return patternsByOutput.getOrDefault(key, List.of());
     }
 
+    Iterable<List<CraftPattern<K>>> outputRoutes() {
+        return patternsByOutput.values();
+    }
+
     /** Available amount of {@code key} in the snapshot (0 if none). */
     public BigInteger exactStock(K key) {
         Objects.requireNonNull(key);
@@ -120,7 +126,9 @@ public final class CraftGraph<K> {
 
     /** Read-only recipe projection over exactly the same inventory snapshot. */
     CraftGraph<K> withPatterns(Map<K, List<CraftPattern<K>>> selected) {
-        var frozen = new HashMap<K, List<CraftPattern<K>>>();
+        var frozen = selected.size() > 16
+                ? Maps.<K, List<CraftPattern<K>>>newHashMapWithExpectedSize(selected.size())
+                : new HashMap<K, List<CraftPattern<K>>>();
         boolean selectedByproducts = false;
         boolean selectedHostFeedbackSeeds = false;
         boolean selectedTagConversions = false;

@@ -26,12 +26,13 @@ final class SparseIntegerBounds {
         for (int variable = 0; variable < variables; variable++) incident.add(new ArrayList<>());
         long nonzeros = 0;
         for (var constraint : constraints) {
-            long[] coefficients = constraint.coefficients();
-            if (!budget.tryConsume(coefficients.length))
+            // Keep the same logical presolve charge for either row representation.
+            if (!budget.tryConsume(constraint.variableCount()))
                 return new Result(Status.BUDGET_EXHAUSTED, rows, lower, upper, 0);
             int count = 0;
             BigInteger gcd = BigInteger.ZERO;
-            for (long coefficient : coefficients) {
+            for (int term = 0; term < constraint.termCount(); term++) {
+                long coefficient = constraint.value(term);
                 if (coefficient != 0) {
                     count++;
                     gcd = gcd.gcd(BigInteger.valueOf(coefficient));
@@ -45,10 +46,12 @@ final class SparseIntegerBounds {
             int[] indices = new int[count];
             BigInteger[] values = new BigInteger[count];
             int next = 0;
-            for (int variable = 0; variable < variables; variable++) {
-                if (coefficients[variable] == 0) continue;
+            for (int term = 0; term < constraint.termCount(); term++) {
+                long coefficient = constraint.value(term);
+                if (coefficient == 0) continue;
+                int variable = constraint.column(term);
                 indices[next] = variable;
-                values[next] = BigInteger.valueOf(coefficients[variable]).divide(gcd);
+                values[next] = BigInteger.valueOf(coefficient).divide(gcd);
                 incident.get(variable).add(new Incidence(rows.size(), values[next]));
                 next++;
             }

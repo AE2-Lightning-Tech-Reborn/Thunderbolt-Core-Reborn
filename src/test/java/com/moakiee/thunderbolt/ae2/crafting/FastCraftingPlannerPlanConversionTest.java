@@ -96,6 +96,8 @@ class FastCraftingPlannerPlanConversionTest {
         assertFalse(attempt.plan().simulation());
         assertEquals(expectedUsed, attempt.plan().usedItems().get(A));
         assertEquals(expectedEmitted, attempt.plan().emittedItems().get(A));
+        // Two demand nodes, one firing and five requested units (one target plus four inputs).
+        assertEquals(17L + (long) Math.ceil(40.0 / A.getType().getAmountPerByte()), attempt.plan().bytes());
         assertTrue(attempt.plan().missingItems().isEmpty());
         assertEquals(1L, attempt.plan().patternTimes().get(source));
         assertEquals(stock, inventory.extract(A, Long.MAX_VALUE, Actionable.SIMULATE),
@@ -352,12 +354,12 @@ class FastCraftingPlannerPlanConversionTest {
     private static CraftingPlan convert(CraftPlan<AEKey> internal) throws Exception {
         Method method = FastCraftingPlanner.class.getDeclaredMethod(
                 "toAe2Plan", AEKey.class, long.class, CraftPlan.class,
-                boolean.class, boolean.class, Map.class, Map.class, Set.class,
+                boolean.class, boolean.class, Map.class, long.class, Set.class,
                 ChildCraftingSimulationState.class, CraftingStockPolicy.class);
         method.setAccessible(true);
         var snapshot = new ChildCraftingSimulationState(new EmptyInventory());
         return (CraftingPlan) method.invoke(
-                null, TARGET, 1L, internal, true, true, Map.of(), Map.of(), Set.of(), snapshot, null);
+                null, TARGET, 1L, internal, true, true, Map.of(), 0L, Set.of(), snapshot, null);
     }
 
     private record BatchPattern(AEKey output, long amount, IInput[] inputs) implements IPatternDetails {

@@ -38,15 +38,46 @@ final class BoundedIntegerLinearSolver {
         INTERNAL_ERROR
     }
 
-    record Constraint(long[] coefficients, long minimum) {
-        Constraint {
-            Objects.requireNonNull(coefficients, "coefficients");
-            coefficients = coefficients.clone();
+    static final class Constraint {
+        private final int variableCount;
+        private final int[] columns;
+        private final long[] values;
+        private final long minimum;
+
+        Constraint(long[] coefficients, long minimum) {
+            this(Objects.requireNonNull(coefficients, "coefficients").length, null, coefficients, minimum);
         }
 
-        @Override
-        public long[] coefficients() {
-            return coefficients.clone();
+        private Constraint(int variableCount, int[] columns, long[] values, long minimum) {
+            this.variableCount = variableCount;
+            this.columns = columns == null ? null : columns.clone();
+            this.values = values.clone();
+            this.minimum = minimum;
+        }
+
+        static Constraint sparse(int variableCount, int[] columns, long[] values, long minimum) {
+            if (columns.length != values.length) throw new IllegalArgumentException("mismatched terms");
+            int previous = -1;
+            for (int term = 0; term < columns.length; term++) {
+                int column = columns[term];
+                if (column <= previous || column >= variableCount || values[term] == 0)
+                    throw new IllegalArgumentException("sparse columns must be ordered and nonzero");
+                previous = column;
+            }
+            return new Constraint(variableCount, columns, values, minimum);
+        }
+
+        int variableCount() { return variableCount; }
+        int termCount() { return values.length; }
+        int column(int term) { return columns == null ? term : columns[term]; }
+        long value(int term) { return values[term]; }
+        long minimum() { return minimum; }
+
+        long[] coefficients() {
+            if (columns == null) return values.clone();
+            long[] dense = new long[variableCount];
+            for (int term = 0; term < columns.length; term++) dense[columns[term]] = values[term];
+            return dense;
         }
     }
 
@@ -111,7 +142,7 @@ final class BoundedIntegerLinearSolver {
 
         for (Constraint constraint : constraints) {
             PlanningCancellation.check();
-            if (constraint == null || constraint.coefficients.length != variableCount) {
+            if (constraint == null || constraint.variableCount() != variableCount) {
                 return result(Status.INVALID_INPUT, 0);
             }
         }

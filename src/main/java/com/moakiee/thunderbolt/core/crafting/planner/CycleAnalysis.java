@@ -1,13 +1,14 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Maps;
+
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,7 +45,9 @@ final class CycleAnalysis<K> {
     private static final int MAX_WEIGHT_BITS = 128;
 
     private final Map<K, Kind> kindByMember;
-    private final Map<K, Integer> ordinaryCutOrder;
+    private final boolean ordinary;
+    private final PrimaryInputIndex<K> index;
+    private final int[] componentIds;
     private final boolean singleCyclicComponent;
     private final Set<K> directlyReorientable;
     private final Map<K, Set<K>> membersByMember;
@@ -52,68 +55,72 @@ final class CycleAnalysis<K> {
     private CycleAnalysis(
             Map<K, Kind> kindByMember,
             Set<K> directlyReorientable,
-            Map<K, Set<K>> membersByMember, Map<K, Integer> ordinaryCutOrder) {
+            Map<K, Set<K>> membersByMember,
+            boolean singleCyclicComponent,
+            boolean ordinary,
+            PrimaryInputIndex<K> index,
+            int[] componentIds) {
         this.kindByMember = Map.copyOf(kindByMember);
-        this.ordinaryCutOrder = Map.copyOf(ordinaryCutOrder);
         this.directlyReorientable = Set.copyOf(directlyReorientable);
         this.membersByMember = Map.copyOf(membersByMember);
-        Set<K> firstComponent = null;
-        boolean multiple = false;
-        for (Set<K> component : membersByMember.values()) {
-            if (firstComponent == null) firstComponent = component;
-            else if (firstComponent != component) { multiple = true; break; }
-        }
-        singleCyclicComponent = !multiple;
+        this.singleCyclicComponent = singleCyclicComponent;
+        this.ordinary = ordinary;
+        this.index = index;
+        this.componentIds = componentIds;
     }
 
     static <K> CycleAnalysis<K> analyze(CraftGraph<K> graph, K target) {
-        Map<K, List<K>> adjacency = reachableAdjacency(graph, target);
-        Map<K, List<K>> reverse = reverse(adjacency);
-        List<K> finishOrder = finishOrder(adjacency);
+        return analyze(graph, ProducibleRouteOrder.buildStructuralIndex(graph, target, null));
+    }
 
-        Map<K, Kind> kinds = new HashMap<>();
-        Map<K, Set<K>> membersBySccMember = new HashMap<>();
-        Set<K> assigned = new HashSet<>();
-        for (int i = finishOrder.size() - 1; i >= 0; i--) {
-            K root = finishOrder.get(i);
-            if (!assigned.add(root)) continue;
-
-            Set<K> members = new LinkedHashSet<>();
-            Deque<K> stack = new ArrayDeque<>();
-            stack.push(root);
-            while (!stack.isEmpty()) {
-                K node = stack.pop();
-                members.add(node);
-                for (K previous : reverse.getOrDefault(node, List.of())) {
-                    if (assigned.add(previous)) stack.push(previous);
-                }
-            }
-
-            boolean selfLoop = members.size() == 1
-                    && adjacency.getOrDefault(root, List.of()).contains(root);
-            Kind kind = members.size() > 1 || selfLoop
-                    ? classify(graph, members)
-                    : Kind.ACYCLIC;
-            if (members.size() > 1 || selfLoop) {
-                Set<K> frozen = Set.copyOf(members);
-                for (K member : members) membersBySccMember.put(member, frozen);
-            }
-            for (K member : members) kinds.put(member, kind);
+    static <K> CycleAnalysis<K> analyze(
+            CraftGraph<K> graph, ProducibleRouteOrder.StructuralIndex<K> structural) {
+        PrimaryInputIndex<K> index = structural.index();
+        int[] componentIds = structural.cycleComponentIds();
+        boolean ordinary = !index.hasStatefulInputs;
+        if (!structural.hasCycles()) {
+            return new CycleAnalysis<>(Map.of(), Set.of(), Map.of(), true, ordinary, index, componentIds);
         }
-        Map<K, Integer> cutOrder = new LinkedHashMap<>();
-        boolean ordinary = true;
-        for (K key : adjacency.keySet()) {
-            cutOrder.put(key, cutOrder.size());
-            for (CraftPattern<K> pattern : graph.patternsFor(key)) {
-                for (CraftInput<K> input : pattern.inputs()) {
-                    if (input.returned() || input.remainder() != null
-                            || input.reusableStockSource() != null) ordinary = false;
-                }
+        int n = componentIds.length;
+        int maxCid = -1;
+        int cyclicKeys = 0;
+        for (int k = 0; k < n; k++) {
+            int cid = componentIds[k];
+            if (cid >= 0) {
+                cyclicKeys++;
+                if (cid > maxCid) maxCid = cid;
             }
         }
+        int compCount = maxCid + 1;
+        int[] counts = new int[compCount];
+        for (int k = 0; k < n; k++) {
+            int cid = componentIds[k];
+            if (cid >= 0) counts[cid]++;
+        }
+        int[] heads = new int[compCount + 1];
+        for (int c = 0; c < compCount; c++) heads[c + 1] = heads[c] + counts[c];
+        int[] fill = Arrays.copyOf(heads, compCount);
+        int[] members = new int[cyclicKeys];
+        for (int k = 0; k < n; k++) {
+            int cid = componentIds[k];
+            if (cid >= 0) members[fill[cid]++] = k;
+        }
+
+        Map<K, Kind> kinds = Maps.newHashMapWithExpectedSize(cyclicKeys);
+        int nonEmptyComponents = 0;
+        for (int c = 0; c < compCount; c++) {
+            int start = heads[c], end = heads[c + 1];
+            if (start == end) continue;
+            nonEmptyComponents++;
+            Kind kind = classifyComponent(graph, index, componentIds, c, members, start, end);
+            for (int i = start; i < end; i++) {
+                kinds.put(index.keys.get(members[i]), kind);
+            }
+        }
+        Set<K> reorientable = directlyReorientable(graph, index, componentIds, members);
         return new CycleAnalysis<>(
-                kinds, directlyReorientable(graph, adjacency.keySet()), membersBySccMember,
-                ordinary ? cutOrder : Map.of());
+                kinds, reorientable, structural.cycleMembers(), nonEmptyComponents <= 1,
+                ordinary, index, componentIds);
     }
 
     /**
@@ -122,27 +129,27 @@ final class CycleAnalysis<K> {
      * those traversal orders, just as for stateful roots.
      */
     List<K> canonicalCuts(List<K> roots) {
-        if (ordinaryCutOrder.isEmpty() || !singleCyclicComponent) return List.copyOf(roots);
+        if (!ordinary || !singleCyclicComponent) return List.copyOf(roots);
         return orderedCuts(roots);
     }
 
     private List<K> orderedCuts(List<K> roots) {
         List<K> ordered = new ArrayList<>(roots);
         ordered.sort(java.util.Comparator.comparingInt(key ->
-                ordinaryCutOrder.getOrDefault(key, Integer.MAX_VALUE)));
+                index.keyIds.getOrDefault(key, Integer.MAX_VALUE)));
         return List.copyOf(ordered);
     }
 
     List<K> ordinaryCycleMembers(int limit) {
-        if (ordinaryCutOrder.isEmpty()) return List.of();
+        if (!ordinary) return List.of();
         var members = new ArrayList<K>();
-        for (K key : ordinaryCutOrder.keySet()) {
-            if (!membersOf(key).isEmpty()) {
-                members.add(key);
+        for (int k = 0, n = componentIds.length; k < n; k++) {
+            if (componentIds[k] >= 0) {
+                members.add(index.keys.get(k));
                 if (members.size() > limit) return List.of();
             }
         }
-        return orderedCuts(members);
+        return List.copyOf(members);
     }
 
     Kind kindOf(K key) {
@@ -185,14 +192,31 @@ final class CycleAnalysis<K> {
 
     /**
      * Finds conservative two-way material edges even when a tool's own producer pulls both endpoints
-     * into a larger {@link Kind#COMPLEX} SCC. Ratios are indexed once, so this remains O(V+E): no
-     * candidate orientations or pattern subsets are enumerated.
+     * into a larger {@link Kind#COMPLEX} SCC. A reciprocal edge pair always connects two nodes in
+     * the same cyclic SCC, so scanning only intra-SCC edges matches the full reachable graph while
+     * staying O(E_cyclic).
      */
-    private static <K> Set<K> directlyReorientable(CraftGraph<K> graph, Set<K> reachable) {
-        Map<K, Map<K, Set<Ratio>>> ratios = new HashMap<>();
-        for (K output : reachable) {
-            for (CraftPattern<K> pattern : graph.patternsFor(output)) {
-                for (CraftInput<K> input : pattern.inputs()) {
+    private static <K> Set<K> directlyReorientable(
+            CraftGraph<K> graph, PrimaryInputIndex<K> index, int[] componentIds, int[] cyclicMembers) {
+        Map<Integer, Map<Integer, Set<Ratio>>> ratios = new HashMap<>();
+        var keys = index.keys;
+        int[] patternStarts = index.patternStarts;
+        int[] inputStarts = index.inputStarts;
+        int[] inputKeys = index.inputKeys;
+        for (int idx = 0; idx < cyclicMembers.length; idx++) {
+            int outId = cyclicMembers[idx];
+            int cid = componentIds[outId];
+            K output = keys.get(outId);
+            var routes = graph.patternsFor(output);
+            int patBase = patternStarts[outId];
+            for (int r = 0, rLen = routes.size(); r < rLen; r++) {
+                CraftPattern<K> pattern = routes.get(r);
+                int inStart = inputStarts[patBase + r];
+                var inputs = pattern.inputs();
+                for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                    int inId = inputKeys[inStart + s];
+                    if (componentIds[inId] != cid) continue;
+                    CraftInput<K> input = inputs.get(s);
                     if (input.returned() || input.remainder() != null
                             || hasMaterialByproduct(pattern, output, input.key())) {
                         continue;
@@ -201,24 +225,25 @@ final class CycleAnalysis<K> {
                     Ratio ratio = new Ratio(
                             pattern.outputAmount() / gcd,
                             input.amount() / gcd);
-                    ratios.computeIfAbsent(output, ignored -> new HashMap<>())
-                            .computeIfAbsent(input.key(), ignored -> new HashSet<>())
+                    ratios.computeIfAbsent(outId, ignored -> new HashMap<>())
+                            .computeIfAbsent(inId, ignored -> new HashSet<>())
                             .add(ratio);
                 }
             }
         }
 
+        if (ratios.isEmpty()) return Set.of();
         Set<K> result = new HashSet<>();
-        for (Map.Entry<K, Map<K, Set<Ratio>>> fromEntry : ratios.entrySet()) {
-            K from = fromEntry.getKey();
-            for (Map.Entry<K, Set<Ratio>> toEntry : fromEntry.getValue().entrySet()) {
-                K to = toEntry.getKey();
+        for (Map.Entry<Integer, Map<Integer, Set<Ratio>>> fromEntry : ratios.entrySet()) {
+            int from = fromEntry.getKey();
+            for (Map.Entry<Integer, Set<Ratio>> toEntry : fromEntry.getValue().entrySet()) {
+                int to = toEntry.getKey();
                 Set<Ratio> reverse = ratios.getOrDefault(to, Map.of()).get(from);
                 if (reverse == null) continue;
                 for (Ratio ratio : toEntry.getValue()) {
                     if (reverse.contains(ratio.reciprocal())) {
-                        result.add(from);
-                        result.add(to);
+                        result.add(keys.get(from));
+                        result.add(keys.get(to));
                         break;
                     }
                 }
@@ -244,112 +269,67 @@ final class CycleAnalysis<K> {
         return a;
     }
 
-    private static <K> Map<K, List<K>> reachableAdjacency(CraftGraph<K> graph, K target) {
-        Map<K, List<K>> adjacency = new LinkedHashMap<>();
-        Set<K> seen = new LinkedHashSet<>();
-        Deque<K> queue = new ArrayDeque<>();
-        seen.add(target);
-        queue.add(target);
-        while (!queue.isEmpty()) {
-            K output = queue.remove();
-            List<K> children = new ArrayList<>();
-            for (CraftPattern<K> pattern : graph.patternsFor(output)) {
-                for (CraftInput<K> input : pattern.inputs()) {
-                    children.add(input.key());
-                    if (seen.add(input.key())) queue.add(input.key());
-                }
-            }
-            adjacency.put(output, List.copyOf(children));
-        }
-        for (K node : seen) adjacency.putIfAbsent(node, List.of());
-        return adjacency;
-    }
-
-    private static <K> Map<K, List<K>> reverse(Map<K, List<K>> adjacency) {
-        Map<K, List<K>> reverse = new LinkedHashMap<>();
-        for (K node : adjacency.keySet()) reverse.put(node, new ArrayList<>());
-        for (Map.Entry<K, List<K>> entry : adjacency.entrySet()) {
-            for (K child : entry.getValue()) {
-                reverse.computeIfAbsent(child, ignored -> new ArrayList<>()).add(entry.getKey());
-            }
-        }
-        return reverse;
-    }
-
-    private static final class DfsFrame<K> {
-        final K node;
-        final List<K> children;
-        int index;
-
-        DfsFrame(K node, List<K> children) {
-            this.node = node;
-            this.children = children;
-        }
-    }
-
-    /** Iterative first Kosaraju pass; every reachable node and input edge is visited once. */
-    private static <K> List<K> finishOrder(Map<K, List<K>> adjacency) {
-        List<K> finish = new ArrayList<>(adjacency.size());
-        Set<K> visited = new HashSet<>();
-        for (K root : adjacency.keySet()) {
-            if (!visited.add(root)) continue;
-            Deque<DfsFrame<K>> stack = new ArrayDeque<>();
-            stack.push(new DfsFrame<>(root, adjacency.getOrDefault(root, List.of())));
-            while (!stack.isEmpty()) {
-                DfsFrame<K> frame = stack.peek();
-                if (frame.index < frame.children.size()) {
-                    K child = frame.children.get(frame.index++);
-                    if (visited.add(child)) {
-                        stack.push(new DfsFrame<>(child, adjacency.getOrDefault(child, List.of())));
-                    }
-                } else {
-                    finish.add(frame.node);
-                    stack.pop();
-                }
-            }
-        }
-        return finish;
-    }
-
     private enum InternalMode {
         CONVERSION,
         CATALYST
     }
 
-    private record WeightEdge<K>(K to, long numerator, long denominator) {
+    private record WeightEdge(int to, long numerator, long denominator) {
     }
 
-    private static <K> Kind classify(CraftGraph<K> graph, Set<K> members) {
+    private static <K> Kind classifyComponent(
+            CraftGraph<K> graph, PrimaryInputIndex<K> index, int[] componentIds, int cid,
+            int[] compMembers, int start, int end) {
         InternalMode mode = null;
         boolean hasExternalInputs = false;
         int internalPatternCount = 0;
-        Map<K, List<WeightEdge<K>>> weights = new HashMap<>();
+        Map<Integer, List<WeightEdge>> weights = new HashMap<>();
+        var keys = index.keys;
+        int[] patternStarts = index.patternStarts;
+        int[] inputStarts = index.inputStarts;
+        int[] inputKeys = index.inputKeys;
 
-        for (K output : members) {
-            for (CraftPattern<K> pattern : graph.patternsFor(output)) {
-                List<CraftInput<K>> internal = new ArrayList<>(2);
-                for (CraftInput<K> input : pattern.inputs()) {
-                    if (members.contains(input.key())) internal.add(input);
-                    else hasExternalInputs = true;
+        for (int i = start; i < end; i++) {
+            int outId = compMembers[i];
+            K output = keys.get(outId);
+            var routes = graph.patternsFor(output);
+            int patBase = patternStarts[outId];
+            for (int r = 0, rLen = routes.size(); r < rLen; r++) {
+                CraftPattern<K> pattern = routes.get(r);
+                int inStart = inputStarts[patBase + r];
+                var inputs = pattern.inputs();
+                int internalCount = 0;
+                CraftInput<K> internalInput = null;
+                int internalInId = -1;
+                for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                    int inId = inputKeys[inStart + s];
+                    if (componentIds[inId] == cid) {
+                        internalCount++;
+                        internalInput = inputs.get(s);
+                        internalInId = inId;
+                    } else {
+                        hasExternalInputs = true;
+                    }
                 }
-                if (internal.isEmpty()) continue; // external producer, not an edge of this SCC
+                if (internalCount == 0) continue; // external producer, not an edge of this SCC
                 internalPatternCount++;
-                if (internal.size() != 1) return Kind.COMPLEX;
-                for (CraftOutput<K> byproduct : pattern.byproducts()) {
-                    if (members.contains(byproduct.key())) return Kind.COMPLEX;
+                if (internalCount != 1) return Kind.COMPLEX;
+                var byproducts = pattern.byproducts();
+                for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+                    Integer bk = index.keyIds.get(byproducts.get(b).key());
+                    if (bk != null && componentIds[bk.intValue()] == cid) return Kind.COMPLEX;
                 }
 
-                CraftInput<K> input = internal.get(0);
                 InternalMode thisMode;
-                if (input.returned() && input.uses() == CraftInput.INFINITE_USES
-                        && input.remainder() == null) {
+                if (internalInput.returned() && internalInput.uses() == CraftInput.INFINITE_USES
+                        && internalInput.remainder() == null) {
                     thisMode = InternalMode.CATALYST;
-                } else if (!input.returned() && input.remainder() == null) {
+                } else if (!internalInput.returned() && internalInput.remainder() == null) {
                     thisMode = InternalMode.CONVERSION;
-                    weights.computeIfAbsent(output, ignored -> new ArrayList<>())
-                            .add(new WeightEdge<>(input.key(), pattern.outputAmount(), input.amount()));
-                    weights.computeIfAbsent(input.key(), ignored -> new ArrayList<>())
-                            .add(new WeightEdge<>(output, input.amount(), pattern.outputAmount()));
+                    weights.computeIfAbsent(outId, ignored -> new ArrayList<>())
+                            .add(new WeightEdge(internalInId, pattern.outputAmount(), internalInput.amount()));
+                    weights.computeIfAbsent(internalInId, ignored -> new ArrayList<>())
+                            .add(new WeightEdge(outId, internalInput.amount(), pattern.outputAmount()));
                 } else {
                     return Kind.COMPLEX;
                 }
@@ -360,7 +340,7 @@ final class CycleAnalysis<K> {
 
         if (internalPatternCount == 0 || mode == null) return Kind.COMPLEX;
         if (mode == InternalMode.CATALYST) return Kind.CATALYST_STATE;
-        if (!weightsAreConsistent(members, weights)) return Kind.LOSSY_CONVERSION;
+        if (!weightsAreConsistent(compMembers, start, end, weights)) return Kind.LOSSY_CONVERSION;
         return hasExternalInputs ? Kind.CATALYZED_CONVERSION : Kind.PURE_CONVERSION;
     }
 
@@ -380,18 +360,21 @@ final class CycleAnalysis<K> {
         }
     }
 
-    private static <K> boolean weightsAreConsistent(
-            Set<K> members,
-            Map<K, List<WeightEdge<K>>> edges) {
-        Map<K, Fraction> weights = new HashMap<>();
-        Deque<K> queue = new ArrayDeque<>();
-        K root = members.iterator().next();
+    private static boolean weightsAreConsistent(
+            int[] compMembers,
+            int start,
+            int end,
+            Map<Integer, List<WeightEdge>> edges) {
+        int size = end - start;
+        Map<Integer, Fraction> weights = Maps.newHashMapWithExpectedSize(size);
+        Deque<Integer> queue = new ArrayDeque<>();
+        int root = compMembers[start];
         weights.put(root, Fraction.one());
         queue.add(root);
         while (!queue.isEmpty()) {
-            K from = queue.remove();
+            int from = queue.remove();
             Fraction base = weights.get(from);
-            for (WeightEdge<K> edge : edges.getOrDefault(from, List.of())) {
+            for (WeightEdge edge : edges.getOrDefault(from, List.of())) {
                 Fraction proposed = base.multiply(edge.numerator(), edge.denominator());
                 if (proposed == null) return false;
                 Fraction existing = weights.putIfAbsent(edge.to(), proposed);
@@ -399,6 +382,6 @@ final class CycleAnalysis<K> {
                 else if (!existing.equals(proposed)) return false;
             }
         }
-        return weights.size() == members.size();
+        return weights.size() == size;
     }
 }

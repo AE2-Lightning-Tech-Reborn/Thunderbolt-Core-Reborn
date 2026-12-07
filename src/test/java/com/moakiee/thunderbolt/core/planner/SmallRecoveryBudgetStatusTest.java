@@ -12,12 +12,15 @@ import org.junit.jupiter.api.Test;
 class SmallRecoveryBudgetStatusTest {
     @Test void rejectedSharedWorkMarksTheExistingMissingWitnessAndDiagnostics() {
         var graph = terminalMixture();
-        var original = optionalRecoveryExpires(graph, 48);
-        var rejected = CraftPlannerV2.planDetailed(graph, "T", 23, 256, 48);
+        var original = optionalRecoveryExpires(graph, 4096);
+        var recovered = planWithRecovery(graph, 4096);
+        assertTrue(recovered.plan().feasible());
+        int limit = recovered.diagnostics().consumedSearchBudget() - 1;
+        var rejected = planWithRecovery(graph, limit);
         assertFalse(rejected.plan().feasible());
         assertTrue(rejected.plan().budgetExhausted());
         assertTrue(rejected.diagnostics().searchCutoff());
-        assertEquals(48, rejected.diagnostics().consumedSearchBudget());
+        assertEquals(limit, rejected.diagnostics().consumedSearchBudget());
         assertEquals(Map.of("B", 1L), rejected.plan().missing());
         assertSameWitness(original.plan(), rejected.plan());
         var copiedDiagnostics = rejected.diagnostics().withAdditionalSearchWork(0, rejected.diagnostics().totalNanos());
@@ -25,12 +28,11 @@ class SmallRecoveryBudgetStatusTest {
     }
 
     @Test void successfulRecoveryDoesNotInventARejectedWorkRequest() {
-        var result = CraftPlannerV2.planDetailed(terminalMixture(), "T", 23, 256, 71);
+        var graph = terminalMixture();
+        var original = optionalRecoveryExpires(graph, 4096);
+        var result = planWithRecovery(graph, 4096);
         assertTrue(result.plan().feasible());
-        // The core's tied route order can consume 70 or 71 units. The exact last-unit boundary
-        // is independently checked below against the real recovery callback and shared counter.
-        assertTrue(result.diagnostics().consumedSearchBudget() > 48);
-        assertTrue(result.diagnostics().consumedSearchBudget() <= 71);
+        assertTrue(result.diagnostics().consumedSearchBudget() > original.diagnostics().consumedSearchBudget());
         assertFalse(result.plan().budgetExhausted());
         assertFalse(result.diagnostics().searchCutoff());
         assertEquals(4, result.plan().firings().values().stream().mapToLong(n -> n).sum());
@@ -105,10 +107,17 @@ class SmallRecoveryBudgetStatusTest {
         var context = new RecoveryCheckpoint(null);
         PlanningResult<String> result;
         try (var ignored = PlanningCancellation.bind(context)) {
-            result = CraftPlannerV2.planDetailed(graph, "T", 23, 256, budget);
+            result = planWithRecovery(graph, budget);
         }
         assertTrue(context.enteredRecovery);
         return result;
+    }
+
+    private static PlanningResult<String> planWithRecovery(CraftGraph<String> graph, int budget) {
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        session.optimizeFeasible = false;
+        return OptionalPlanningStages.planDetailed(graph, "T", 23, 256, budget,
+                session.reachableWork(graph, "T"), session);
     }
 
     private static void assertSameWitness(CraftPlan<String> expected, CraftPlan<String> actual) {

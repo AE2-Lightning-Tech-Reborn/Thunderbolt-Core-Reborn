@@ -19,7 +19,11 @@ final class SmallDagPolicies {
     private SmallDagPolicies() {}
 
     static <K> List<ConservativeReplenishment<K>> compile(CraftGraph<K> graph, K target) {
-        var cycles = CycleAnalysis.analyze(graph, target);
+        return compile(graph, target, CycleAnalysis.analyze(graph, target));
+    }
+
+    static <K> List<ConservativeReplenishment<K>> compile(
+            CraftGraph<K> graph, K target, CycleAnalysis<K> cycles) {
         var cyclic = cycles.ordinaryCycleMembers(5);
         if (cyclic.isEmpty()) return List.of();
         var choices = new LinkedHashMap<K, List<CraftPattern<K>>>();

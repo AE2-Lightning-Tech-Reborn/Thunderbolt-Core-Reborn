@@ -9,6 +9,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -19,6 +20,74 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DiagnosticUnitCostsLazyTest {
+    @Test
+    void sharedRouteSelectionMatchesProjectedShortagesAcrossStockAndBatchBoundaries() throws Exception {
+        var random = new Random(2026110617L);
+        long[] quantities = {1, 2, 7, 31, Sat.SAT - 1, Sat.SAT, Long.MAX_VALUE};
+        for (int sample = 0; sample < 512; sample++) {
+            var patterns = new ArrayList<CraftPattern<String>>();
+            var stock = new HashMap<String, Long>();
+            var need = new HashMap<String, Long>();
+            var costs = new HashMap<String, Long>();
+            var counts = new HashMap<String, Integer>();
+            for (int key = 0; key < 12; key++) {
+                String item = "raw-" + key;
+                stock.put(item, quantities[random.nextInt(quantities.length)]);
+                need.put(item, quantities[random.nextInt(quantities.length)]);
+                costs.put(item, (long) random.nextInt(5));
+            }
+            for (int route = 0; route < 2 + sample % 7; route++) {
+                var inputs = new ArrayList<CraftInput<String>>();
+                var keys = new HashSet<String>();
+                for (int slot = 0, n = 1 + random.nextInt(24); slot < n; slot++) {
+                    String key = "raw-" + random.nextInt(12);
+                    long amount = quantities[random.nextInt(quantities.length)];
+                    boolean returned = random.nextInt(4) == 0;
+                    inputs.add(returned ? CraftInput.returned(key, amount) : CraftInput.of(key, amount));
+                    if (!returned) keys.add(key);
+                }
+                keys.forEach(key -> counts.merge(key, 1, Integer::sum));
+                patterns.add(new CraftPattern<>("target", quantities[random.nextInt(quantities.length)], inputs, null));
+            }
+            var shared = new HashSet<String>();
+            counts.forEach((key, count) -> { if (count > 1) shared.add(key); });
+            long demand = quantities[random.nextInt(quantities.length)];
+            var expected = patterns.get(0);
+            for (var candidate : patterns) {
+                if (projectedBetter(candidate, expected, demand, stock, need, shared)
+                        || !projectedBetter(expected, candidate, demand, stock, need, shared)
+                        && exactSaturatedCost(candidate, demand, costs) < exactSaturatedCost(expected, demand, costs))
+                    expected = candidate;
+            }
+            var fixture = new Fixture(graph(patterns, stock), new ArrayList<>(stock.keySet()));
+            assertSame(expected, fixture.diagnosticRoute.invoke(fixture.planner, demand, patterns,
+                    (Supplier<Map<String, Long>>) () -> costs), "sample " + sample);
+        }
+    }
+
+    private static boolean projectedBetter(CraftPattern<String> a, CraftPattern<String> b, long demand,
+            Map<String, Long> stock, Map<String, Long> need, java.util.Set<String> shared) {
+        boolean strict = false;
+        for (String key : shared) {
+            long available = Math.max(0L, stock.get(key) - need.get(key));
+            long x = inputUnits(a, key, demand), y = inputUnits(b, key, demand);
+            long missingX = Math.max(0L, x - available), missingY = Math.max(0L, y - available);
+            if (missingX > missingY || missingX == missingY && x > y) return false;
+            strict |= missingX < missingY || missingX == missingY && x < y;
+        }
+        return strict;
+    }
+
+    private static long inputUnits(CraftPattern<String> pattern, String key, long demand) {
+        BigInteger limit = BigInteger.valueOf(Sat.SAT);
+        BigInteger times = demand >= Sat.SAT ? limit : BigInteger.valueOf(demand)
+                .add(BigInteger.valueOf(pattern.outputAmount() - 1)).divide(BigInteger.valueOf(pattern.outputAmount()));
+        BigInteger total = BigInteger.ZERO;
+        for (var input : pattern.inputs()) if (!input.returned() && key.equals(input.key()))
+            total = total.add(times.multiply(BigInteger.valueOf(input.amount()))).min(limit);
+        return total.longValueExact();
+    }
+
     @Test
     void fundedPassesAndSingleMissingRoutesDoNotSweepDiagnosticCosts() throws Exception {
         var first = ordinary("target", "raw-a", 2);
@@ -138,10 +207,10 @@ class DiagnosticUnitCostsLazyTest {
         var fixture = new Fixture(graph(List.of(expensive, cheap), Map.of()),
                 List.of("target", "raw-a", "raw-b"));
         var recursiveRoute = CraftPlannerV2.class.getDeclaredMethod(
-                "diagnosticRoute", long.class, List.class, Map.class);
+                "diagnosticRoute", long.class, List.class);
         recursiveRoute.setAccessible(true);
         assertSame(expensive, recursiveRoute.invoke(fixture.planner, 1L,
-                List.of(expensive, cheap), Map.of()));
+                List.of(expensive, cheap)));
         assertSame(cheap, fixture.route(1, List.of(expensive, cheap),
                 () -> Map.of("raw-a", 1L, "raw-b", 1L)));
     }
@@ -220,7 +289,7 @@ class DiagnosticUnitCostsLazyTest {
                     List.class, Object.class, long.class, Map.class);
             linearPass.setAccessible(true);
             diagnosticRoute = plannerClass.getDeclaredMethod("diagnosticRoute",
-                    long.class, List.class, Map.class, Supplier.class);
+                    long.class, List.class, Supplier.class);
             diagnosticRoute.setAccessible(true);
         }
 
@@ -238,7 +307,7 @@ class DiagnosticUnitCostsLazyTest {
         @SuppressWarnings("unchecked")
         private CraftPattern<String> route(long demand, List<CraftPattern<String>> patterns,
                 Supplier<Map<String, Long>> costs) throws Exception {
-            return (CraftPattern<String>) diagnosticRoute.invoke(planner, demand, patterns, Map.of(), costs);
+            return (CraftPattern<String>) diagnosticRoute.invoke(planner, demand, patterns, costs);
         }
 
         @SuppressWarnings("unchecked")

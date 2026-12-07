@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Maps;
+
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -115,10 +117,13 @@ final class FeasibleConsumptionOptimizer {
                             .allMatch(p -> p.outputAmount() <= netDemand))) continue;
                     state.policyCap = cap ? netDemand : Double.POSITIVE_INFINITY;
                     double[] price = new double[state.index.keys.size()];
+                    var policyCache = state.newPolicyCache();
+                    var raised = new IntBuf();
+                    boolean finiteRaise = true;
                     int rounds = POLICY_ROUNDS;
                     for (int round = 0; round < rounds; round++) {
                         PlanningCancellation.check();
-                        var policy = state.policy(price);
+                        var policy = state.policy(price, policyCache, round == 0 ? null : raised, finiteRaise);
                         if (policy == null) break;
                         var selected = policy.selected();
                         var order = policy.order() == null ? dagOrder(selected) : policy.order();
@@ -139,7 +144,8 @@ final class FeasibleConsumptionOptimizer {
                             }
                             break;
                         }
-                        if (!state.raise(price, proposal.missing().keySet(), round)) break;
+                        finiteRaise = state.raise(price, proposal.missing().keySet(), round, raised);
+                        if (raised.size == 0) break;
                     }
                 }
                 if (best != null || phase == 0 && state.limited.length == 0) break;
@@ -222,6 +228,7 @@ final class FeasibleConsumptionOptimizer {
         private CraftGraph<K> sizedGraph;
         private K sizedTarget;
         private int expectedKeys, expectedPatterns, expectedInputs, expectedSides;
+        private PrimaryInputIndex<K> entryIndex;
 
         /** Hints from a completed admission scan; duplicate slots may safely overestimate capacity. */
         void expectSize(CraftGraph<K> candidate, K key, int keys, int patterns, int inputs, int sides) {
@@ -233,6 +240,10 @@ final class FeasibleConsumptionOptimizer {
             expectedSides = sides;
         }
 
+        void shareEntryIndex(PrimaryInputIndex<K> entryIndex) {
+            this.entryIndex = entryIndex;
+        }
+
         boolean isCompiled() { return compiled; }
 
         Index<K> get(CraftGraph<K> candidate, K key) {
@@ -241,7 +252,8 @@ final class FeasibleConsumptionOptimizer {
                 // Publish only a completed scan, so cancellation cannot leave a partial index.
                 boolean sized = sizedGraph == candidate && java.util.Objects.equals(sizedTarget, key);
                 var prepared = sized ? Index.build(candidate, key,
-                        expectedKeys, expectedPatterns, expectedInputs, primaryOnly ? 0 : expectedSides, primaryOnly)
+                        expectedKeys, expectedPatterns, expectedInputs, primaryOnly ? 0 : expectedSides,
+                        primaryOnly, entryIndex)
                         : Index.build(candidate, key, 0, 0, 0, 0, primaryOnly);
                 graph = candidate;
                 target = key;
@@ -326,15 +338,54 @@ final class FeasibleConsumptionOptimizer {
             cache.primaryScanRemaining -= work;
         }
         private Prop global;
-        /** Scratch for sequential cost passes; never retained by a propagation result. */
+        /** Scratch for sequential key-level SLF passes; never retained by a propagation result. */
         private int[] relaxationRing;
         private boolean[] relaxationQueued;
+        private int[] relaxParentPat;
+        private int[] relaxTrigger;
+        private int[] relaxUpdCount;
+        private final int[] cycNodesScratch = new int[33];
+        private final int[] cycPatsScratch = new int[33];
+        /** Scratch for incremental policy invalidation; never retained across calls. */
+        private boolean[] invalidScratch;
+        private int[] invalidListScratch;
+        private int[] invalidSeedScratch;
+        /** Scratch for compact local-region bound checks in withdraw(). */
+        private int[] localKeyStamp;
+        private int[] localKeyId;
+        private int localStamp;
+        private int[] localToGlobal;
+        private int[] localRkStamp;
+        private int localRkStampGen;
+        private int[] localActiveSeq;
+        private final int[] disabledPosBuf = new int[MAX_WITHDRAWN];
+        private int[] localQueue;
+        private boolean[] localAvail;
+        private boolean[] localSide;
+        private boolean[] localProduced;
+        private boolean[] localFired;
+        private int[] localOrder;
+        private double[] localCost;
+        private int[] localRing;
+        private boolean[] localQueued;
+        private int[] localLimited;
+        private int[] localZeroSeeds;
+        private int[] localParentPat;
+        private int[] localTrigger;
+        private int[] localUpdCount;
         /** Sequential reachability passes overwrite these buffers; Prop never retains them. */
         private int[] missingScratch;
         private int[] reachabilityQueue;
         private IntBuf readyScratch;
         /** Withdrawal sets extended by the substitutes the planner chose last time. */
         private final ArrayDeque<int[]> chains = new ArrayDeque<>();
+        /** Lazily built single-route withdrawal candidates sorted by firings desc, pattern id asc. */
+        private int[] withdrawIds;
+        private long[] withdrawCounts;
+        private int withdrawCursor;
+        private int withdrawLength;
+        private int withdrawVersion = -1;
+        private int withdrawSingleScanVersion = -1;
         /** The last confirmed candidate within the stock limits, improving or not. */
         private CraftPlan<K> lastCandidate;
         private double[] globalCost;
@@ -344,8 +395,28 @@ final class FeasibleConsumptionOptimizer {
         private long availableExecBound;
         private long execBound;
         private long stockBound;
+        private CraftPlan<K> bestExecPlan;
+        private long bestExecutions;
+        private CraftPlan<K> bestStockPlan;
+        private long bestStock;
+        private CraftPlan<K> limitedStockPlan;
+        private CraftGraph<K> limitedStockGraph;
+        private CraftPlan<K> bestIdsPlan;
+        private int[] bestIds;
+        private CraftPlan<K> bestIncumbentPlan;
+        private Map<K, List<CraftPattern<K>>> bestIncumbentByOutput;
         private int[] region;
+        private int regionClosedLength;
         private int regionVersion;
+        private int regionSortedVersion = -1;
+        private int[] regionClosedSorted;
+        private int[] regionFullSorted;
+        private int regionGroupedVersion = -1;
+        private Map<K, List<CraftPattern<K>>> regionClosedByOutput;
+        private Map<K, List<CraftPattern<K>>> regionFullByOutput;
+        private int regionTopoVersion = -1;
+        private RegionTopology regionClosedTopo;
+        private RegionTopology regionFullTopo;
         /** Whether the region also offers the alternative producers of its filled inputs. */
         private boolean extendRegion;
         private boolean regionExtensible;
@@ -460,11 +531,11 @@ final class FeasibleConsumptionOptimizer {
             if (best.usedStock().values().stream().anyMatch(Sat::isSaturated)
                     || best.firings().values().stream().anyMatch(Sat::isSaturated)
                     || best.grossDemand().values().stream().anyMatch(Sat::isSaturated)) return;
-            initialExecutions = executionCount(best);
+            initialExecutions = bestExecutionCount();
             // Optional bounds use a saturating long. A weighted objective can saturate even
             // when every individual firing count is executable; do not turn that into a proof.
             if (Sat.isSaturated(initialExecutions)) return;
-            if (TRACE) initialStock = stockCount(best);
+            if (TRACE) initialStock = bestStockCount();
             if (targetOnlyBound()) {
                 targetOptimal = true;
                 stop = "target-lb";
@@ -521,9 +592,11 @@ final class FeasibleConsumptionOptimizer {
                     // Every route has had its turn in the closed region; widen it once and retry.
                     if (!extendRegion && regionExtensible) {
                         extendRegion = true;
-                        region = null;
+                        if (region != null) regionSize = region.length;
                         tried.clear();
                         chains.clear();
+                        withdrawVersion = -1;
+                        withdrawSingleScanVersion = -1;
                         continue;
                     }
                     stop = "done";
@@ -574,25 +647,47 @@ final class FeasibleConsumptionOptimizer {
             return budget.stalled();
         }
 
+        private long bestExecutionCount() {
+            CraftPlan<K> current = best;
+            if (bestExecPlan != current) {
+                bestExecutions = executionCount(current);
+                bestExecPlan = current;
+            }
+            return bestExecutions;
+        }
+
+        private long bestStockCount() {
+            CraftPlan<K> current = best;
+            if (bestStockPlan != current) {
+                bestStock = stockCount(current);
+                bestStockPlan = current;
+            }
+            return bestStock;
+        }
+
         private boolean proven() {
-            long current = executionCount(best);
+            long current = bestExecutionCount();
             if (execBound <= current - minimumGain(current)) return false;
-            if (execBound > current || stockCount(best) == 0) return true;
+            if (execBound > current) return true;
+            long currentStock = bestStockCount();
+            if (currentStock == 0) return true;
             stockBound = stockBound(global);
-            return stockBound >= stockCount(best);
+            return stockBound >= currentStock;
         }
 
         private boolean worthwhile(Prop prop) {
-            long current = executionCount(best);
+            long current = bestExecutionCount();
             if (prop.execBound <= current - minimumGain(current)) return true;
-            if (prop.execBound > current || stockCount(best) == 0) return false;
-            return stockBound(prop) < stockCount(best);
+            if (prop.execBound > current) return false;
+            long currentStock = bestStockCount();
+            if (currentStock == 0) return false;
+            return stockBound(prop) < currentStock;
         }
 
         private boolean worthwhile(long executions, long stock) {
-            long current = executionCount(best);
+            long current = bestExecutionCount();
             return executions <= current - minimumGain(current)
-                    || executions <= current && stock < stockCount(best);
+                    || executions <= current && stock < bestStockCount();
         }
 
         /**
@@ -606,13 +701,17 @@ final class FeasibleConsumptionOptimizer {
             double[] price = new double[index.keys.size()];
             Map<K, List<CraftPattern<K>>> previous = null;
             Set<K> overdrawn = Set.of();
+            var policyCache = newPolicyCache();
+            var raised = new IntBuf();
+            boolean finiteRaise = true;
             for (int round = 0; round < POLICY_ROUNDS && !exhausted && probes < limit; round++) {
-                var policy = policy(price);
+                var policy = policy(price, policyCache, round == 0 ? null : raised, finiteRaise);
                 if (policy == null) return;
                 var selected = policy.selected();
                 if (selected.equals(previous)) {
                     // The price was too low to move the argmin; raise it again without replanning.
-                    if (!raise(price, overdrawn, round)) return;
+                    finiteRaise = raise(price, overdrawn, round, raised);
+                    if (raised.size == 0) return;
                     continue;
                 }
                 previous = selected;
@@ -635,21 +734,35 @@ final class FeasibleConsumptionOptimizer {
                     return;
                 }
                 overdrawn = proposal.missing().keySet();
-                if (!raise(price, overdrawn, round)) return;
+                finiteRaise = raise(price, overdrawn, round, raised);
+                if (raised.size == 0) return;
             }
         }
 
         /** Price overdrawn stock higher: 0, 1, 8, 64, ..., and prohibitive on the last round. */
-        private boolean raise(double[] price, Set<K> overdrawn, int round) {
-            boolean raised = false;
+        private boolean raise(double[] price, Set<K> overdrawn, int round, IntBuf raisedKeys) {
+            raisedKeys.size = 0;
+            boolean finite = true;
             for (var key : overdrawn) {
                 Integer id = index.ids.get(key);
                 if (id == null || limits[id] == 0 || Double.isInfinite(price[id])) continue;
-                price[id] = round + 2 >= POLICY_ROUNDS ? Double.POSITIVE_INFINITY
+                double next = round + 2 >= POLICY_ROUNDS ? Double.POSITIVE_INFINITY
                         : price[id] == 0 ? 1 : price[id] * 8;
-                raised = true;
+                price[id] = next;
+                raisedKeys.add(id);
+                if (Double.isInfinite(next)) finite = false;
             }
-            return raised;
+            return finite;
+        }
+
+        private PolicyCache newPolicyCache() {
+            return new PolicyCache();
+        }
+
+        private static final class PolicyCache {
+            double[] cost;
+            int[] choice;
+            boolean settled;
         }
 
         /**
@@ -660,7 +773,7 @@ final class FeasibleConsumptionOptimizer {
          * bounds or the earlier search order.
          */
         private void probeAvailableAlternatives() {
-            long current = executionCount(best);
+            long current = bestExecutionCount();
             if (targetOptimal || availableChoices == null || exhausted || probes >= limit || best.firings().isEmpty()
                     || availableExecBound > current - minimumGain(current) || !best.usedReusableStock().isEmpty()) return;
             long work = index.keys.size() + (long) index.patterns.size();
@@ -703,7 +816,7 @@ final class FeasibleConsumptionOptimizer {
                     if (proposal == null || executionCount(proposal) > current - minimumGain(current)
                             || !improves(best, proposal)) continue;
                     probe(candidate);
-                    current = executionCount(best);
+                    current = bestExecutionCount();
                     if (availableExecBound > current - minimumGain(current)) return;
                 }
             }
@@ -714,18 +827,46 @@ final class FeasibleConsumptionOptimizer {
          * only producers whose inputs all became available strictly earlier are admitted.
          */
         private Policy<K> policy(double[] price) {
+            return policy(price, null, null, false);
+        }
+
+        private Policy<K> policy(double[] price, PolicyCache cache, IntBuf raisedKeys, boolean finiteRaise) {
             if (!global.targetAvailable) return null;
             int n = index.keys.size();
             boolean free = true;
             for (double value : price) free &= value == 0;
             // The zero-price first round has already been relaxed for the execution bound.
             int[] choice;
-            if (free && Double.isInfinite(policyCap)) choice = global.freeArgmin.clone();
-            else {
+            if (free && Double.isInfinite(policyCap)) {
+                choice = global.freeArgmin.clone();
+                if (cache != null && global.freeCost != null) {
+                    cache.cost = global.freeCost.clone();
+                    cache.choice = choice.clone();
+                    cache.settled = global.freeSettled;
+                }
+            } else if (cache != null && cache.cost != null && cache.settled && Double.isInfinite(policyCap)
+                    && raisedKeys != null && finiteRaise) {
+                if (relaxIncrementalPriceRaise(price, cache, raisedKeys)) {
+                    choice = cache.choice.clone();
+                } else {
+                    double[] cost = stockCost(price);
+                    choice = new int[n];
+                    Arrays.fill(choice, -1);
+                    boolean settled = relax(global, 1, cost, choice, policyCap);
+                    cache.cost = cost;
+                    cache.choice = choice.clone();
+                    cache.settled = settled;
+                }
+            } else {
                 double[] cost = stockCost(price);
                 choice = new int[n];
                 Arrays.fill(choice, -1);
-                relax(global, 1, cost, choice, policyCap);
+                boolean settled = relax(global, 1, cost, choice, policyCap);
+                if (cache != null) {
+                    cache.cost = cost;
+                    cache.choice = choice.clone();
+                    cache.settled = settled;
+                }
             }
             var selected = select(choice);
             if (selected != null) {
@@ -809,17 +950,7 @@ final class FeasibleConsumptionOptimizer {
          * with it later, so a cheaper route further away gets its turn.
          */
         private boolean withdraw(HashSet<Integer> tried) {
-            int busiest = -1;
-            long most = 0;
-            for (var entry : best.firings().entrySet()) {
-                Integer id = index.patternIds.get(entry.getKey());
-                if (id == null || index.stateful[id] || tried.contains(id)) continue;
-                // Ties go to the lowest id: pattern maps iterate in identity-hash order.
-                if (entry.getValue() > most || entry.getValue() == most && id < busiest) {
-                    busiest = id;
-                    most = entry.getValue();
-                }
-            }
+            int busiest = nextWithdrawCandidate(tried);
             int[] withdrawn;
             if (busiest >= 0) {
                 tried.add(busiest);
@@ -829,30 +960,25 @@ final class FeasibleConsumptionOptimizer {
                 withdrawn = chains.pollFirst();
                 if (withdrawn == null) return false;
             }
-            int[] shared = sharedRegion();
-            var candidate = new IntBuf();
-            outer:
-            for (int p : shared) {
-                for (int q : withdrawn) if (p == q) continue outer;
-                candidate.add(p);
-            }
-            int[] patterns = candidate.toArray();
-            Prop local = propagate(patterns, false);
-            if (!local.targetAvailable || !worthwhile(local)) {
+            if (!localWorthwhileExcluding(withdrawn)) {
                 pruned++;
                 return true;
             }
             int version = regionVersion;
-            boolean improved = probe(regionGraph(patterns));
+            boolean improved = probe(regionGraphExcluding(withdrawn));
             var rerouted = lastCandidate;
-            if (!improved && rerouted != null) improved = graft(withdrawn, rerouted);
+            int[] reroutedIds = null;
+            if (!improved && rerouted != null) {
+                reroutedIds = ids(rerouted);
+                improved = graft(withdrawn, rerouted, reroutedIds);
+            }
             if (!improved && version == regionVersion && rerouted != null
                     && withdrawn.length < MAX_WITHDRAWN) {
                 var outputs = new HashSet<Integer>();
                 for (int q : withdrawn) outputs.add(index.out[q]);
                 var next = new IntBuf();
                 for (int q : withdrawn) next.add(q);
-                for (int id : ids(rerouted)) {
+                for (int id : reroutedIds) {
                     if (!index.stateful[id] && outputs.contains(index.out[id])
                             && !best.firings().containsKey(index.patterns.get(id)) && next.size < MAX_WITHDRAWN) next.add(id);
                 }
@@ -862,17 +988,127 @@ final class FeasibleConsumptionOptimizer {
             return true;
         }
 
+        private int nextWithdrawCandidate(HashSet<Integer> tried) {
+            if (withdrawVersion == regionVersion) {
+                return withdrawCursor < withdrawLength ? withdrawIds[withdrawCursor++] : -1;
+            }
+            return loadNextWithdrawCandidate(tried);
+        }
+
+        private int loadNextWithdrawCandidate(HashSet<Integer> tried) {
+            if (withdrawSingleScanVersion != regionVersion) {
+                int busiest = -1;
+                long most = 0;
+                int eligible = 0;
+                for (var entry : best.firings().entrySet()) {
+                    long count = entry.getValue();
+                    if (count <= 0) continue;
+                    Integer id = index.patternIds.get(entry.getKey());
+                    if (id == null || index.stateful[id] || tried.contains(id)) continue;
+                    eligible++;
+                    // Ties go to the lowest id: pattern maps iterate in identity-hash order.
+                    if (count > most || count == most && id < busiest) {
+                        busiest = id;
+                        most = count;
+                    }
+                }
+                withdrawSingleScanVersion = regionVersion;
+                if (eligible <= 1) {
+                    withdrawCursor = 0;
+                    withdrawLength = 0;
+                    withdrawVersion = regionVersion;
+                }
+                return busiest;
+            }
+            int cap = best.firings().size();
+            if (withdrawIds == null || withdrawIds.length < cap) {
+                int size = Math.max(16, cap);
+                withdrawIds = new int[size];
+                withdrawCounts = new long[size];
+            }
+            int len = 0;
+            for (var entry : best.firings().entrySet()) {
+                long count = entry.getValue();
+                if (count <= 0) continue;
+                Integer id = index.patternIds.get(entry.getKey());
+                if (id == null || index.stateful[id] || tried.contains(id)) continue;
+                withdrawIds[len] = id;
+                withdrawCounts[len] = count;
+                len++;
+            }
+            if (len > 1) sortWithdrawCandidates(withdrawIds, withdrawCounts, 0, len - 1);
+            withdrawCursor = 0;
+            withdrawLength = len;
+            withdrawVersion = regionVersion;
+            return withdrawCursor < withdrawLength ? withdrawIds[withdrawCursor++] : -1;
+        }
+
+        private static boolean withdrawBefore(int idA, long countA, int idB, long countB) {
+            return countA > countB || countA == countB && idA < idB;
+        }
+
+        private static void sortWithdrawCandidates(int[] ids, long[] counts, int lo, int hi) {
+            while (hi - lo >= 16) {
+                int mid = (lo + hi) >>> 1;
+                if (withdrawBefore(ids[mid], counts[mid], ids[lo], counts[lo])) swapWithdraw(ids, counts, lo, mid);
+                if (withdrawBefore(ids[hi], counts[hi], ids[lo], counts[lo])) swapWithdraw(ids, counts, lo, hi);
+                if (withdrawBefore(ids[hi], counts[hi], ids[mid], counts[mid])) swapWithdraw(ids, counts, mid, hi);
+                int pivotId = ids[mid];
+                long pivotCount = counts[mid];
+                int i = lo, j = hi;
+                while (i <= j) {
+                    while (withdrawBefore(ids[i], counts[i], pivotId, pivotCount)) i++;
+                    while (withdrawBefore(pivotId, pivotCount, ids[j], counts[j])) j--;
+                    if (i <= j) {
+                        swapWithdraw(ids, counts, i, j);
+                        i++;
+                        j--;
+                    }
+                }
+                if (j - lo < hi - i) {
+                    if (lo < j) sortWithdrawCandidates(ids, counts, lo, j);
+                    lo = i;
+                } else {
+                    if (i < hi) sortWithdrawCandidates(ids, counts, i, hi);
+                    hi = j;
+                }
+            }
+            for (int i = lo + 1; i <= hi; i++) {
+                int id = ids[i];
+                long count = counts[i];
+                int j = i - 1;
+                while (j >= lo && withdrawBefore(id, count, ids[j], counts[j])) {
+                    ids[j + 1] = ids[j];
+                    counts[j + 1] = counts[j];
+                    j--;
+                }
+                ids[j + 1] = id;
+                counts[j + 1] = count;
+            }
+        }
+
+        private static void swapWithdraw(int[] ids, long[] counts, int a, int b) {
+            int tmpId = ids[a];
+            ids[a] = ids[b];
+            ids[b] = tmpId;
+            long tmpCount = counts[a];
+            counts[a] = counts[b];
+            counts[b] = tmpCount;
+        }
+
         /**
          * The planner reroutes a withdrawn item but may also disturb unrelated items. Keep only
          * its new routes for the withdrawn items and whatever those newly need, graft them onto
          * the incumbent's routes, and confirm the single-route result.
          */
         private boolean graft(int[] withdrawn, CraftPlan<K> rerouted) {
-            var incumbent = new HashMap<K, List<CraftPattern<K>>>();
+            return graft(withdrawn, rerouted, ids(rerouted));
+        }
+
+        private boolean graft(int[] withdrawn, CraftPlan<K> rerouted, int[] reroutedIds) {
+            var incumbent = bestIncumbentByOutput();
             var replacement = new HashMap<K, List<CraftPattern<K>>>();
-            for (int id : ids(best))
-                incumbent.computeIfAbsent(index.keys.get(index.out[id]), ignored -> new ArrayList<>()).add(index.patterns.get(id));
-            for (int id : ids(rerouted))
+            for (int id : reroutedIds)
                 replacement.computeIfAbsent(index.keys.get(index.out[id]), ignored -> new ArrayList<>()).add(index.patterns.get(id));
             var selected = new HashMap<K, List<CraftPattern<K>>>();
             var pending = new ArrayDeque<K>();
@@ -884,10 +1120,14 @@ final class FeasibleConsumptionOptimizer {
                 }
             }
             pending.add(target);
+            var visited = new HashSet<K>();
             boolean changed = false;
             while (!pending.isEmpty()) {
                 PlanningCancellation.check();
                 K key = pending.removeFirst();
+                // A shared dependency can be queued by several parents before its first visit.
+                // Selection also contains the preselected withdrawal roots, so it is not a visited set.
+                if (!visited.add(key)) continue;
                 List<CraftPattern<K>> routes = selected.get(key);
                 if (routes == null) {
                     routes = incumbent.getOrDefault(key, replacement.getOrDefault(key, List.of()));
@@ -926,7 +1166,7 @@ final class FeasibleConsumptionOptimizer {
             boolean[] incumbent = new boolean[index.patterns.size()];
             var list = new IntBuf();
             var touched = new LinkedHashSet<Integer>();
-            for (int p : ids(best)) {
+            for (int p : bestIds()) {
                 incumbent[p] = true;
                 in[p] = true;
                 produced[index.out[p]] = true;
@@ -935,17 +1175,21 @@ final class FeasibleConsumptionOptimizer {
                 for (int j = index.needStart[p]; j < index.needStart[p + 1]; j++) touched.add(index.needKey[j]);
             }
             touched.add(index.ids.get(target));
+            int[] topIds = new int[REGION_ALTERNATIVES];
+            double[] topCosts = new double[REGION_ALTERNATIVES];
             for (int key : touched) {
                 PlanningCancellation.check();
-                var alternatives = new ArrayList<Integer>();
+                int cap = Math.min(REGION_ALTERNATIVES, MAX_REGION_PATTERNS - list.size);
+                if (cap <= 0) break;
+                int topCount = 0;
                 for (int j = index.producerStart[key]; j < index.producerStart[key + 1]; j++) {
                     int p = index.producer[j];
-                    if (!in[p] && global.fired[p] && !index.stateful[p]) alternatives.add(p);
+                    if (!in[p] && global.fired[p] && !index.stateful[p]) {
+                        topCount = insertTopAlternative(topIds, topCosts, topCount, cap, p, patternCost(p));
+                    }
                 }
-                alternatives.sort((a, b) -> Double.compare(patternCost(a), patternCost(b)));
-                for (int i = 0; i < alternatives.size() && i < REGION_ALTERNATIVES
-                        && list.size < MAX_REGION_PATTERNS; i++) {
-                    int p = alternatives.get(i);
+                for (int i = 0; i < topCount; i++) {
+                    int p = topIds[i];
                     in[p] = true;
                     produced[key] = true;
                     list.add(p);
@@ -975,26 +1219,44 @@ final class FeasibleConsumptionOptimizer {
             for (int f = 0; f < filled.size && list.size < MAX_REGION_PATTERNS; f++) {
                 PlanningCancellation.check();
                 int key = filled.data[f];
-                var alternatives = new ArrayList<Integer>();
+                int cap = Math.min(REGION_ALTERNATIVES, MAX_REGION_PATTERNS - list.size);
+                int topCount = 0;
                 outer:
                 for (int k = index.producerStart[key]; k < index.producerStart[key + 1]; k++) {
                     int q = index.producer[k];
                     if (in[q] || !global.fired[q] || index.stateful[q]) continue;
                     for (int j = index.needStart[q]; j < index.needStart[q + 1]; j++)
                         if (!produced[index.needKey[j]] && limits[index.needKey[j]] == 0) continue outer;
-                    alternatives.add(q);
+                    topCount = insertTopAlternative(topIds, topCosts, topCount, cap, q, patternCost(q));
                 }
-                alternatives.sort((a, b) -> Double.compare(patternCost(a), patternCost(b)));
-                for (int i = 0; i < alternatives.size() && i < REGION_ALTERNATIVES
-                        && list.size < MAX_REGION_PATTERNS; i++) {
-                    in[alternatives.get(i)] = true;
-                    list.add(alternatives.get(i));
+                for (int i = 0; i < topCount; i++) {
+                    int q = topIds[i];
+                    in[q] = true;
+                    list.add(q);
                 }
             }
             regionExtensible = list.size > closed;
-            region = extendRegion ? list.toArray() : Arrays.copyOf(list.data, closed);
-            regionSize = region.length;
+            region = list.toArray();
+            regionClosedLength = closed;
+            regionSize = sharedRegionLength();
             return region;
+        }
+
+        private int sharedRegionLength() {
+            return extendRegion ? region.length : regionClosedLength;
+        }
+
+        private static int insertTopAlternative(int[] ids, double[] costs, int count, int cap, int id, double cost) {
+            if (count == cap && Double.compare(cost, costs[cap - 1]) >= 0) return count;
+            int pos = count < cap ? count++ : cap - 1;
+            while (pos > 0 && Double.compare(cost, costs[pos - 1]) < 0) {
+                ids[pos] = ids[pos - 1];
+                costs[pos] = costs[pos - 1];
+                pos--;
+            }
+            ids[pos] = id;
+            costs[pos] = cost;
+            return count;
         }
 
         /** A plan's fired pattern ids in index order, independent of map iteration order. */
@@ -1018,23 +1280,199 @@ final class FeasibleConsumptionOptimizer {
             return value / index.outAmount[p];
         }
 
-        private CraftGraph<K> regionGraph(int[] patterns) {
-            int[] sorted = patterns.clone();
-            Arrays.sort(sorted); // Index order keeps each key's original route order.
-            var selected = new HashMap<K, List<CraftPattern<K>>>();
-            // The incumbent's routes lead, so a rerouted item does not disturb the others.
-            for (int pass = 0; pass < 2; pass++)
-                for (int p : sorted) {
-                    var pattern = index.patterns.get(p);
-                    if (best.firings().containsKey(pattern) == (pass == 0))
-                        selected.computeIfAbsent(index.keys.get(index.out[p]), ignored -> new ArrayList<>()).add(pattern);
+        private int[] bestIds() {
+            CraftPlan<K> current = best;
+            if (bestIdsPlan != current) {
+                bestIds = ids(current);
+                bestIdsPlan = current;
+            }
+            return bestIds;
+        }
+
+        private Map<K, List<CraftPattern<K>>> bestIncumbentByOutput() {
+            CraftPlan<K> current = best;
+            if (bestIncumbentPlan != current) {
+                var grouped = new HashMap<K, List<CraftPattern<K>>>();
+                for (int id : bestIds()) {
+                    grouped.computeIfAbsent(index.keys.get(index.out[id]), ignored -> new ArrayList<>())
+                            .add(index.patterns.get(id));
                 }
+                grouped.replaceAll((k, v) -> List.copyOf(v));
+                bestIncumbentByOutput = grouped;
+                bestIncumbentPlan = current;
+            }
+            return bestIncumbentByOutput;
+        }
+
+        private int[] sortedRegionIds() {
+            if (regionSortedVersion != regionVersion) {
+                regionClosedSorted = null;
+                regionFullSorted = null;
+                regionSortedVersion = regionVersion;
+            }
+            if (!extendRegion) {
+                if (regionClosedSorted == null) {
+                    regionClosedSorted = buildOrderedRegionIds(region, regionClosedLength);
+                }
+                return regionClosedSorted;
+            }
+            if (regionFullSorted == null) {
+                regionFullSorted = buildOrderedRegionIds(region, region.length);
+            }
+            return regionFullSorted;
+        }
+
+        /**
+         * Sorts region pattern ids ascending and partitions incumbent routes ahead of alternatives
+         * while preserving ascending id order within each group.
+         */
+        private int[] buildOrderedRegionIds(int[] source, int len) {
+            int[] sorted = Arrays.copyOf(source, len);
+            Arrays.sort(sorted);
+            int[] ordered = new int[len];
+            int[] others = new int[len];
+            int incLen = 0, otherLen = 0;
+            Map<CraftPattern<K>, Long> bestFirings = best.firings();
+            for (int i = 0; i < len; i++) {
+                int p = sorted[i];
+                if (bestFirings.containsKey(index.patterns.get(p))) {
+                    ordered[incLen++] = p;
+                } else {
+                    others[otherLen++] = p;
+                }
+            }
+            System.arraycopy(others, 0, ordered, incLen, otherLen);
+            return ordered;
+        }
+
+        private Map<K, List<CraftPattern<K>>> regionPatternsByOutput() {
+            if (regionGroupedVersion != regionVersion) {
+                regionClosedByOutput = null;
+                regionFullByOutput = null;
+                regionGroupedVersion = regionVersion;
+            }
+            if (!extendRegion) {
+                if (regionClosedByOutput == null) {
+                    regionClosedByOutput = buildRegionPatternsByOutput(sortedRegionIds());
+                }
+                return regionClosedByOutput;
+            }
+            if (regionFullByOutput == null) {
+                regionFullByOutput = buildRegionPatternsByOutput(sortedRegionIds());
+            }
+            return regionFullByOutput;
+        }
+
+        private Map<K, List<CraftPattern<K>>> buildRegionPatternsByOutput(int[] ordered) {
+            var grouped = new HashMap<K, List<CraftPattern<K>>>();
+            for (int i = 0, len = ordered.length; i < len; i++) {
+                int p = ordered[i];
+                grouped.computeIfAbsent(index.keys.get(index.out[p]), ignored -> new ArrayList<>())
+                        .add(index.patterns.get(p));
+            }
+            grouped.replaceAll((k, v) -> List.copyOf(v));
+            return grouped;
+        }
+
+        private CraftGraph<K> regionGraphExcluding(int[] withdrawn) {
+            Map<K, List<CraftPattern<K>>> base = regionPatternsByOutput();
+            int wLen = withdrawn.length;
+            if (wLen == 0) return candidateGraph(base);
+            var selected = new HashMap<K, List<CraftPattern<K>>>(base);
+            if (wLen == 1) {
+                int w0 = withdrawn[0];
+                K key = index.keys.get(index.out[w0]);
+                List<CraftPattern<K>> routes = selected.get(key);
+                if (routes != null) {
+                    List<CraftPattern<K>> filtered = filterExcludingOne(routes, index.patterns.get(w0));
+                    if (filtered.isEmpty()) selected.remove(key);
+                    else if (filtered != routes) selected.put(key, filtered);
+                }
+                return candidateGraph(selected);
+            }
+            for (int i = 0; i < wLen; i++) {
+                int wi = withdrawn[i];
+                int outId = index.out[wi];
+                if (seenWithdrawnOutput(withdrawn, i, outId)) continue;
+                K key = index.keys.get(outId);
+                List<CraftPattern<K>> routes = selected.get(key);
+                if (routes == null) continue;
+                List<CraftPattern<K>> filtered = filterExcludingOutput(routes, withdrawn, i, outId);
+                if (filtered.isEmpty()) selected.remove(key);
+                else if (filtered != routes) selected.put(key, filtered);
+            }
             return candidateGraph(selected);
         }
 
+        private boolean seenWithdrawnOutput(int[] withdrawn, int limit, int outId) {
+            for (int prev = 0; prev < limit; prev++) {
+                if (index.out[withdrawn[prev]] == outId) return true;
+            }
+            return false;
+        }
+
+        private static <K> List<CraftPattern<K>> filterExcludingOne(
+                List<CraftPattern<K>> routes, CraftPattern<K> excluded) {
+            int size = routes.size();
+            if (size == 1) return routes.get(0) == excluded ? List.of() : routes;
+            if (size == 2) {
+                if (routes.get(0) == excluded) return List.of(routes.get(1));
+                if (routes.get(1) == excluded) return List.of(routes.get(0));
+                return routes;
+            }
+            int found = -1;
+            for (int i = 0; i < size; i++) {
+                if (routes.get(i) == excluded) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found < 0) return routes;
+            var kept = new ArrayList<CraftPattern<K>>(size - 1);
+            for (int i = 0; i < size; i++) {
+                if (i != found) kept.add(routes.get(i));
+            }
+            return List.copyOf(kept);
+        }
+
+        private List<CraftPattern<K>> filterExcludingOutput(
+                List<CraftPattern<K>> routes, int[] withdrawn, int firstIdx, int outId) {
+            int size = routes.size();
+            ArrayList<CraftPattern<K>> kept = null;
+            for (int i = 0; i < size; i++) {
+                CraftPattern<K> route = routes.get(i);
+                boolean drop = false;
+                for (int j = firstIdx; j < withdrawn.length; j++) {
+                    int wj = withdrawn[j];
+                    if (index.out[wj] == outId && index.patterns.get(wj) == route) {
+                        drop = true;
+                        break;
+                    }
+                }
+                if (drop) {
+                    if (kept == null) {
+                        kept = new ArrayList<>(size - 1);
+                        for (int k = 0; k < i; k++) kept.add(routes.get(k));
+                    }
+                } else if (kept != null) {
+                    kept.add(route);
+                }
+            }
+            if (kept == null) return routes;
+            return kept.isEmpty() ? List.of() : List.copyOf(kept);
+        }
+
+        private CraftGraph<K> limitedStockGraph() {
+            CraftPlan<K> current = best;
+            if (limitedStockPlan != current) {
+                limitedStockGraph = graph.withStockLimits(current.usedStock());
+                limitedStockPlan = current;
+            }
+            return limitedStockGraph;
+        }
+
         private CraftGraph<K> candidateGraph(Map<K, List<CraftPattern<K>>> selected) {
-            var candidate = graph.withPatterns(selected);
-            return availableStock ? candidate : candidate.withStockLimits(best.usedStock());
+            return (availableStock ? graph : limitedStockGraph()).withPatterns(selected);
         }
 
         private boolean probe(CraftGraph<K> candidateGraph) {
@@ -1066,7 +1504,16 @@ final class FeasibleConsumptionOptimizer {
             best = candidate;
             improvements++;
             region = null;
+            regionClosedLength = 0;
+            regionClosedSorted = null;
+            regionFullSorted = null;
+            regionClosedByOutput = null;
+            regionFullByOutput = null;
+            regionClosedTopo = null;
+            regionFullTopo = null;
             regionVersion++;
+            limitedStockPlan = null;
+            limitedStockGraph = null;
             return true;
         }
 
@@ -1089,8 +1536,10 @@ final class FeasibleConsumptionOptimizer {
             Topology topology = index.fullTopology;
             int[] head, consumer;
             if (topology != null && patterns == topology.patterns()) {
+                prop.full = true;
                 head = topology.consumerStart();
                 consumer = topology.consumer();
+                prop.consumerMeta = topology.consumerMeta();
             } else {
                 head = new int[n + 1];
                 for (int p : patterns)
@@ -1177,38 +1626,90 @@ final class FeasibleConsumptionOptimizer {
                 prop.freeArgmin = new int[n];
                 Arrays.fill(prop.freeArgmin, -1);
             }
-            relax(prop, 1, free, prop.freeArgmin);
+            prop.freeSettled = relax(prop, 1, free, prop.freeArgmin);
             if (primaryWork) {
                 // This restricted graph proposes witnesses; it proves no bound on the full graph.
+                prop.freeCost = free;
                 prop.cost = free;
                 prop.argmin = prop.freeArgmin;
                 return prop;
+            }
+            boolean hadFreeInf = false;
+            for (int k = 0; k < n; k++) if (prop.avail[k] && Double.isInfinite(free[k])) {
+                hadFreeInf = true;
+                break;
             }
             double scale = settle(prop, free);
             double freeBound = Double.isInfinite(scale) ? 0 : amount * free[t] / scale;
             if (availableStock) {
                 // This phase only proposes a whole-inventory policy. The local region uses the
                 // next, capped-stock propagation, so production prices are not needed yet.
-                prop.execBound = Math.max(0L, (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
-                prop.execBound = Math.max(prop.execBound, exactPotentialBound(free, 1));
+                prop.execBound = Math.max(
+                        exactPotentialBound(free, 1), (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
+                prop.freeCost = free;
                 prop.cost = free;
                 prop.argmin = prop.freeArgmin;
                 return prop;
             }
+            boolean anyLimitedProduced = false;
+            for (int key : limited) {
+                if (prop.produced[key]) {
+                    anyLimitedProduced = true;
+                    break;
+                }
+            }
+            // Every available unproduced key is either in limited or a side byproduct. When no
+            // limited key is produced, the priced pass has the exact same initial seeds as free
+            // and zero limited-stock deduction; if free left infinite keys, only relax those seeds.
+            if (!anyLimitedProduced) {
+                if (!hadFreeInf) {
+                    prop.execBound = Math.max(
+                        exactPotentialBound(free, 1), (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
+                    prop.freeCost = free;
+                    prop.cost = free;
+                    prop.argmin = keepChoices ? prop.freeArgmin : null;
+                    return prop;
+                }
+                if (keepChoices) prop.freeCost = free.clone();
+                double[] priced = free;
+                int[] argmin = keepChoices ? prop.freeArgmin.clone() : null;
+                var zeroSeeds = new IntBuf();
+                for (int k = 0; k < n; k++) if (prop.avail[k] && priced[k] == 0.0 && !prop.side[k] && limits[k] == 0) {
+                    // settle(prop, free) already converted remaining +INF available keys to 0.0.
+                    zeroSeeds.add(k);
+                }
+                if (zeroSeeds.size > 0) {
+                    if (prop.freeSettled) relaxFromSeeds(prop, 1, priced, argmin, Double.POSITIVE_INFINITY,
+                            zeroSeeds.data, zeroSeeds.size, false);
+                    else relax(prop, 1, priced, argmin);
+                }
+                scale = settle(prop, priced);
+                double bound = Math.max(freeBound, Double.isInfinite(scale) ? 0 : amount * priced[t] / scale);
+                prop.execBound = Math.max(
+                        exactPotentialBound(priced, 1), (long) Math.ceil(bound * (1 - 1e-9) - 1e-9));
+                prop.cost = priced;
+                prop.argmin = argmin;
+                return prop;
+            }
+            if (keepChoices) prop.freeCost = free;
             // Stock priced by production, then charged for its limit.
-            // Only the scalar bound and the separate choices survive the free-stock pass.
-            double[] priced = free;
+            // Keep freeCost intact when choices are kept so probePolicy can relax incrementally.
+            double[] priced = keepChoices ? new double[n] : free;
             Arrays.fill(priced, Double.POSITIVE_INFINITY);
             for (int k = 0; k < n; k++) if (prop.side[k] || prop.avail[k] && !prop.produced[k]) priced[k] = 0;
             int[] argmin = keepChoices ? new int[n] : null;
             if (argmin != null) Arrays.fill(argmin, -1);
             boolean settled = relax(prop, 1, priced, argmin);
+            var zeroSeeds = new IntBuf();
             for (int k = 0; k < n; k++) if (prop.avail[k] && Double.isInfinite(priced[k])) {
                 priced[k] = 0;
-                settled = false;
+                zeroSeeds.add(k);
             }
-            // Without new seeds, a drained work queue already represents the fixed point.
-            if (!settled) relax(prop, 1, priced, argmin);
+            if (zeroSeeds.size > 0) {
+                if (settled) relaxFromSeeds(prop, 1, priced, argmin, Double.POSITIVE_INFINITY,
+                        zeroSeeds.data, zeroSeeds.size, false);
+                else relax(prop, 1, priced, argmin);
+            }
             scale = settle(prop, priced);
             double charged = amount * priced[t];
             for (int key : limited) charged -= limits[key] * priced[key] * (1 + 1e-9);
@@ -1219,6 +1720,779 @@ final class FeasibleConsumptionOptimizer {
             prop.argmin = argmin;
 
             return prop;
+        }
+
+        /**
+         * Incremental invalidation when scarce-stock prices rise finitely from a settled policy.
+         * Returns false when the invalidated subgraph is too large or fails to settle, signalling
+         * a clean full-graph fallback.
+         */
+        private boolean relaxIncrementalPriceRaise(double[] price, PolicyCache cache, IntBuf raisedKeys) {
+            int n = index.keys.size();
+            if (invalidScratch == null || invalidScratch.length < n) invalidScratch = new boolean[n];
+            if (invalidListScratch == null || invalidListScratch.length < n) invalidListScratch = new int[n];
+            if (invalidSeedScratch == null || invalidSeedScratch.length < n) invalidSeedScratch = new int[n];
+            boolean[] invalid = invalidScratch;
+            int[] invalidList = invalidListScratch;
+            int[] seeds = invalidSeedScratch;
+            int invalidCount = 0;
+            int invalidLimit = Math.max(1024, (int) (n * 0.4));
+            double[] cost = cache.cost;
+            int[] choice = cache.choice;
+            int[] consumerStart = global.consumerStart, consumer = global.consumer;
+            int[] patterns = global.patterns, outputs = index.out;
+            boolean[] side = global.side;
+            try {
+                for (int i = 0; i < raisedKeys.size; i++) {
+                    int k = raisedKeys.data[i];
+                    if (choice[k] == -1 && !side[k] && !invalid[k]) {
+                        invalid[k] = true;
+                        invalidList[invalidCount++] = k;
+                    }
+                }
+                if (invalidCount == 0) return true;
+                for (int cursor = 0; cursor < invalidCount; cursor++) {
+                    if ((cursor & 255) == 0) PlanningCancellation.check();
+                    int u = invalidList[cursor];
+                    for (int j = consumerStart[u], end = consumerStart[u + 1]; j < end; j++) {
+                        int li = consumer[j];
+                        if (!global.fired[li]) continue;
+                        int p = patterns[li];
+                        int v = outputs[p];
+                        if (!invalid[v] && choice[v] == p) {
+                            invalid[v] = true;
+                            invalidList[invalidCount++] = v;
+                            if (invalidCount > invalidLimit) return false;
+                        }
+                    }
+                }
+                for (int i = 0; i < invalidCount; i++) {
+                    int v = invalidList[i];
+                    cost[v] = side[v] ? 0.0 : (limits[v] > 0 ? price[v] : Double.POSITIVE_INFINITY);
+                    choice[v] = -1;
+                }
+                int seedCount = 0;
+                int[] producerStart = index.producerStart, producer = index.producer;
+                for (int i = 0; i < invalidCount; i++) {
+                    if ((i & 255) == 0) PlanningCancellation.check();
+                    int v = invalidList[i];
+                    boolean seeded = Double.isFinite(cost[v]);
+                    for (int j = producerStart[v], end = producerStart[v + 1]; j < end; j++) {
+                        int p = producer[j];
+                        if (!global.fired[p]) continue;
+                        if (relaxPattern(p, 1.0, cost, choice, Double.POSITIVE_INFINITY)) seeded = true;
+                    }
+                    if (seeded) seeds[seedCount++] = v;
+                }
+                cache.settled = relaxFromSeeds(global, 1.0, cost, choice, Double.POSITIVE_INFINITY,
+                        seeds, seedCount, false);
+                return cache.settled;
+            } finally {
+                for (int i = 0; i < invalidCount; i++) invalid[invalidList[i]] = false;
+            }
+        }
+
+        private RegionTopology regionTopology() {
+            if (regionTopoVersion != regionVersion) {
+                regionClosedTopo = null;
+                regionFullTopo = null;
+                regionTopoVersion = regionVersion;
+            }
+            if (!extendRegion) {
+                if (regionClosedTopo == null) {
+                    regionClosedTopo = buildRegionTopology(sharedRegion(), sharedRegionLength());
+                }
+                return regionClosedTopo;
+            }
+            if (regionFullTopo == null) {
+                regionFullTopo = buildRegionTopology(sharedRegion(), sharedRegionLength());
+            }
+            return regionFullTopo;
+        }
+
+        private RegionTopology buildRegionTopology(int[] patterns, int m) {
+            int n = index.keys.size();
+            int targetId = index.ids.get(target);
+            if (localKeyStamp == null || localKeyStamp.length < n) {
+                localKeyStamp = new int[n];
+                localKeyId = new int[n];
+            }
+            if (++localStamp == 0) {
+                Arrays.fill(localKeyStamp, 0);
+                localStamp = 1;
+            }
+            int stamp = localStamp;
+            int[] keyStamp = localKeyStamp, keyId = localKeyId;
+            int[] outArr = index.out, needStartIdx = index.needStart, needKeyIdx = index.needKey;
+            int[] sideStartIdx = index.sideStart, sideKeyIdx = index.sideKey;
+            int[] useStartIdx = index.useStart, useKeyIdx = index.useKey, execIdx = index.executionCost;
+            double[] useAmountIdx = index.useAmount, outAmountIdx = index.outAmount, selfUseIdx = index.selfUseAmount;
+            if (localToGlobal == null || localToGlobal.length < 64) localToGlobal = new int[64];
+            int[] regOut = new int[m];
+            int[] regNeedCount = new int[m];
+            boolean[] introducesKey = new boolean[m];
+            int localN = 0;
+            keyStamp[targetId] = stamp;
+            keyId[targetId] = 0;
+            localToGlobal[localN++] = targetId;
+            int needEdgeCount = 0, sideEdgeCount = 0, useEdgeCount = 0, zeroNeedCount = 0;
+            for (int ri = 0; ri < m; ri++) {
+                int p = patterns[ri];
+                int beforeN = localN;
+                int out = outArr[p];
+                if (keyStamp[out] != stamp) {
+                    keyStamp[out] = stamp;
+                    keyId[out] = localN;
+                    if (localN == localToGlobal.length) localToGlobal = Arrays.copyOf(localToGlobal, localN * 2);
+                    localToGlobal[localN++] = out;
+                }
+                regOut[ri] = keyId[out];
+                int ns = needStartIdx[p], ne = needStartIdx[p + 1];
+                int nc = ne - ns;
+                regNeedCount[ri] = nc;
+                if (nc == 0) zeroNeedCount++;
+                needEdgeCount += nc;
+                for (int j = ns; j < ne; j++) {
+                    int u = needKeyIdx[j];
+                    if (keyStamp[u] != stamp) {
+                        keyStamp[u] = stamp;
+                        keyId[u] = localN;
+                        if (localN == localToGlobal.length) localToGlobal = Arrays.copyOf(localToGlobal, localN * 2);
+                        localToGlobal[localN++] = u;
+                    }
+                }
+                int ss = sideStartIdx[p], se = sideStartIdx[p + 1];
+                sideEdgeCount += se - ss;
+                for (int j = ss; j < se; j++) {
+                    int s = sideKeyIdx[j];
+                    if (keyStamp[s] != stamp) {
+                        keyStamp[s] = stamp;
+                        keyId[s] = localN;
+                        if (localN == localToGlobal.length) localToGlobal = Arrays.copyOf(localToGlobal, localN * 2);
+                        localToGlobal[localN++] = s;
+                    }
+                }
+                useEdgeCount += useStartIdx[p + 1] - useStartIdx[p];
+                introducesKey[ri] = localN > beforeN;
+            }
+            int[] toGlobal = Arrays.copyOf(localToGlobal, localN);
+            int[] identitySeq = new int[localN];
+            for (int k = 0; k < localN; k++) identitySeq[k] = k;
+            int[] head = new int[localN + 1];
+            int[] regNeedStart = new int[m + 1];
+            int[] regNeedKey = new int[needEdgeCount];
+            int[] regSideStart = new int[m + 1];
+            int[] regSideKey = new int[sideEdgeCount];
+            int[] regUseStart = new int[m + 1];
+            int[] regUseKey = new int[useEdgeCount];
+            double[] regUseAmount = new double[useEdgeCount];
+            double[] regOutAmount = new double[m];
+            double[] regSelfUse = selfUseIdx == null ? null : new double[m];
+            int[] regExecCost = new int[m];
+            int[] zeroNeed = new int[zeroNeedCount];
+            int needAt = 0, sideAt = 0, useAt = 0, zeroAt = 0;
+            boolean hasZeroExternal = false;
+            boolean checkZeroExt = index.zeroExternalUsePatterns.length > 0;
+            for (int ri = 0; ri < m; ri++) {
+                int p = patterns[ri];
+                regNeedStart[ri] = needAt;
+                if (regNeedCount[ri] == 0) zeroNeed[zeroAt++] = ri;
+                for (int j = needStartIdx[p], ne = needStartIdx[p + 1]; j < ne; j++) {
+                    int rk = keyId[needKeyIdx[j]];
+                    regNeedKey[needAt++] = rk;
+                    head[rk + 1]++;
+                }
+                regSideStart[ri] = sideAt;
+                for (int j = sideStartIdx[p], se = sideStartIdx[p + 1]; j < se; j++) {
+                    regSideKey[sideAt++] = keyId[sideKeyIdx[j]];
+                }
+                regUseStart[ri] = useAt;
+                int us = useStartIdx[p], ue = useStartIdx[p + 1];
+                for (int j = us; j < ue; j++) {
+                    regUseKey[useAt] = keyId[useKeyIdx[j]];
+                    regUseAmount[useAt] = useAmountIdx[j];
+                    useAt++;
+                }
+                regOutAmount[ri] = outAmountIdx[p];
+                regExecCost[ri] = execIdx[p];
+                if (regSelfUse != null) regSelfUse[ri] = selfUseIdx[p];
+                if (checkZeroExt && !hasZeroExternal) {
+                    double self = regSelfUse == null ? 0.0 : regSelfUse[ri];
+                    if ((ue - us) - (self > 0.0 ? 1 : 0) == 0) hasZeroExternal = true;
+                }
+            }
+            regNeedStart[m] = needAt;
+            regSideStart[m] = sideAt;
+            regUseStart[m] = useAt;
+            for (int k = 0; k < localN; k++) head[k + 1] += head[k];
+            int[] fill = Arrays.copyOf(head, localN);
+            int[] consumer = new int[needEdgeCount];
+            for (int ri = 0; ri < m; ri++) {
+                for (int j = regNeedStart[ri], ne = regNeedStart[ri + 1]; j < ne; j++) {
+                    consumer[fill[regNeedKey[j]]++] = ri;
+                }
+            }
+            return new RegionTopology(patterns, m, localN, toGlobal, identitySeq, regOut, regNeedCount,
+                    regNeedStart, regNeedKey, regSideStart, regSideKey, regUseStart, regUseKey,
+                    regUseAmount, regOutAmount, regSelfUse, regExecCost, head, consumer, zeroNeed,
+                    introducesKey, hasZeroExternal);
+        }
+
+        private int findDisabledPositions(RegionTopology topo, int[] withdrawn, int[] disabledOut) {
+            int[] pats = topo.patterns;
+            int rLen = topo.patternCount;
+            int wLen = withdrawn.length;
+            if (wLen == 1) {
+                int w0 = withdrawn[0];
+                for (int ri = 0; ri < rLen; ri++) {
+                    if (pats[ri] == w0) {
+                        disabledOut[0] = ri;
+                        return 1;
+                    }
+                }
+                return 0;
+            }
+            int count = 0;
+            for (int ri = 0; ri < rLen; ri++) {
+                int p = pats[ri];
+                for (int j = 0; j < wLen; j++) {
+                    if (p == withdrawn[j]) {
+                        disabledOut[count++] = ri;
+                        if (count == wLen) return count;
+                        break;
+                    }
+                }
+            }
+            return count;
+        }
+
+        private int prepareActiveKeyStamp(int regN) {
+            if (localRkStamp == null || localRkStamp.length < regN) {
+                localRkStamp = new int[regN];
+                localActiveSeq = new int[regN];
+            }
+            if (++localRkStampGen == 0) {
+                Arrays.fill(localRkStamp, 0);
+                localRkStampGen = 1;
+            }
+            return localRkStampGen;
+        }
+
+        private static int appendStampedKeys(int[] keys, int from, int to, int stamp, int[] rkStamp,
+                int[] seq, int activeN) {
+            for (int j = from; j < to; j++) {
+                int u = keys[j];
+                if (rkStamp[u] != stamp) {
+                    rkStamp[u] = stamp;
+                    seq[activeN++] = u;
+                }
+            }
+            return activeN;
+        }
+
+        private int computeActiveKeyOrder(RegionTopology topo, int[] disabled, int disabledCount) {
+            int stamp = prepareActiveKeyStamp(topo.keyCount);
+            int[] rkStamp = localRkStamp;
+            int[] seq = localActiveSeq;
+            int activeN = 0;
+            rkStamp[0] = stamp;
+            seq[activeN++] = 0;
+            int[] out = topo.out, needStart = topo.needStart, needKey = topo.needKey;
+            int[] sideStart = topo.sideStart, sideKey = topo.sideKey;
+            int rLen = topo.patternCount;
+            int nextDisIdx = 0;
+            int nextDis = disabledCount > 0 ? disabled[0] : -1;
+            for (int ri = 0; ri < rLen; ri++) {
+                if (ri == nextDis) {
+                    nextDis = ++nextDisIdx < disabledCount ? disabled[nextDisIdx] : -1;
+                    continue;
+                }
+                int ro = out[ri];
+                if (rkStamp[ro] != stamp) { rkStamp[ro] = stamp; seq[activeN++] = ro; }
+                activeN = appendStampedKeys(needKey, needStart[ri], needStart[ri + 1], stamp, rkStamp, seq, activeN);
+                activeN = appendStampedKeys(sideKey, sideStart[ri], sideStart[ri + 1], stamp, rkStamp, seq, activeN);
+            }
+            return activeN;
+        }
+
+        private boolean localWorthwhileExcluding(int[] withdrawn) {
+            RegionTopology topo = regionTopology();
+            int[] disabled = withdrawn.length <= disabledPosBuf.length
+                    ? disabledPosBuf : new int[withdrawn.length];
+            int disabledCount = findDisabledPositions(topo, withdrawn, disabled);
+            return localWorthwhileTopology(topo, disabled, disabledCount);
+        }
+
+        /**
+         * Compact O(|region|) reachability and dual-bound check for withdraw() without allocating
+         * or scanning full-graph O(n) arrays.
+         */
+        private boolean localWorthwhile(int[] patterns) {
+            return localWorthwhile(patterns, patterns.length);
+        }
+
+        private boolean localWorthwhile(int[] patterns, int m) {
+            return localWorthwhileTopology(buildRegionTopology(patterns, m), null, 0);
+        }
+
+        private boolean localWorthwhileTopology(RegionTopology topo, int[] disabled, int disabledCount) {
+            int regN = topo.keyCount;
+            int rLen = topo.patternCount;
+            boolean orderIntact = true;
+            for (int i = 0; i < disabledCount; i++) {
+                if (topo.introducesKey[disabled[i]]) {
+                    orderIntact = false;
+                    break;
+                }
+            }
+            int activeN;
+            int[] activeSeq;
+            if (orderIntact) {
+                activeN = regN;
+                activeSeq = topo.identitySeq;
+            } else {
+                activeN = computeActiveKeyOrder(topo, disabled, disabledCount);
+                activeSeq = localActiveSeq;
+            }
+            if (missingScratch == null || missingScratch.length < rLen) missingScratch = new int[Math.max(16, rLen)];
+            int[] missing = missingScratch;
+            System.arraycopy(topo.needCount, 0, missing, 0, rLen);
+            for (int i = 0; i < disabledCount; i++) missing[disabled[i]] = -1;
+            if (localAvail == null || localAvail.length < regN) {
+                localAvail = new boolean[regN];
+                localSide = new boolean[regN];
+                localProduced = new boolean[regN];
+                localQueue = new int[regN];
+                localCost = new double[regN];
+                localLimited = new int[regN];
+                localZeroSeeds = new int[regN];
+            } else {
+                Arrays.fill(localAvail, 0, regN, false);
+                Arrays.fill(localSide, 0, regN, false);
+                Arrays.fill(localProduced, 0, regN, false);
+            }
+            if (localFired == null || localFired.length < rLen) {
+                localFired = new boolean[Math.max(16, rLen)];
+                localOrder = new int[Math.max(16, rLen)];
+            } else {
+                Arrays.fill(localFired, 0, rLen, false);
+            }
+            boolean[] avail = localAvail, side = localSide, produced = localProduced, fired = localFired;
+            int[] queue = localQueue, order = localOrder, limitedLocal = localLimited;
+            int[] toGlobal = topo.toGlobal, head = topo.head, consumer = topo.consumer;
+            int[] regOut = topo.out, sideStart = topo.sideStart, sideKey = topo.sideKey;
+            int qh = 0, qt = 0, limitedCount = 0;
+            for (int i = 0; i < activeN; i++) {
+                int rk = activeSeq[i];
+                if (limits[toGlobal[rk]] > 0) {
+                    limitedLocal[limitedCount++] = rk;
+                    avail[rk] = true;
+                    queue[qt++] = rk;
+                }
+            }
+            if (readyScratch == null) readyScratch = new IntBuf();
+            var ready = readyScratch;
+            ready.size = 0;
+            for (int ri : topo.zeroNeed) if (missing[ri] == 0) ready.add(ri);
+            int readyAt = 0, firedCount = 0;
+            while (readyAt < ready.size || qh < qt) {
+                PlanningCancellation.check();
+                while (readyAt < ready.size) {
+                    int ri = ready.data[readyAt++];
+                    fired[ri] = true;
+                    order[firedCount++] = ri;
+                    int lo = regOut[ri];
+                    produced[lo] = true;
+                    if (!avail[lo]) {
+                        avail[lo] = true;
+                        queue[qt++] = lo;
+                    }
+                    for (int j = sideStart[ri], se = sideStart[ri + 1]; j < se; j++) {
+                        int ls = sideKey[j];
+                        side[ls] = true;
+                        if (!avail[ls]) {
+                            avail[ls] = true;
+                            queue[qt++] = ls;
+                        }
+                    }
+                }
+                if (qh < qt) {
+                    int lk = queue[qh++];
+                    for (int j = head[lk], end = head[lk + 1]; j < end; j++)
+                        if (--missing[consumer[j]] == 0) ready.add(consumer[j]);
+                }
+            }
+            if (!avail[0]) return false;
+
+            double[] cost = localCost;
+            // Free-stock pass.
+            Arrays.fill(cost, 0, regN, Double.POSITIVE_INFINITY);
+            for (int i = 0; i < limitedCount; i++) cost[limitedLocal[i]] = 0.0;
+            for (int lk = 0; lk < regN; lk++) if (side[lk]) cost[lk] = 0.0;
+            relaxLocal(topo, activeSeq, activeN, fired, order, firedCount, 1.0, cost, null, 0, true);
+            boolean hadFreeInf = false;
+            for (int lk = 0; lk < regN; lk++) if (avail[lk] && Double.isInfinite(cost[lk])) {
+                hadFreeInf = true;
+                break;
+            }
+            double scale = settleLocal(topo, order, firedCount, avail, cost);
+            double freeBound = Double.isInfinite(scale) ? 0.0 : amount * cost[0] / scale;
+            boolean anyLimitedProduced = false;
+            if (!availableStock) {
+                for (int i = 0; i < limitedCount; i++) {
+                    if (produced[limitedLocal[i]]) {
+                        anyLimitedProduced = true;
+                        break;
+                    }
+                }
+            }
+            long localExecBound;
+            if (availableStock || (!anyLimitedProduced && !hadFreeInf)) {
+                localExecBound = Math.max(0L, (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
+            } else {
+                Arrays.fill(cost, 0, regN, Double.POSITIVE_INFINITY);
+                for (int lk = 0; lk < regN; lk++) if (side[lk] || avail[lk] && !produced[lk]) cost[lk] = 0.0;
+                boolean settled = relaxLocal(topo, activeSeq, activeN, fired, order, firedCount, 1.0, cost, null, 0, true);
+                int zeroCount = 0;
+                for (int i = 0; i < activeN; i++) {
+                    int lk = activeSeq[i];
+                    if (avail[lk] && Double.isInfinite(cost[lk])) {
+                        cost[lk] = 0.0;
+                        localZeroSeeds[zeroCount++] = lk;
+                    }
+                }
+                if (zeroCount > 0) {
+                    if (settled) relaxLocal(topo, activeSeq, activeN, fired, order, firedCount, 1.0, cost,
+                            localZeroSeeds, zeroCount, false);
+                    else relaxLocal(topo, activeSeq, activeN, fired, order, firedCount, 1.0, cost, null, 0, true);
+                }
+                scale = settleLocal(topo, order, firedCount, avail, cost);
+                double charged = amount * cost[0];
+                for (int i = 0; i < limitedCount; i++) {
+                    int lk = limitedLocal[i];
+                    charged -= limits[toGlobal[lk]] * cost[lk] * (1 + 1e-9);
+                }
+                double bound = Math.max(freeBound, Double.isInfinite(scale) ? 0.0 : charged / scale);
+                localExecBound = Math.max(0L, (long) Math.ceil(bound * (1 - 1e-9) - 1e-9));
+            }
+            long current = bestExecutionCount();
+            if (localExecBound <= current - minimumGain(current)) return true;
+            if (localExecBound > current) return false;
+            long currentStock = bestStockCount();
+            if (currentStock == 0) return false;
+
+            // Stock-unit bound on the same compact local graph.
+            Arrays.fill(cost, 0, regN, Double.POSITIVE_INFINITY);
+            for (int i = 0; i < limitedCount; i++) cost[limitedLocal[i]] = 1.0;
+            for (int lk = 0; lk < regN; lk++) if (side[lk]) cost[lk] = 0.0;
+            boolean exact = relaxLocal(topo, activeSeq, activeN, fired, order, firedCount, 0.0, cost, null, 0, true);
+            for (int lk = 0; lk < regN; lk++) if (avail[lk] && Double.isInfinite(cost[lk])) cost[lk] = 0.0;
+            int[] useStart = topo.useStart, useKey = topo.useKey;
+            double[] useAmount = topo.useAmount, outAmount = topo.outAmount;
+            for (int i = 0; i < firedCount && exact; i++) {
+                int ri = order[i];
+                double consumed = 0.0;
+                for (int j = useStart[ri], ue = useStart[ri + 1]; j < ue; j++)
+                    consumed += cost[useKey[j]] * useAmount[j];
+                exact = cost[regOut[ri]] * outAmount[ri] <= consumed * (1 + 1e-9) + 1e-9;
+            }
+            long localStockBound = exact ? Math.max(0L, (long) Math.ceil(amount * cost[0] * (1 - 1e-9) - 1e-9)) : 0L;
+            return localStockBound < currentStock;
+        }
+
+        private boolean relaxLocal(RegionTopology topo, int[] activeSeq, int activeN,
+                boolean[] fired, int[] order, int firedCount, double work, double[] cost,
+                int[] seeds, int seedCount, boolean relaxZeroExternal) {
+            int regN = topo.keyCount;
+            int ringLength = regN + 1;
+            if (localRing == null || localRing.length < ringLength) localRing = new int[ringLength];
+            if (localQueued == null || localQueued.length < regN) localQueued = new boolean[regN];
+            boolean contractCycles = work > 0.0;
+            int[] parentPat = null, trigger = null, updCount = null;
+            if (contractCycles) {
+                if (localParentPat == null || localParentPat.length < regN) {
+                    localParentPat = new int[regN];
+                    localTrigger = new int[regN];
+                    localUpdCount = new int[regN];
+                }
+                parentPat = localParentPat;
+                trigger = localTrigger;
+                updCount = localUpdCount;
+                Arrays.fill(parentPat, 0, regN, -1);
+                Arrays.fill(trigger, 0, regN, -1);
+                Arrays.fill(updCount, 0, regN, 0);
+            }
+            int[] ring = localRing;
+            boolean[] queued = localQueued;
+            int[] head = topo.head, consumer = topo.consumer, regOut = topo.out;
+            int[] useStart = topo.useStart, useKey = topo.useKey, execCosts = topo.execCost;
+            double[] useAmount = topo.useAmount, outAmount = topo.outAmount, selfUse = topo.selfUse;
+            int rHead = 0, rTail = 0, rSize = 0;
+            try {
+                if (seeds != null) {
+                    for (int i = 0; i < seedCount; i++) {
+                        int lk = seeds[i];
+                        if (queued[lk] || !Double.isFinite(cost[lk])) continue;
+                        queued[lk] = true;
+                        if (rSize > 0 && cost[lk] < cost[ring[rHead]]) {
+                            rHead = rHead == 0 ? ringLength - 1 : rHead - 1;
+                            ring[rHead] = lk;
+                        } else {
+                            ring[rTail] = lk;
+                            rTail = rTail + 1 == ringLength ? 0 : rTail + 1;
+                        }
+                        rSize++;
+                    }
+                } else {
+                    for (int i = 0; i < activeN; i++) {
+                        int lk = activeSeq[i];
+                        double c = cost[lk];
+                        if (!Double.isFinite(c)) continue;
+                        queued[lk] = true;
+                        if (c == 0.0 && rSize > 0 && cost[ring[rHead]] > 0.0) {
+                            rHead = rHead == 0 ? ringLength - 1 : rHead - 1;
+                            ring[rHead] = lk;
+                        } else {
+                            ring[rTail] = lk;
+                            rTail = rTail + 1 == ringLength ? 0 : rTail + 1;
+                        }
+                        rSize++;
+                    }
+                }
+                if (relaxZeroExternal && topo.hasZeroExternalUse) {
+                    for (int i = 0; i < firedCount; i++) {
+                        int ri = order[i];
+                        int from = useStart[ri], inputEnd = useStart[ri + 1];
+                        double self = selfUse == null ? 0.0 : selfUse[ri];
+                        if ((inputEnd - from) - (self > 0.0 ? 1 : 0) != 0) continue;
+                        int lo = regOut[ri];
+                        if (relaxLocalPattern(ri, lo, work, cost, outAmount, useStart, useKey,
+                                useAmount, execCosts, selfUse)) {
+                            if (contractCycles) { parentPat[lo] = ri; trigger[lo] = -1; }
+                            if (!queued[lo]) {
+                                queued[lo] = true;
+                                if (rSize > 0 && cost[lo] < cost[ring[rHead]]) {
+                                    rHead = rHead == 0 ? ringLength - 1 : rHead - 1;
+                                    ring[rHead] = lo;
+                                } else {
+                                    ring[rTail] = lo;
+                                    rTail = rTail + 1 == ringLength ? 0 : rTail + 1;
+                                }
+                                rSize++;
+                            }
+                        }
+                    }
+                }
+                long budget = (work == 0.0 ? 8L : 16L) * firedCount + 1024;
+                while (rSize > 0 && budget > 0) {
+                    if ((budget & 4095) == 0) PlanningCancellation.check();
+                    int lk = ring[rHead];
+                    rHead = rHead + 1 == ringLength ? 0 : rHead + 1;
+                    rSize--;
+                    queued[lk] = false;
+                    double ck = cost[lk];
+                    for (int j = head[lk], end = head[lk + 1]; j < end && budget > 0; j++) {
+                        int ri = consumer[j];
+                        if (!fired[ri]) continue;
+                        budget--;
+                        int lo = regOut[ri];
+                        boolean improved;
+                        if (execCosts[ri] == 0) {
+                            if (ck < cost[lo]) {
+                                cost[lo] = ck;
+                                improved = true;
+                            } else {
+                                improved = false;
+                            }
+                        } else {
+                            improved = relaxLocalPattern(ri, lo, work, cost, outAmount, useStart, useKey,
+                                    useAmount, execCosts, selfUse);
+                        }
+                        if (!improved) continue;
+                        if (contractCycles) {
+                            parentPat[lo] = ri;
+                            trigger[lo] = lk;
+                            int uc = ++updCount[lo];
+                            if (uc >= 4 && (uc & 3) == 0) {
+                                int packed = contractLocalCycle(lo, lk, ri, work, cost, parentPat, trigger,
+                                        outAmount, useStart, useKey, useAmount, execCosts, selfUse,
+                                        ring, queued, ringLength, rHead, rTail, rSize);
+                                if (packed != 0) {
+                                    rHead = cycHeadOut;
+                                    rTail = cycTailOut;
+                                    rSize = cycSizeOut;
+                                }
+                            }
+                        }
+                        if (!queued[lo]) {
+                            queued[lo] = true;
+                            if (rSize > 0 && cost[lo] < cost[ring[rHead]]) {
+                                rHead = rHead == 0 ? ringLength - 1 : rHead - 1;
+                                ring[rHead] = lo;
+                            } else {
+                                ring[rTail] = lo;
+                                rTail = rTail + 1 == ringLength ? 0 : rTail + 1;
+                            }
+                            rSize++;
+                        }
+                    }
+                }
+                return rSize == 0;
+            } finally {
+                while (rSize > 0) {
+                    queued[ring[rHead]] = false;
+                    rHead = rHead + 1 == ringLength ? 0 : rHead + 1;
+                    rSize--;
+                }
+            }
+        }
+
+        private int cycHeadOut, cycTailOut, cycSizeOut;
+
+        private int contractLocalCycle(int lo, int lk, int ri, double work, double[] cost,
+                int[] parentPat, int[] trigger, double[] outAmount, int[] useStart, int[] useKey,
+                double[] useAmount, int[] execCosts, double[] selfUse,
+                int[] ring, boolean[] queued, int ringLength, int rHead, int rTail, int rSize) {
+            int[] cycNodes = cycNodesScratch, cycPats = cycPatsScratch;
+            int len = 0, cur = lk;
+            cycNodes[0] = lo; cycPats[0] = ri;
+            boolean found = false;
+            while (cur >= 0 && len < 32) {
+                if (cur == lo) { found = true; break; }
+                int cp = parentPat[cur];
+                if (cp < 0) break;
+                len++; cycNodes[len] = cur; cycPats[len] = cp;
+                cur = trigger[cur];
+            }
+            if (!found || len < 1) return 0;
+            double A = 1.0, B = 0.0;
+            for (int step = 0; step <= len; step++) {
+                int node = cycNodes[step];
+                int nextNode = step == len ? lo : cycNodes[step + 1];
+                int pat = cycPats[step];
+                double sAmt = selfUse == null ? 0.0 : selfUse[pat];
+                double d = outAmount[pat] - sAmt;
+                if (d <= 0.0) return 0;
+                double edgeCoeff = 0.0, other = work * execCosts[pat];
+                for (int u = useStart[pat], ue = useStart[pat + 1]; u < ue; u++) {
+                    int lu = useKey[u];
+                    if (sAmt > 0.0 && lu == node) continue;
+                    if (lu == nextNode) edgeCoeff += useAmount[u];
+                    else other += cost[lu] * useAmount[u];
+                }
+                if (edgeCoeff <= 0.0 || !Double.isFinite(other)) return 0;
+                B += A * (other / d);
+                A *= (edgeCoeff / d);
+            }
+            if (!(A > 0.0 && A < 1.0 - 1e-12 && Double.isFinite(B))) return 0;
+            double fixed = B / (1.0 - A);
+            if (!(fixed < cost[lo])) return 0;
+            cost[lo] = fixed;
+            double cNext = fixed;
+            for (int step = len; step >= 1; step--) {
+                int node = cycNodes[step];
+                int nextNode = step == len ? lo : cycNodes[step + 1];
+                int pat = cycPats[step];
+                double sAmt = selfUse == null ? 0.0 : selfUse[pat];
+                double d = outAmount[pat] - sAmt;
+                double val = work * execCosts[pat];
+                for (int u = useStart[pat], ue = useStart[pat + 1]; u < ue; u++) {
+                    int lu = useKey[u];
+                    if (sAmt > 0.0 && lu == node) continue;
+                    val += (lu == nextNode ? cNext : cost[lu]) * useAmount[u];
+                }
+                val /= d;
+                if (val < cost[node]) {
+                    cost[node] = val;
+                    cNext = val;
+                    if (!queued[node]) {
+                        queued[node] = true;
+                        if (rSize > 0 && val < cost[ring[rHead]]) {
+                            rHead = rHead == 0 ? ringLength - 1 : rHead - 1;
+                            ring[rHead] = node;
+                        } else {
+                            ring[rTail] = node;
+                            rTail = rTail + 1 == ringLength ? 0 : rTail + 1;
+                        }
+                        rSize++;
+                    }
+                } else {
+                    cNext = cost[node];
+                }
+            }
+            cycHeadOut = rHead; cycTailOut = rTail; cycSizeOut = rSize;
+            return 1;
+        }
+
+        private static boolean relaxLocalPattern(int ri, int lo, double work, double[] cost,
+                double[] outAmount, int[] useStart, int[] useKey, double[] useAmount,
+                int[] execCosts, double[] selfUse) {
+            double outCost = cost[lo];
+            if (outCost == 0.0) return false;
+            int execCost = execCosts[ri];
+            double threshold = execCost == 0 ? outCost : outCost * (1 - 1e-12);
+            double value = work * execCost;
+            int from = useStart[ri], inputEnd = useStart[ri + 1];
+            double self = selfUse == null ? 0.0 : selfUse[ri];
+            double denom = outAmount[ri];
+            if (self > 0.0) {
+                return relaxLocalPatternSelfUse(lo, threshold, value, denom - self, from, inputEnd,
+                        cost, useKey, useAmount);
+            }
+            if (inputEnd - from == 1) {
+                value += cost[useKey[from]] * useAmount[from];
+            } else if (inputEnd != from) {
+                double cutoff = Math.min(Double.MAX_VALUE, threshold * denom);
+                for (int j = from; j < inputEnd && value <= cutoff; j++)
+                    value += cost[useKey[j]] * useAmount[j];
+                if (value > cutoff) return false;
+            }
+            if (Double.isInfinite(value)) return false;
+            value /= denom;
+            if (!(value < threshold)) return false;
+            cost[lo] = value;
+            return true;
+        }
+
+        private static boolean relaxLocalPatternSelfUse(int lo, double threshold, double value, double denom,
+                int from, int inputEnd, double[] cost, int[] useKey, double[] useAmount) {
+            if (denom <= 0.0) return false;
+            double cutoff = Math.min(Double.MAX_VALUE, threshold * denom);
+            for (int j = from; j < inputEnd && value <= cutoff; j++) {
+                int lu = useKey[j];
+                if (lu == lo) continue;
+                value += cost[lu] * useAmount[j];
+            }
+            if (value > cutoff || Double.isInfinite(value)) return false;
+            value /= denom;
+            if (!(value < threshold)) return false;
+            cost[lo] = value;
+            return true;
+        }
+
+        private static double settleLocal(RegionTopology topo, int[] order, int firedCount,
+                boolean[] avail, double[] cost) {
+            int regN = topo.keyCount;
+            for (int lk = 0; lk < regN; lk++) if (avail[lk] && Double.isInfinite(cost[lk])) cost[lk] = 0.0;
+            double scale = 1.0;
+            int[] regOut = topo.out, useStart = topo.useStart, useKey = topo.useKey, execCosts = topo.execCost;
+            double[] outAmount = topo.outAmount, useAmount = topo.useAmount;
+            for (int i = 0; i < firedCount; i++) {
+                int ri = order[i];
+                int execCost = execCosts[ri];
+                if (execCost == 0) {
+                    double output = cost[regOut[ri]];
+                    double member = cost[useKey[useStart[ri]]];
+                    if (!Double.isFinite(output) || !Double.isFinite(member) || output > member)
+                        return Double.POSITIVE_INFINITY;
+                    continue;
+                }
+                double excess = cost[regOut[ri]] * outAmount[ri];
+                for (int j = useStart[ri], ue = useStart[ri + 1]; j < ue; j++)
+                    excess -= cost[useKey[j]] * useAmount[j];
+                scale = Math.max(scale, excess / execCost * (1 + 1e-9));
+            }
+            return scale;
         }
 
         /** Stock units can reject a probe only after executions cannot improve enough. */
@@ -1280,74 +2554,475 @@ final class FeasibleConsumptionOptimizer {
                     .min(BigInteger.valueOf(Sat.SAT)).longValueExact();
         }
 
-        /** Label-correcting shortest costs over reached patterns; false when the work cap stops it. */
+        /** Key-level SLF label-correcting shortest costs over reached patterns; false when work cap stops it. */
         private boolean relax(Prop prop, double work, double[] cost, int[] argmin) {
             return relax(prop, work, cost, argmin, Double.POSITIVE_INFINITY);
         }
+
         private boolean relax(Prop prop, double work, double[] cost, int[] argmin, double cap) {
-            int m = prop.patterns.length;
-            int ringLength = prop.firedCount + 1;
+            return relaxFromSeeds(prop, work, cost, argmin, cap, null, 0, true);
+        }
+
+        private boolean relaxFromSeeds(Prop prop, double work, double[] cost, int[] argmin, double cap,
+                int[] seeds, int seedCount, boolean relaxZeroExternal) {
+            int n = cost.length;
+            int ringLength = n + 1;
             if (relaxationRing == null || relaxationRing.length < ringLength) relaxationRing = new int[ringLength];
-            if (relaxationQueued == null || relaxationQueued.length < m) relaxationQueued = new boolean[m];
-            else Arrays.fill(relaxationQueued, 0, m, false);
+            if (relaxationQueued == null || relaxationQueued.length < n) relaxationQueued = new boolean[n];
+            boolean contractCycles = work > 0.0 && Double.isInfinite(cap);
+            int[] parentPat = null, trigger = null, updCount = null;
+            if (contractCycles) {
+                if (relaxParentPat == null || relaxParentPat.length < n) {
+                    relaxParentPat = new int[n];
+                    relaxTrigger = new int[n];
+                    relaxUpdCount = new int[n];
+                }
+                parentPat = relaxParentPat;
+                trigger = relaxTrigger;
+                updCount = relaxUpdCount;
+                Arrays.fill(parentPat, 0, n, -1);
+                Arrays.fill(trigger, 0, n, -1);
+                Arrays.fill(updCount, 0, n, 0);
+            }
             int[] ring = relaxationRing;
             boolean[] queued = relaxationQueued;
-            int[] patterns = prop.patterns, useStart = index.useStart, useKey = index.useKey;
-            int[] outputs = index.out, executionCosts = index.executionCost;
-            double[] useAmount = index.useAmount, outAmount = index.outAmount;
-            int[] consumerStart = prop.consumerStart, consumer = prop.consumer;
+            int[] patterns = prop.patterns, consumerStart = prop.consumerStart, consumer = prop.consumer;
+            boolean[] fired = prop.fired;
+            int[] outputs = index.out, execCosts = index.executionCost;
+            int[] useStart = index.useStart, useKey = index.useKey;
+            double[] useAmount = index.useAmount, outAmount = index.outAmount, selfUse = index.selfUseAmount;
+            boolean infiniteCap = Double.isInfinite(cap);
             int head = 0, tail = 0, size = 0;
-            for (int i = 0; i < prop.firedCount; i++) {
-                int li = prop.order[i];
-                ring[tail] = li;
-                tail = tail + 1 == ringLength ? 0 : tail + 1;
-                size++;
-                queued[li] = true;
+            try {
+                if (seeds != null) {
+                    for (int i = 0; i < seedCount; i++) {
+                        int k = seeds[i];
+                        if (queued[k] || !Double.isFinite(cost[k])) continue;
+                        queued[k] = true;
+                        if (size > 0 && cost[k] < cost[ring[head]]) {
+                            head = head == 0 ? ringLength - 1 : head - 1;
+                            ring[head] = k;
+                        } else {
+                            ring[tail] = k;
+                            tail = tail + 1 == ringLength ? 0 : tail + 1;
+                        }
+                        size++;
+                    }
+                } else {
+                    for (int k = 0; k < n; k++) {
+                        double c = cost[k];
+                        if (!Double.isFinite(c)) continue;
+                        queued[k] = true;
+                        if (c == 0.0 && size > 0 && cost[ring[head]] > 0.0) {
+                            head = head == 0 ? ringLength - 1 : head - 1;
+                            ring[head] = k;
+                        } else {
+                            ring[tail] = k;
+                            tail = tail + 1 == ringLength ? 0 : tail + 1;
+                        }
+                        size++;
+                    }
+                }
+                if (relaxZeroExternal && index.zeroExternalUsePatterns.length > 0) {
+                    if (prop.full) {
+                        for (int p : index.zeroExternalUsePatterns) {
+                            if (!fired[p]) continue;
+                            if (relaxPattern(p, work, cost, argmin, cap)) {
+                                int out = outputs[p];
+                                if (contractCycles) { parentPat[out] = p; trigger[out] = -1; }
+                                if (!queued[out]) {
+                                    queued[out] = true;
+                                    if (size > 0 && cost[out] < cost[ring[head]]) {
+                                        head = head == 0 ? ringLength - 1 : head - 1;
+                                        ring[head] = out;
+                                    } else {
+                                        ring[tail] = out;
+                                        tail = tail + 1 == ringLength ? 0 : tail + 1;
+                                    }
+                                    size++;
+                                }
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < prop.firedCount; i++) {
+                            int p = patterns[prop.order[i]];
+                            int ext = (useStart[p + 1] - useStart[p]) - (selfUse != null && selfUse[p] > 0.0 ? 1 : 0);
+                            if (ext != 0) continue;
+                            if (relaxPattern(p, work, cost, argmin, cap)) {
+                                int out = outputs[p];
+                                if (contractCycles) { parentPat[out] = p; trigger[out] = -1; }
+                                if (!queued[out]) {
+                                    queued[out] = true;
+                                    if (size > 0 && cost[out] < cost[ring[head]]) {
+                                        head = head == 0 ? ringLength - 1 : head - 1;
+                                        ring[head] = out;
+                                    } else {
+                                        ring[tail] = out;
+                                        tail = tail + 1 == ringLength ? 0 : tail + 1;
+                                    }
+                                    size++;
+                                }
+                            }
+                        }
+                    }
+                }
+                long budget = (work == 0.0 ? 8L : 16L) * prop.firedCount + 1024;
+                int[] consumerMeta = infiniteCap ? prop.consumerMeta : null;
+                int initialSize = size;
+                size = 0; // helper owns ring cleanup from this point on
+                if (consumerMeta != null) {
+                    return relaxLoopCompact(prop, consumerMeta, work, cost, argmin, contractCycles,
+                            parentPat, trigger, updCount, ring, queued, ringLength, head, tail, initialSize, budget);
+                }
+                return relaxLoopGeneric(prop, work, cost, argmin, cap, infiniteCap, contractCycles,
+                        parentPat, trigger, updCount, ring, queued, ringLength, head, tail, initialSize, budget);
+            } finally {
+                while (size > 0) {
+                    queued[ring[head]] = false;
+                    head = head + 1 == ringLength ? 0 : head + 1;
+                    size--;
+                }
             }
-            long budget = 8L * prop.firedCount + 1024;
+        }
+
+        private boolean relaxLoopCompact(Prop prop, int[] consumerMeta, double work, double[] cost, int[] argmin,
+                boolean contractCycles, int[] parentPat, int[] trigger, int[] updCount,
+                int[] ring, boolean[] queued, int ringLength, int head, int tail, int size, long budget) {
+            int[] consumerStart = prop.consumerStart, consumer = prop.consumer;
+            boolean[] fired = prop.fired, avail = prop.avail;
+            int[] useStart = index.useStart, useKey = index.useKey;
+            double[] useAmount = index.useAmount, outAmount = index.outAmount;
             int primarySteps = 0;
-            while (size > 0 && budget-- > 0) {
-                if ((budget & 4095) == 0) PlanningCancellation.check();
-                if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
-                int li = ring[head];
-                head = head + 1 == ringLength ? 0 : head + 1;
-                size--;
-                queued[li] = false;
-                int p = patterns[li];
-                int out = outputs[p];
-                double threshold = cost[out] * (1 - 1e-12);
-                double value = work * executionCosts[p];
-                int from = useStart[p], inputEnd = useStart[p + 1];
-                if (inputEnd - from == 1) {
-                    value += cost[useKey[from]] * useAmount[from];
-                } else if (inputEnd != from) {
-                    double cutoff = Math.min(Double.MAX_VALUE, threshold * Math.min(outAmount[p], cap));
-                    // Remaining terms are non-negative. Strictly exceeding the rounded product
-                    // also exceeds its exact value, so the final quotient cannot beat threshold.
-                    // Equality still takes the original division; infinity remains rejected.
-                    for (int j = from; j < inputEnd && value <= cutoff; j++)
-                        value += cost[useKey[j]] * useAmount[j];
-                    if (value > cutoff) continue;
+            try {
+                while (size > 0 && budget > 0) {
+                    if ((budget & 4095) == 0) PlanningCancellation.check();
+                    int key = ring[head];
+                    head = head + 1 == ringLength ? 0 : head + 1;
+                    size--;
+                    queued[key] = false;
+                    if (!avail[key]) continue;
+                    double ck = cost[key];
+                    double wck = work + ck;
+                    for (int j = consumerStart[key], end = consumerStart[key + 1]; j < end && budget > 0; j++) {
+                        int meta = consumerMeta[j];
+                        int kind = meta >>> META_SHIFT;
+                        int out = meta & META_OUT_MASK;
+                        int p;
+                        if (kind == META_TAG) {
+                            budget--;
+                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            double oc = cost[out];
+                            if (ck > oc) continue;
+                            p = consumer[j];
+                            if (ck < oc) {
+                                cost[out] = ck;
+                                if (argmin != null) argmin[out] = p;
+                            } else {
+                                if (argmin != null && argmin[out] >= 0 && p < argmin[out]) argmin[out] = p;
+                                continue;
+                            }
+                        } else if (kind == META_1IN_1OUT) {
+                            budget--;
+                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            double oc = cost[out];
+                            if (oc == 0.0 || wck > oc || Double.isInfinite(wck)) continue;
+                            p = consumer[j];
+                            if (!(wck < oc * (1 - 1e-12))) {
+                                if (argmin != null && wck == oc && argmin[out] >= 0 && p < argmin[out]) argmin[out] = p;
+                                continue;
+                            }
+                            cost[out] = wck;
+                            if (argmin != null) argmin[out] = p;
+                        } else if (kind == META_1IN_AMT1) {
+                            budget--;
+                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            double oc = cost[out];
+                            if (oc == 0.0 || Double.isInfinite(wck)) continue;
+                            p = consumer[j];
+                            double value = wck / outAmount[p];
+                            if (!(value < oc * (1 - 1e-12))) {
+                                if (argmin != null && value == oc && argmin[out] >= 0 && p < argmin[out]) argmin[out] = p;
+                                continue;
+                            }
+                            cost[out] = value;
+                            if (argmin != null) argmin[out] = p;
+                        } else {
+                            p = consumer[j];
+                            if (!fired[p]) continue;
+                            budget--;
+                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            double oc = cost[out];
+                            if (oc == 0.0) continue;
+                            if (kind == META_GENERAL) {
+                                if (!relaxPattern(p, work, cost, argmin, Double.POSITIVE_INFINITY)) continue;
+                            } else {
+                                if (kind == META_MULTI_1OUT && wck > oc) continue;
+                                if (!relaxOrdinaryPattern(p, out, oc, kind == META_MULTI_1OUT, work, cost, argmin,
+                                        useStart, useKey, useAmount, outAmount)) continue;
+                            }
+                        }
+                        if (contractCycles) {
+                            parentPat[out] = p;
+                            trigger[out] = key;
+                            int uc = ++updCount[out];
+                            if (uc >= 4 && (uc & 3) == 0
+                                    && contractCycle(out, key, p, work, cost, parentPat, trigger,
+                                            ring, queued, ringLength, head, tail, size) != 0) {
+                                head = cycHeadOut;
+                                tail = cycTailOut;
+                                size = cycSizeOut;
+                            }
+                        }
+                        if (!queued[out]) {
+                            queued[out] = true;
+                            if (size > 0 && cost[out] < cost[ring[head]]) {
+                                head = head == 0 ? ringLength - 1 : head - 1;
+                                ring[head] = out;
+                            } else {
+                                ring[tail] = out;
+                                tail = tail + 1 == ringLength ? 0 : tail + 1;
+                            }
+                            size++;
+                        }
+                    }
                 }
-                if (Double.isInfinite(value)) continue;
-                value /= Math.min(outAmount[p], cap);
-                if (!(value < threshold)) {
-                    if (Double.isFinite(cap) && argmin != null && argmin[out] >= 0
-                            && value == cost[out] && outAmount[p] > outAmount[argmin[out]]) argmin[out] = p;
-                    continue;
-                }
-                cost[out] = value;
-                if (argmin != null) argmin[out] = p;
-                for (int j = consumerStart[out], end = consumerStart[out + 1]; j < end; j++) {
-                    int next = consumer[j];
-                    if (!prop.fired[next] || queued[next]) continue;
-                    queued[next] = true;
-                    ring[tail] = next;
-                    tail = tail + 1 == ringLength ? 0 : tail + 1;
-                    size++;
+                return size == 0;
+            } finally {
+                while (size > 0) {
+                    queued[ring[head]] = false;
+                    head = head + 1 == ringLength ? 0 : head + 1;
+                    size--;
                 }
             }
-            return size == 0;
+        }
+
+        private static boolean relaxOrdinaryPattern(int p, int out, double oc, boolean unitOut, double work,
+                double[] cost, int[] argmin, int[] useStart, int[] useKey, double[] useAmount, double[] outAmount) {
+            double threshold = oc * (1 - 1e-12);
+            double value = work;
+            int from = useStart[p], inputEnd = useStart[p + 1];
+            double denom = unitOut ? 1.0 : outAmount[p];
+            if (inputEnd - from == 1) {
+                value += cost[useKey[from]] * useAmount[from];
+            } else if (inputEnd != from) {
+                double cutoff = Math.min(Double.MAX_VALUE, unitOut ? threshold : threshold * denom);
+                for (int k = from; k < inputEnd && value <= cutoff; k++)
+                    value += cost[useKey[k]] * useAmount[k];
+                if (value > cutoff) return false;
+            }
+            if (Double.isInfinite(value)) return false;
+            if (!unitOut) value /= denom;
+            if (!(value < threshold)) {
+                if (argmin != null && value == oc && argmin[out] >= 0 && p < argmin[out]) argmin[out] = p;
+                return false;
+            }
+            cost[out] = value;
+            if (argmin != null) argmin[out] = p;
+            return true;
+        }
+
+        private boolean relaxLoopGeneric(Prop prop, double work, double[] cost, int[] argmin, double cap,
+                boolean infiniteCap, boolean contractCycles, int[] parentPat, int[] trigger, int[] updCount,
+                int[] ring, boolean[] queued, int ringLength, int head, int tail, int size, long budget) {
+            int[] patterns = prop.patterns, consumerStart = prop.consumerStart, consumer = prop.consumer;
+            boolean[] fired = prop.fired;
+            int[] outputs = index.out, execCosts = index.executionCost;
+            int primarySteps = 0;
+            try {
+                while (size > 0 && budget > 0) {
+                    if ((budget & 4095) == 0) PlanningCancellation.check();
+                    int key = ring[head];
+                    head = head + 1 == ringLength ? 0 : head + 1;
+                    size--;
+                    queued[key] = false;
+                    double ck = cost[key];
+                    for (int j = consumerStart[key], end = consumerStart[key + 1]; j < end && budget > 0; j++) {
+                        int li = consumer[j];
+                        if (!fired[li]) continue;
+                        budget--;
+                        if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                        int p = patterns[li];
+                        int out = outputs[p];
+                        boolean improved;
+                        if (infiniteCap && execCosts[p] == 0) {
+                            // Pure 1:1 zero-cost tag edge: avoid index indirection and division.
+                            double oc = cost[out];
+                            if (ck < oc) {
+                                cost[out] = ck;
+                                if (argmin != null) argmin[out] = p;
+                                improved = true;
+                            } else {
+                                if (argmin != null && argmin[out] >= 0 && ck == oc && p < argmin[out]) argmin[out] = p;
+                                improved = false;
+                            }
+                        } else {
+                            improved = relaxPattern(p, work, cost, argmin, cap);
+                        }
+                        if (!improved) continue;
+                        if (contractCycles) {
+                            parentPat[out] = p;
+                            trigger[out] = key;
+                            int uc = ++updCount[out];
+                            if (uc >= 4 && (uc & 3) == 0
+                                    && contractCycle(out, key, p, work, cost, parentPat, trigger,
+                                            ring, queued, ringLength, head, tail, size) != 0) {
+                                head = cycHeadOut;
+                                tail = cycTailOut;
+                                size = cycSizeOut;
+                            }
+                        }
+                        if (!queued[out]) {
+                            queued[out] = true;
+                            if (size > 0 && cost[out] < cost[ring[head]]) {
+                                head = head == 0 ? ringLength - 1 : head - 1;
+                                ring[head] = out;
+                            } else {
+                                ring[tail] = out;
+                                tail = tail + 1 == ringLength ? 0 : tail + 1;
+                            }
+                            size++;
+                        }
+                    }
+                }
+                return size == 0;
+            } finally {
+                while (size > 0) {
+                    queued[ring[head]] = false;
+                    head = head + 1 == ringLength ? 0 : head + 1;
+                    size--;
+                }
+            }
+        }
+
+        private int contractCycle(int out, int key, int p, double work, double[] cost,
+                int[] parentPat, int[] trigger, int[] ring, boolean[] queued,
+                int ringLength, int head, int tail, int size) {
+            int[] cycNodes = cycNodesScratch, cycPats = cycPatsScratch;
+            int len = 0, cur = key;
+            cycNodes[0] = out; cycPats[0] = p;
+            boolean found = false;
+            while (cur >= 0 && len < 32) {
+                if (cur == out) { found = true; break; }
+                int cp = parentPat[cur];
+                if (cp < 0) break;
+                len++; cycNodes[len] = cur; cycPats[len] = cp;
+                cur = trigger[cur];
+            }
+            if (!found || len < 1) return 0;
+            int[] useStart = index.useStart, useKey = index.useKey, execCosts = index.executionCost;
+            double[] useAmount = index.useAmount, outAmount = index.outAmount, selfUse = index.selfUseAmount;
+            double A = 1.0, B = 0.0;
+            for (int step = 0; step <= len; step++) {
+                int node = cycNodes[step];
+                int nextNode = step == len ? out : cycNodes[step + 1];
+                int pat = cycPats[step];
+                double sAmt = selfUse == null ? 0.0 : selfUse[pat];
+                double d = outAmount[pat] - sAmt;
+                if (d <= 0.0) return 0;
+                double edgeCoeff = 0.0, other = work * execCosts[pat];
+                for (int u = useStart[pat], ue = useStart[pat + 1]; u < ue; u++) {
+                    int uk = useKey[u];
+                    if (sAmt > 0.0 && uk == node) continue;
+                    if (uk == nextNode) edgeCoeff += useAmount[u];
+                    else other += cost[uk] * useAmount[u];
+                }
+                if (edgeCoeff <= 0.0 || !Double.isFinite(other)) return 0;
+                B += A * (other / d);
+                A *= (edgeCoeff / d);
+            }
+            if (!(A > 0.0 && A < 1.0 - 1e-12 && Double.isFinite(B))) return 0;
+            double fixed = B / (1.0 - A);
+            if (!(fixed < cost[out])) return 0;
+            cost[out] = fixed;
+            double cNext = fixed;
+            for (int step = len; step >= 1; step--) {
+                int node = cycNodes[step];
+                int nextNode = step == len ? out : cycNodes[step + 1];
+                int pat = cycPats[step];
+                double sAmt = selfUse == null ? 0.0 : selfUse[pat];
+                double d = outAmount[pat] - sAmt;
+                double val = work * execCosts[pat];
+                for (int u = useStart[pat], ue = useStart[pat + 1]; u < ue; u++) {
+                    int uk = useKey[u];
+                    if (sAmt > 0.0 && uk == node) continue;
+                    val += (uk == nextNode ? cNext : cost[uk]) * useAmount[u];
+                }
+                val /= d;
+                if (val < cost[node]) {
+                    cost[node] = val;
+                    cNext = val;
+                    if (!queued[node]) {
+                        queued[node] = true;
+                        if (size > 0 && val < cost[ring[head]]) {
+                            head = head == 0 ? ringLength - 1 : head - 1;
+                            ring[head] = node;
+                        } else {
+                            ring[tail] = node;
+                            tail = tail + 1 == ringLength ? 0 : tail + 1;
+                        }
+                        size++;
+                    }
+                } else {
+                    cNext = cost[node];
+                }
+            }
+            cycHeadOut = head; cycTailOut = tail; cycSizeOut = size;
+            return 1;
+        }
+
+        private boolean relaxPattern(int p, double work, double[] cost, int[] argmin, double cap) {
+            int out = index.out[p];
+            double outCost = cost[out];
+            if (outCost == 0.0 && Double.isInfinite(cap)) return false;
+            int execCost = index.executionCost[p];
+            double threshold = execCost == 0 ? outCost : outCost * (1 - 1e-12);
+            double value = work * execCost;
+            int[] useStart = index.useStart, useKey = index.useKey;
+            double[] useAmount = index.useAmount, outAmount = index.outAmount;
+            int from = useStart[p], inputEnd = useStart[p + 1];
+            double self = index.selfUseAmount == null ? 0.0 : index.selfUseAmount[p];
+            double denom = Math.min(outAmount[p], cap);
+            if (self > 0.0) {
+                denom -= self;
+                if (denom <= 0.0) return false;
+                double cutoff = Math.min(Double.MAX_VALUE, threshold * denom);
+                for (int j = from; j < inputEnd && value <= cutoff; j++) {
+                    int u = useKey[j];
+                    if (u == out) continue;
+                    value += cost[u] * useAmount[j];
+                }
+                if (value > cutoff) return false;
+            } else if (inputEnd - from == 1) {
+                value += cost[useKey[from]] * useAmount[from];
+            } else if (inputEnd != from) {
+                double cutoff = Math.min(Double.MAX_VALUE,
+                        (Double.isFinite(cap) && argmin != null ? outCost * (1 + 1e-12) : threshold) * denom);
+                // Remaining terms are non-negative. Strictly exceeding the rounded product
+                // also exceeds its exact value, so the final quotient cannot beat threshold.
+                // Equality still takes the original division; infinity remains rejected.
+                for (int j = from; j < inputEnd && value <= cutoff; j++)
+                    value += cost[useKey[j]] * useAmount[j];
+                if (value > cutoff) return false;
+            }
+            if (Double.isInfinite(value)) return false;
+            value /= denom;
+            if (!(value < threshold)) {
+                if (argmin != null && argmin[out] >= 0) {
+                    if (Double.isFinite(cap)) {
+                        if (value <= outCost * (1 + 1e-12)
+                                && (outAmount[p] > outAmount[argmin[out]]
+                                        || outAmount[p] == outAmount[argmin[out]] && p < argmin[out])) {
+                            argmin[out] = p;
+                        }
+                    } else if (value == outCost && p < argmin[out]) {
+                        argmin[out] = p;
+                    }
+                }
+                return false;
+            }
+            cost[out] = value;
+            if (argmin != null) argmin[out] = p;
+            return true;
         }
 
         /** Scale paid rows; a violated free row cannot be repaired by any positive scaling. */
@@ -1385,8 +3060,8 @@ final class FeasibleConsumptionOptimizer {
             if (global != null) text.append(",\"fired\":").append(global.firedCount);
             text.append(",\"region\":").append(regionSize);
             text.append(",\"execBound\":").append(execBound).append(",\"stockBound\":").append(stockBound);
-            text.append(",\"exec0\":").append(initialExecutions).append(",\"exec1\":").append(executionCount(best));
-            text.append(",\"stock0\":").append(initialStock).append(",\"stock1\":").append(stockCount(best));
+            text.append(",\"exec0\":").append(initialExecutions).append(",\"exec1\":").append(bestExecutionCount());
+            text.append(",\"stock0\":").append(initialStock).append(",\"stock1\":").append(bestStockCount());
             text.append(",\"oracle\":").append(probes - mixedProbes).append(",\"mixed\":").append(mixedProbes)
                     .append(",\"improvements\":").append(improvements);
             text.append(",\"pruned\":").append(pruned);
@@ -1399,9 +3074,11 @@ final class FeasibleConsumptionOptimizer {
     }
 
     private static final class Prop {
+        boolean full;
         int[] patterns;
         int[] consumerStart;
         int[] consumer;
+        int[] consumerMeta;
         boolean[] fired;
         int[] order;
         int firedCount;
@@ -1413,21 +3090,89 @@ final class FeasibleConsumptionOptimizer {
         boolean targetAvailable;
         double[] cost;
         int[] argmin;
-        /** First-round policy choices before stock is charged a scarcity price. */
+        /** First-round policy choices and costs before stock is charged a scarcity price. */
+        double[] freeCost;
         int[] freeArgmin;
+        boolean freeSettled;
         long execBound;
         long stockBound;
         boolean stockBoundComputed;
     }
 
     /** Read-only consumer adjacency in original pattern order, independent of stock and amount. */
-    private record Topology(int[] patterns, int[] consumerStart, int[] consumer) {}
+    private record Topology(int[] patterns, int[] consumerStart, int[] consumer, int[] consumerMeta) {}
+
+    /** 4-bit pattern-shape code in bits 28..31 of {@link Topology#consumerMeta}; output key id in bits 0..27. */
+    private static final int CONSUMER_META_MIN_EDGES = 4_096;
+    private static final int META_OUT_MASK = 0x0FFFFFFF;
+    private static final int META_SHIFT = 28;
+    private static final int META_GENERAL = 0;
+    private static final int META_TAG = 1;
+    private static final int META_1IN_1OUT = 2;
+    private static final int META_1IN_AMT1 = 3;
+    private static final int META_MULTI_1OUT = 4;
+    private static final int META_ORDINARY = 5;
+
+    /** Read-only local-region topology cached per (regionVersion, extendRegion) for withdraw() lower-bound checks. */
+    private static final class RegionTopology {
+        final int[] patterns;
+        final int patternCount;
+        final int keyCount;
+        final int[] toGlobal;
+        final int[] identitySeq;
+        final int[] out;
+        final int[] needCount;
+        final int[] needStart;
+        final int[] needKey;
+        final int[] sideStart;
+        final int[] sideKey;
+        final int[] useStart;
+        final int[] useKey;
+        final double[] useAmount;
+        final double[] outAmount;
+        final double[] selfUse;
+        final int[] execCost;
+        final int[] head;
+        final int[] consumer;
+        final int[] zeroNeed;
+        final boolean[] introducesKey;
+        final boolean hasZeroExternalUse;
+
+        RegionTopology(int[] patterns, int patternCount, int keyCount, int[] toGlobal, int[] identitySeq,
+                int[] out, int[] needCount, int[] needStart, int[] needKey, int[] sideStart, int[] sideKey,
+                int[] useStart, int[] useKey, double[] useAmount, double[] outAmount, double[] selfUse,
+                int[] execCost, int[] head, int[] consumer, int[] zeroNeed, boolean[] introducesKey,
+                boolean hasZeroExternalUse) {
+            this.patterns = patterns;
+            this.patternCount = patternCount;
+            this.keyCount = keyCount;
+            this.toGlobal = toGlobal;
+            this.identitySeq = identitySeq;
+            this.out = out;
+            this.needCount = needCount;
+            this.needStart = needStart;
+            this.needKey = needKey;
+            this.sideStart = sideStart;
+            this.sideKey = sideKey;
+            this.useStart = useStart;
+            this.useKey = useKey;
+            this.useAmount = useAmount;
+            this.outAmount = outAmount;
+            this.selfUse = selfUse;
+            this.execCost = execCost;
+            this.head = head;
+            this.consumer = consumer;
+            this.zeroNeed = zeroNeed;
+            this.introducesKey = introducesKey;
+            this.hasZeroExternalUse = hasZeroExternalUse;
+        }
+    }
 
     /** Integer view of the reachable graph, built once per request. */
     private static final class Index<K> {
         private static final int LINEAR_SLOT_LIMIT = 32;
-        final ArrayList<K> keys;
-        final HashMap<K, Integer> ids;
+        final List<K> keys;
+        final Map<K, Integer> ids;
         final ArrayList<CraftPattern<K>> patterns;
         final IdentityHashMap<CraftPattern<K>, Integer> patternIds;
         boolean choices;
@@ -1440,9 +3185,14 @@ final class FeasibleConsumptionOptimizer {
         /** Consumed (non-returned) inputs, merged per key. */
         int[] useStart, useKey;
         double[] useAmount;
+        /** Consumed amount of the pattern's own output key (null when no self-consuming patterns exist). */
+        double[] selfUseAmount;
+        /** Patterns with no consumed inputs other than their own output key. */
+        int[] zeroExternalUsePatterns;
         /** Byproducts other than the output key. */
         int[] sideStart, sideKey;
         int[] producerStart, producer;
+        final boolean primaryOnly;
         private Topology fullTopology;
         private BigInteger potentialScale;
 
@@ -1461,9 +3211,12 @@ final class FeasibleConsumptionOptimizer {
             return scale;
         }
 
-        private Index(int keys, int patterns) {
-            this.keys = keys == 0 ? new ArrayList<>() : new ArrayList<>(keys);
-            this.ids = keys == 0 ? new HashMap<>() : new HashMap<>((int) Math.ceil(keys / 0.75d));
+        private Index(int keys, int patterns, PrimaryInputIndex<K> sharedKeys, boolean primaryOnly) {
+            this.primaryOnly = primaryOnly;
+            this.keys = sharedKeys != null ? sharedKeys.keys
+                    : keys == 0 ? new ArrayList<>() : new ArrayList<>(keys);
+            this.ids = sharedKeys != null ? sharedKeys.keyIds
+                    : keys == 0 ? new HashMap<>() : Maps.newHashMapWithExpectedSize(keys);
             this.patterns = patterns == 0 ? new ArrayList<>() : new ArrayList<>(patterns);
             this.patternIds = patterns == 0 ? new IdentityHashMap<>() : new IdentityHashMap<>(patterns);
         }
@@ -1481,13 +3234,43 @@ final class FeasibleConsumptionOptimizer {
             }
             for (int k = 0; k < n; k++) head[k + 1] += head[k];
             int[] consumer = new int[head[n]];
+            int[] consumerMeta = !primaryOnly && head[n] >= CONSUMER_META_MIN_EDGES && n <= META_OUT_MASK
+                    ? new int[head[n]] : null;
             int[] fill = Arrays.copyOf(head, n);
+            double[] selfArr = selfUseAmount;
             for (int p = 0; p < m; p++) {
                 if ((p & 4095) == 0) PlanningCancellation.check();
-                for (int j = needStart[p]; j < needStart[p + 1]; j++) consumer[fill[needKey[j]]++] = p;
+                int ns = needStart[p], ne = needStart[p + 1];
+                int meta = 0;
+                if (consumerMeta != null) {
+                    int o = out[p];
+                    int ec = executionCost[p];
+                    boolean noSelf = selfArr == null || selfArr[p] == 0.0;
+                    int us = useStart[p], ue = useStart[p + 1];
+                    int kind;
+                    if (ec == 0 && ne - ns == 1 && ue - us == 1 && useKey[us] == needKey[ns] && noSelf) {
+                        kind = META_TAG;
+                    } else if (ec == 1 && noSelf) {
+                        if (ne - ns == 1 && ue - us == 1 && useKey[us] == needKey[ns] && useAmount[us] == 1.0) {
+                            kind = outAmount[p] == 1.0 ? META_1IN_1OUT : META_1IN_AMT1;
+                        } else if (!stateful[p] && outAmount[p] == 1.0 && ue > us) {
+                            kind = META_MULTI_1OUT;
+                        } else {
+                            kind = META_ORDINARY;
+                        }
+                    } else {
+                        kind = META_GENERAL;
+                    }
+                    meta = o | (kind << META_SHIFT);
+                }
+                for (int j = ns; j < ne; j++) {
+                    int pos = fill[needKey[j]]++;
+                    consumer[pos] = p;
+                    if (consumerMeta != null) consumerMeta[pos] = meta;
+                }
             }
             PlanningCancellation.check();
-            fullTopology = new Topology(all, head, consumer);
+            fullTopology = new Topology(all, head, consumer, consumerMeta);
             return fullTopology;
         }
 
@@ -1511,120 +3294,217 @@ final class FeasibleConsumptionOptimizer {
         }
         static <K> Index<K> build(CraftGraph<K> graph, K target,
                 int keysHint, int patternsHint, int inputsHint, int sidesHint, boolean primary) {
-            var index = new Index<K>(keysHint, patternsHint);
-            var sat = BigInteger.valueOf(Sat.SAT);
-            var outs = new IntBuf(patternsHint);
-            var executionCosts = new IntBuf(patternsHint);
-            var outAmounts = new LongBuf(patternsHint);
-            var states = new IntBuf(patternsHint);
-            var needStart = new IntBuf(patternsHint + 1);
-            var needKey = new IntBuf(inputsHint);
-            var useStart = new IntBuf(patternsHint + 1);
-            var useKey = new IntBuf(inputsHint);
-            var useAmount = new LongBuf(inputsHint);
-            var sideStart = new IntBuf(patternsHint + 1);
-            var sideKey = new IntBuf(sidesHint);
-            needStart.add(0);
+            return build(graph, target, keysHint, patternsHint, inputsHint, sidesHint, primary, null);
+        }
+
+        static <K> Index<K> build(CraftGraph<K> graph, K target,
+                int keysHint, int patternsHint, int inputsHint, int sidesHint, boolean primary,
+                PrimaryInputIndex<K> entry) {
+            var builder = new IndexBuilder<>(entry, primary, keysHint, patternsHint, inputsHint, sidesHint);
+            return builder.scan(graph, target) ? builder.finish() : null;
+        }
+
+        private void finishProducers() {
+            int n = keys.size();
+            producerStart = new int[n + 1];
+            for (int key : out) producerStart[key + 1]++;
+            for (int k = 0; k < n; k++) producerStart[k + 1] += producerStart[k];
+            producer = new int[out.length];
+            int[] fill = Arrays.copyOf(producerStart, n);
+            for (int p = 0; p < out.length; p++) producer[fill[out[p]]++] = p;
+        }
+
+        private void finishSelfAndZeroUse() {
+            int m = out.length;
+            double[] selfArr = null;
+            var zeroExt = new IntBuf();
+            for (int p = 0; p < m; p++) {
+                int from = useStart[p], end = useStart[p + 1];
+                int o = out[p];
+                double selfAmt = 0.0;
+                for (int j = from; j < end; j++) {
+                    if (useKey[j] == o) {
+                        selfAmt = useAmount[j];
+                        break;
+                    }
+                }
+                if (selfAmt > 0.0) {
+                    if (selfArr == null) selfArr = new double[m];
+                    selfArr[p] = selfAmt;
+                }
+                if ((end - from) - (selfAmt > 0.0 ? 1 : 0) == 0) zeroExt.add(p);
+            }
+            this.selfUseAmount = selfArr;
+            this.zeroExternalUsePatterns = zeroExt.toArray();
+        }
+    }
+
+    private static final class IndexBuilder<K> {
+        private final Index<K> index;
+        private final PrimaryInputIndex<K> entry;
+        private final boolean primary;
+        private final boolean sharedKeys;
+        private final boolean ordinaryInputs;
+        private final IntBuf pending;
+        private final BitSet enqueued;
+        private final int[] entryToIndex;
+        private final IntBuf outs, executionCosts, needStart, needKey, useStart, useKey, sideStart, sideKey;
+        private final DoubleBuf outAmounts;
+        private final BoolBuf states;
+        private final LongBuf useAmount;
+
+        IndexBuilder(PrimaryInputIndex<K> entry, boolean primary, int keys, int patterns, int inputs, int sides) {
+            this.entry = entry;
+            this.primary = primary;
+            // Full pricing indexes each side key before the inputs. Primary-only skips whole
+            // stateful routes. Either can change key numbering relative to the admission BFS.
+            sharedKeys = entry != null && (primary ? !entry.hasStatefulInputs : sides == 0);
+            ordinaryInputs = entry != null && (primary || !entry.hasStatefulInputs);
+            index = new Index<>(keys, patterns, sharedKeys ? entry : null, primary);
+            pending = sharedKeys ? null : new IntBuf(keys);
+            enqueued = sharedKeys || entry != null ? null : new BitSet(keys);
+            entryToIndex = entry != null && !sharedKeys ? new int[entry.keys.size()] : null;
+            outs = new IntBuf(patterns);
+            executionCosts = new IntBuf(patterns);
+            outAmounts = new DoubleBuf(patterns);
+            states = new BoolBuf(patterns);
+            useStart = new IntBuf(patterns + 1);
+            useKey = new IntBuf(inputs);
+            useAmount = new LongBuf(inputs);
+            needStart = ordinaryInputs ? useStart : new IntBuf(patterns + 1);
+            needKey = ordinaryInputs ? useKey : new IntBuf(inputs);
+            sideStart = new IntBuf(patterns + 1);
+            sideKey = new IntBuf(sides);
             useStart.add(0);
+            if (!ordinaryInputs) needStart.add(0);
             sideStart.add(0);
-            var pending = new IntBuf(keysHint);
-            var enqueued = new BitSet(keysHint);
-            pending.add(index.id(target));
-            enqueued.set(0);
-            for (int cursor = 0; cursor < pending.size; cursor++) {
+        }
+
+        boolean scan(CraftGraph<K> graph, K target) {
+            if (!sharedKeys) {
+                int targetId = index.id(target);
+                if (entry == null) enqueued.set(targetId);
+                else entryToIndex[0] = targetId + 1;
+                pending.add(0);
+            }
+            for (int cursor = 0; cursor < (sharedKeys ? entry.keys.size() : pending.size); cursor++) {
                 PlanningCancellation.check();
-                int keyId = pending.data[cursor];
+                int position = sharedKeys ? cursor : pending.data[cursor];
+                int keyId = entryToIndex == null ? position : entryToIndex[position] - 1;
                 var routes = graph.patternsFor(index.keys.get(keyId));
                 index.choices |= routes.size() > 1;
+                int firstPosition = entry == null ? 0 : entry.patternStarts[position];
                 for (int route = 0; route < routes.size(); route++) {
-                    var pattern = routes.get(route);
-                    if (primary && pattern.hasStatefulInputs()) continue;
-                    // Repeated registration does not add another firing variable. Keep the
-                    // first identity in graph order, including distinct fuzzy expansions.
-                    if (index.patternIds.containsKey(pattern)) continue;
-                    if (pattern.exactOutputAmount().compareTo(sat) >= 0) return null;
-                    long produced = pattern.exactOutputAmount().longValueExact();
-                    int sideFrom = sideKey.size;
-                    var wideSide = !primary && pattern.byproducts().size() > LINEAR_SLOT_LIMIT ? new HashSet<Integer>() : null;
-                    int checkedSides = 0;
-                    var byproducts = pattern.byproducts();
-                    for (int slot = 0; slot < byproducts.size(); slot++) {
-                        var side = byproducts.get(slot);
-                        if ((++checkedSides & 255) == 0) PlanningCancellation.check();
-                        if (side.exactAmount().compareTo(sat) >= 0) return null;
-                        if (primary) continue; // Harmless surplus is checked but never priced as supply.
-                        long value = side.exactAmount().longValueExact();
-                        int sideId = index.id(side.key());
-                        if (sideId == keyId) {
-                            produced = Sat.add(produced, value);
-                            continue;
-                        }
-                        if (wideSide == null ? sideKey.indexOf(sideId, sideFrom) < 0 : wideSide.add(sideId))
-                            sideKey.add(sideId);
-                    }
-                    int needFrom = needKey.size, useFrom = useKey.size;
-                    // Short recipes keep allocation-free linear scans. Wide recipes retain
-                    // first-seen array order without repeatedly scanning all previous slots.
-                    var wideNeed = pattern.inputs().size() > LINEAR_SLOT_LIMIT ? new HashSet<Integer>() : null;
-                    var wideUse = pattern.inputs().size() > LINEAR_SLOT_LIMIT ? new HashMap<Integer, Integer>() : null;
-                    boolean stateful = pattern.hasStatefulInputs();
-                    int checkedInputs = 0;
-                    var inputs = pattern.inputs();
-                    for (int slot = 0; slot < inputs.size(); slot++) {
-                        var input = inputs.get(slot);
-                        if ((++checkedInputs & 255) == 0) PlanningCancellation.check();
-                        if (input.exactAmount().compareTo(sat) >= 0) return null;
-                        int inputId = index.id(input.key());
-                        // Side-only keys are indexed but are not traversed until used as an input.
-                        if (!enqueued.get(inputId)) {
-                            enqueued.set(inputId);
-                            pending.add(inputId);
-                        }
-                        if (input.reusableStockSource() == null
-                                && (wideNeed == null ? needKey.indexOf(inputId, needFrom) < 0 : wideNeed.add(inputId)))
-                            needKey.add(inputId);
-                        // CraftPattern already includes consumed-container remainders in byproducts.
-                        if (!input.returned()) {
-                            long value = input.exactAmount().longValueExact();
-                            int at = wideUse == null ? useKey.indexOf(inputId, useFrom) : wideUse.getOrDefault(inputId, -1);
-                            if (at >= 0) useAmount.data[at] = Sat.add(useAmount.data[at], value);
-                            else {
-                                if (wideUse != null) wideUse.put(inputId, useKey.size);
-                                useKey.add(inputId);
-                                useAmount.add(value);
-                            }
-                        }
-                    }
-                    index.patternIds.put(pattern, index.patterns.size());
-                    index.patterns.add(pattern);
-                    outs.add(keyId);
-                    executionCosts.add(pattern.executionCost());
-                    outAmounts.add(produced);
-                    states.add(stateful ? 1 : 0);
-                    needStart.add(needKey.size);
-                    useStart.add(useKey.size);
-                    sideStart.add(sideKey.size);
+                    if (!append(routes.get(route), keyId, firstPosition + route)) return false;
                 }
             }
+            return true;
+        }
+
+        private boolean append(CraftPattern<K> pattern, int keyId, int routePosition) {
+            boolean stateful = pattern.hasStatefulInputs();
+            // Repeated registration shares the original firing variable. Distinct fuzzy
+            // expansions retain distinct identities.
+            if ((primary && stateful) || index.patternIds.containsKey(pattern)) return true;
+            long produced = pattern.outputAmount();
+            if (produced >= Sat.SAT) return false;
+            produced = appendSides(pattern, keyId, produced);
+            if (produced < 0 || !appendInputs(pattern, routePosition)) return false;
+            index.patternIds.put(pattern, index.patterns.size());
+            index.patterns.add(pattern);
+            outs.add(keyId);
+            executionCosts.add(pattern.executionCost());
+            outAmounts.add(produced);
+            states.add(stateful);
+            if (!ordinaryInputs) needStart.add(needKey.size);
+            useStart.add(useKey.size);
+            sideStart.add(sideKey.size);
+            return true;
+        }
+
+        private long appendSides(CraftPattern<K> pattern, int keyId, long produced) {
+            var byproducts = pattern.byproducts();
+            int from = sideKey.size;
+            var wide = !primary && byproducts.size() > Index.LINEAR_SLOT_LIMIT ? new HashSet<Integer>() : null;
+            for (int slot = 0; slot < byproducts.size(); slot++) {
+                if ((slot & 255) == 255) PlanningCancellation.check();
+                var side = byproducts.get(slot);
+                long value = side.amount();
+                if (value >= Sat.SAT) return -1;
+                if (primary) continue; // The surplus is checked for saturation but supplies no key.
+                int sideId = index.id(side.key());
+                if (sideId == keyId) produced = Sat.add(produced, value);
+                else if (wide == null ? sideKey.indexOf(sideId, from) < 0 : wide.add(sideId)) sideKey.add(sideId);
+            }
+            return produced;
+        }
+
+        private boolean appendInputs(CraftPattern<K> pattern, int routePosition) {
+            var inputs = pattern.inputs();
+            int start = entry == null ? 0 : entry.inputStarts[routePosition];
+            int needFrom = needKey.size, useFrom = useKey.size;
+            boolean wide = inputs.size() > Index.LINEAR_SLOT_LIMIT;
+            var wideNeed = wide && !ordinaryInputs ? new HashSet<Integer>() : null;
+            var wideUse = wide ? new HashMap<Integer, Integer>() : null;
+            for (int slot = 0; slot < inputs.size(); slot++) {
+                if ((slot & 255) == 255) PlanningCancellation.check();
+                var input = inputs.get(slot);
+                long value = input.amount();
+                if (value >= Sat.SAT) return false;
+                int inputId = inputId(input, start + slot);
+                if (!ordinaryInputs && input.reusableStockSource() == null
+                        && (wideNeed == null ? needKey.indexOf(inputId, needFrom) < 0 : wideNeed.add(inputId)))
+                    needKey.add(inputId);
+                // CraftPattern includes consumed-container remainders in the side outputs.
+                if (ordinaryInputs || !input.returned()) appendUse(inputId, value, useFrom, wideUse);
+            }
+            return true;
+        }
+
+        private int inputId(CraftInput<K> input, int slot) {
+            if (entry != null) {
+                int rawId = entry.inputKeys[slot];
+                if (sharedKeys) return rawId;
+                int id = entryToIndex[rawId];
+                if (id != 0) return id - 1;
+                id = index.id(entry.keys.get(rawId));
+                entryToIndex[rawId] = id + 1;
+                pending.add(rawId);
+                return id;
+            }
+            int id = index.id(input.key());
+            if (!enqueued.get(id)) {
+                enqueued.set(id);
+                pending.add(id);
+            }
+            return id;
+        }
+
+        private void appendUse(int id, long value, int from, HashMap<Integer, Integer> wide) {
+            int at = wide == null ? useKey.indexOf(id, from) : wide.getOrDefault(id, -1);
+            if (at >= 0) {
+                useAmount.data[at] = Sat.add(useAmount.data[at], value);
+            } else {
+                if (wide != null) wide.put(id, useKey.size);
+                useKey.add(id);
+                useAmount.add(value);
+            }
+        }
+
+        Index<K> finish() {
             index.out = outs.toArray();
             index.executionCost = executionCosts.toArray();
-            index.outAmount = outAmounts.toDoubles();
-            index.stateful = new boolean[index.out.length];
-            for (int p = 0; p < index.out.length; p++) index.stateful[p] = states.data[p] != 0;
-            index.needStart = needStart.toArray();
-            index.needKey = needKey.toArray();
+            index.outAmount = outAmounts.toArray();
+            index.stateful = states.toArray();
             index.useStart = useStart.toArray();
             index.useKey = useKey.toArray();
             index.useAmount = useAmount.toDoubles();
+            index.needStart = ordinaryInputs ? index.useStart : needStart.toArray();
+            index.needKey = ordinaryInputs ? index.useKey : needKey.toArray();
             index.sideStart = sideStart.toArray();
             index.sideKey = sideKey.toArray();
-            int n = index.keys.size();
-            index.producerStart = new int[n + 1];
-            for (int key : index.out) index.producerStart[key + 1]++;
-            for (int k = 0; k < n; k++) index.producerStart[k + 1] += index.producerStart[k];
-            index.producer = new int[index.out.length];
-            int[] fill = Arrays.copyOf(index.producerStart, n);
-            for (int p = 0; p < index.out.length; p++) index.producer[fill[index.out[p]]++] = p;
+            index.finishProducers();
+            index.finishSelfAndZeroUse();
             return index;
         }
     }
@@ -1647,7 +3527,39 @@ final class FeasibleConsumptionOptimizer {
         }
 
         int[] toArray() {
-            return Arrays.copyOf(data, size);
+            return size == data.length ? data : Arrays.copyOf(data, size);
+        }
+    }
+
+    private static final class BoolBuf {
+        boolean[] data;
+        int size;
+
+        BoolBuf(int capacity) { data = new boolean[Math.max(16, capacity)]; }
+
+        void add(boolean value) {
+            if (size == data.length) data = Arrays.copyOf(data, size * 2);
+            data[size++] = value;
+        }
+
+        boolean[] toArray() {
+            return size == data.length ? data : Arrays.copyOf(data, size);
+        }
+    }
+
+    private static final class DoubleBuf {
+        double[] data;
+        int size;
+
+        DoubleBuf(int capacity) { data = new double[Math.max(16, capacity)]; }
+
+        void add(double value) {
+            if (size == data.length) data = Arrays.copyOf(data, size * 2);
+            data[size++] = value;
+        }
+
+        double[] toArray() {
+            return size == data.length ? data : Arrays.copyOf(data, size);
         }
     }
 

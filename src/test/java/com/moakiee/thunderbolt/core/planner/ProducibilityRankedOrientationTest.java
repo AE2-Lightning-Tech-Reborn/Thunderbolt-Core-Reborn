@@ -66,4 +66,26 @@ class ProducibilityRankedOrientationTest {
         assertTrue(result.plan().feasible(), result::toString);
         assertTrue(result.plan().usedStock().isEmpty());
     }
+
+    @Test
+    void sharedStructuralIndexRetriesUnseededRankingWhenStockSeededIntermediatesFallShort() {
+        var builder = CraftGraph.<String>builder();
+        for (String line : RECIPES) {
+            String[] sides = line.split(" <-");
+            String[] head = sides[0].split(": |x");
+            var inputs = new ArrayList<CraftInput<String>>();
+            if (sides.length > 1) for (String input : sides[1].trim().split(" ")) {
+                if (input.isEmpty()) continue;
+                String[] part = input.split("x");
+                inputs.add(CraftInput.of(part[1], Long.parseLong(part[0])));
+            }
+            builder.pattern(new CraftPattern<>(head[2], Long.parseLong(head[1]), List.copyOf(inputs), head[0]));
+        }
+        // Small stocked intermediate seeds stockSeeded=true differently from stockSeeded=false
+        // while requesting 50 units so stock alone cannot satisfy the cycle.
+        builder.stock("11624", 1L).stock("11704", 1L);
+        PlanningResult<String> result = CraftPlannerV2.planDetailed(builder.build(), "1072", 50);
+
+        assertTrue(result.plan().feasible(), result::toString);
+    }
 }
