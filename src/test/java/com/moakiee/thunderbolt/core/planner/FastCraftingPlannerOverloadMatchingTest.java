@@ -112,6 +112,96 @@ class FastCraftingPlannerOverloadMatchingTest {
     }
 
     @Test
+    void craftableIdentityIndexHandlesEqualDistinctKeysOrderFreezingAndEmptyCatalog() {
+        var thirdVariant = new TestKey("paper", "named-c");
+        var equalDistinct = new TestKey("paper", "named-b");
+        var index = new FastCraftingPlanner.PrimaryIdentityCraftables(() -> {
+            var raw = new java.util.ArrayList<AEKey>();
+            raw.add(null);
+            raw.add(TEMPLATE);
+            raw.add(OTHER_ITEM);
+            raw.add(CRAFTABLE_VARIANT);
+            raw.add(thirdVariant);
+            raw.add(equalDistinct);
+            return raw;
+        });
+
+        var paperFamily = index.get(new TestKey("paper", ""));
+        var ironFamily = index.get(new TestKey("iron", ""));
+        assertEquals(List.of(TEMPLATE, CRAFTABLE_VARIANT, thirdVariant, equalDistinct), paperFamily);
+        assertEquals(List.of(OTHER_ITEM), ironFamily);
+        assertEquals(List.of(), index.get(new TestKey("missing", "")));
+        org.junit.jupiter.api.Assertions.assertThrows(
+                UnsupportedOperationException.class, () -> paperFamily.add(OTHER_ITEM));
+        org.junit.jupiter.api.Assertions.assertThrows(
+                UnsupportedOperationException.class, () -> ironFamily.add(TEMPLATE));
+
+        var emptyScans = new AtomicInteger();
+        var emptyIndex = new FastCraftingPlanner.PrimaryIdentityCraftables(() -> {
+            emptyScans.incrementAndGet();
+            return List.of();
+        });
+        assertEquals(List.of(), emptyIndex.get(TEMPLATE.dropSecondary()));
+        assertEquals(List.of(), emptyIndex.get(OTHER_ITEM.dropSecondary()));
+        assertEquals(1, emptyScans.get());
+    }
+
+    @Test
+    void craftableIdentityIndexMergesLateByproductsAndSignalsRebuildInOrder() {
+        var byproduct = new TestKey("paper", "byproduct");
+        var index = new FastCraftingPlanner.PrimaryIdentityCraftables(
+                () -> List.of(TEMPLATE, CRAFTABLE_VARIANT, OTHER_ITEM));
+
+        index.beginPass();
+        assertEquals(List.of(TEMPLATE, CRAFTABLE_VARIANT), index.get(TEMPLATE.dropSecondary()));
+        assertFalse(index.hasLateByproducts());
+
+        index.addByproduct(byproduct);
+        assertTrue(index.hasLateByproducts());
+
+        index.beginPass();
+        assertFalse(index.hasLateByproducts());
+        assertEquals(List.of(TEMPLATE, CRAFTABLE_VARIANT, byproduct),
+                index.get(TEMPLATE.dropSecondary()));
+        // Duplicate byproduct in an already-queried family must not spuriously re-trigger rebuild.
+        index.addByproduct(byproduct);
+        assertFalse(index.hasLateByproducts());
+    }
+
+    @Test
+    void craftableIdentityIndexDoesNotPublishPartialIndexOnCancellationAndRetriesCleanly() {
+        var scans = new AtomicInteger();
+        var thirdVariant = new TestKey("paper", "named-c");
+        var index = new FastCraftingPlanner.PrimaryIdentityCraftables(() -> {
+            scans.incrementAndGet();
+            return List.of(TEMPLATE, CRAFTABLE_VARIANT, OTHER_ITEM, thirdVariant);
+        });
+        var context = new com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext() {
+            private int checks;
+            @Override public long deadlineNanos() { return Long.MAX_VALUE; }
+            @Override public void report(com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot snapshot) {}
+            @Override public void checkpoint() {
+                if (++checks == 3) {
+                    throw new java.util.concurrent.CancellationException("mid-scan cancel");
+                }
+            }
+        };
+
+        try (var ignored = PlanningCancellation.bind(context)) {
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    java.util.concurrent.CancellationException.class,
+                    () -> index.get(TEMPLATE.dropSecondary()));
+        }
+        assertEquals(1, scans.get());
+
+        // Retry after cancellation clears must rebuild the complete index instead of serving partial state.
+        assertEquals(List.of(TEMPLATE, CRAFTABLE_VARIANT, thirdVariant),
+                index.get(TEMPLATE.dropSecondary()));
+        assertEquals(List.of(OTHER_ITEM), index.get(OTHER_ITEM.dropSecondary()));
+        assertEquals(2, scans.get());
+    }
+
+    @Test
     void nonCraftingPatternDoesNotEnableDurabilityInference() {
         IPatternDetails processingLikePattern = new IPatternDetails() {
             @Override public appeng.api.stacks.AEItemKey getDefinition() { return null; }

@@ -25,18 +25,37 @@ public final class BoundedCombinations {
      * @return up to {@code limit} combinations, lowest rank-sum first; empty if any slot has no options
      */
     public static <T> List<List<T>> bestFirst(List<List<T>> slots, int limit) {
-        List<List<T>> out = new ArrayList<>();
         if (limit <= 0) {
-            return out;
+            return new ArrayList<>(0);
         }
         PlanningCancellation.check();
         int n = slots.size();
-        for (List<T> slot : slots) {
+        boolean allSingle = true;
+        for (int s = 0; s < n; s++) {
             PlanningCancellation.check();
-            if (slot.isEmpty()) {
-                return out; // an unsatisfiable slot => no combination exists
+            int size = slots.get(s).size();
+            if (size == 0) {
+                return new ArrayList<>(0); // an unsatisfiable slot => no combination exists
+            }
+            if (size > 1) {
+                allSingle = false;
             }
         }
+        if (allSingle) {
+            List<T> combo = new ArrayList<>(n);
+            for (int s = 0; s < n; s++) {
+                if ((s & 63) == 0) PlanningCancellation.check();
+                combo.add(slots.get(s).get(0));
+            }
+            List<List<T>> out = new ArrayList<>(1);
+            out.add(combo);
+            return out;
+        }
+        return bestFirstMulti(slots, limit, n);
+    }
+
+    private static <T> List<List<T>> bestFirstMulti(List<List<T>> slots, int limit, int n) {
+        List<List<T>> out = new ArrayList<>();
         var heap = new PriorityQueue<Indices>(Comparator.comparingInt(Indices::rank));
         Set<Indices> visited = new HashSet<>();
         var start = new Indices(new int[0], new int[0], 0);

@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Maps;
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -53,6 +54,9 @@ import com.moakiee.thunderbolt.core.crafting.support.CraftingPatternDelegates;
  * proofs. Byte accounting follows AE2 over the memoized DAG.
  */
 public final class FastCraftingPlanner {
+    private static final int MULTIPLE_PATHS = 1;
+    private static final int ALTERNATIVE_PATTERN_SOURCES = 2;
+    private static final int FUZZY_INPUT_SLOTS = 4;
     private static final PlanningDiagnosticSnapshot GRAPH_EXPORT_DIAGNOSTIC =
             PlanningDiagnosticSnapshot.phase("graph_export");
     private static final PlanningDiagnosticSnapshot PLANNING_DIAGNOSTIC =
@@ -249,10 +253,12 @@ public final class FastCraftingPlanner {
         }
         boolean needsExact = ExactPlanPreview.needsExact(plan);
         plan = IdOnlyInputGroups.project(plan);
-        boolean multi = compiled.multiplePaths;
+        boolean multi = (compiled.pathFlags & MULTIPLE_PATHS) != 0;
         boolean v2 = session.solverKind == CalculationSession.SolverKind.V2;
         long bytes = v2 && (amount >= Sat.SAT || needsExact) ? Long.MAX_VALUE
-                : computeBytes(plan, compiled.durability, compiled.patternSources);
+                : computeBytes(plan, compiled.durability, compiled.patternSources,
+                        (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0,
+                        (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0);
         if (v2 && bytes == Long.MAX_VALUE) {
             var exact = CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
                     BigInteger.valueOf(amount), session.plannerSession, compiled.emittable);
@@ -309,7 +315,7 @@ public final class FastCraftingPlanner {
                 graphBuild = new GraphBuild();
                 GraphBuildDiscovery discovery = buildGraph(
                         craftingService, snapshot, reusableSeedSnapshot, level, output,
-                        graphBuild.builder, graphBuild.multiplePaths, graphBuild.durability,
+                        graphBuild.builder, graphBuild.pathFlags, graphBuild.durability,
                         graphBuild.patternSources, graphBuild.emittable, conservativeDurabilityItems,
                         forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock);
                 boolean durabilityChanged = conservativeDurabilityItems.addAll(
@@ -326,7 +332,7 @@ public final class FastCraftingPlanner {
         }
         return new CompiledGraph(
                 graphBuild.builder.build(),
-                graphBuild.multiplePaths[0],
+                graphBuild.pathFlags[0],
                 graphBuild.durability,
                 graphBuild.patternSources,
                 graphBuild.emittable);
@@ -334,7 +340,7 @@ public final class FastCraftingPlanner {
 
     private static final class GraphBuild {
         private final CraftGraph.Builder<AEKey> builder = CraftGraph.builder();
-        private final boolean[] multiplePaths = {false};
+        private final int[] pathFlags = {0};
         private final Map<AEKey, DurabilityChain<AEKey>> durability = new HashMap<>();
         private final Map<AEKey, Set<IPatternDetails>> patternSources = new HashMap<>();
         private final Set<AEKey> emittable = new HashSet<>();
@@ -342,19 +348,19 @@ public final class FastCraftingPlanner {
 
     private static final class CompiledGraph {
         private final CraftGraph<AEKey> graph;
-        private final boolean multiplePaths;
+        private final int pathFlags;
         private final Map<AEKey, DurabilityChain<AEKey>> durability;
         private final Map<AEKey, Set<IPatternDetails>> patternSources;
         private final Set<AEKey> emittable;
 
         private CompiledGraph(
                 CraftGraph<AEKey> graph,
-                boolean multiplePaths,
+                int pathFlags,
                 Map<AEKey, DurabilityChain<AEKey>> durability,
                 Map<AEKey, Set<IPatternDetails>> patternSources,
                 Set<AEKey> emittable) {
             this.graph = graph;
-            this.multiplePaths = multiplePaths;
+            this.pathFlags = pathFlags;
             this.durability = Map.copyOf(durability);
             Map<AEKey, Set<IPatternDetails>> frozenSources = new HashMap<>();
             patternSources.forEach((key, value) -> frozenSources.put(
@@ -365,7 +371,7 @@ public final class FastCraftingPlanner {
 
         private static CompiledGraph empty() {
             return new CompiledGraph(
-                    CraftGraph.<AEKey>builder().build(), false, Map.of(), Map.of(), Set.of());
+                    CraftGraph.<AEKey>builder().build(), 0, Map.of(), Map.of(), Set.of());
         }
     }
 
@@ -428,7 +434,7 @@ public final class FastCraftingPlanner {
                                       Level level,
                                       AEKey root,
                                       CraftGraph.Builder<AEKey> builder,
-                                      boolean[] multiplePaths,
+                                      int[] pathFlags,
                                       Map<AEKey, DurabilityChain<AEKey>> durability,
                                       Map<AEKey, Set<IPatternDetails>> patternSources,
                                       Set<AEKey> emittable,
@@ -509,10 +515,10 @@ public final class FastCraftingPlanner {
                                 details, key, requirementModes.modeFor(key), exportBudget)) {
                     continue;
                 }
-                patternSources.computeIfAbsent(key,
-                        ignored -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))
-                        .add(details);
-                // AE2 1.20.1: getOutputs() returns GenericStack[] (not List).
+                Set<IPatternDetails> sources = patternSources.computeIfAbsent(key,
+                        ignored -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+                sources.add(details);
+                if (sources.size() > 1) pathFlags[0] |= ALTERNATIVE_PATTERN_SOURCES;
                 GenericStack[] outputs = details.getOutputs();
                 GenericStack primary = null;
                 List<CraftOutput<AEKey>> byproducts = new ArrayList<>(Math.max(0, outputs.length - 1));
@@ -609,12 +615,14 @@ public final class FastCraftingPlanner {
                     }
                     DurabilityChain<AEKey> chain = lookup.chain();
                     if (chain != null) {
+                        GenericStack[] possible = in.getPossibleInputs();
+                        if (possible.length > 1) pathFlags[0] |= FUZZY_INPUT_SLOTS;
                         // Chain "uses" per firing = tools in the slot x multiplier. One chain step
                         // already encodes this slot's per-craft durability cost (the chain was built
                         // from this slot's own getRemainingKey), so a 2-durability-per-craft recipe
                         // simply produces a chain whose length is the firings a full tool survives.
                         slotOptions.add(List.of(new SlotChoice(List.of(
-                                CraftInput.of(chain.carrier(), Math.max(1, in.getPossibleInputs()[0].amount()))
+                                CraftInput.of(chain.carrier(), Math.max(1, possible[0].amount()))
                                         .scaled(Math.max(1, in.getMultiplier()))))));
                         // A durability carrier means one exact full tool. An ID_ONLY producer is
                         // late-bound and must never be priced as that full carrier.
@@ -624,7 +632,7 @@ public final class FastCraftingPlanner {
                     boolean sameIdClosure = overloadView != null
                             && overloadView.acceptsSameIdVariants(slot);
                     List<GenericStack> templates = inputTemplates(
-                            in, snapshot, primaryIdentityCraftables, level, exportBudget);
+                            in, snapshot, primaryIdentityCraftables, level, exportBudget, pathFlags);
                     templates = addConservativeDurabilityTemplates(
                             in, templates, craftingService, snapshot, level,
                             conservativeDurabilityItems, exportBudget);
@@ -711,7 +719,7 @@ public final class FastCraftingPlanner {
                             slotOptions.add(List.of(new SlotChoice(List.of(
                                     CraftInput.of(group, Math.max(1, in.getMultiplier()))))));
                             slotRequirementModes.add(RequirementMode.ID_ONLY);
-                            if (opts.size() > 1) multiplePaths[0] = true;
+                            if (opts.size() > 1) pathFlags[0] |= MULTIPLE_PATHS;
                             continue;
                         }
                     }
@@ -741,7 +749,7 @@ public final class FastCraftingPlanner {
                     continue; // skip this recipe; if nothing else makes `key` it surfaces as missing
                 }
                 if (combos > 1) {
-                    multiplePaths[0] = true; // fuzzy expanded into competing recipes
+                    pathFlags[0] |= MULTIPLE_PATHS; // fuzzy expanded into competing recipes
                 }
                 // For a craftable durability tool, one firing makes one full tool = n uses.
                 BigInteger outAmount = BigInteger.valueOf(primary.amount()).multiply(BigInteger.valueOf(outputScale));
@@ -753,7 +761,7 @@ public final class FastCraftingPlanner {
                 registeredForKey++;
             }
             if (registeredForKey > 1) {
-                multiplePaths[0] = true; // genuinely distinct recipes whose primary output is `key`
+                pathFlags[0] |= MULTIPLE_PATHS; // genuinely distinct recipes whose primary output is `key`
             }
         }
         return new GraphBuildDiscovery(
@@ -773,9 +781,13 @@ public final class FastCraftingPlanner {
             ChildCraftingSimulationState snapshot,
             PrimaryIdentityCraftables craftableIndex,
             Level level,
-            GraphExportBudget exportBudget) {
+            GraphExportBudget exportBudget,
+            int[] pathFlags) {
+        GenericStack[] possible = in.getPossibleInputs();
+        if (possible.length > 1) pathFlags[0] |= FUZZY_INPUT_SLOTS;
         return expandInputTemplates(
                 in,
+                possible,
                 snapshot::findFuzzyTemplates,
                 craftableIndex::get,
                 level,
@@ -788,16 +800,16 @@ public final class FastCraftingPlanner {
             Function<AEKey, ? extends Iterable<AEKey>> craftableVariants,
             Level level) {
         return expandInputTemplates(
-                in, stockedVariants, craftableVariants, level, null);
+                in, in.getPossibleInputs(), stockedVariants, craftableVariants, level, null);
     }
 
     private static List<GenericStack> expandInputTemplates(
             IPatternDetails.IInput in,
+            GenericStack[] possible,
             Function<AEKey, ? extends Iterable<AEKey>> stockedVariants,
             Function<AEKey, ? extends Iterable<AEKey>> craftableVariants,
             Level level,
             @Nullable GraphExportBudget exportBudget) {
-        GenericStack[] possible = in.getPossibleInputs();
         LinkedHashMap<AEKey, GenericStack> byKey = new LinkedHashMap<>();
         for (GenericStack template : possible) {
             consumeExportWork(exportBudget);
@@ -991,22 +1003,44 @@ public final class FastCraftingPlanner {
         List<AEKey> get(AEKey identity) {
             queriedIdentities.add(identity);
             if (byIdentity == null) {
-                var mutable = new LinkedHashMap<AEKey, List<AEKey>>();
                 var craftables = source.get();
-                if (craftables != null) {
+                Map<AEKey, List<AEKey>> built;
+                if (craftables == null || (craftables instanceof Collection<?> c && c.isEmpty())) {
+                    built = Map.of();
+                } else {
+                    Map<AEKey, List<AEKey>> map = craftables instanceof Collection<?> c && c.size() <= 12
+                            ? Maps.newHashMapWithExpectedSize(c.size())
+                            : new HashMap<>();
+                    List<AEKey> multiMemberKeys = null;
                     for (var craftable : craftables) {
                         if (exportBudget != null) exportBudget.consume();
                         else PlanningCancellation.check();
                         if (craftable == null) continue;
-                        mutable.computeIfAbsent(
-                                craftable.dropSecondary(), ignored -> new ArrayList<>()).add(craftable);
+                        AEKey primary = craftable.dropSecondary();
+                        List<AEKey> existing = map.get(primary);
+                        if (existing == null) {
+                            map.put(primary, List.of(craftable));
+                        } else if (existing instanceof ArrayList<AEKey> list) {
+                            list.add(craftable);
+                        } else {
+                            var list = new ArrayList<AEKey>();
+                            list.add(existing.get(0));
+                            list.add(craftable);
+                            map.put(primary, list);
+                            if (multiMemberKeys == null) multiMemberKeys = new ArrayList<>();
+                            multiMemberKeys.add(primary);
+                        }
                     }
+                    if (multiMemberKeys != null) {
+                        for (int i = 0; i < multiMemberKeys.size(); i++) {
+                            if ((i & 255) == 0) PlanningCancellation.check();
+                            AEKey key = multiMemberKeys.get(i);
+                            map.put(key, List.copyOf(map.get(key)));
+                        }
+                    }
+                    built = map.isEmpty() ? Map.of() : map;
                 }
-                var frozen = new HashMap<AEKey, List<AEKey>>();
-                for (var entry : mutable.entrySet()) {
-                    frozen.put(entry.getKey(), List.copyOf(entry.getValue()));
-                }
-                byIdentity = Map.copyOf(frozen);
+                byIdentity = built;
             }
             var primary = byIdentity.getOrDefault(identity, List.of());
             var secondary = byproducts.get(identity);
@@ -1421,6 +1455,7 @@ public final class FastCraftingPlanner {
     }
 
     private static CraftInput<AEKey> scaleInput(CraftInput<AEKey> input, long units) {
+        if (units == 1 && input.amount() <= Sat.SAT) return input;
         return input.scaled(units);
     }
 
@@ -1556,7 +1591,9 @@ public final class FastCraftingPlanner {
      */
     private static long computeBytes(CraftPlan<AEKey> plan,
                                      Map<AEKey, DurabilityChain<AEKey>> durability,
-                                     Map<AEKey, Set<IPatternDetails>> patternSources) {
+                                     Map<AEKey, Set<IPatternDetails>> patternSources,
+                                     boolean hasAlternativeSources,
+                                     boolean hasFuzzyInputs) {
         double bytes = 0;
         for (Map.Entry<AEKey, Long> e : plan.grossDemand().entrySet()) {
             PlanningCancellation.check();
@@ -1578,8 +1615,13 @@ public final class FastCraftingPlanner {
                 }
             }
         }
-        long nodeCount = plan.grossDemand().size() - fuzzyNodeReduction(plan);
-        nodeCount = Sat.add(nodeCount, unusedAlternativeNodeCount(plan, patternSources));
+        long nodeCount = plan.grossDemand().size();
+        if (hasFuzzyInputs) {
+            nodeCount -= fuzzyNodeReduction(plan);
+        }
+        if (hasAlternativeSources) {
+            nodeCount = Sat.add(nodeCount, unusedAlternativeNodeCount(plan, patternSources));
+        }
         bytes += 8.0 * Math.max(0, nodeCount);
         return (long) Math.ceil(bytes);
     }
@@ -1623,8 +1665,10 @@ public final class FastCraftingPlanner {
             IPatternDetails source = (IPatternDetails) pattern.source();
             if (!visited.add(source)) continue;
             for (IPatternDetails.IInput slot : source.getInputs()) {
+                GenericStack[] possibleInputs = slot.getPossibleInputs();
+                if (possibleInputs.length < 2) continue;
                 Set<AEKey> present = new HashSet<>();
-                for (GenericStack possible : slot.getPossibleInputs()) {
+                for (GenericStack possible : possibleInputs) {
                     if (plan.grossDemand().containsKey(possible.what())) {
                         present.add(possible.what());
                     }
