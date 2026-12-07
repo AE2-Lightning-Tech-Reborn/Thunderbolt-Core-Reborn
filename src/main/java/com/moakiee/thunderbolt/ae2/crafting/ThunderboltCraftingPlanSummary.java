@@ -16,6 +16,7 @@ import net.minecraft.resources.ResourceLocation;
 import org.jetbrains.annotations.Nullable;
 
 import com.moakiee.thunderbolt.api.crafting.CraftingPlanningEngines;
+import com.moakiee.thunderbolt.api.crafting.ExactCraftingPlan;
 
 /** Builds confirmation summaries for plans produced by Thunderbolt-proxied planning engines. */
 public final class ThunderboltCraftingPlanSummary {
@@ -38,6 +39,11 @@ public final class ThunderboltCraftingPlanSummary {
      */
     public static CraftingPlanSummary fromPlan(ICraftingPlan plan) {
         Objects.requireNonNull(plan, "plan");
+        if (plan instanceof ExactCraftingPlan exactPlan) {
+            var summary = exactPlan.summary();
+            Ae2CraftingTreeSummaryBridge.attach(summary, exactPlan);
+            return summary;
+        }
         var exact = ExactPlanReports.get(plan);
         if (exact != null) {
             var entries = new ArrayList<CraftingPlanSummaryEntry>();

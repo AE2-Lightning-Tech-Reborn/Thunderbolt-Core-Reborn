@@ -247,9 +247,9 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
             IActionSource source,
             ICraftingPlan result,
             Operation<CraftingPlanSummary> original) {
-        if (result instanceof ExactCraftingPlan exact) return exact.summary();
         var selected = CraftingAlgorithmCalculationStatus.selected(job);
-        if (!ThunderboltCraftingPlanSummary.handles(selected)
+        if (!(result instanceof ExactCraftingPlan)
+                && !ThunderboltCraftingPlanSummary.handles(selected)
                 && !com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports.isPreview(result)) {
             return original.call(grid, source, result);
         }
