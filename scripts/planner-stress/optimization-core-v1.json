@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "id": "optimization-core-v1",
+  "query_count": 12,
+  "datasets": [
+    {
+      "dataset": "recipes-atm",
+      "awr_sha256": "f9b86268b28a237d12540da957c4861f47a64fe5019e893f87361cb1080de0ff",
+      "queries": [
+        {
+          "key": "leaves/37246/1",
+          "name": "Bucket of Molten Crimson Steel"
+        },
+        {
+          "key": "random20/4520/100000",
+          "name": "Cika Fancy Crafter"
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-nast",
+      "awr_sha256": "5c6222b0005fdfc20c86e722cc207d06fbd6b51145bc720045ca9cd5b30de5b4",
+      "queries": [
+        {
+          "key": "random20/1073/100000",
+          "name": "Blasting Upgrade"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-layered-s3-seed20261106",
+      "awr_sha256": "ec49b820374e490f7816c4e61f18142590d888d9e4ee57ab634664c96071ee06",
+      "queries": [
+        {
+          "key": "buffered/673/257",
+          "name": "stress-layered-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-batch-frontier-s3-seed20261106",
+      "awr_sha256": "87f0bc095338585af8417720f3dd652c9c4c9176db196872a52b19c53367fa09",
+      "queries": [
+        {
+          "key": "witness/2/4093",
+          "name": "stress-batch-frontier-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-tag-contention-s3-seed20261106",
+      "awr_sha256": "918845793db151d1781d515d763344e1a550ec4fb02d5528ca8105d51da85482",
+      "queries": [
+        {
+          "key": "witness/129/127",
+          "name": "stress-tag-contention-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-byproduct-mesh-s3-seed20261106",
+      "awr_sha256": "eb66853d807d1b857245d4667b723e1473187e51efb7d0ee67a3c2de581fa25d",
+      "queries": [
+        {
+          "key": "witness/833/191",
+          "name": "stress-byproduct-mesh-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-feedback-rings-s3-seed20261106",
+      "awr_sha256": "dd2a9577cf284d1ca56f28b9de0bf986e0f301f98afaf076a533b4974773e4e8",
+      "queries": [
+        {
+          "key": "buffered/1060/211",
+          "name": "stress-feedback-rings-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-exact-cover-s3-seed20261106",
+      "awr_sha256": "0f73b84cc4a049e441c8a0401972ecbf891c4e9065a3617fd3bf9510bca39502",
+      "queries": [
+        {
+          "key": "resource-cut/75/1",
+          "name": "stress-exact-cover-s3-seed20261106"
+        }
+      ]
+    },
+    {
+      "dataset": "industrial-pack-s3-seed20261108",
+      "awr_sha256": "b3c74ee2d29abacd3dfc803619ebbf22ba152bdbbc4b27697c8c1f762182d4d8",
+      "queries": [
+        {
+          "key": "frontier/25965/4096",
+          "name": "endgame/power-grid"
+        },
+        {
+          "key": "warehouse/25963/1",
+          "name": "endgame/fusion-coil"
+        },
+        {
+          "key": "cold-start/25964/4096",
+          "name": "endgame/orbital-frame"
+        }
+      ]
+    }
+  ]
+}
