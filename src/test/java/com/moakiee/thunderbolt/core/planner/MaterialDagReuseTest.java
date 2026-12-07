@@ -154,6 +154,7 @@ class MaterialDagReuseTest {
         session.optimizeFeasible = false;
         session.refineMissing = false;
         int[] core = {0}, repeated = {0};
+        session.requireFullPreparation = true;
         var walker = StackWalker.getInstance();
         var context = new PlanningAttemptContext() {
             @Override public long deadlineNanos() { return Long.MAX_VALUE; }

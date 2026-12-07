@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -150,7 +151,7 @@ class RecursiveUndoTrailTest {
         List<Object> segments = fixture.segments();
         int capacity = 0;
         for (Object segment : segments) {
-            int slots = ((Object[]) member(segment, "maps")).length;
+            int slots = ((byte[]) member(segment, "kinds")).length;
             assertTrue(slots <= 1024, "individual undo segments must stay bounded");
             capacity += slots;
         }
@@ -182,6 +183,60 @@ class RecursiveUndoTrailTest {
         }
         assertEquals(0, fixture.size());
         assertEquals(0, fixture.number("missingTotal"));
+    }
+
+    @Test
+    void indexedAndFallbackPoolWritesRestoreAcrossSegmentReuseAndNestedRollback() throws Exception {
+        var fixture = new Fixture();
+        fixture.enableIndexedPools();
+        var initial = fixture.snapshot();
+        for (int round = 0; round < 2; round++) {
+            for (int i = 0; i < 1500; i++) fixture.putPool(i % 130, "indexed", i + 1L);
+            int mark = fixture.size();
+            var beforeFallback = fixture.snapshot();
+            long[] pools = fixture.pools();
+            for (int i = 0; i < 1800; i++) {
+                fixture.putPool(i % 130, "indexed", i + 10L);
+                fixture.putPool(-1, "fallback" + i % 3, i + 20L);
+                fixture.addFallbackMissing("raw", i + 1L);
+            }
+            fixture.rollback(mark);
+            assertEquals(beforeFallback, fixture.snapshot());
+            assertArrayEquals(pools, fixture.pools());
+            fixture.putPool(-1, "replacement", 17L);
+            fixture.putPool(64, "indexed", 19L);
+            fixture.rollback(mark);
+            assertEquals(beforeFallback, fixture.snapshot());
+            assertEquals(pools[64], fixture.pools()[64]);
+            fixture.rollback(0);
+            assertEquals(initial, fixture.snapshot());
+            for (long value : fixture.pools()) assertEquals(0L, value);
+        }
+    }
+
+    @Test
+    void directConsumableShortfallUsesCurrentPoolsAndRestoredQuantities() throws Exception {
+        var fixture = new Fixture();
+        var pattern = new CraftPattern<>("T", 2,
+                List.of(CraftInput.of("raw", 3), CraftInput.of("raw", 4)), null);
+        fixture.directRawRequirements(pattern, Map.of("raw", 7L));
+        fixture.put(fixture.map("stockLeft"), "raw", 8L);
+        assertFalse(fixture.shortfall(pattern, 1));
+        assertTrue(fixture.shortfall(pattern, 3));
+        assertTrue(fixture.shortfall(pattern, 3));
+        assertFalse(fixture.shortfall(pattern, 1));
+        int mark = fixture.size();
+        fixture.put(fixture.map("stockLeft"), "raw", 6L);
+        assertTrue(fixture.shortfall(pattern, 1));
+        fixture.put(fixture.map("bpPool"), "raw", 2L);
+        assertFalse(fixture.shortfall(pattern, 1));
+        fixture.rollback(mark);
+        assertEquals(8L, fixture.map("stockLeft").get("raw"));
+        assertTrue(fixture.map("bpPool").isEmpty());
+        assertFalse(fixture.shortfall(pattern, 1));
+        assertTrue(fixture.shortfall(pattern, 3));
+        fixture.put(fixture.map("bpPool"), "raw", Sat.SAT);
+        assertFalse(fixture.shortfall(pattern, Sat.SAT));
     }
 
     private static Object member(Object target, String name) throws Exception {
@@ -219,6 +274,38 @@ class RecursiveUndoTrailTest {
         void bumpFiring(CraftPattern<?> pattern, long value) throws Exception { firing.invoke(planner, pattern, value); }
         void rollback(int mark) throws Exception { rollback.invoke(planner, mark); }
         long number(String name) throws Exception { return field(name).getLong(planner); }
+
+        void enableIndexedPools() throws Exception {
+            field("indexedRecursive").setBoolean(planner, true);
+            field("bpPoolPages").set(planner, new long[3][]);
+        }
+
+        void putPool(int id, String key, long value) throws Exception {
+            method("putBpPool", int.class, Object.class, long.class).invoke(planner, id, key, value);
+        }
+
+        void addFallbackMissing(String key, long value) throws Exception {
+            method("addMissing", int.class, Object.class, long.class).invoke(planner, -1, key, value);
+        }
+
+        void directRawRequirements(CraftPattern<?> pattern, Map<String, Long> requirements) throws Exception {
+            field("directRawConsumablesByPattern").set(planner, Map.of(pattern, requirements));
+        }
+
+        boolean shortfall(CraftPattern<?> pattern, long demand) throws Exception {
+            return (boolean) method("hasProvenDirectConsumableShortfall", CraftPattern.class, long.class)
+                    .invoke(planner, pattern, demand);
+        }
+
+        long[] pools() throws Exception {
+            long[][] pages = (long[][]) field("bpPoolPages").get(planner);
+            long[] values = new long[130];
+            for (int i = 0; i < values.length; i++) {
+                long[] page = pages[i >>> 6];
+                if (page != null) values[i] = page[i & 63];
+            }
+            return values;
+        }
 
         @SuppressWarnings("unchecked")
         Map<Object, Long> map(String name) throws Exception { return (Map<Object, Long>) field(name).get(planner); }
