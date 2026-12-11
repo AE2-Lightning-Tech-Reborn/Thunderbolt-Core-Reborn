@@ -186,7 +186,15 @@ final class ConservativeFeedbackAnalysis<K> {
             List<K> itemOrder,
             Map<K, List<CraftPattern<K>>> patternsByOutput,
             Map<K, Integer> itemRank) {
-        if (obeysReverseTopologicalOrder(itemOrder, patternsByOutput, itemRank)) {
+        return analyzeAll(itemOrder, patternsByOutput, itemRank, null);
+    }
+
+    static <K> Analysis<K> analyzeAll(
+            List<K> itemOrder,
+            Map<K, List<CraftPattern<K>>> patternsByOutput,
+            Map<K, Integer> itemRank,
+            List<CraftPattern<K>>[] patternsById) {
+        if (obeysReverseTopologicalOrder(itemOrder, patternsByOutput, itemRank, patternsById)) {
             return new Analysis<>(List.of(), List.of(), List.of());
         }
         List<CraftPattern<K>> patterns = stablePatterns(itemOrder, patternsByOutput);
@@ -255,33 +263,57 @@ final class ConservativeFeedbackAnalysis<K> {
      */
     private static <K> boolean obeysReverseTopologicalOrder(
             List<K> itemOrder, Map<K, List<CraftPattern<K>>> patternsByOutput,
-            Map<K, Integer> itemRank) {
+            Map<K, Integer> itemRank, List<CraftPattern<K>>[] patternsById) {
+        int orderSize = itemOrder.size();
+        boolean primitiveRank = orderSize > PrimitiveMapOps.LARGE_THRESHOLD
+                && PrimitiveMapOps.isPrimitiveKeyIdMap(itemRank);
+        boolean useById = patternsById != null && patternsById.length == orderSize;
         // A successful order proof needs no flattened identity set. Preserve stable
         // deduplication for the SCC path when any material edge fails this proof.
-        for (int i = 0; i < itemOrder.size(); i++) {
+        for (int i = 0; i < orderSize; i++) {
             PlanningCancellation.check();
-            var patterns = patternsByOutput.getOrDefault(itemOrder.get(i), List.of());
-            for (int p = 0; p < patterns.size(); p++) {
+            var patterns = useById ? patternsById[i] : patternsByOutput.getOrDefault(itemOrder.get(i), List.of());
+            for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
                 PlanningCancellation.check();
                 CraftPattern<K> pattern = patterns.get(p);
-                Integer primaryRank = itemRank.get(pattern.output());
-                if (primaryRank == null) return false;
-                int latestOutput = primaryRank;
+                int latestOutput;
+                if (primitiveRank) {
+                    int primaryRank = PrimitiveMapOps.getKeyId(itemRank, pattern.output());
+                    if (primaryRank < 0) return false;
+                    latestOutput = primaryRank;
+                } else {
+                    Integer primaryRank = itemRank.get(pattern.output());
+                    if (primaryRank == null) return false;
+                    latestOutput = primaryRank;
+                }
                 var byproducts = pattern.byproducts();
-                for (int slot = 0; slot < byproducts.size(); slot++) {
+                for (int slot = 0, bpLen = byproducts.size(); slot < bpLen; slot++) {
                     if ((slot & 255) == 255) PlanningCancellation.check();
-                    Integer rank = itemRank.get(byproducts.get(slot).key());
-                    if (rank == null) return false;
-                    latestOutput = Math.max(latestOutput, rank);
+                    int rank;
+                    if (primitiveRank) {
+                        rank = PrimitiveMapOps.getKeyId(itemRank, byproducts.get(slot).key());
+                        if (rank < 0) return false;
+                    } else {
+                        Integer rObj = itemRank.get(byproducts.get(slot).key());
+                        if (rObj == null) return false;
+                        rank = rObj;
+                    }
+                    if (rank > latestOutput) latestOutput = rank;
                 }
                 var inputs = pattern.inputs();
-                for (int slot = 0; slot < inputs.size(); slot++) {
+                for (int slot = 0, inLen = inputs.size(); slot < inLen; slot++) {
                     if ((slot & 255) == 255) PlanningCancellation.check();
                     CraftInput<K> input = inputs.get(slot);
                     // Match cyclicComponents exactly: returned/private reusable inputs are not flow.
                     if (!isConsumedArc(input)) continue;
-                    Integer rank = itemRank.get(input.key());
-                    if (rank == null || rank <= latestOutput) return false;
+                    int rank;
+                    if (primitiveRank) {
+                        rank = PrimitiveMapOps.getKeyId(itemRank, input.key());
+                        if (rank < 0 || rank <= latestOutput) return false;
+                    } else {
+                        Integer rObj = itemRank.get(input.key());
+                        if (rObj == null || rObj <= latestOutput) return false;
+                    }
                 }
             }
         }

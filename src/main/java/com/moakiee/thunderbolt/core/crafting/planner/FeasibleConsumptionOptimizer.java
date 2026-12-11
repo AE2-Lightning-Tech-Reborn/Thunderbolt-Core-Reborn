@@ -405,6 +405,10 @@ final class FeasibleConsumptionOptimizer {
         private long bestExecutions;
         private CraftPlan<K> bestStockPlan;
         private long bestStock;
+        private CraftPlan<K> bestSummaryPlan;
+        private BigInteger bestExecutionsBig;
+        private Map<CraftPattern<K>, Long> bestStatefulFirings;
+        private Map<K, BigInteger> bestNetLoss;
         private CraftPlan<K> limitedStockPlan;
         private CraftGraph<K> limitedStockGraph;
         private CraftPlan<K> bestIdsPlan;
@@ -420,6 +424,13 @@ final class FeasibleConsumptionOptimizer {
         private int regionGroupedVersion = -1;
         private Map<K, List<CraftPattern<K>>> regionClosedByOutput;
         private Map<K, List<CraftPattern<K>>> regionFullByOutput;
+        private int regionBaseGraphVersion = -1;
+        private boolean regionBaseGraphAvailableStock;
+        private CraftPlan<K> regionBaseGraphStockPlan;
+        private CraftGraph<K> regionClosedBaseGraph;
+        private CraftGraph<K> regionFullBaseGraph;
+        private int regionClosedByproductCount, regionClosedHostSeedCount, regionClosedTagConvCount;
+        private int regionFullByproductCount, regionFullHostSeedCount, regionFullTagConvCount;
         private int regionTopoVersion = -1;
         private RegionTopology regionClosedTopo;
         private RegionTopology regionFullTopo;
@@ -574,6 +585,7 @@ final class FeasibleConsumptionOptimizer {
             int beforeBatches = improvements;
             if (batchFirst) mixSmallBatches(true);
             if (improvements != beforeBatches) propagateStock();
+            CraftPlan<K> beforeRestricted = best;
             probePolicy();
             if (targetOnlyBound()) {
                 targetOptimal = true;
@@ -584,8 +596,8 @@ final class FeasibleConsumptionOptimizer {
             // confirmed improvement becomes the new incumbent; rejected proposals cannot divert
             // local withdrawals through unrelated stock. Both phases share the same work limits.
             availableStock = false;
-            propagateStock();
-            if (!proven()) probePolicy();
+            boolean stockLimitsChanged = propagateStock();
+            if ((stockLimitsChanged || best != beforeRestricted) && !proven()) probePolicy();
             // Policy probes and withdrawals share the same no-improvement allowance.
             var tried = new HashSet<Integer>();
             while (!exhausted && probes < limit && !stalled()) {
@@ -616,18 +628,44 @@ final class FeasibleConsumptionOptimizer {
             return FeasibleConsumptionOptimizer.targetOnlyBound(graph, target, amount, best);
         }
 
-        private void propagateStock() {
+        private boolean propagateStock() {
             long propagationStarted = TRACE ? System.nanoTime() : 0;
-            limits = new long[index.keys.size()];
+            int n = index.keys.size();
+            long[] previousLimits = limits;
+            boolean sameLimits = previousLimits != null && previousLimits.length == n && global != null;
+            long[] nextLimits = new long[n];
             var limitedKeys = new IntBuf();
-            for (int id = 0; id < index.keys.size(); id++) {
+            for (int id = 0; id < n; id++) {
                 K key = index.keys.get(id);
                 long value = availableStock ? graph.stock(key) : best.usedStock().getOrDefault(key, 0L);
                 if (value > 0) {
-                    limits[id] = value;
+                    nextLimits[id] = value;
                     limitedKeys.add(id);
                 }
+                if (sameLimits && value != previousLimits[id]) {
+                    sameLimits = false;
+                }
             }
+            if (sameLimits) {
+                // Identical stock caps produce the exact same forward fixpoint and dual lower bounds.
+                boolean incumbentCovered = true;
+                for (var pattern : best.firings().keySet()) {
+                    int id = index.patternId(pattern);
+                    if (id < 0 || !global.fired[id]) {
+                        incumbentCovered = false;
+                        break;
+                    }
+                }
+                if (!incumbentCovered) {
+                    execBound = 0;
+                    stockBound = 0;
+                    global.stockBound = 0;
+                    global.stockBoundComputed = true;
+                }
+                if (TRACE) propagationNanos += System.nanoTime() - propagationStarted;
+                return false;
+            }
+            limits = nextLimits;
             limited = limitedKeys.toArray();
             global = propagate(index.fullTopology().patterns(), true);
             globalCost = global.cost;
@@ -637,8 +675,8 @@ final class FeasibleConsumptionOptimizer {
             // The bounds assume every executable plan fires only patterns the fixpoint reaches.
             // The incumbent is executable; if the model disagrees with it, trust no bound.
             for (var pattern : best.firings().keySet()) {
-                Integer id = index.patternIds.get(pattern);
-                if (id == null || !global.fired[id]) {
+                int id = index.patternId(pattern);
+                if (id < 0 || !global.fired[id]) {
                     execBound = 0;
                     stockBound = 0;
                     global.stockBound = 0;
@@ -647,6 +685,7 @@ final class FeasibleConsumptionOptimizer {
                 }
             }
             if (TRACE) propagationNanos += System.nanoTime() - propagationStarted;
+            return true;
         }
 
         private boolean stalled() {
@@ -750,8 +789,8 @@ final class FeasibleConsumptionOptimizer {
             raisedKeys.size = 0;
             boolean finite = true;
             for (var key : overdrawn) {
-                Integer id = index.ids.get(key);
-                if (id == null || limits[id] == 0 || Double.isInfinite(price[id])) continue;
+                int id = index.keyId(key);
+                if (id < 0 || limits[id] == 0 || Double.isInfinite(price[id])) continue;
                 double next = round + 2 >= POLICY_ROUNDS ? Double.POSITIVE_INFINITY
                         : price[id] == 0 ? 1 : price[id] * 8;
                 price[id] = next;
@@ -925,7 +964,7 @@ final class FeasibleConsumptionOptimizer {
         private Map<K, List<CraftPattern<K>>> select(int[] choice) {
             var selected = new HashMap<K, List<CraftPattern<K>>>();
             var pending = new ArrayDeque<Integer>();
-            pending.add(index.ids.get(target));
+            pending.add(index.keyId(target));
             while (!pending.isEmpty()) {
                 PlanningCancellation.check();
                 int key = pending.removeFirst();
@@ -1009,8 +1048,8 @@ final class FeasibleConsumptionOptimizer {
                 for (var entry : best.firings().entrySet()) {
                     long count = entry.getValue();
                     if (count <= 0) continue;
-                    Integer id = index.patternIds.get(entry.getKey());
-                    if (id == null || index.stateful[id] || tried.contains(id)) continue;
+                    int id = index.patternId(entry.getKey());
+                    if (id < 0 || index.stateful[id] || tried.contains(id)) continue;
                     eligible++;
                     // Ties go to the lowest id: pattern maps iterate in identity-hash order.
                     if (count > most || count == most && id < busiest) {
@@ -1036,8 +1075,8 @@ final class FeasibleConsumptionOptimizer {
             for (var entry : best.firings().entrySet()) {
                 long count = entry.getValue();
                 if (count <= 0) continue;
-                Integer id = index.patternIds.get(entry.getKey());
-                if (id == null || index.stateful[id] || tried.contains(id)) continue;
+                int id = index.patternId(entry.getKey());
+                if (id < 0 || index.stateful[id] || tried.contains(id)) continue;
                 withdrawIds[len] = id;
                 withdrawCounts[len] = count;
                 len++;
@@ -1180,7 +1219,7 @@ final class FeasibleConsumptionOptimizer {
                 touched.add(index.out[p]);
                 for (int j = index.needStart[p]; j < index.needStart[p + 1]; j++) touched.add(index.needKey[j]);
             }
-            touched.add(index.ids.get(target));
+            touched.add(index.keyId(target));
             int[] topIds = new int[REGION_ALTERNATIVES];
             double[] topCosts = new double[REGION_ALTERNATIVES];
             for (int key : touched) {
@@ -1269,8 +1308,8 @@ final class FeasibleConsumptionOptimizer {
         private int[] ids(CraftPlan<K> plan) {
             var ids = new IntBuf();
             for (var pattern : plan.firings().keySet()) {
-                Integer id = index.patternIds.get(pattern);
-                if (id != null) ids.add(id);
+                int id = index.patternId(pattern);
+                if (id >= 0) ids.add(id);
             }
             int[] sorted = ids.toArray();
             Arrays.sort(sorted);
@@ -1380,22 +1419,77 @@ final class FeasibleConsumptionOptimizer {
             return grouped;
         }
 
+        private CraftGraph<K> regionBaseGraph() {
+            CraftPlan<K> stockPlan = availableStock ? null : best;
+            if (regionBaseGraphVersion != regionVersion
+                    || regionBaseGraphAvailableStock != availableStock
+                    || regionBaseGraphStockPlan != stockPlan) {
+                regionClosedBaseGraph = null;
+                regionFullBaseGraph = null;
+                regionBaseGraphVersion = regionVersion;
+                regionBaseGraphAvailableStock = availableStock;
+                regionBaseGraphStockPlan = stockPlan;
+            }
+            if (!extendRegion) {
+                if (regionClosedBaseGraph == null) {
+                    var byOut = regionPatternsByOutput();
+                    regionClosedBaseGraph = candidateGraph(byOut);
+                    int bp = 0, hs = 0, tc = 0;
+                    for (var list : byOut.values()) {
+                        for (int i = 0, n = list.size(); i < n; i++) {
+                            var p = list.get(i);
+                            if (!p.byproducts().isEmpty()) bp++;
+                            if (p.hasHostFeedbackSeed()) hs++;
+                            if (p.executionCost() == 0) tc++;
+                        }
+                    }
+                    regionClosedByproductCount = bp;
+                    regionClosedHostSeedCount = hs;
+                    regionClosedTagConvCount = tc;
+                }
+                return regionClosedBaseGraph;
+            }
+            if (regionFullBaseGraph == null) {
+                var byOut = regionPatternsByOutput();
+                regionFullBaseGraph = candidateGraph(byOut);
+                int bp = 0, hs = 0, tc = 0;
+                for (var list : byOut.values()) {
+                    for (int i = 0, n = list.size(); i < n; i++) {
+                        var p = list.get(i);
+                        if (!p.byproducts().isEmpty()) bp++;
+                        if (p.hasHostFeedbackSeed()) hs++;
+                        if (p.executionCost() == 0) tc++;
+                    }
+                }
+                regionFullByproductCount = bp;
+                regionFullHostSeedCount = hs;
+                regionFullTagConvCount = tc;
+            }
+            return regionFullBaseGraph;
+        }
+
         private CraftGraph<K> regionGraphExcluding(int[] withdrawn) {
-            Map<K, List<CraftPattern<K>>> base = regionPatternsByOutput();
             int wLen = withdrawn.length;
-            if (wLen == 0) return candidateGraph(base);
-            var selected = new HashMap<K, List<CraftPattern<K>>>(base);
+            if (wLen == 0) return regionBaseGraph();
+            Map<K, List<CraftPattern<K>>> base = regionPatternsByOutput();
             if (wLen == 1) {
                 int w0 = withdrawn[0];
                 K key = index.keys.get(index.out[w0]);
-                List<CraftPattern<K>> routes = selected.get(key);
-                if (routes != null) {
-                    List<CraftPattern<K>> filtered = filterExcludingOne(routes, index.patterns.get(w0));
-                    if (filtered.isEmpty()) selected.remove(key);
-                    else if (filtered != routes) selected.put(key, filtered);
-                }
-                return candidateGraph(selected);
+                List<CraftPattern<K>> routes = base.get(key);
+                if (routes == null) return regionBaseGraph();
+                CraftPattern<K> dropped = index.patterns.get(w0);
+                List<CraftPattern<K>> filtered = filterExcludingOne(routes, dropped);
+                if (filtered == routes) return regionBaseGraph();
+                CraftGraph<K> baseGraph = regionBaseGraph();
+                int bp = (extendRegion ? regionFullByproductCount : regionClosedByproductCount)
+                        - (!dropped.byproducts().isEmpty() ? 1 : 0);
+                int hs = (extendRegion ? regionFullHostSeedCount : regionClosedHostSeedCount)
+                        - (dropped.hasHostFeedbackSeed() ? 1 : 0);
+                int tc = (extendRegion ? regionFullTagConvCount : regionClosedTagConvCount)
+                        - (dropped.executionCost() == 0 ? 1 : 0);
+                return baseGraph.withSinglePatternOverride(key, filtered, bp > 0, hs > 0, tc > 0);
             }
+            var selected = new HashMap<K, List<CraftPattern<K>>>(base);
             for (int i = 0; i < wLen; i++) {
                 int wi = withdrawn[i];
                 int outId = index.out[wi];
@@ -1481,6 +1575,35 @@ final class FeasibleConsumptionOptimizer {
             return (availableStock ? graph : limitedStockGraph()).withPatterns(selected);
         }
 
+        private boolean improvesBest(CraftPlan<K> candidate) {
+            CraftPlan<K> current = best;
+            if (!candidate.supported() || !candidate.feasible() || !candidate.missing().isEmpty()
+                    || !noMore(candidate.usedReusableStock(), current.usedReusableStock())) return false;
+            if (bestSummaryPlan != current) {
+                bestStatefulFirings = statefulFirings(current);
+                bestExecutionsBig = executions(current);
+                bestNetLoss = null;
+                bestSummaryPlan = current;
+            }
+            if (!bestStatefulFirings.equals(statefulFirings(candidate))) return false;
+            int cmp = executions(candidate).compareTo(bestExecutionsBig);
+            if (cmp != 0) return cmp < 0;
+            if (!noMore(candidate.usedStock(), current.usedStock())) return false;
+            var oldLoss = bestNetLoss;
+            if (oldLoss == null) {
+                oldLoss = netLoss(current);
+                bestNetLoss = oldLoss;
+            }
+            var newLoss = netLoss(candidate);
+            for (var entry : newLoss.entrySet())
+                if (entry.getValue().compareTo(oldLoss.getOrDefault(entry.getKey(), BigInteger.ZERO)) > 0) return false;
+            boolean reduced = MissingRefinement.strictlyDominates(candidate.usedStock(), current.usedStock())
+                    || MissingRefinement.strictlyDominates(candidate.usedReusableStock(), current.usedReusableStock());
+            for (var entry : oldLoss.entrySet())
+                reduced |= newLoss.getOrDefault(entry.getKey(), BigInteger.ZERO).compareTo(entry.getValue()) < 0;
+            return reduced;
+        }
+
         private boolean probe(CraftGraph<K> candidateGraph) {
             PlanningCancellation.check();
             if (exhausted || probes >= limit) return false;
@@ -1505,7 +1628,7 @@ final class FeasibleConsumptionOptimizer {
         }
 
         private boolean accept(CraftPlan<K> candidate) {
-            if (candidate == null || !improves(best, candidate)) return false;
+            if (candidate == null || !improvesBest(candidate)) return false;
             budget.improved(best, candidate);
             best = candidate;
             improvements++;
@@ -1515,6 +1638,8 @@ final class FeasibleConsumptionOptimizer {
             regionFullSorted = null;
             regionClosedByOutput = null;
             regionFullByOutput = null;
+            regionClosedBaseGraph = null;
+            regionFullBaseGraph = null;
             regionClosedTopo = null;
             regionFullTopo = null;
             regionVersion++;
@@ -1619,7 +1744,7 @@ final class FeasibleConsumptionOptimizer {
                     for (int j = head[key]; j < head[key + 1]; j++) if (--missing[consumer[j]] == 0) ready.add(consumer[j]);
                 }
             }
-            int t = index.ids.get(target);
+            int t = index.keyId(target);
             prop.targetAvailable = prop.avail[t];
             if (!prop.targetAvailable) return prop;
 
@@ -1818,7 +1943,7 @@ final class FeasibleConsumptionOptimizer {
 
         private RegionTopology buildRegionTopology(int[] patterns, int m) {
             int n = index.keys.size();
-            int targetId = index.ids.get(target);
+            int targetId = index.keyId(target);
             if (localKeyStamp == null || localKeyStamp.length < n) {
                 localKeyStamp = new int[n];
                 localKeyId = new int[n];
@@ -2504,7 +2629,7 @@ final class FeasibleConsumptionOptimizer {
         /** Stock units can reject a probe only after executions cannot improve enough. */
         private long stockBound(Prop prop) {
             if (prop.stockBoundComputed) return prop.stockBound;
-            int n = index.keys.size(), t = index.ids.get(target);
+            int n = index.keys.size(), t = index.keyId(target);
             // Stock units: y <= 1 on limited keys, y(out) * out <= sum y(in) * in.
             double[] units = new double[n];
             Arrays.fill(units, Double.POSITIVE_INFINITY);
@@ -2698,6 +2823,7 @@ final class FeasibleConsumptionOptimizer {
             boolean[] fired = prop.fired, avail = prop.avail;
             int[] useStart = index.useStart, useKey = index.useKey;
             double[] useAmount = index.useAmount, outAmount = index.outAmount;
+            boolean trackPrimary = primaryWork;
             int primarySteps = 0;
             try {
                 while (size > 0 && budget > 0) {
@@ -2709,6 +2835,7 @@ final class FeasibleConsumptionOptimizer {
                     if (!avail[key]) continue;
                     double ck = cost[key];
                     double wck = work + ck;
+                    boolean finiteWck = Double.isFinite(wck);
                     for (int j = consumerStart[key], end = consumerStart[key + 1]; j < end && budget > 0; j++) {
                         int meta = consumerMeta[j];
                         int kind = meta >>> META_SHIFT;
@@ -2716,7 +2843,7 @@ final class FeasibleConsumptionOptimizer {
                         int p;
                         if (kind == META_TAG) {
                             budget--;
-                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            if (trackPrimary && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
                             double oc = cost[out];
                             if (ck > oc) continue;
                             p = consumer[j];
@@ -2729,9 +2856,9 @@ final class FeasibleConsumptionOptimizer {
                             }
                         } else if (kind == META_1IN_1OUT) {
                             budget--;
-                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            if (trackPrimary && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
                             double oc = cost[out];
-                            if (oc == 0.0 || wck > oc || Double.isInfinite(wck)) continue;
+                            if (oc == 0.0 || !finiteWck || wck > oc) continue;
                             p = consumer[j];
                             if (!(wck < oc * (1 - 1e-12))) {
                                 if (argmin != null && wck == oc && argmin[out] >= 0 && p < argmin[out]) argmin[out] = p;
@@ -2741,9 +2868,9 @@ final class FeasibleConsumptionOptimizer {
                             if (argmin != null) argmin[out] = p;
                         } else if (kind == META_1IN_AMT1) {
                             budget--;
-                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            if (trackPrimary && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
                             double oc = cost[out];
-                            if (oc == 0.0 || Double.isInfinite(wck)) continue;
+                            if (oc == 0.0 || !finiteWck) continue;
                             p = consumer[j];
                             double value = wck / outAmount[p];
                             if (!(value < oc * (1 - 1e-12))) {
@@ -2756,7 +2883,7 @@ final class FeasibleConsumptionOptimizer {
                             p = consumer[j];
                             if (!fired[p]) continue;
                             budget--;
-                            if (primaryWork && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
+                            if (trackPrimary && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
                             double oc = cost[out];
                             if (oc == 0.0) continue;
                             if (kind == META_GENERAL) {
@@ -3179,8 +3306,10 @@ final class FeasibleConsumptionOptimizer {
         private static final int LINEAR_SLOT_LIMIT = 32;
         final List<K> keys;
         final Map<K, Integer> ids;
+        final boolean primitiveIds;
         final ArrayList<CraftPattern<K>> patterns;
-        final IdentityHashMap<CraftPattern<K>, Integer> patternIds;
+        final Map<CraftPattern<K>, Integer> patternIds;
+        final boolean primitivePatternIds;
         boolean choices;
         int[] out;
         int[] executionCost;
@@ -3221,10 +3350,24 @@ final class FeasibleConsumptionOptimizer {
             this.primaryOnly = primaryOnly;
             this.keys = sharedKeys != null ? sharedKeys.keys
                     : keys == 0 ? new ArrayList<>() : new ArrayList<>(keys);
-            this.ids = sharedKeys != null ? sharedKeys.keyIds
-                    : keys == 0 ? new HashMap<>() : Maps.newHashMapWithExpectedSize(keys);
+            if (sharedKeys != null) {
+                this.ids = sharedKeys.keyIds;
+                this.primitiveIds = sharedKeys.primitiveKeyIds;
+            } else if (keys > PrimitiveMapOps.LARGE_THRESHOLD) {
+                this.ids = PrimitiveMapOps.newKeyIdMap(keys);
+                this.primitiveIds = true;
+            } else {
+                this.ids = keys == 0 ? new HashMap<>() : Maps.newHashMapWithExpectedSize(keys);
+                this.primitiveIds = false;
+            }
             this.patterns = patterns == 0 ? new ArrayList<>() : new ArrayList<>(patterns);
-            this.patternIds = patterns == 0 ? new IdentityHashMap<>() : new IdentityHashMap<>(patterns);
+            if (patterns > PrimitiveMapOps.LARGE_THRESHOLD) {
+                this.patternIds = PrimitiveMapOps.newPatternIdMap(patterns);
+                this.primitivePatternIds = true;
+            } else {
+                this.patternIds = patterns == 0 ? new IdentityHashMap<>() : new IdentityHashMap<>(patterns);
+                this.primitivePatternIds = false;
+            }
         }
 
         Topology fullTopology() {
@@ -3280,14 +3423,41 @@ final class FeasibleConsumptionOptimizer {
             return fullTopology;
         }
 
+        int keyId(K key) {
+            if (primitiveIds) return PrimitiveMapOps.getKeyId(ids, key);
+            Integer id = ids.get(key);
+            return id == null ? -1 : id.intValue();
+        }
+
+        int patternId(CraftPattern<K> pattern) {
+            if (primitivePatternIds) return PrimitiveMapOps.getPatternId(patternIds, pattern);
+            Integer id = patternIds.get(pattern);
+            return id == null ? -1 : id.intValue();
+        }
+
+        void putPatternId(CraftPattern<K> pattern, int id) {
+            if (primitivePatternIds) PrimitiveMapOps.putPatternId(patternIds, pattern, id);
+            else patternIds.put(pattern, id);
+        }
+
         private int id(K key) {
+            if (primitiveIds) {
+                int id = PrimitiveMapOps.getKeyId(ids, key);
+                if (id < 0) {
+                    id = keys.size();
+                    PrimitiveMapOps.putKeyId(ids, key, id);
+                    keys.add(key);
+                }
+                return id;
+            }
             Integer id = ids.get(key);
             if (id == null) {
-                id = keys.size();
-                ids.put(key, id);
+                int next = keys.size();
+                ids.put(key, next);
                 keys.add(key);
+                return next;
             }
-            return id;
+            return id.intValue();
         }
 
         static <K> Index<K> build(CraftGraph<K> graph, K target) {
@@ -3416,7 +3586,7 @@ final class FeasibleConsumptionOptimizer {
             if (produced >= Sat.SAT) return false;
             produced = appendSides(pattern, keyId, produced);
             if (produced < 0 || !appendInputs(pattern, routePosition)) return false;
-            index.patternIds.put(pattern, index.patterns.size());
+            index.putPatternId(pattern, index.patterns.size());
             index.patterns.add(pattern);
             outs.add(keyId);
             executionCosts.add(pattern.executionCost());

@@ -173,8 +173,8 @@ final class ConservativeRingSearch {
 
     private static <K> boolean hasProducer(CraftGraph<K> graph, PrimaryInputIndex<K> index, K key) {
         if (index == null) return !graph.patternsFor(key).isEmpty();
-        Integer id = index.keyIds.get(key);
-        return id != null && index.patternStarts[id] != index.patternStarts[id + 1];
+        int id = index.keyId(key);
+        return id >= 0 && index.patternStarts[id] != index.patternStarts[id + 1];
     }
 
     private static <K> CraftPattern<K> returnStep(List<CraftPattern<K>> routes, K previous) {

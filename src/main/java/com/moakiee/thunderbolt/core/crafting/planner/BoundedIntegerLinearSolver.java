@@ -451,15 +451,32 @@ final class BoundedIntegerLinearSolver {
             int variableCount,
             PivotBudget pivotBudget,
             WorkBudget workBudget) {
+        int rowCount = tableau.length;
+        int[] activeCostRows = new int[rowCount];
+        int[] nonZeroCols = new int[variableCount + 1];
         while (true) {
+            int activeCount = 0;
+            for (int row = 0; row < rowCount; row++) {
+                if (costs[basis[row]].signum() != 0) {
+                    activeCostRows[activeCount++] = row;
+                }
+            }
             int entering = -1;
             for (int column = 0; column < variableCount; column++) {
+                if (!workBudget.tryConsume(rowCount)) {
+                    return SimplexStatus.BUDGET_EXHAUSTED;
+                }
                 Rational reduced = costs[column];
-                for (int row = 0; row < tableau.length; row++) {
-                    if (!workBudget.tryConsume(1L)) {
-                        return SimplexStatus.BUDGET_EXHAUSTED;
+                for (int i = 0; i < activeCount; i++) {
+                    int row = activeCostRows[i];
+                    Rational cell = tableau[row][column];
+                    if (cell.signum() == 0) continue;
+                    Rational basisCost = costs[basis[row]];
+                    if (basisCost == Rational.NEGATIVE_ONE) {
+                        reduced = reduced.add(cell);
+                    } else {
+                        reduced = reduced.subtract(basisCost.multiply(cell));
                     }
-                    reduced = reduced.subtract(costs[basis[row]].multiply(tableau[row][column]));
                 }
                 if (reduced.signum() > 0) {
                     entering = column; // Bland's rule.
@@ -472,10 +489,10 @@ final class BoundedIntegerLinearSolver {
 
             int leaving = -1;
             Rational bestRatio = null;
-            for (int row = 0; row < tableau.length; row++) {
-                if (!workBudget.tryConsume(1L)) {
-                    return SimplexStatus.BUDGET_EXHAUSTED;
-                }
+            if (!workBudget.tryConsume(rowCount)) {
+                return SimplexStatus.BUDGET_EXHAUSTED;
+            }
+            for (int row = 0; row < rowCount; row++) {
                 Rational direction = tableau[row][entering];
                 if (direction.signum() <= 0) {
                     continue;
@@ -493,8 +510,7 @@ final class BoundedIntegerLinearSolver {
             if (!pivotBudget.tryConsume()) {
                 return SimplexStatus.BUDGET_EXHAUSTED;
             }
-            if (!pivot(
-                    tableau, basis, leaving, entering, variableCount, workBudget)) {
+            if (!pivot(tableau, basis, leaving, entering, variableCount, nonZeroCols, workBudget)) {
                 return SimplexStatus.BUDGET_EXHAUSTED;
             }
         }
@@ -506,28 +522,50 @@ final class BoundedIntegerLinearSolver {
             int pivotRow,
             int pivotColumn,
             int variableCount,
+            int[] nonZeroCols,
             WorkBudget workBudget) {
-        Rational pivot = tableau[pivotRow][pivotColumn];
-        for (int column = 0; column <= variableCount; column++) {
-            if (!workBudget.tryConsume(1L)) {
-                return false;
+        int colCount = variableCount + 1;
+        if (!workBudget.tryConsume(colCount)) {
+            return false;
+        }
+        Rational[] pivotValues = tableau[pivotRow];
+        Rational pivot = pivotValues[pivotColumn];
+        boolean unitPivot = pivot.equals(Rational.ONE);
+        int nzCount = 0;
+        for (int column = 0; column < colCount; column++) {
+            Rational val = pivotValues[column];
+            if (val.signum() != 0) {
+                if (!unitPivot) {
+                    val = val.divide(pivot);
+                    pivotValues[column] = val;
+                }
+                nonZeroCols[nzCount++] = column;
             }
-            tableau[pivotRow][column] = tableau[pivotRow][column].divide(pivot);
         }
         for (int row = 0; row < tableau.length; row++) {
             if (row == pivotRow) {
                 continue;
             }
-            Rational factor = tableau[row][pivotColumn];
+            Rational[] rowValues = tableau[row];
+            Rational factor = rowValues[pivotColumn];
             if (factor.signum() == 0) {
                 continue;
             }
-            for (int column = 0; column <= variableCount; column++) {
-                if (!workBudget.tryConsume(1L)) {
-                    return false;
+            if (!workBudget.tryConsume(colCount)) {
+                return false;
+            }
+            boolean unitFactor = factor.equals(Rational.ONE);
+            boolean negUnitFactor = factor.equals(Rational.NEGATIVE_ONE);
+            for (int i = 0; i < nzCount; i++) {
+                int column = nonZeroCols[i];
+                Rational pv = pivotValues[column];
+                if (unitFactor) {
+                    rowValues[column] = rowValues[column].subtract(pv);
+                } else if (negUnitFactor) {
+                    rowValues[column] = rowValues[column].add(pv);
+                } else {
+                    rowValues[column] = rowValues[column].subtract(factor.multiply(pv));
                 }
-                tableau[row][column] = tableau[row][column]
-                        .subtract(factor.multiply(tableau[pivotRow][column]));
             }
         }
         basis[pivotRow] = pivotColumn;
@@ -794,46 +832,123 @@ final class BoundedIntegerLinearSolver {
     }
 
     private static final class Rational implements Comparable<Rational> {
-        private static final Rational ZERO = new Rational(BigInteger.ZERO, BigInteger.ONE);
-        private static final Rational ONE = new Rational(BigInteger.ONE, BigInteger.ONE);
-        private static final Rational NEGATIVE_ONE = new Rational(BigInteger.ONE.negate(), BigInteger.ONE);
+        private static final long PAIR_SAFE = 2_000_000_000L;
+        private static final long MUL_SAFE = 3_000_000_000L;
+        private static final Rational ZERO = new Rational(0L, 1L);
+        private static final Rational ONE = new Rational(1L, 1L);
+        private static final Rational NEGATIVE_ONE = new Rational(-1L, 1L);
 
-        private final BigInteger numerator;
-        private final BigInteger denominator;
+        private final long num;
+        private final long den;
+        private final BigInteger bigNum;
+        private final BigInteger bigDen;
+
+        private Rational(long num, long den) {
+            this.num = num;
+            this.den = den;
+            this.bigNum = null;
+            this.bigDen = null;
+        }
 
         private Rational(BigInteger numerator, BigInteger denominator) {
             if (denominator.signum() == 0) {
                 throw new ArithmeticException("zero denominator");
             }
-            // Sparse simplex rows contain mostly zero and integer cells.
             if (numerator.signum() == 0) {
-                this.numerator = BigInteger.ZERO;
-                this.denominator = BigInteger.ONE;
+                this.num = 0L;
+                this.den = 1L;
+                this.bigNum = null;
+                this.bigDen = null;
                 return;
             }
             if (denominator.signum() < 0) {
                 numerator = numerator.negate();
                 denominator = denominator.negate();
             }
-            if (denominator.equals(BigInteger.ONE)) {
-                this.numerator = numerator;
-                this.denominator = BigInteger.ONE;
-                return;
+            if (!denominator.equals(BigInteger.ONE)) {
+                BigInteger g = numerator.gcd(denominator);
+                if (!g.equals(BigInteger.ONE)) {
+                    numerator = numerator.divide(g);
+                    denominator = denominator.divide(g);
+                }
             }
-            BigInteger gcd = numerator.gcd(denominator);
-            this.numerator = gcd.equals(BigInteger.ONE) ? numerator : numerator.divide(gcd);
-            this.denominator = gcd.equals(BigInteger.ONE) ? denominator : denominator.divide(gcd);
+            if (numerator.bitLength() <= 62 && denominator.bitLength() <= 62) {
+                this.num = numerator.longValue();
+                this.den = denominator.longValue();
+                this.bigNum = null;
+                this.bigDen = null;
+            } else {
+                this.num = 0L;
+                this.den = 0L;
+                this.bigNum = numerator;
+                this.bigDen = denominator;
+            }
+        }
+
+        private static Rational fromLongs(long n, long d) {
+            if (d == 0L) throw new ArithmeticException("zero denominator");
+            if (n == 0L) return ZERO;
+            if (d < 0L) {
+                if (n == Long.MIN_VALUE || d == Long.MIN_VALUE) {
+                    return new Rational(BigInteger.valueOf(n), BigInteger.valueOf(d));
+                }
+                n = -n;
+                d = -d;
+            }
+            if (d == 1L) {
+                if (n == 1L) return ONE;
+                if (n == -1L) return NEGATIVE_ONE;
+                return new Rational(n, 1L);
+            }
+            long g = gcdLong(n < 0L ? (n == Long.MIN_VALUE ? 0L : -n) : n, d);
+            if (g == 0L) return new Rational(BigInteger.valueOf(n), BigInteger.valueOf(d));
+            if (g > 1L) {
+                n /= g;
+                d /= g;
+            }
+            if (d == 1L) {
+                if (n == 1L) return ONE;
+                if (n == -1L) return NEGATIVE_ONE;
+            }
+            return new Rational(n, d);
+        }
+
+        private static long gcdLong(long a, long b) {
+            if (a == 0L) return 0L;
+            while (b != 0L) {
+                long t = a % b;
+                a = b;
+                b = t;
+            }
+            return a;
+        }
+
+        private static boolean pairSafe(long a, long b, long c, long d) {
+            return a >= -PAIR_SAFE && a <= PAIR_SAFE && b <= PAIR_SAFE
+                    && c >= -PAIR_SAFE && c <= PAIR_SAFE && d <= PAIR_SAFE;
+        }
+
+        private static boolean mulSafe(long a, long b, long c, long d) {
+            return a >= -MUL_SAFE && a <= MUL_SAFE && b <= MUL_SAFE
+                    && c >= -MUL_SAFE && c <= MUL_SAFE && d <= MUL_SAFE;
+        }
+
+        private BigInteger numeratorBig() {
+            return bigNum != null ? bigNum : BigInteger.valueOf(num);
+        }
+
+        private BigInteger denominatorBig() {
+            return bigDen != null ? bigDen : BigInteger.valueOf(den);
         }
 
         static Rational of(BigInteger value) {
-            if (value.signum() == 0) {
-                return ZERO;
-            }
-            if (value.equals(BigInteger.ONE)) {
-                return ONE;
-            }
-            if (value.equals(NEGATIVE_ONE.numerator)) {
-                return NEGATIVE_ONE;
+            int sig = value.signum();
+            if (sig == 0) return ZERO;
+            if (value.bitLength() <= 62) {
+                long v = value.longValue();
+                if (v == 1L) return ONE;
+                if (v == -1L) return NEGATIVE_ONE;
+                return new Rational(v, 1L);
             }
             return new Rational(value, BigInteger.ONE);
         }
@@ -841,61 +956,107 @@ final class BoundedIntegerLinearSolver {
         Rational add(Rational other) {
             if (other.signum() == 0) return this;
             if (signum() == 0) return other;
-            if (denominator.equals(other.denominator)) {
-                return new Rational(numerator.add(other.numerator), denominator);
+            if (bigNum == null && other.bigNum == null) {
+                if (den == other.den) {
+                    long sum = num + other.num;
+                    if (((num ^ sum) & (other.num ^ sum)) >= 0L) {
+                        return fromLongs(sum, den);
+                    }
+                } else if (pairSafe(num, den, other.num, other.den)) {
+                    return fromLongs(num * other.den + other.num * den, den * other.den);
+                }
+            }
+            BigInteger bd = denominatorBig(), od = other.denominatorBig();
+            if (bd.equals(od)) {
+                return new Rational(numeratorBig().add(other.numeratorBig()), bd);
             }
             return new Rational(
-                    numerator.multiply(other.denominator).add(other.numerator.multiply(denominator)),
-                    denominator.multiply(other.denominator));
+                    numeratorBig().multiply(od).add(other.numeratorBig().multiply(bd)),
+                    bd.multiply(od));
         }
 
         Rational subtract(Rational other) {
             if (other.signum() == 0) return this;
+            if (this == other) return ZERO;
+            if (bigNum == null && other.bigNum == null) {
+                if (den == other.den) {
+                    if (num == other.num) return ZERO;
+                    long diff = num - other.num;
+                    if (((num ^ other.num) & (num ^ diff)) >= 0L) {
+                        return fromLongs(diff, den);
+                    }
+                } else if (pairSafe(num, den, other.num, other.den)) {
+                    return fromLongs(num * other.den - other.num * den, den * other.den);
+                }
+            }
             if (equals(other)) return ZERO;
-            if (denominator.equals(other.denominator)) {
-                return new Rational(numerator.subtract(other.numerator), denominator);
+            BigInteger bd = denominatorBig(), od = other.denominatorBig();
+            if (bd.equals(od)) {
+                return new Rational(numeratorBig().subtract(other.numeratorBig()), bd);
             }
             return new Rational(
-                    numerator.multiply(other.denominator).subtract(other.numerator.multiply(denominator)),
-                    denominator.multiply(other.denominator));
+                    numeratorBig().multiply(od).subtract(other.numeratorBig().multiply(bd)),
+                    bd.multiply(od));
         }
 
         Rational multiply(Rational other) {
             if (signum() == 0 || other.signum() == 0) return ZERO;
-            if (equals(ONE)) return other;
-            if (other.equals(ONE)) return this;
+            if (this == ONE) return other;
+            if (other == ONE) return this;
+            if (bigNum == null && other.bigNum == null) {
+                if (other == NEGATIVE_ONE && num != Long.MIN_VALUE) return fromLongs(-num, den);
+                if (this == NEGATIVE_ONE && other.num != Long.MIN_VALUE) return fromLongs(-other.num, other.den);
+                if (mulSafe(num, den, other.num, other.den)) {
+                    return fromLongs(num * other.num, den * other.den);
+                }
+            }
             return new Rational(
-                    numerator.multiply(other.numerator), denominator.multiply(other.denominator));
+                    numeratorBig().multiply(other.numeratorBig()),
+                    denominatorBig().multiply(other.denominatorBig()));
         }
 
         Rational divide(Rational other) {
             if (other.signum() == 0) throw new ArithmeticException("zero denominator");
             if (signum() == 0) return ZERO;
-            if (other.equals(ONE)) return this;
+            if (other == ONE) return this;
+            if (this == other) return ONE;
+            if (bigNum == null && other.bigNum == null) {
+                if (num == other.num && den == other.den) return ONE;
+                if (other == NEGATIVE_ONE && num != Long.MIN_VALUE) return fromLongs(-num, den);
+                if (mulSafe(num, den, other.num, other.den)) {
+                    return fromLongs(num * other.den, den * other.num);
+                }
+            }
             if (equals(other)) return ONE;
             return new Rational(
-                    numerator.multiply(other.denominator), denominator.multiply(other.numerator));
+                    numeratorBig().multiply(other.denominatorBig()),
+                    denominatorBig().multiply(other.numeratorBig()));
         }
 
         int signum() {
-            return numerator.signum();
+            return bigNum != null ? bigNum.signum() : Long.signum(num);
         }
 
         boolean isInteger() {
-            return denominator.equals(BigInteger.ONE);
+            return bigNum != null ? bigDen.equals(BigInteger.ONE) : den == 1L;
         }
 
         BigInteger toBigIntegerExact() {
             if (!isInteger()) {
                 throw new ArithmeticException("fractional value");
             }
-            return numerator;
+            return numeratorBig();
         }
 
         BigInteger floor() {
-            if (isInteger()) return numerator;
-            BigInteger[] divided = numerator.divideAndRemainder(denominator);
-            if (numerator.signum() < 0 && divided[1].signum() != 0) {
+            if (isInteger()) return numeratorBig();
+            if (bigNum == null) {
+                long q = num / den;
+                if (num < 0L && (num % den) != 0L) q--;
+                return BigInteger.valueOf(q);
+            }
+            BigInteger[] divided = bigNum.divideAndRemainder(bigDen);
+            if (bigNum.signum() < 0 && divided[1].signum() != 0) {
                 return divided[0].subtract(BigInteger.ONE);
             }
             return divided[0];
@@ -903,21 +1064,32 @@ final class BoundedIntegerLinearSolver {
 
         @Override
         public int compareTo(Rational other) {
-            if (denominator.equals(other.denominator)) return numerator.compareTo(other.numerator);
-            return numerator.multiply(other.denominator)
-                    .compareTo(other.numerator.multiply(denominator));
+            if (this == other) return 0;
+            if (bigNum == null && other.bigNum == null) {
+                if (den == other.den) return Long.compare(num, other.num);
+                if (mulSafe(num, den, other.num, other.den)) {
+                    return Long.compare(num * other.den, other.num * den);
+                }
+            }
+            BigInteger bd = denominatorBig(), od = other.denominatorBig();
+            if (bd.equals(od)) return numeratorBig().compareTo(other.numeratorBig());
+            return numeratorBig().multiply(od).compareTo(other.numeratorBig().multiply(bd));
         }
 
         @Override
         public boolean equals(Object other) {
-            return other instanceof Rational rational
-                    && numerator.equals(rational.numerator)
-                    && denominator.equals(rational.denominator);
+            if (this == other) return true;
+            if (!(other instanceof Rational rational)) return false;
+            if (bigNum == null && rational.bigNum == null) {
+                return num == rational.num && den == rational.den;
+            }
+            return numeratorBig().equals(rational.numeratorBig())
+                    && denominatorBig().equals(rational.denominatorBig());
         }
 
         @Override
         public int hashCode() {
-            return 31 * numerator.hashCode() + denominator.hashCode();
+            return 31 * numeratorBig().hashCode() + denominatorBig().hashCode();
         }
     }
 }

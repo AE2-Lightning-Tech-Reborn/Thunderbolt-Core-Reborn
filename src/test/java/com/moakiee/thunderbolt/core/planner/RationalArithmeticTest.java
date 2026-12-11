@@ -14,10 +14,13 @@ class RationalArithmeticTest {
     void integerAndCoprimeFastPathsMatchExactFractionArithmetic() throws Exception {
         var api = new RationalAccess();
         var fractions = new ArrayList<BigInteger[]>();
-        for (long numerator : new long[] {-12, -3, -1, 0, 1, 3, 12})
-            for (long denominator : new long[] {-6, -1, 1, 2, 3, 7})
+        for (long numerator : new long[] {-12, -3, -1, 0, 1, 3, 12,
+                -2_000_000_001L, 2_000_000_001L, -3_000_000_001L, 3_000_000_001L, Long.MIN_VALUE + 1, Long.MAX_VALUE})
+            for (long denominator : new long[] {-6, -1, 1, 2, 3, 7, 2_000_000_003L})
                 fractions.add(new BigInteger[] {BigInteger.valueOf(numerator), BigInteger.valueOf(denominator)});
         BigInteger wide = BigInteger.ONE.shiftLeft(160);
+        fractions.add(new BigInteger[] {BigInteger.valueOf(Long.MIN_VALUE), BigInteger.valueOf(-1)});
+        fractions.add(new BigInteger[] {BigInteger.valueOf(Long.MIN_VALUE), BigInteger.valueOf(2)});
         fractions.add(new BigInteger[] {wide.negate().subtract(BigInteger.ONE), BigInteger.ONE});
         fractions.add(new BigInteger[] {wide.add(BigInteger.ONE), wide.subtract(BigInteger.ONE)});
         for (var a : fractions) {
@@ -53,7 +56,8 @@ class RationalArithmeticTest {
     private static final class RationalAccess {
         final Class<?> type = Class.forName(BoundedIntegerLinearSolver.class.getName() + "$Rational");
         final Constructor<?> constructor = type.getDeclaredConstructor(BigInteger.class, BigInteger.class);
-        final Field numerator = type.getDeclaredField("numerator"), denominator = type.getDeclaredField("denominator");
+        final Method numerator = type.getDeclaredMethod("numeratorBig"),
+                denominator = type.getDeclaredMethod("denominatorBig");
         final Method add = binary("add"), subtract = binary("subtract"), multiply = binary("multiply"),
                 divide = binary("divide"), compare = binary("compareTo"), floor = type.getDeclaredMethod("floor");
 
@@ -74,8 +78,8 @@ class RationalArithmeticTest {
 
         void assertValue(Object value, BigInteger n, BigInteger d) throws Exception {
             BigInteger[] expected = normalize(n, d);
-            assertEquals(expected[0], numerator.get(value));
-            assertEquals(expected[1], denominator.get(value));
+            assertEquals(expected[0], numerator.invoke(value));
+            assertEquals(expected[1], denominator.invoke(value));
         }
     }
 }

@@ -24,6 +24,7 @@ final class CapacityRouteOrder<K> extends AbstractList<CraftPattern<K>> implemen
     private long[] totalScore = NO_SCORES;
     private long[] stockScore = NO_SCORES;
     private long[] maximum = NO_SCORES;
+    private long firstScore;
 
     private record Grouping(int[] groups, int[] members) {
         int group(int position) {
@@ -70,6 +71,30 @@ final class CapacityRouteOrder<K> extends AbstractList<CraftPattern<K>> implemen
         reserve(patterns.size());
         var grouping = groupSources(patterns, false);
         return scoreAndSort(patterns, grouping, total, inStock) ? patterns : List.copyOf(this);
+    }
+
+    /**
+     * Scores and sorts {@code patterns} into {@link #positions} without returning {@code this} as
+     * a polymorphic {@link List}. Returns {@code true} if {@code patterns} is already in order.
+     */
+    boolean orderPositions(List<CraftPattern<K>> patterns,
+            ToLongFunction<CraftPattern<K>> total, ToLongFunction<CraftPattern<K>> inStock) {
+        reserve(patterns.size());
+        var grouping = groupSources(patterns, false);
+        return scoreAndSort(patterns, grouping, total, inStock);
+    }
+
+    int positionAt(int index) {
+        return positions[index];
+    }
+
+    List<CraftPattern<K>> freezeCurrent() {
+        return List.copyOf(this);
+    }
+
+    /** Total capacity score computed for index 0 of the most recent {@link #scoreAndSort} call. */
+    long firstTotalScore() {
+        return firstScore;
     }
 
     /** The returned view is used before the next score pass replaces its order. */
@@ -121,10 +146,14 @@ final class CapacityRouteOrder<K> extends AbstractList<CraftPattern<K>> implemen
         routes = patterns;
         int size = patterns.size();
         scoreRoutes(grouping, total, inStock);
-        if (isOrdered(grouping, size)) return true;
+        if (isOrdered(grouping, size)) {
+            firstScore = size > 0 ? totalScore[0] : 0L;
+            return true;
+        }
         for (int i = 0; i < size; i++) positions[i] = i;
         if (size <= 12) insertionSort(grouping, size);
         else mergeSort(grouping, size);
+        firstScore = size > 0 ? totalScore[positions[0]] : 0L;
         return false;
     }
 
