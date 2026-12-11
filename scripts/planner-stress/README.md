@@ -1,15 +1,30 @@
-# Planner stress workloads
+# Planner stress & player-scenario workloads
 
-Start a local change with `--profile smoke`. It runs ten requests once across three real corpora, all six S1 structural families and the S1 industrial graph. Use `--dataset NAME` to select a dataset within any profile, or `--exclude-dataset NAME` to exclude one (for example, excluding `industrial-pack-s4-seed20261108` during extended iteration). Repeat either option in manifest order. Each dataset uses its own JVM and the usual inventory, cost and physical replay checks. For fast development smoke loops, `--single-jvm` runs selected datasets sequentially in one JVM (recorded in configuration and flagged by `--compare` as unsuitable for formal separate-JVM timing).
+This suite validates and benchmarks **Thunderbolt v2 (TB v2)** against player-realistic crafting scenarios (`player_scenarios.py`), four real modpack corpora (`vanilla`, `small`, `nast`, `atm`), six structural stress families (`generate.py`), and the S1–S4 industrial modpack simulation (`modpack.py`), plus unified core/game micro-benchmarks (`run_micro.py`).
 
-Use `--profile smoke --jobs 4` to run up to four small datasets concurrently. Other profiles apply `--jobs` within each graph JVM, sharing its immutable recipes across independent requests. Output order and per-request deadlines are preserved. Parallel runs record their worker count and flag timing as unsuitable for performance comparisons. Recheck quality changes and measure latency with the default `--jobs 1`.
+## Profiles (v2 tiered manifests)
 
-For planner optimization, `run.py` defaults to the frozen **12-request `optimization` profile**, with one warmup and three measured passes. It includes ATM, NAST, all six structural families and three S3 industrial requests. `--profile extended` runs the frozen **52 ordinary + 1 big-number** pressure comparison, including S4 million-item orders, all four real corpora, and the S3 `2^63+1` quantum-computer exact-planning order. `--profile full` checks all 556 ordinary + 1 big-number requests once with zero warmups; use `--warmup 1 --repeats 3` for full performance measurement. `--list` validates the selection and prints counts.
+- `--profile smoke`: 14 ordinary + 1 big request (0 warmup / 1 repeat). Covers all four player scenarios, three real corpora, all six S1 structural families, S1 industrial, and one super-`long` DAG order. Add `--single-jvm` for fast local checks (never for formal timing).
+- `--profile player`: 30 ordinary + 5 big requests (1 warmup / 3 repeats). Focuses purely on player-realistic scenarios (`player-*`) and real corpora (`vanilla / small / nast / atm`) with diverse exact `BigInteger` orders.
+- `--profile optimization` (default): 24 ordinary + 3 big requests (1 warmup / 3 repeats). Frozen **P0 / P1 / P2** tiered core set for routine A/B/B/A comparisons.
+- `--profile extended`: 78 ordinary + 6 big requests (1 warmup / 3 repeats). Full pressure confirmation across player scenarios, real corpora, S3 structural families, and industrial S1/S3/S4.
+- `--profile full`: 582 ordinary + 6 big requests (0 warmup / 1 repeat). Full correctness and independent physical replay verification; use `--jobs 4` for parallel screening and `--jobs 1` for formal timing.
 
-Generate deterministic AWR v3 graphs with executable witnesses, resource-cut certificates, and exact batch-cost oracles (`generate.py`), plus shared industrial modpack corpora (`modpack.py`, up to S4 with 606,824 physical recipes and million-item orders, plus the S3 repeated-witness big-number order). Run ordinary requests through `AwrBench.java` and exact `BigInteger` requests through `AwrBigBench.java`.
+Use `--dataset NAME` / `--exclude-dataset NAME` to filter within any profile, and `--list` to validate selection counts before building or running Java.
 
-Use `performance.py --results <completed-run>` to inspect scale growth, latency, allocation, slow queries, and phase counters. Its reports are written under `<completed-run>/performance/`.
+## Tiered acceptance comparison
 
-The stress runner writes performance reports automatically, plus `comparison.md` / `.json` when `--compare` is supplied. Comparison rows flag result/cost/budget changes, unstable samples, timeouts and insufficient timing samples for review. Validated normalized graphs are reused from `build/planner-stress-cache/`; each run builds the current planner and starts fresh dataset JVMs. S4 automatically uses a 6 GiB heap and an 8000000 graph-work budget. Core and extended profiles omit growth ratios because their scales select different requests.
+Passing `--compare <baseline/summary.json>` writes `comparison.json`, `comparison.md`, and `acceptance.json` with automatic **P0 / P1 / P2** gate verdicts (`PASS`, `REVIEW`, `FAIL`):
 
-See [the unified workload design, industrial modpack spec, commands, and validation guide](../../docs/planner-complex-workloads.zh-CN.md).
+- **Correctness red line (all tiers)**: zero `invalid`, `false-positive`, `error`, `replay-inconclusive`, or `replay-failed`; no drop in `solved` count, no new `timeout`, no execution cost regression.
+- **P0 (core player scenarios)**: requires measurable net gain and zero regression beyond noise (`+3%` / `0.25 ms` time, `+2%` / `16 KiB` allocation).
+- **P1 (complex modpack & mid-scale stress)**: zero regression beyond noise (`+3%` item / `+2%` total time, `+2%` item / `+1.5%` total allocation).
+- **P2 (secondary extreme adversarial & S4 guardrails)**: bounded minor slack allowed (`+8%` item / `+5%` total time, `+5%` item / `+3%` total allocation) with zero correctness regression.
+
+## Micro-benchmark runner
+
+Use `run_micro.py --suite all --java-home <JDK21> --output <dir> [--compare <prior/micro-summary.json>]` to run `CommonOrdersBench` and `GamePlanConversionBench` in independent JVMs and evaluate P0/P1 latency and allocation gates. Comparisons write `comparison.json`, `comparison.md`, and `acceptance.json`, as well as the existing `micro-comparison.json` / `.md` names.
+
+On Windows, set `$env:PYTHONUTF8='1'` before invoking the runners so redirected reports can print units such as `µs`.
+
+See [docs/planner-complex-workloads.zh-CN.md](../../docs/planner-complex-workloads.zh-CN.md), [docs/tbv2-optimization-roadmap-and-acceptance.zh-CN.md](../../docs/tbv2-optimization-roadmap-and-acceptance.zh-CN.md), and [docs/tbv2-optimization-final-summary.zh-CN.md](../../docs/tbv2-optimization-final-summary.zh-CN.md).

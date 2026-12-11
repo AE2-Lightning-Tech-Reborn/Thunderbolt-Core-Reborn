@@ -31,7 +31,16 @@ public final class AwrBigBench {
             List<WitnessBlock> blocks,
             Map<Integer, BigInteger> checks,
             Integer expectedExceedsLongItems,
-            BigInteger expectedCost) {}
+            BigInteger expectedCost,
+            boolean exactTotal) {
+        WitnessSpec(
+                List<WitnessBlock> blocks,
+                Map<Integer, BigInteger> checks,
+                Integer expectedExceedsLongItems,
+                BigInteger expectedCost) {
+            this(blocks, checks, expectedExceedsLongItems, expectedCost, false);
+        }
+    }
     record BigRequest(
             String key,
             String stockName,
@@ -170,7 +179,9 @@ public final class AwrBigBench {
                         ? wObj.get("expected_exceeds_long_items").getAsInt() : null;
                 BigInteger expectedCost = wObj.has("expected_cost") && !wObj.get("expected_cost").isJsonNull()
                         ? parsePositiveDecimal(wObj.get("expected_cost").getAsString(), "witness expected_cost") : null;
-                witness = new WitnessSpec(List.copyOf(blocks), Map.copyOf(checks), expectedExceeds, expectedCost);
+                boolean exactTotal = wObj.has("exact_total") && !wObj.get("exact_total").isJsonNull()
+                        && wObj.get("exact_total").getAsBoolean();
+                witness = new WitnessSpec(List.copyOf(blocks), Map.copyOf(checks), expectedExceeds, expectedCost, exactTotal);
             }
             result.add(new BigRequest(key, stockName, stockPath, target, name, amount, witnessRef, witness));
         }
@@ -246,20 +257,25 @@ public final class AwrBigBench {
             }
         }
         BigInteger singleTargetNet = singleNet.getOrDefault(request.target, ZERO);
-        BigInteger totalTargetNet = singleTargetNet.multiply(request.amount);
-        if (!totalTargetNet.equals(request.amount)) {
+        BigInteger totalTargetNet = witness.exactTotal ? singleTargetNet : singleTargetNet.multiply(request.amount);
+        if (witness.exactTotal ? totalTargetNet.compareTo(request.amount) < 0 : !totalTargetNet.equals(request.amount)) {
             throw new IllegalStateException(
-                    request.key + ": expected repeated witness net target " + request.amount + ", got " + totalTargetNet);
+                    request.key + ": expected witness net target " + request.amount + ", got " + totalTargetNet);
         }
-        BigInteger prevOrders = request.amount.subtract(ONE);
-        var repeatedNeed = new HashMap<Integer, BigInteger>();
-        var allKeys = new HashSet<Integer>(singleNeed.keySet());
-        allKeys.addAll(singleNet.keySet());
-        for (int key : allKeys) {
-            BigInteger r = singleNeed.getOrDefault(key, ZERO);
-            BigInteger d = singleNet.getOrDefault(key, ZERO);
-            BigInteger req = d.signum() < 0 ? r.add(d.negate().multiply(prevOrders)) : r;
-            if (req.signum() > 0) repeatedNeed.put(key, req);
+        Map<Integer, BigInteger> repeatedNeed;
+        if (witness.exactTotal) {
+            repeatedNeed = singleNeed;
+        } else {
+            BigInteger prevOrders = request.amount.subtract(ONE);
+            repeatedNeed = new HashMap<Integer, BigInteger>();
+            var allKeys = new HashSet<Integer>(singleNeed.keySet());
+            allKeys.addAll(singleNet.keySet());
+            for (int key : allKeys) {
+                BigInteger r = singleNeed.getOrDefault(key, ZERO);
+                BigInteger d = singleNet.getOrDefault(key, ZERO);
+                BigInteger req = d.signum() < 0 ? r.add(d.negate().multiply(prevOrders)) : r;
+                if (req.signum() > 0) repeatedNeed.put(key, req);
+            }
         }
         for (var check : witness.checks.entrySet()) {
             BigInteger actualWitness = repeatedNeed.getOrDefault(check.getKey(), ZERO);
@@ -288,7 +304,7 @@ public final class AwrBigBench {
             }
         }
         if (witness.expectedCost != null) {
-            BigInteger totalCost = singleCost.multiply(request.amount);
+            BigInteger totalCost = witness.exactTotal ? singleCost : singleCost.multiply(request.amount);
             if (!totalCost.equals(witness.expectedCost)) {
                 throw new IllegalStateException(request.key + ": expected witness cost "
                         + witness.expectedCost + ", got " + totalCost);

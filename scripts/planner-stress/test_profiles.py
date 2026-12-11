@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check sparse request identity, cache invalidation and comparison integrity."""
+"""Check sparse request identity, v2 player-oriented profiles, cache invalidation and tiered acceptance."""
 import json
 from pathlib import Path
 import sys
@@ -13,14 +13,27 @@ import run
 
 
 class ProfileChecks(unittest.TestCase):
-    def test_smoke_selects_small_graphs_and_one_pass(self):
+    def test_smoke_selects_player_real_and_small_graphs_with_one_big_order(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["smoke"])
-        self.assertEqual(selection["query_count"], 10)
+        self.assertEqual(selection["query_count"], 14)
+        self.assertEqual(selection["big_query_count"], 1)
+        self.assertEqual({n for n in entries if n.startswith("player-")},
+                         {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
         self.assertEqual({n for n in entries if n in run.BASELINES}, set(run.BASELINES) - {"recipes-atm"})
-        self.assertEqual({n for n in entries if n not in run.BASELINES},
+        self.assertEqual({n for n in entries if n.startswith("stress-") or n.startswith("industrial-")},
                          {f"stress-{f}-s1-seed20261106" for f in run.generate.FAMILIES}
                          | {"industrial-pack-s1-seed20261108"})
         self.assertEqual(profiles.measurement_defaults("smoke"), (0, 1))
+
+    def test_player_profile_focuses_on_player_scenarios_and_real_corpora(self):
+        selection, entries = profiles.load_selection(profiles.SELECTIONS["player"])
+        self.assertEqual(selection["query_count"], 30)
+        self.assertEqual(selection["big_query_count"], 5)
+        self.assertEqual({n for n in entries if n.startswith("player-")},
+                         {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
+        self.assertEqual({n for n in entries if n in run.BASELINES}, set(run.BASELINES))
+        self.assertFalse(any(n.startswith(("stress-", "industrial-")) for n in entries))
+        self.assertEqual(profiles.measurement_defaults("player"), (1, 3))
 
     def test_filter_preserves_frozen_order_and_rejects_unknown_datasets(self):
         names = ["stress-layered-s1-seed20261106", "stress-batch-frontier-s1-seed20261106"]
@@ -43,30 +56,41 @@ class ProfileChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "all datasets were excluded"):
                 run.collect_entries([root], None, False, "smoke", names, names)
 
-    def test_core_is_fixed_subset_covering_real_graphs_six_algorithms_and_industrial_stocks(self):
+    def test_core_is_tiered_subset_of_extended_covering_player_real_structural_and_industrial(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["optimization"])
         _, extended = profiles.load_selection(profiles.SELECTIONS["extended"])
-        self.assertEqual(selection["query_count"], 12)
+        self.assertEqual(selection["query_count"], 24)
+        self.assertEqual(selection["big_query_count"], 3)
+        self.assertEqual(len([name for name in entries if name.startswith("player-")]), 4)
         self.assertEqual(len([name for name in entries if name.startswith("stress-")]), 6)
-        self.assertEqual(len(entries["recipes-atm"]["queries"]), 2)
+        self.assertEqual(len(entries["recipes-atm"]["queries"]), 3)
         self.assertEqual(len(entries["recipes-nast"]["queries"]), 1)
         industrial = entries["industrial-pack-s3-seed20261108"]["queries"]
-        self.assertEqual({q["key"].split("/")[0] for q in industrial}, {"frontier", "warehouse", "cold-start"})
+        self.assertEqual({q["key"].split("/")[0] for q in industrial}, {"frontier", "cold-start", "power-cut"})
         for name, entry in entries.items():
             self.assertEqual(entry["awr_sha256"], extended[name]["awr_sha256"])
-            self.assertTrue(all(q in extended[name]["queries"] for q in entry["queries"]))
+            ext_keys = {(q["key"], q["name"]) for q in extended[name]["queries"]}
+            self.assertTrue(all((q["key"], q["name"]) in ext_keys for q in entry["queries"]))
+            ext_big = {(q["key"], q["name"]) for q in extended[name].get("big_queries", ())}
+            self.assertTrue(all((q["key"], q["name"]) in ext_big for q in entry.get("big_queries", ())))
+        # Every query in v2 core carries an explicit valid tier
+        for entry in entries.values():
+            for q in (*entry["queries"], *entry.get("big_queries", ())):
+                self.assertIn(q.get("tier"), profiles.VALID_TIERS)
 
     def test_full_checks_once_and_explicit_measurement_overrides_are_preserved(self):
         self.assertEqual(profiles.measurement_defaults("optimization"), (1, 3))
+        self.assertEqual(profiles.measurement_defaults("player"), (1, 3))
         self.assertEqual(profiles.measurement_defaults("extended"), (1, 3))
         self.assertEqual(profiles.measurement_defaults("full"), (0, 1))
         self.assertEqual(profiles.measurement_defaults("full", 1, 3), (1, 3))
         self.assertEqual(profiles.measurement_defaults("optimization", 0, 1), (0, 1))
 
-    def test_frozen_selection_covers_corpora_structures_inventories_and_million_orders(self):
+    def test_frozen_extended_covers_player_corpora_structures_industrial_and_six_big_orders(self):
         selection, entries = profiles.load_selection()
-        self.assertEqual(selection["query_count"], 52)
-        self.assertEqual(selection["big_query_count"], 1)
+        self.assertEqual(selection["query_count"], 78)
+        self.assertEqual(selection["big_query_count"], 6)
+        self.assertEqual(sum(len(entries[n]["queries"]) for n in entries if n.startswith("player-")), 26)
         self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8])
         structures = [n for n in entries if n.startswith("stress-")]
         self.assertEqual(len(structures), 6)
@@ -78,17 +102,6 @@ class ProfileChecks(unittest.TestCase):
                              {"frontier", "warehouse", "cold-start", "power-cut"})
         self.assertEqual({q["key"].split("/")[-1] for q in industrial[-1]["queries"]}, {"4096", "1000000"})
         self.assertEqual(industrial[-1]["awr_sha256"], "d9e20a12493eb9938a6eedbc0bab55a11d274525986f57a30ca6c06c0988a5e4")
-        self.assertEqual([q["key"] for q in industrial[-1]["queries"]], [
-            "frontier/38925/1000000", "warehouse/38927/1000000",
-            "cold-start/38922/4096", "power-cut/38928/1000000"])
-        self.assertEqual(entries["industrial-pack-s3-seed20261108"]["big_queries"], [{
-            "key": "exact-frontier/25967/9223372036854775809",
-            "name": "endgame/quantum-computer",
-            "witness_ref": "frontier/25967/1",
-        }])
-        for name in ("smoke", "optimization"):
-            sel, _ = profiles.load_selection(profiles.SELECTIONS[name])
-            self.assertEqual(sel.get("big_query_count", 0), 0)
 
     def test_big_query_selection_summary_and_comparison(self):
         big_spec = {"key": "exact-frontier/25967/9223372036854775809", "name": "endgame/quantum-computer",
@@ -136,8 +149,8 @@ class ProfileChecks(unittest.TestCase):
                          ["rich/2/1000000", "empty/1/1"])
         self.assertEqual(len(profiles.select_queries(None, targets, ["empty", "rich"], "sha")), 4)
         for changed_targets, stocks, sha in [(targets, ["rich"], "sha"),
-                                               ({"1/1": "renamed", "2/1000000": "second"}, ["empty", "rich"], "sha"),
-                                               (targets, ["empty", "rich"], "changed")]:
+                                             ({"1/1": "renamed", "2/1000000": "second"}, ["empty", "rich"], "sha"),
+                                             (targets, ["empty", "rich"], "changed")]:
             with self.assertRaises(ValueError):
                 profiles.select_queries(entry, changed_targets, stocks, sha)
 
@@ -147,7 +160,7 @@ class ProfileChecks(unittest.TestCase):
             suites = [root / "a", root / "b"]
             for i, path in enumerate(suites):
                 path.mkdir()
-                (path / "suite.json").write_text(json.dumps({"schema": 2, "cases": [{"dataset": f"toy-{i}"}]}))
+                (path / "suite.json").write_text(json.dumps({"schema": 3 if i else 2, "cases": [{"dataset": f"toy-{i}"}]}))
             entries, hashes, selection, _ = run.collect_entries(suites, root, False, "full")
             self.assertEqual([c["dataset"] for c, _ in entries], ["toy-0", "toy-1", *run.BASELINES])
             self.assertEqual(len(hashes), 2)
@@ -218,7 +231,7 @@ class ProfileChecks(unittest.TestCase):
                 run.summarize(root, [case], config)
 
     def test_comparison_flags_result_cost_budget_and_sample_changes_before_timing(self):
-        original = {"samples": 3, "classification": {"solved": 3}, "cost_min": 10, "cost_max": 10,
+        original = {"samples": 3, "tier": "P0", "classification": {"solved": 3}, "cost_min": 10, "cost_max": 10,
                     "budget_exhausted": 0, "metrics": {"plan_ms": {"median": 100}}}
         before = {"configuration": {}, "inputs": {}, "queries": {"toy": original}}
         def compare_row(**changes):
@@ -246,6 +259,52 @@ class ProfileChecks(unittest.TestCase):
                 self.assertFalse(row["timing_comparable"])
                 self.assertIn(reason, row["review_reasons"])
                 self.assertIn(reason, run.comparison_markdown({"toy": row}))
+
+    def test_tiered_acceptance_requires_p0_gain_forbids_p0_p1_regression_allows_bounded_p2_slack(self):
+        def make_summary(p0_ms, p1_ms, p2_ms, p0_alloc=1_000_000, p2_alloc=1_000_000, p2_cls=None):
+            return {
+                "configuration": {},
+                "inputs": {},
+                "queries": {
+                    "q_p0": {"samples": 3, "tier": "P0", "classification": {"solved": 3},
+                             "cost_min": 10, "cost_max": 10, "budget_exhausted": 0,
+                             "metrics": {"plan_ms": {"median": p0_ms}, "allocated_bytes": {"median": p0_alloc}}},
+                    "q_p1": {"samples": 3, "tier": "P1", "classification": {"solved": 3},
+                             "cost_min": 10, "cost_max": 10, "budget_exhausted": 0,
+                             "metrics": {"plan_ms": {"median": p1_ms}, "allocated_bytes": {"median": 1_000_000}}},
+                    "q_p2": {"samples": 3, "tier": "P2", "classification": p2_cls or {"solved": 3},
+                             "cost_min": 10, "cost_max": 10, "budget_exhausted": 0,
+                             "metrics": {"plan_ms": {"median": p2_ms}, "allocated_bytes": {"median": p2_alloc}}},
+                },
+            }
+        base = make_summary(100.0, 100.0, 100.0)
+        # P0 gains -10%, P1 within noise (+1.5%), P2 bounded minor slack (+4% time, +2.5% alloc) -> PASS
+        good = make_summary(90.0, 101.5, 104.0, p0_alloc=900_000, p2_alloc=1_025_000)
+        acc_good = run.evaluate_acceptance(run.compare(base, good))
+        self.assertEqual(acc_good["verdict"], "PASS")
+        self.assertEqual(acc_good["tiers"]["P0"]["status"], "PASS")
+        self.assertEqual(acc_good["tiers"]["P2"]["status"], "PASS")
+
+        # Identical run -> NO_GAIN on P0 -> REVIEW
+        same = make_summary(100.0, 100.0, 100.0)
+        acc_same = run.evaluate_acceptance(run.compare(base, same))
+        self.assertEqual(acc_same["verdict"], "REVIEW")
+        self.assertEqual(acc_same["tiers"]["P0"]["status"], "NO_GAIN")
+
+        # P0 regression beyond noise (+5%) -> FAIL
+        bad_p0 = make_summary(105.0, 100.0, 100.0)
+        acc_bad_p0 = run.evaluate_acceptance(run.compare(base, bad_p0))
+        self.assertEqual(acc_bad_p0["verdict"], "FAIL")
+
+        # P2 excessive regression (+10% > +8% item / +5% total) -> FAIL
+        bad_p2 = make_summary(90.0, 100.0, 110.0)
+        acc_bad_p2 = run.evaluate_acceptance(run.compare(base, bad_p2))
+        self.assertEqual(acc_bad_p2["verdict"], "FAIL")
+
+        # P2 correctness regression (solved drop) -> FAIL even with P0 gain
+        bad_p2_cls = make_summary(80.0, 100.0, 100.0, p2_cls={"missed-known-feasible": 3})
+        acc_bad_cls = run.evaluate_acceptance(run.compare(base, bad_p2_cls))
+        self.assertEqual(acc_bad_cls["verdict"], "FAIL")
 
 
 if __name__ == "__main__":

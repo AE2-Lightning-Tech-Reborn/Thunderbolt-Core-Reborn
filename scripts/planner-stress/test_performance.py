@@ -60,7 +60,7 @@ class PerformanceChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             summary = self.fixture(directory)
-            for profile in ("optimization", "extended"):
+            for profile in ("optimization", "extended", "player"):
                 summary["configuration"]["profile"] = profile
                 (directory / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
                 report = performance.analyze(directory)

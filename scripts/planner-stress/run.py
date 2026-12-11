@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run witnessed stress graphs together with the four real AWR corpora."""
+"""Run player-oriented, witnessed stress, industrial, and real AWR corpora with tiered acceptance."""
 from __future__ import annotations
 
 import argparse
@@ -18,12 +18,42 @@ import time
 sys.dont_write_bytecode = True
 import generate
 import modpack
+import player_scenarios
 import profiles
 import performance
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 BASELINES = ("recipes-vanilla", "recipes-small", "recipes-nast", "recipes-atm")
+BAD_OUTCOMES = {"invalid", "false-positive", "error", "replay-inconclusive", "replay-failed"}
+
+DEFAULT_ACCEPTANCE_POLICY = {
+    "P0": {
+        "max_item_time_pct": 3.0,
+        "time_noise_ms": 0.25,
+        "max_item_alloc_pct": 2.0,
+        "alloc_noise_bytes": 16 * 1024,
+        "max_total_time_pct": 0.0,
+        "max_total_alloc_pct": 0.0,
+        "min_gain_pct": -2.0,
+    },
+    "P1": {
+        "max_item_time_pct": 3.0,
+        "time_noise_ms": 0.50,
+        "max_item_alloc_pct": 2.0,
+        "alloc_noise_bytes": 16 * 1024,
+        "max_total_time_pct": 2.0,
+        "max_total_alloc_pct": 1.5,
+    },
+    "P2": {
+        "max_item_time_pct": 8.0,
+        "time_noise_ms": 1.00,
+        "max_item_alloc_pct": 5.0,
+        "alloc_noise_bytes": 32 * 1024,
+        "max_total_time_pct": 5.0,
+        "max_total_alloc_pct": 3.0,
+    },
+}
 
 
 def load_adapter():
@@ -39,8 +69,8 @@ def validate_oracle(case, graph):
     w.target = str(case["target"])
     for rid, r in enumerate(graph.recipes):
         w.recipes.append(generate.Recipe(str(rid), str(r.out + 1), r.out_amt,
-                                        {str(k + 1): v for k, v in r.inputs},
-                                        {str(k + 1): v for k, v in r.byproducts}, r.cost))
+                                         {str(k + 1): v for k, v in r.inputs},
+                                         {str(k + 1): v for k, v in r.byproducts}, r.cost))
     w.blocks = [(block["repeat"], [(str(r), n) for r, n in block["steps"]]) for block in case["witness"]]
     required, cost = generate.witness_summary(w)
     for name in ("witness", "buffered"):
@@ -86,6 +116,8 @@ def classify_big(row, expected):
         return "replay-failed"
     if expected == "feasible" and not row["feasible"]:
         return "missed-known-feasible"
+    if expected == "infeasible" and not row["feasible"] and row.get("missing_items", 1) <= 0:
+        return "invalid"
     return "solved" if row["feasible"] else "certified-shortage" if expected == "infeasible" else "missing"
 
 
@@ -94,7 +126,8 @@ def percentile(values, q):
     return ordered[max(0, math.ceil(q * len(ordered)) - 1)] if ordered else None
 
 
-def summarize(out, cases, configuration):
+def summarize(out, cases, configuration, selected_meta=None):
+    ordinary_meta, big_meta = selected_meta or ({}, {})
     samples, big_samples, inputs = {}, {}, {}
     for case in cases:
         dataset = case["dataset"]
@@ -136,18 +169,27 @@ def summarize(out, cases, configuration):
                           "consumptionOptimizationProbes", "consumptionOptimizationImprovements",
                           "compiledOrientations", "cycleCuts", "lowWidthIntegerNodes"):
                 metrics[field] = [r["diagnostics"][field] for r in group if field in r.get("diagnostics", {})]
-            samples[key] = {"family": case.get("family", "baseline"), "scale": case.get("scale"),
-                            "expected": expected, "classification": dict(statuses), "samples": len(group),
-                            "target_name": group[0]["target_name"] if "target_name" in group[0] else str(target),
-                            "budget_exhausted": sum(r.get("budget_exhausted", False) for r in group),
-                            "cost_min": min(costs) if costs else None, "cost_max": max(costs) if costs else None,
-                            "witness_cost": oracle.get("witness_cost"), "optimal_cost": oracle.get("optimal_cost"),
-                            "best_witness_gap_percent": (100 * (min(costs) / oracle["witness_cost"] - 1)
-                                                         if costs and oracle.get("witness_cost") else None),
-                            "best_optimality_gap_percent": (100 * (min(costs) / optimum - 1)
-                                                           if costs and optimum else None),
-                            "metrics": {k: {"median": statistics.median(v), "p95": percentile(v, .95)}
-                                        for k, v in metrics.items() if v}}
+            meta = ordinary_meta.get(key, {})
+            family = case.get("family", "baseline")
+            scale = case.get("scale")
+            tier = meta.get("tier") or profiles.infer_tier(family, scale)
+            entry = {
+                "family": family, "scale": scale, "tier": tier,
+                "expected": expected, "classification": dict(statuses), "samples": len(group),
+                "target_name": group[0]["target_name"] if "target_name" in group[0] else str(target),
+                "budget_exhausted": sum(r.get("budget_exhausted", False) for r in group),
+                "cost_min": min(costs) if costs else None, "cost_max": max(costs) if costs else None,
+                "witness_cost": oracle.get("witness_cost"), "optimal_cost": oracle.get("optimal_cost"),
+                "best_witness_gap_percent": (100 * (min(costs) / oracle["witness_cost"] - 1)
+                                             if costs and oracle.get("witness_cost") else None),
+                "best_optimality_gap_percent": (100 * (min(costs) / optimum - 1)
+                                               if costs and optimum else None),
+                "metrics": {k: {"median": statistics.median(v), "p95": percentile(v, .95)}
+                            for k, v in metrics.items() if v},
+            }
+            if meta.get("scenarios"):
+                entry["scenarios"] = meta["scenarios"]
+            samples[key] = entry
         selected_big = case.get("selected_big_queries", ())
         if selected_big:
             big_by_key = {item["key"]: item for item in case.get("big_requests", ())}
@@ -183,8 +225,12 @@ def summarize(out, cases, configuration):
                 metrics = {"plan_ms": [r["plan_ms"] for r in group],
                            "allocated_bytes": [r["allocated_bytes"] for r in group if "allocated_bytes" in r],
                            "replay_ms": [r["replay_ms"] for r in group if "replay_ms" in r]}
-                big_samples[key] = {
-                    "dataset": dataset, "family": case.get("family", "baseline"), "scale": case.get("scale"),
+                meta = big_meta.get(key, {})
+                family = case.get("family", "baseline")
+                scale = case.get("scale")
+                tier = meta.get("tier") or spec.get("tier") or profiles.infer_tier(family, scale)
+                entry = {
+                    "dataset": dataset, "family": family, "scale": scale, "tier": tier,
                     "stock": stock, "target": target, "amount": amount,
                     "target_name": group[0].get("target_name", spec.get("name", str(target))),
                     "witness_ref": spec.get("witness_ref"), "expected": expected,
@@ -200,6 +246,9 @@ def summarize(out, cases, configuration):
                     "metrics": {k: {"median": statistics.median(v), "p95": percentile(v, .95)}
                                 for k, v in metrics.items() if v},
                 }
+                if meta.get("scenarios"):
+                    entry["scenarios"] = meta["scenarios"]
+                big_samples[key] = entry
     families = {}
     for family in sorted({row["family"] for row in samples.values()}):
         group = [r for r in samples.values() if r["family"] == family]
@@ -209,17 +258,39 @@ def summarize(out, cases, configuration):
         families[family] = {"queries": len(group), "outcomes": dict(status),
                             "sum_query_median_ms": sum(r["metrics"]["plan_ms"]["median"] for r in group),
                             "budget_exhausted_samples": sum(r["budget_exhausted"] for r in group)}
-    summary = {"schema": 1, "configuration": configuration, "inputs": inputs,
-               "families": families, "queries": samples, "big_queries": big_samples}
+    tiers = {}
+    for tier in profiles.VALID_TIERS:
+        group = [r for r in (*samples.values(), *big_samples.values()) if r.get("tier") == tier]
+        if not group:
+            continue
+        status = Counter()
+        for row in group:
+            status.update(row["classification"])
+        allocs = [r["metrics"]["allocated_bytes"]["median"] for r in group if "allocated_bytes" in r["metrics"]]
+        tiers[tier] = {
+            "queries": len(group),
+            "outcomes": dict(status),
+            "sum_query_median_ms": sum(r["metrics"]["plan_ms"]["median"] for r in group),
+            "sum_query_median_allocated_bytes": sum(allocs) if allocs else None,
+        }
+    summary = {"schema": 2, "configuration": configuration, "inputs": inputs,
+               "tiers": tiers, "families": families, "queries": samples, "big_queries": big_samples}
     (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    lines = ["# Planner workload results", "", "| Family | Queries | Sum of query medians (ms) | Outcomes |",
-             "| --- | ---: | ---: | --- |"]
+    lines = ["# Planner workload results", "", "## Summary by tier", "",
+             "| Tier | Queries | Sum of query medians (ms) | Allocated MiB | Outcomes |",
+             "| --- | ---: | ---: | ---: | --- |"]
+    for tier, values in tiers.items():
+        alloc = values["sum_query_median_allocated_bytes"]
+        mem = f"{alloc / 1024**2:.1f}" if alloc is not None else "n/a"
+        lines.append(f"| {tier} | {values['queries']} | {values['sum_query_median_ms']:.3f} | {mem} | {values['outcomes']} |")
+    lines += ["", "## Summary by family", "", "| Family | Queries | Sum of query medians (ms) | Outcomes |",
+              "| --- | ---: | ---: | --- |"]
     for family, values in families.items():
         lines.append(f"| {family} | {values['queries']} | {values['sum_query_median_ms']:.3f} | {values['outcomes']} |")
     if big_samples:
         lines += ["", "## Big-number exact queries", "",
-                  "| Query | Samples | Outcomes | Plan median ms | Allocated MiB | Replay median ms | Exceeds-long items | Cost |",
-                  "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |"]
+                  "| Tier | Query | Samples | Outcomes | Plan median ms | Allocated MiB | Replay median ms | Exceeds-long items | Cost |",
+                  "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |"]
         for key, row in big_samples.items():
             allocated = row["metrics"].get("allocated_bytes")
             mem = f"{allocated['median'] / 1024**2:.1f}" if allocated is not None else "n/a"
@@ -232,7 +303,7 @@ def summarize(out, cases, configuration):
                        if row["exceeds_long_stock_items_min"] is not None else "n/a")
             cost = (row["cost_min"] if row["cost_min"] == row["cost_max"] and row["cost_min"] is not None
                     else f"{row['cost_min']}..{row['cost_max']}" if row["cost_min"] is not None else "n/a")
-            lines.append(f"| {key} | {row['samples']} | {row['classification']} | "
+            lines.append(f"| {row['tier']} | {key} | {row['samples']} | {row['classification']} | "
                          f"{row['metrics']['plan_ms']['median']:.3f} | {mem} | {replay_ms} | {exceeds} | {cost} |")
     (out / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary
@@ -272,7 +343,9 @@ def compare(baseline, current):
             reasons.append("budget-change")
         if any(0 < row["budget_exhausted"] < row["samples"] for row in (old, new)):
             reasons.append("unstable-budget")
-        result[key] = {"classification_before": old["classification"], "classification_after": new["classification"],
+        tier = new.get("tier") or old.get("tier") or profiles.infer_tier(new.get("family"), new.get("scale"))
+        result[key] = {"tier": tier, "classification_before": old["classification"],
+                       "classification_after": new["classification"],
                        "timing_comparable": not reasons, "review_reasons": reasons,
                        "cost_before": [old["cost_min"], old["cost_max"]], "cost_after": [new["cost_min"], new["cost_max"]],
                        "budget_before": old["budget_exhausted"], "budget_after": new["budget_exhausted"],
@@ -302,7 +375,8 @@ def compare(baseline, current):
             reasons.append("unstable-cost")
         if (old["cost_min"], old["cost_max"]) != (new["cost_min"], new["cost_max"]):
             reasons.append("cost-change")
-        result[key] = {"kind": "big", "classification_before": old["classification"],
+        tier = new.get("tier") or old.get("tier") or profiles.infer_tier(new.get("family"), new.get("scale"))
+        result[key] = {"kind": "big", "tier": tier, "classification_before": old["classification"],
                        "classification_after": new["classification"],
                        "timing_comparable": not reasons, "review_reasons": reasons,
                        "cost_before": [old["cost_min"], old["cost_max"]], "cost_after": [new["cost_min"], new["cost_max"]],
@@ -316,19 +390,149 @@ def compare(baseline, current):
     return result
 
 
-def comparison_markdown(comparison):
-    lines = ["# Planner optimization comparison", "",
-             "Timing is comparable only with at least three samples and stable matching results/costs/budget cutoffs; feasible plans must pass replay. Confirm performance claims with independent A/B/B/A runs.", "",
-             "| Query | Review | Result before → after | Cost before → after | Budget before → after | Time % | Allocation % |",
-             "| --- | --- | --- | --- | --- | ---: | ---: |"]
+def evaluate_acceptance(comparison, policy=None):
+    """Evaluate tiered acceptance: P0 gain & zero regression within noise; P1 no regression; P2 bounded slack."""
+    policy = policy or DEFAULT_ACCEPTANCE_POLICY
+    hard_failures = []
+    review_items = []
+    tiers_report = {}
+
+    for tier in profiles.VALID_TIERS:
+        rows = [(k, r) for k, r in comparison.items() if r.get("tier", "P1") == tier]
+        if not rows:
+            continue
+        limits = policy[tier]
+        comparable = [(k, r) for k, r in rows if r["timing_comparable"]]
+        time_before = sum(r["metrics"]["plan_ms"]["before"] for _, r in comparable if "plan_ms" in r["metrics"])
+        time_after = sum(r["metrics"]["plan_ms"]["after"] for _, r in comparable if "plan_ms" in r["metrics"])
+        alloc_before = sum(r["metrics"]["allocated_bytes"]["before"] for _, r in comparable if "allocated_bytes" in r["metrics"])
+        alloc_after = sum(r["metrics"]["allocated_bytes"]["after"] for _, r in comparable if "allocated_bytes" in r["metrics"])
+        time_pct = 100 * (time_after / time_before - 1) if time_before > 0 else None
+        alloc_pct = 100 * (alloc_after / alloc_before - 1) if alloc_before > 0 else None
+
+        regressions = []
+        gains = []
+        for key, row in rows:
+            after_cls = row["classification_after"]
+            before_cls = row["classification_before"]
+            if BAD_OUTCOMES & set(after_cls):
+                hard_failures.append(f"{tier} {key}: invalid/error outcome {after_cls}")
+            if after_cls.get("timeout", 0) > before_cls.get("timeout", 0):
+                hard_failures.append(f"{tier} {key}: timeout increased {before_cls} -> {after_cls}")
+            if after_cls.get("solved", 0) < before_cls.get("solved", 0):
+                hard_failures.append(f"{tier} {key}: solved count dropped {before_cls} -> {after_cls}")
+            if row["cost_before"][1] is not None and row["cost_after"][1] is not None:
+                if int(row["cost_after"][1]) > int(row["cost_before"][1]):
+                    hard_failures.append(f"{tier} {key}: execution cost regressed {row['cost_before']} -> {row['cost_after']}")
+            if not row["timing_comparable"]:
+                review_items.append(f"{tier} {key}: {', '.join(row['review_reasons'])}")
+                continue
+            tm = row["metrics"].get("plan_ms")
+            if tm and tm["percent"] is not None:
+                if tm["percent"] > limits["max_item_time_pct"] and tm["delta"] > limits["time_noise_ms"]:
+                    regressions.append(f"{key}: time {tm['percent']:+.2f}% ({tm['delta']:+.3f} ms)")
+                elif tm["percent"] <= -limits["max_item_time_pct"] and tm["delta"] < -limits["time_noise_ms"]:
+                    gains.append(f"{key}: time {tm['percent']:+.2f}%")
+            am = row["metrics"].get("allocated_bytes")
+            if am and am["percent"] is not None:
+                if am["percent"] > limits["max_item_alloc_pct"] and am["delta"] > limits["alloc_noise_bytes"]:
+                    regressions.append(f"{key}: alloc {am['percent']:+.2f}% ({am['delta'] / 1024:+.1f} KiB)")
+                elif am["percent"] <= -limits["max_item_alloc_pct"] and am["delta"] < -limits["alloc_noise_bytes"]:
+                    gains.append(f"{key}: alloc {am['percent']:+.2f}%")
+
+        if time_pct is not None and time_pct > limits["max_total_time_pct"] and (time_after - time_before) > limits["time_noise_ms"]:
+            regressions.append(f"{tier} total time {time_pct:+.2f}% exceeds limit {limits['max_total_time_pct']:+.2f}%")
+        if alloc_pct is not None and alloc_pct > limits["max_total_alloc_pct"] and (alloc_after - alloc_before) > limits["alloc_noise_bytes"]:
+            regressions.append(f"{tier} total alloc {alloc_pct:+.2f}% exceeds limit {limits['max_total_alloc_pct']:+.2f}%")
+
+        tier_status = "PASS"
+        if regressions:
+            tier_status = "FAIL"
+            hard_failures.extend(f"{tier} regression: {item}" for item in regressions)
+        elif tier == "P0" and comparable:
+            min_gain = limits.get("min_gain_pct", -2.0)
+            has_net_gain = (
+                (time_pct is not None and time_pct <= min_gain)
+                or (alloc_pct is not None and alloc_pct <= min_gain)
+                or bool(gains)
+            )
+            if not has_net_gain:
+                tier_status = "NO_GAIN"
+                review_items.append("P0: no measurable gain beyond noise band")
+        elif len(comparable) < len(rows):
+            tier_status = "REVIEW"
+
+        tiers_report[tier] = {
+            "status": tier_status,
+            "queries": len(rows),
+            "comparable": len(comparable),
+            "time_before_ms": time_before,
+            "time_after_ms": time_after,
+            "time_percent": time_pct,
+            "alloc_before_bytes": alloc_before,
+            "alloc_after_bytes": alloc_after,
+            "alloc_percent": alloc_pct,
+            "regressions": regressions,
+            "gains": gains,
+        }
+
+    if hard_failures:
+        verdict = "FAIL"
+    elif review_items:
+        verdict = "REVIEW"
+    else:
+        verdict = "PASS"
+    return {
+        "verdict": verdict,
+        "policy": policy,
+        "tiers": tiers_report,
+        "hard_failures": hard_failures,
+        "review_items": review_items,
+    }
+
+
+def comparison_markdown(comparison, acceptance=None):
+    acceptance = acceptance or evaluate_acceptance(comparison)
+    lines = [
+        "# Planner optimization comparison",
+        "",
+        f"**Acceptance verdict**: `{acceptance['verdict']}`",
+        "",
+        "Timing is comparable only with at least three samples and stable matching results/costs/budget cutoffs; feasible plans must pass replay. Confirm performance claims with independent A/B/B/A runs.",
+        "",
+        "## Tiered acceptance summary",
+        "",
+        "| Tier | Status | Comparable / Total | Sum time before → after (ms) | Time % | Alloc % | Regressions |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for tier, info in acceptance["tiers"].items():
+        tp = f"{info['time_percent']:+.2f}%" if info["time_percent"] is not None else "n/a"
+        ap = f"{info['alloc_percent']:+.2f}%" if info["alloc_percent"] is not None else "n/a"
+        lines.append(
+            f"| {tier} | `{info['status']}` | {info['comparable']}/{info['queries']} | "
+            f"{info['time_before_ms']:.2f} → {info['time_after_ms']:.2f} | {tp} | {ap} | {len(info['regressions'])} |"
+        )
+    if acceptance["hard_failures"]:
+        lines += ["", "### Hard failures", ""] + [f"- {item}" for item in acceptance["hard_failures"]]
+    if acceptance["review_items"]:
+        lines += ["", "### Review items", ""] + [f"- {item}" for item in acceptance["review_items"]]
+    lines += [
+        "",
+        "## Per-query comparison",
+        "",
+        "| Tier | Query | Review | Result before → after | Cost before → after | Budget before → after | Time % | Allocation % |",
+        "| --- | --- | --- | --- | --- | --- | ---: | ---: |",
+    ]
     for key, row in comparison.items():
         def percent(field):
             value = row["metrics"].get(field, {}).get("percent")
             return f"{value:+.2f}" if value is not None else "n/a"
         review = ", ".join(row["review_reasons"]) or "comparable"
-        lines.append(f"| {key} | {review} | {row['classification_before']} → {row['classification_after']} | "
-                     f"{row['cost_before']} → {row['cost_after']} | {row['budget_before']} → {row['budget_after']} | "
-                     f"{percent('plan_ms')} | {percent('allocated_bytes')} |")
+        lines.append(
+            f"| {row.get('tier', 'P1')} | {key} | {review} | {row['classification_before']} → {row['classification_after']} | "
+            f"{row['cost_before']} → {row['cost_after']} | {row['budget_before']} → {row['budget_after']} | "
+            f"{percent('plan_ms')} | {percent('allocated_bytes')} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -339,7 +543,7 @@ def collect_entries(suite_dirs, corpus_dir, synthetic_only, profile, datasets=()
         directory = directory.resolve()
         path = directory / "suite.json"
         suite = json.loads(path.read_text(encoding="utf-8"))
-        if suite["schema"] not in (generate.VERSION, modpack.SCHEMA):
+        if suite["schema"] not in (generate.VERSION, modpack.SCHEMA, player_scenarios.SCHEMA):
             raise ValueError("unsupported suite version")
         suite_hashes.append(adapter.sha256(path))
         for case in suite["cases"]:
@@ -379,7 +583,8 @@ def collect_entries(suite_dirs, corpus_dir, synthetic_only, profile, datasets=()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", type=Path, nargs="+", required=True, help="one or more frozen suite directories")
-    parser.add_argument("--profile", choices=("smoke", "optimization", "extended", "full"), default="optimization", help="smoke: 10 small requests once; optimization: 12 timed requests; extended: 52 ordinary + 1 big timed requests; full: all ordinary + big requests once")
+    parser.add_argument("--profile", choices=("smoke", "player", "optimization", "extended", "full"), default="optimization",
+                        help="smoke: 14+1 quick regression; player: 30+5 real-player & corpus focus; optimization: 24+3 tiered core; extended: 78+6 full pressure; full: all cases once")
     parser.add_argument("--dataset", action="append", default=[], help="limit profile to this dataset (repeatable)")
     parser.add_argument("--exclude-dataset", action="append", default=[], help="omit this dataset from the profile (repeatable)")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent workers for correctness checks; use 1 for timed comparisons")
@@ -421,10 +626,9 @@ def main():
                "adapter_big_java": adapter.source(HERE.parent / "awr-benchmark" / "AwrBigBench.java"),
                "tb_source_tree": adapter.tb_source_hash()}
     base_jvm_args = ["-Xmx3g", "-Xss16m", "-XX:ActiveProcessorCount=1",
-                "-Dthunderbolt.maxReachablePlanningWork=2000000",
-                "-Dthunderbolt.maxCraftSearchWork=2000000"]
+                     "-Dthunderbolt.maxReachablePlanningWork=2000000",
+                     "-Dthunderbolt.maxCraftSearchWork=2000000"]
     jvm_args = base_jvm_args + args.jvm_arg
-    # Validate the fixed selection before creating output, loading large graphs or building.
     requests, big_requests = {}, {}
     for case, data_dir in entries:
         dataset = case["dataset"]
@@ -475,7 +679,9 @@ def main():
                 return
             if adapter.sha256(awr) != case["awr_sha256"] or graph.counts() != case["counts"]:
                 raise ValueError(f"{dataset}: suite input mismatch")
-            if "query_oracles" in case:
+            if case.get("family", "").startswith("player-"):
+                player_scenarios.validate_case(case, graph)
+            elif "query_oracles" in case:
                 modpack.validate_case(case, graph)
             else:
                 validate_oracle(case, graph)
@@ -529,14 +735,28 @@ def main():
                 if actual_big_stock != spec["stock"]:
                     raise ValueError(f"{dataset}/{req_key}: exact big inventory file mismatch")
                 big_stocks_manifest[spec["stock_name"]] = adapter.source(stock_path)
-                oracle = case["query_oracles"][spec["witness_ref"]]
-                witness_payload = {
-                    "blocks": [{"repeat": str(b["repeat"]), "steps": [[r, str(n)] for r, n in b["steps"]]}
-                               for b in oracle["witness"]],
-                    "checks": spec.get("witness_checks", {}),
-                    "expected_exceeds_long_items": spec.get("witness_exceeds_long_items"),
-                    "expected_cost": spec.get("witness_cost"),
-                }
+                witness_payload = None
+                if spec.get("expected", "feasible") == "feasible":
+                    if "witness" in spec and spec["witness"] is not None:
+                        blocks_payload = [
+                            {"repeat": str(b["repeat"]), "steps": [[r, str(n)] for r, n in b["steps"]]}
+                            for b in spec["witness"]
+                        ]
+                        exact_total = bool(spec.get("exact_total", True))
+                    else:
+                        oracle = case["query_oracles"][spec["witness_ref"]]
+                        blocks_payload = [
+                            {"repeat": str(b["repeat"]), "steps": [[r, str(n)] for r, n in b["steps"]]}
+                            for b in oracle["witness"]
+                        ]
+                        exact_total = False
+                    witness_payload = {
+                        "blocks": blocks_payload,
+                        "checks": spec.get("witness_checks", {}),
+                        "expected_exceeds_long_items": spec.get("witness_exceeds_long_items"),
+                        "expected_cost": spec.get("witness_cost"),
+                        "exact_total": exact_total,
+                    }
                 big_entries.append({
                     "key": spec["key"],
                     "stock_name": spec["stock_name"],
@@ -544,7 +764,7 @@ def main():
                     "target": spec["target"],
                     "name": spec["name"],
                     "amount": spec["amount"],
-                    "witness_ref": spec["witness_ref"],
+                    "witness_ref": spec.get("witness_ref"),
                     "witness": witness_payload,
                 })
             manifest["big_stocks"] = big_stocks_manifest
@@ -605,7 +825,6 @@ def main():
             subprocess.run([java, *shared_args, "-cp", cp,
                             "com.moakiee.thunderbolt.core.crafting.planner.AwrBigBench", *big_configs], cwd=REPO, env=env, check=True)
     elif args.profile == "smoke" and args.jobs > 1:
-        # Smoke has one request per small graph. Large profiles share each graph in a single JVM.
         with ThreadPoolExecutor(max_workers=min(args.jobs, len(configs))) as pool:
             list(pool.map(run_dataset, configs))
         for big_config in big_configs:
@@ -615,11 +834,14 @@ def main():
             run_dataset(config)
         for big_config in big_configs:
             run_big_dataset(big_config)
-    summary = summarize(out, cases, configuration)
+    selected_meta = profiles.selection_metadata(selected)
+    summary = summarize(out, cases, configuration, selected_meta=selected_meta)
     if args.compare:
         comparison = compare(json.loads(args.compare.read_text(encoding="utf-8")), summary)
+        acceptance = evaluate_acceptance(comparison)
         (out / "comparison.json").write_text(json.dumps(comparison, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        (out / "comparison.md").write_text(comparison_markdown(comparison), encoding="utf-8")
+        (out / "acceptance.json").write_text(json.dumps(acceptance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        (out / "comparison.md").write_text(comparison_markdown(comparison, acceptance), encoding="utf-8")
     report = performance.analyze(out)
     destination = out / "performance"
     destination.mkdir()
@@ -628,9 +850,8 @@ def main():
     (out / "timing.json").write_text(json.dumps({"prepare_seconds": preparation_seconds,
                                                 "total_seconds": time.perf_counter() - started}, indent=2) + "\n", encoding="utf-8")
     print((out / "summary.md").read_text(encoding="utf-8"))
-    bad = {"invalid", "false-positive", "error", "replay-failed"}
-    if any(bad & row["classification"].keys() for row in summary["queries"].values()) or any(
-            bad & row["classification"].keys() for row in summary.get("big_queries", {}).values()):
+    if any(BAD_OUTCOMES & row["classification"].keys() for row in summary["queries"].values()) or any(
+            BAD_OUTCOMES & row["classification"].keys() for row in summary.get("big_queries", {}).values()):
         raise RuntimeError("invalid plans or engine errors; see summary.json and raw JSONL")
 
 
