@@ -133,6 +133,7 @@ final class MaterialFootprintIndex {
             return build(graph, order, patternsByOutput);
         }
         boolean[] dynamicPoolById = new boolean[n];
+        boolean primitiveIds = n > PrimitiveMapOps.LARGE_THRESHOLD && PrimitiveMapOps.isPrimitiveKeyIdMap(itemToId);
         int metadataWork = 0;
         int singleCandidates = 0;
         int multiCandidates = 0;
@@ -154,9 +155,9 @@ final class MaterialFootprintIndex {
                 for (int slot = 0; slot < bpLen; slot++) {
                     CraftOutput<K> output = byproducts.get(slot);
                     if ((++metadataWork & 255) == 0) PlanningCancellation.check();
-                    Integer bpId = itemToId.get(output.key());
-                    if (bpId != null) {
-                        dynamicPoolById[bpId.intValue()] = true;
+                    int bpId = lookupId(itemToId, primitiveIds, output.key());
+                    if (bpId >= 0) {
+                        dynamicPoolById[bpId] = true;
                     }
                 }
                 var inputs = pattern.inputs();
@@ -168,14 +169,14 @@ final class MaterialFootprintIndex {
                     if (input.returned() || input.remainder() != null
                             || input.reusableStockSource() != null) {
                         stateful = true;
-                        Integer inId = itemToId.get(input.key());
-                        if (inId != null) {
-                            dynamicPoolById[inId.intValue()] = true;
+                        int inId = lookupId(itemToId, primitiveIds, input.key());
+                        if (inId >= 0) {
+                            dynamicPoolById[inId] = true;
                         }
                         if (input.remainder() != null) {
-                            Integer remId = itemToId.get(input.remainder());
-                            if (remId != null) {
-                                dynamicPoolById[remId.intValue()] = true;
+                            int remId = lookupId(itemToId, primitiveIds, input.remainder());
+                            if (remId >= 0) {
+                                dynamicPoolById[remId] = true;
                             }
                         }
                     }
@@ -188,9 +189,10 @@ final class MaterialFootprintIndex {
         }
 
         int expectedPatterns = Math.max(patternCount, totalPatterns);
-        Map<CraftPattern<K>, Integer> footprints = expectedPatterns > 0
-                ? new IdentityHashMap<>(expectedPatterns)
-                : new IdentityHashMap<>(16);
+        boolean primitiveFootprints = expectedPatterns > PrimitiveMapOps.LARGE_THRESHOLD;
+        Map<CraftPattern<K>, Integer> footprints = primitiveFootprints
+                ? PrimitiveMapOps.newFootprintMap(expectedPatterns)
+                : (expectedPatterns > 0 ? new IdentityHashMap<>(expectedPatterns) : new IdentityHashMap<>(16));
         FootprintInterner interner = new FootprintInterner(multiCandidates, singleCandidates);
         int[] scratchIds = new int[8];
         long[] scratchAmounts = new long[8];
@@ -213,11 +215,11 @@ final class MaterialFootprintIndex {
             for (int p = 0; p < pLen; p++) {
                 CraftPattern<K> pattern = patterns.get(p);
                 if ((++patternsVisited & 255) == 0) PlanningCancellation.check();
-                Integer footprint = materialFootprint(
-                        pattern, itemToId, footprintById, interner, scratchIds, scratchAmounts);
-                if (footprint != null) {
-                    footprints.put(pattern, footprint);
-                    int fp = footprint.intValue();
+                int fp = materialFootprint(
+                        pattern, itemToId, primitiveIds, footprintById, interner, scratchIds, scratchAmounts);
+                if (fp != 0) {
+                    if (primitiveFootprints) PrimitiveMapOps.putPatternId(footprints, pattern, fp);
+                    else footprints.put(pattern, fp);
                     if (common == 0) {
                         common = fp;
                     } else if (common != fp) {
@@ -235,57 +237,69 @@ final class MaterialFootprintIndex {
             }
         }
         PlanningCancellation.check();
-        return java.util.Collections.unmodifiableMap(footprints);
+        return primitiveFootprints
+                ? PrimitiveMapOps.unmodifiableFootprintMap(footprints)
+                : java.util.Collections.unmodifiableMap(footprints);
+    }
+
+    private static <K> int lookupId(Map<K, Integer> itemToId, boolean primitiveIds, K key) {
+        if (primitiveIds) {
+            return PrimitiveMapOps.getKeyId(itemToId, key);
+        }
+        Integer id = itemToId.get(key);
+        return id == null ? -1 : id.intValue();
     }
 
     private static final int[] EMPTY_INTS = new int[0];
     private static final long[] EMPTY_LONGS = new long[0];
 
-    private static <K> Integer materialFootprint(
+    private static <K> int materialFootprint(
             CraftPattern<K> pattern,
             Map<K, Integer> itemToId,
+            boolean primitiveIds,
             int[] footprintById,
             FootprintInterner interner, int[] scratchIds, long[] scratchAmounts) {
         if (!pattern.byproducts().isEmpty()) {
-            return null;
+            return 0;
         }
         var inputs = pattern.inputs();
         int inputCount = inputs.size();
         if (inputCount == 1) {
             CraftInput<K> input = inputs.get(0);
             if (input.returned() || input.remainder() != null
-                    || input.reusableStockSource() != null) return null;
-            Integer id = itemToId.get(input.key());
-            int fp = id == null ? 0 : footprintById[id.intValue()];
-            if (fp == 0) return null;
-            return interner.internSingle(pattern.outputAmount(), fp, input.amount());
+                    || input.reusableStockSource() != null) return 0;
+            int id = lookupId(itemToId, primitiveIds, input.key());
+            int fp = id < 0 ? 0 : footprintById[id];
+            if (fp == 0) return 0;
+            return interner.internSingleInt(pattern.outputAmount(), fp, input.amount());
         }
         if (inputCount <= scratchIds.length) {
-            return narrowMaterialFootprintIndexed(
-                    pattern, inputs, inputCount, itemToId, footprintById, interner, scratchIds, scratchAmounts);
+            return narrowMaterialFootprintIndexedInt(
+                    pattern, inputs, inputCount, itemToId, primitiveIds, footprintById, interner, scratchIds, scratchAmounts);
         }
-        return wideMaterialFootprintIndexed(pattern, inputs, itemToId, footprintById, interner);
+        return wideMaterialFootprintIndexedInt(pattern, inputs, itemToId, primitiveIds, footprintById, interner);
     }
 
-    private static <K> Integer narrowMaterialFootprintIndexed(
+    private static <K> int narrowMaterialFootprintIndexedInt(
             CraftPattern<K> pattern,
             List<CraftInput<K>> inputs,
             int inputCount,
             Map<K, Integer> itemToId,
+            boolean primitiveIds,
             int[] footprintById,
             FootprintInterner interner, int[] scratchIds, long[] scratchAmounts) {
         int size = 0;
         for (int slot = 0; slot < inputCount; slot++) {
             CraftInput<K> input = inputs.get(slot);
             if (input.returned() || input.remainder() != null
-                    || input.reusableStockSource() != null) return null;
-            Integer id = itemToId.get(input.key());
-            int fp = id == null ? 0 : footprintById[id.intValue()];
-            if (fp == 0) return null;
+                    || input.reusableStockSource() != null) return 0;
+            int id = lookupId(itemToId, primitiveIds, input.key());
+            int fp = id < 0 ? 0 : footprintById[id];
+            if (fp == 0) return 0;
             int at = 0;
             while (at < size && scratchIds[at] < fp) at++;
             if (at < size && scratchIds[at] == fp) {
-                if (Long.MAX_VALUE - scratchAmounts[at] < input.amount()) return null;
+                if (Long.MAX_VALUE - scratchAmounts[at] < input.amount()) return 0;
                 scratchAmounts[at] += input.amount();
             } else {
                 System.arraycopy(scratchIds, at, scratchIds, at + 1, size - at);
@@ -296,19 +310,20 @@ final class MaterialFootprintIndex {
             }
         }
         if (size == 1) {
-            return interner.internSingle(pattern.outputAmount(), scratchIds[0], scratchAmounts[0]);
+            return interner.internSingleInt(pattern.outputAmount(), scratchIds[0], scratchAmounts[0]);
         }
         if (size == 0) {
-            return interner.intern(new MaterialRecipe(pattern.outputAmount(), EMPTY_INTS, EMPTY_LONGS));
+            return interner.internInt(new MaterialRecipe(pattern.outputAmount(), EMPTY_INTS, EMPTY_LONGS));
         }
-        return interner.intern(new MaterialRecipe(pattern.outputAmount(),
+        return interner.internInt(new MaterialRecipe(pattern.outputAmount(),
                 Arrays.copyOf(scratchIds, size), Arrays.copyOf(scratchAmounts, size)));
     }
 
-    private static <K> Integer wideMaterialFootprintIndexed(
+    private static <K> int wideMaterialFootprintIndexedInt(
             CraftPattern<K> pattern,
             List<CraftInput<K>> inputs,
             Map<K, Integer> itemToId,
+            boolean primitiveIds,
             int[] footprintById,
             FootprintInterner interner) {
         Map<Integer, Long> amounts = new HashMap<>();
@@ -318,25 +333,25 @@ final class MaterialFootprintIndex {
             if ((++inputIndex & 255) == 0) PlanningCancellation.check();
             if (input.returned() || input.remainder() != null
                     || input.reusableStockSource() != null) {
-                return null;
+                return 0;
             }
-            Integer id = itemToId.get(input.key());
-            int fp = id == null ? 0 : footprintById[id.intValue()];
+            int id = lookupId(itemToId, primitiveIds, input.key());
+            int fp = id < 0 ? 0 : footprintById[id];
             if (fp == 0) {
-                return null;
+                return 0;
             }
             Integer fpBoxed = Integer.valueOf(fp);
             long previous = amounts.getOrDefault(fpBoxed, 0L);
             if (Long.MAX_VALUE - previous < input.amount()) {
-                return null;
+                return 0;
             }
             amounts.put(fpBoxed, previous + input.amount());
         }
         if (amounts.size() == 1) {
             Map.Entry<Integer, Long> only = amounts.entrySet().iterator().next();
-            return interner.internSingle(pattern.outputAmount(), only.getKey().intValue(), only.getValue().longValue());
+            return interner.internSingleInt(pattern.outputAmount(), only.getKey().intValue(), only.getValue().longValue());
         }
-        return internWideMulti(pattern.outputAmount(), amounts, inputIndex, interner);
+        return internWideMulti(pattern.outputAmount(), amounts, inputIndex, interner).intValue();
     }
 
     private static <K> Integer materialFootprint(
@@ -519,27 +534,32 @@ final class MaterialFootprintIndex {
             return nextId++;
         }
 
-        Integer allocateId() {
-            return Integer.valueOf(nextId++);
-        }
-
-        private Integer intern(Object shape) {
+        private int internInt(Object shape) {
             Integer existing = ids.get(shape);
             if (existing != null) {
-                return existing;
+                return existing.intValue();
             }
-            Integer id = allocateId();
-            ids.put(shape, id);
+            int id = nextId++;
+            ids.put(shape, Integer.valueOf(id));
             return id;
         }
 
-        private Integer internSingle(long outputAmount, int inputId, long inputAmount) {
+        private Integer intern(Object shape) {
+            return Integer.valueOf(internInt(shape));
+        }
+
+        private int internSingleInt(long outputAmount, int inputId, long inputAmount) {
             return singleTable.intern(outputAmount, inputId, inputAmount, this);
+        }
+
+        private Integer internSingle(long outputAmount, int inputId, long inputAmount) {
+            return Integer.valueOf(singleTable.intern(outputAmount, inputId, inputAmount, this));
         }
 
         Integer lookup(Object shape) {
             if (shape instanceof MaterialRecipe recipe && recipe.ids.length == 1) {
-                return singleTable.get(recipe.outputAmount, recipe.ids[0], recipe.amounts[0]);
+                int found = singleTable.get(recipe.outputAmount, recipe.ids[0], recipe.amounts[0]);
+                return found == 0 ? null : Integer.valueOf(found);
             }
             return ids.get(shape);
         }
@@ -551,7 +571,7 @@ final class MaterialFootprintIndex {
         private long[] outAmounts;
         private int[] inIds;
         private long[] inAmounts;
-        private Integer[] values;
+        private int[] values;
         private int size;
         private int resizeThreshold;
 
@@ -580,20 +600,20 @@ final class MaterialFootprintIndex {
             this.outAmounts = new long[capacity];
             this.inIds = new int[capacity];
             this.inAmounts = new long[capacity];
-            this.values = new Integer[capacity];
+            this.values = new int[capacity];
             this.resizeThreshold = (int) (((long) capacity * 2L) / 3L);
         }
 
-        Integer intern(long outputAmount, int inputId, long inputAmount, FootprintInterner owner) {
+        int intern(long outputAmount, int inputId, long inputAmount, FootprintInterner owner) {
             if (values == null) {
                 init(initialCapacity);
             }
             int mask = values.length - 1;
             int slot = mixHash(outputAmount, inputId, inputAmount) & mask;
             while (true) {
-                Integer existing = values[slot];
-                if (existing == null) {
-                    Integer id = owner.allocateId();
+                int existing = values[slot];
+                if (existing == 0) {
+                    int id = owner.allocateLeafId();
                     outAmounts[slot] = outputAmount;
                     inIds[slot] = inputId;
                     inAmounts[slot] = inputAmount;
@@ -612,16 +632,16 @@ final class MaterialFootprintIndex {
             }
         }
 
-        Integer get(long outputAmount, int inputId, long inputAmount) {
+        int get(long outputAmount, int inputId, long inputAmount) {
             if (values == null) {
-                return null;
+                return 0;
             }
             int mask = values.length - 1;
             int slot = mixHash(outputAmount, inputId, inputAmount) & mask;
             while (true) {
-                Integer existing = values[slot];
-                if (existing == null) {
-                    return null;
+                int existing = values[slot];
+                if (existing == 0) {
+                    return 0;
                 }
                 if (inIds[slot] == inputId
                         && outAmounts[slot] == outputAmount
@@ -636,15 +656,15 @@ final class MaterialFootprintIndex {
             long[] oldOut = outAmounts;
             int[] oldIn = inIds;
             long[] oldAmt = inAmounts;
-            Integer[] oldVal = values;
+            int[] oldVal = values;
             int newCap = oldVal.length << 1;
             init(newCap);
             int mask = newCap - 1;
             for (int i = 0; i < oldVal.length; i++) {
-                Integer v = oldVal[i];
-                if (v == null) continue;
+                int v = oldVal[i];
+                if (v == 0) continue;
                 int slot = mixHash(oldOut[i], oldIn[i], oldAmt[i]) & mask;
-                while (values[slot] != null) {
+                while (values[slot] != 0) {
                     slot = (slot + 1) & mask;
                 }
                 outAmounts[slot] = oldOut[i];

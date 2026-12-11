@@ -1,13 +1,17 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Consumer;
+
+import org.jetbrains.annotations.Nullable;
 
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.AEKeyType;
@@ -21,18 +25,20 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 
 /**
- * Calculation-local same-id demand. Each concrete member supplies whole input units through a
- * zero-cost edge. There is no copied group stock: strict and fuzzy consumers still draw from the
- * same physical resource. A real recipe therefore needs one group input, not a Cartesian product
- * of component variants or integer allocations of a large slot multiplier.
+ * Calculation-local input substitution groups (same-id closures and stateless fuzzy tag slots).
+ * Each concrete member supplies whole input units through a zero-cost edge. There is no copied
+ * group stock: strict and fuzzy consumers still draw from the same physical resource. A real
+ * recipe therefore needs one group input per slot, not a Cartesian product of substitutes or
+ * integer allocations of a large slot multiplier.
  */
 final class IdOnlyInputGroups {
-    private final Map<DemandKey, Group> groups = new HashMap<>();
+    private @Nullable Map<DemandKey, Group> groups;
+    private @Nullable Map<DemandKey, DemandKey> tagGroups;
 
     AEKey register(List<CraftInput<AEKey>> options, CraftGraph.Builder<AEKey> builder,
             Consumer<AEKey> discover, Runnable chargeWork) {
         CraftInput<AEKey> first = options.getFirst();
-        var proposed = new DemandKey(LateBoundOutputKey.physical(first.key()), first.amount());
+        var proposed = DemandKey.idOnly(LateBoundOutputKey.physical(first.key()), first.amount());
         for (var option : options) {
             if (option.returned() || option.remainder() != null || option.reusableStockSource() != null
                     || option.amount() != first.amount()
@@ -41,6 +47,7 @@ final class IdOnlyInputGroups {
                 return null;
             }
         }
+        if (groups == null) groups = new HashMap<>();
         Group group = groups.computeIfAbsent(proposed, key -> new Group(key, new LinkedHashSet<>()));
         for (var option : options) {
             chargeWork.run();
@@ -51,6 +58,41 @@ final class IdOnlyInputGroups {
             }
         }
         return group.key;
+    }
+
+    AEKey registerTagGroup(List<CraftInput<AEKey>> options, CraftGraph.Builder<AEKey> builder,
+            Consumer<AEKey> discover, Runnable chargeWork) {
+        if (options.size() <= 1) {
+            return null;
+        }
+        CraftInput<AEKey> first = options.getFirst();
+        long unitAmount = first.amount();
+        BigInteger exactUnit = first.exactAmount();
+        List<AEKey> members = new ArrayList<>(options.size());
+        for (int i = 0; i < options.size(); i++) {
+            CraftInput<AEKey> option = options.get(i);
+            if (option.returned() || option.remainder() != null || option.reusableStockSource() != null
+                    || option.amount() != unitAmount
+                    || !option.exactAmount().equals(exactUnit)
+                    || option.key() instanceof LateBoundOutputKey) {
+                return null;
+            }
+            members.add(option.key());
+        }
+        DemandKey proposed = DemandKey.tagGroup(List.copyOf(members), unitAmount);
+        if (tagGroups == null) tagGroups = new HashMap<>();
+        DemandKey existing = tagGroups.get(proposed);
+        if (existing != null) {
+            return existing;
+        }
+        tagGroups.put(proposed, proposed);
+        for (int i = 0; i < members.size(); i++) {
+            chargeWork.run();
+            AEKey member = members.get(i);
+            builder.pattern(CraftPattern.tagConversion(member, unitAmount, proposed, proposed));
+            discover.accept(member);
+        }
+        return proposed;
     }
 
     static boolean isGroup(AEKey key) {
@@ -71,6 +113,9 @@ final class IdOnlyInputGroups {
     }
 
     static ExactCraftPlan<AEKey> project(ExactCraftPlan<AEKey> plan) {
+        if (!hasGroup(plan)) {
+            return plan;
+        }
         Map<AEKey, BigInteger> missing = new LinkedHashMap<>();
         plan.missing().forEach((key, amount) -> {
             if (key instanceof DemandKey group) {
@@ -80,6 +125,19 @@ final class IdOnlyInputGroups {
         });
         return new ExactCraftPlan<>(realFirings(plan.firings()), plan.usedStock(), missing,
                 physicalDemand(plan.grossDemand()), plan.incomplete());
+    }
+
+    private static boolean hasGroup(ExactCraftPlan<AEKey> plan) {
+        for (CraftPattern<AEKey> pattern : plan.firings().keySet()) {
+            if (pattern.source() instanceof DemandKey) return true;
+        }
+        for (AEKey key : plan.missing().keySet()) {
+            if (key instanceof DemandKey) return true;
+        }
+        for (AEKey key : plan.grossDemand().keySet()) {
+            if (key instanceof DemandKey) return true;
+        }
+        return false;
     }
 
     private static <N> Map<CraftPattern<AEKey>, N> realFirings(Map<CraftPattern<AEKey>, N> firings) {
@@ -103,13 +161,33 @@ final class IdOnlyInputGroups {
 
     private static final class DemandKey extends AEKey {
         private final AEKey representative;
-        private final AEKey identity;
+        private final @Nullable AEKey identity;
+        private final @Nullable List<AEKey> members;
         private final long unitAmount;
+        private final int hash;
 
-        private DemandKey(AEKey representative, long unitAmount) {
+        private DemandKey(
+                AEKey representative,
+                @Nullable AEKey identity,
+                @Nullable List<AEKey> members,
+                long unitAmount,
+                int hash) {
             this.representative = representative;
-            this.identity = representative.dropSecondary();
+            this.identity = identity;
+            this.members = members;
             this.unitAmount = unitAmount;
+            this.hash = hash;
+        }
+
+        private static DemandKey idOnly(AEKey representative, long unitAmount) {
+            AEKey identity = representative.dropSecondary();
+            return new DemandKey(representative, identity, null, unitAmount,
+                    31 * identity.hashCode() + Long.hashCode(unitAmount));
+        }
+
+        private static DemandKey tagGroup(List<AEKey> members, long unitAmount) {
+            return new DemandKey(members.getFirst(), null, members, unitAmount,
+                    31 * members.hashCode() + Long.hashCode(unitAmount));
         }
 
         @Override public AEKeyType getType() { return representative.getType(); }
@@ -129,9 +207,15 @@ final class IdOnlyInputGroups {
         }
         @Override public boolean equals(Object other) {
             return other instanceof DemandKey group
-                    && unitAmount == group.unitAmount && identity.equals(group.identity);
+                    && unitAmount == group.unitAmount
+                    && Objects.equals(identity, group.identity)
+                    && Objects.equals(members, group.members);
         }
-        @Override public int hashCode() { return 31 * identity.hashCode() + Long.hashCode(unitAmount); }
-        @Override public String toString() { return "id-only(" + identity + ", unit=" + unitAmount + ")"; }
+        @Override public int hashCode() { return hash; }
+        @Override public String toString() {
+            return members == null
+                    ? "id-only(" + identity + ", unit=" + unitAmount + ")"
+                    : "tag-group(" + members + ", unit=" + unitAmount + ")";
+        }
     }
 }

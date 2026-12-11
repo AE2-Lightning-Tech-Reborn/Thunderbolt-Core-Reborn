@@ -283,7 +283,7 @@ class DeterministicOrdinaryDagFastPathTest {
     }
 
     @Test
-    void exactDiagnosticForcesFullPreparationAfterFastPathSuccess() throws Exception {
+    void exactDiagnosticReusesFastPathAndMatchesFullPreparation() throws Exception {
         CraftGraph.Builder<String> builder = CraftGraph.builder();
         for (int layer = 0; layer < 5; layer++) {
             builder.pattern(new CraftPattern<>(
@@ -299,14 +299,17 @@ class DeterministicOrdinaryDagFastPathTest {
 
         BigInteger huge = BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE);
         var exactFromFastSession = CraftPlannerV2.planExactDiagnostic(graph, "L0", huge, session, Set.of());
-        var exactFromFreshSession = CraftPlannerV2.planExactDiagnostic(
-                graph, "L0", huge, new CraftPlannerV2.PlanningSession<>(), Set.of());
+        var forcedFullSession = new CraftPlannerV2.PlanningSession<String>();
+        forcedFullSession.requireFullPreparation = true;
+        var exactFromFullSession = CraftPlannerV2.planExactDiagnostic(
+                graph, "L0", huge, forcedFullSession, Set.of());
 
-        assertFalse(preparedMap(session).isEmpty(), "planExactDiagnostic must compile full PreparedGraph");
-        assertEquals(exactFromFreshSession.firings(), exactFromFastSession.firings());
-        assertEquals(exactFromFreshSession.usedStock(), exactFromFastSession.usedStock());
-        assertEquals(exactFromFreshSession.missing(), exactFromFastSession.missing());
-        assertEquals(exactFromFreshSession.grossDemand(), exactFromFastSession.grossDemand());
+        assertTrue(preparedMap(session).isEmpty(), "ordinary DAG exact diagnostic reuses deterministic fast path");
+        assertFalse(preparedMap(forcedFullSession).isEmpty());
+        assertEquals(exactFromFullSession.firings(), exactFromFastSession.firings());
+        assertEquals(exactFromFullSession.usedStock(), exactFromFastSession.usedStock());
+        assertEquals(exactFromFullSession.missing(), exactFromFastSession.missing());
+        assertEquals(exactFromFullSession.grossDemand(), exactFromFastSession.grossDemand());
         assertEquals(5, exactFromFastSession.firings().size());
         assertTrue(exactFromFastSession.missing().containsKey("L5"));
     }
@@ -417,7 +420,15 @@ class DeterministicOrdinaryDagFastPathTest {
 
         var exact = CraftPlannerV2.planExactDiagnostic(graph, "andesite",
                 BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE), session, Set.of());
-        assertFalse(preparedMap(session).isEmpty());
+        var fullExactSession = new CraftPlannerV2.PlanningSession<String>();
+        fullExactSession.requireFullPreparation = true;
+        var fullExact = CraftPlannerV2.planExactDiagnostic(graph, "andesite",
+                BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE), fullExactSession, Set.of());
+        assertTrue(preparedMap(session).isEmpty());
+        assertFalse(preparedMap(fullExactSession).isEmpty());
+        assertEquals(fullExact.missing(), exact.missing());
+        assertEquals(fullExact.usedStock(), exact.usedStock());
+        assertEquals(fullExact.firings(), exact.firings());
         assertFalse(exact.missing().isEmpty());
     }
 
@@ -539,11 +550,31 @@ class DeterministicOrdinaryDagFastPathTest {
                 .stock("A", 10).build();
         assertNull(PrimaryInputIndex.scanReachable(twoCycle, "T", 10_000).deterministicOrdinaryDag());
 
-        // 3. Byproduct pattern
-        CraftGraph<String> withBp = CraftGraph.<String>builder()
+        // 3. Isolated byproduct is admitted; consumed, target-matching, or primary-output-matching byproducts are rejected
+        CraftGraph<String> withIsoBp = CraftGraph.<String>builder()
                 .pattern("T", 1, List.of(CraftInput.of("raw", 1)), List.of(CraftOutput.of("bp", 1)))
                 .stock("raw", 10).build();
-        assertNull(PrimaryInputIndex.scanReachable(withBp, "T", 10_000).deterministicOrdinaryDag());
+        assertNotNull(PrimaryInputIndex.scanReachable(withIsoBp, "T", 10_000).deterministicOrdinaryDag());
+        assertPlansEqual(planForcingFull(withIsoBp, "T", 3).plan(),
+                CraftPlannerV2.planDetailed(withIsoBp, "T", 3).plan());
+
+        CraftGraph<String> withConsumedBp = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("raw", 1)), List.of(CraftOutput.of("B", 1)))
+                .stock("raw", 10).build();
+        assertNull(PrimaryInputIndex.scanReachable(withConsumedBp, "T", 10_000).deterministicOrdinaryDag());
+
+        CraftGraph<String> withTargetBp = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("raw", 1)), List.of(CraftOutput.of("T", 1)))
+                .stock("raw", 10).build();
+        assertNull(PrimaryInputIndex.scanReachable(withTargetBp, "T", 10_000).deterministicOrdinaryDag());
+
+        CraftGraph<String> withOutputBp = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("raw1", 1)), List.of(CraftOutput.of("B", 1)))
+                .pattern("B", 1, List.of(CraftInput.of("raw2", 1)))
+                .stock("raw1", 10).stock("raw2", 10).build();
+        assertNull(PrimaryInputIndex.scanReachable(withOutputBp, "T", 10_000).deterministicOrdinaryDag());
 
         // 4. Virtual tag conversion
         CraftGraph<String> withTag = CraftGraph.<String>builder()
@@ -559,16 +590,134 @@ class DeterministicOrdinaryDagFastPathTest {
         CraftGraph<String> slotGraph = CraftGraph.<String>builder().pattern(withSlots).stock("raw", 10).build();
         assertNull(PrimaryInputIndex.scanReachable(slotGraph, "T", 10_000).deterministicOrdinaryDag());
 
-        // 6. Stateful inputs (returned / finiteUse / private host)
+        // 6. Simple infinite-use catalyst is admitted when pure; finiteUse, private host, remainder,
+        //    self-returned, or mixed normal+catalyst roles are rejected
+        CraftGraph<String> pureCatalyst = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.returned("mold", 1)))
+                .stock("mold", 1).build();
+        assertNotNull(PrimaryInputIndex.scanReachable(pureCatalyst, "T", 10_000).deterministicOrdinaryDag());
+        assertPlansEqual(planForcingFull(pureCatalyst, "T", 5).plan(),
+                CraftPlannerV2.planDetailed(pureCatalyst, "T", 5).plan());
+
         var host = new ReusableStockSource("h", "p");
         for (CraftInput<String> input : List.of(
-                CraftInput.returned("raw", 1),
                 CraftInput.finiteUse("raw", 1, 4),
-                CraftInput.returnedFrom("raw", 1, host))) {
+                CraftInput.returnedFrom("raw", 1, host),
+                CraftInput.consumedReturning("bucket", 1, "empty_bucket"),
+                CraftInput.returned("T", 1))) {
             CraftGraph<String> g = CraftGraph.<String>builder()
-                    .pattern("T", 1, List.of(input)).stock("raw", 10).build();
+                    .pattern("T", 1, List.of(input)).stock("raw", 10).stock("bucket", 10).stock("T", 0).build();
             assertNull(PrimaryInputIndex.scanReachable(g, "T", 10_000).deterministicOrdinaryDag());
         }
+        CraftGraph<String> mixedCatalystRole = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("mold", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("raw", 1), CraftInput.returned("mold", 1)))
+                .stock("raw", 10).stock("mold", 10).build();
+        assertNull(PrimaryInputIndex.scanReachable(mixedCatalystRole, "T", 10_000).deterministicOrdinaryDag());
+    }
+
+    @Test
+    void expandedFastPathMatchesFullAcrossByproductsCatalystsAndMultiDirectStock() throws Exception {
+        // 1. Multi-layer isolated byproduct chain (feasible, partial stock, shortage, and exact BigInteger)
+        CraftGraph<String> bpChain = CraftGraph.<String>builder()
+                .pattern("B0", 1, List.of(CraftInput.of("B1", 2)), List.of(CraftOutput.of("waste0", 1)))
+                .pattern("B1", 2, List.of(CraftInput.of("B2", 3)), List.of(CraftOutput.of("waste1", 2)))
+                .pattern("B2", 1, List.of(CraftInput.of("raw", 2)), List.of(CraftOutput.of("waste2", 1)))
+                .stock("B1", 3)
+                .stock("raw", 20)
+                .build();
+        var bpSession = new CraftPlannerV2.PlanningSession<String>();
+        var bpFast = CraftPlannerV2.planDetailed(bpChain, "B0", 5, bpSession);
+        assertTrue(preparedMap(bpSession).isEmpty(), "isolated byproduct DAG must stay on fast path");
+        assertPlansEqual(planForcingFull(bpChain, "B0", 5).plan(), bpFast.plan());
+
+        var bpShort = CraftPlannerV2.planDetailed(bpChain, "B0", 50, new CraftPlannerV2.PlanningSession<>());
+        assertPlansEqual(planForcingFull(bpChain, "B0", 50).plan(), bpShort.plan());
+
+        // 2. Shared pure catalyst across multiple recipes (max reserve semantics + craftable catalyst + shortage)
+        CraftGraph<String> sharedCatalyst = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 2), CraftInput.returned("mold", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("raw", 3), CraftInput.returned("mold", 3)))
+                .pattern("mold", 1, List.of(CraftInput.of("steel", 4)))
+                .stock("raw", 60)
+                .stock("mold", 1)
+                .stock("steel", 12)
+                .build();
+        var catSession = new CraftPlannerV2.PlanningSession<String>();
+        var catFast = CraftPlannerV2.planDetailed(sharedCatalyst, "T", 7, catSession);
+        assertTrue(preparedMap(catSession).isEmpty(), "shared pure catalyst DAG must stay on fast path");
+        assertTrue(catFast.plan().feasible());
+        assertEquals(3L, catFast.plan().grossDemand().get("mold"));
+        assertEquals(1L, catFast.plan().usedStock().get("mold"));
+        assertEquals(8L, catFast.plan().usedStock().get("steel"));
+        assertPlansEqual(planForcingFull(sharedCatalyst, "T", 7).plan(), catFast.plan());
+
+        CraftGraph<String> shortCatalyst = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 2), CraftInput.returned("mold", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("raw", 3), CraftInput.returned("mold", 3)))
+                .stock("raw", 60)
+                .stock("mold", 1)
+                .build();
+        var catShortFast = CraftPlannerV2.planDetailed(shortCatalyst, "T", 7);
+        assertPlansEqual(planForcingFull(shortCatalyst, "T", 7).plan(), catShortFast.plan());
+        assertEquals(2L, catShortFast.plan().missing().get("mold"));
+
+        // 3. Super-long exact diagnostic with shared pure catalyst matches forced full diagnostic
+        BigInteger huge = BigInteger.ONE.shiftLeft(63).add(BigInteger.valueOf(11));
+        CraftGraph<String> bigCat = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("A", 2), CraftInput.returned("mold", 2)))
+                .pattern("A", 1, List.of(CraftInput.of("raw", 3), CraftInput.returned("mold", 5)))
+                .stockExact("raw", huge.multiply(BigInteger.TEN))
+                .stockExact("mold", BigInteger.valueOf(5))
+                .build();
+        var bigFastSession = new CraftPlannerV2.PlanningSession<String>();
+        var bigFast = CraftPlannerV2.planExactDiagnostic(bigCat, "T", huge, bigFastSession, Set.of());
+        assertTrue(preparedMap(bigFastSession).isEmpty());
+        var bigFullSession = new CraftPlannerV2.PlanningSession<String>();
+        bigFullSession.requireFullPreparation = true;
+        var bigFull = CraftPlannerV2.planExactDiagnostic(bigCat, "T", huge, bigFullSession, Set.of());
+        assertEquals(bigFull.firings(), bigFast.firings());
+        assertEquals(bigFull.usedStock(), bigFast.usedStock());
+        assertEquals(bigFull.missing(), bigFast.missing());
+        assertEquals(bigFull.grossDemand(), bigFast.grossDemand());
+
+        // 4. Multi-input direct stock early exit (including partial target stock, catalyst, duplicate slot fallback, miss fallback)
+        CraftGraph<String> multiDirect = CraftGraph.<String>builder()
+                .pattern("M", 2, List.of(
+                        CraftInput.of("C1", 3),
+                        CraftInput.of("C2", 2),
+                        CraftInput.of("C3", 1),
+                        CraftInput.returned("die", 1)),
+                        List.of(CraftOutput.of("scrap", 1)))
+                .pattern("C1", 1, List.of(CraftInput.of("raw1", 4)))
+                .pattern("C2", 1, List.of(CraftInput.of("raw2", 4)))
+                .pattern("C3", 1, List.of(CraftInput.of("raw3", 4)))
+                .stock("M", 3)
+                .stock("C1", 100)
+                .stock("C2", 100)
+                .stock("C3", 100)
+                .stock("die", 1)
+                .stock("raw1", 500)
+                .stock("raw2", 500)
+                .stock("raw3", 500)
+                .build();
+        var mdSession = new CraftPlannerV2.PlanningSession<String>();
+        var mdFast = CraftPlannerV2.planDetailed(multiDirect, "M", 10, mdSession);
+        assertTrue(preparedMap(mdSession).isEmpty());
+        assertPlansEqual(planForcingFull(multiDirect, "M", 10).plan(), mdFast.plan());
+
+        // Partial direct miss falls back cleanly to full fast-path sweep
+        var mdMiss = CraftPlannerV2.planDetailed(multiDirect, "M", 100, new CraftPlannerV2.PlanningSession<>());
+        assertPlansEqual(planForcingFull(multiDirect, "M", 100).plan(), mdMiss.plan());
+
+        // Duplicate input slot in root pattern falls back cleanly without undercounting
+        CraftGraph<String> dupSlots = CraftGraph.<String>builder()
+                .pattern("D", 1, List.of(CraftInput.of("ingot", 2), CraftInput.of("ingot", 3)))
+                .stock("ingot", 10).build();
+        assertPlansEqual(planForcingFull(dupSlots, "D", 2).plan(),
+                CraftPlannerV2.planDetailed(dupSlots, "D", 2).plan());
+        assertPlansEqual(planForcingFull(dupSlots, "D", 3).plan(),
+                CraftPlannerV2.planDetailed(dupSlots, "D", 3).plan());
     }
 
     @Test

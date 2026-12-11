@@ -15,25 +15,139 @@ final class BigExecutionRecovery {
 
     static <K> Optional<BigCraftingPlanner.Result<K>> recover(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
-        return CraftPlannerV2.findExactExecutionTemplate(graph, target, amount, stock)
+        long started = System.nanoTime();
+        var direct = CraftPlannerV2.findExactExecutionTemplate(graph, target, amount, stock)
                 .flatMap(template -> fromTemplate(graph, target, amount, stock, template));
+        if (direct.isPresent()) return direct;
+
+        // Avoid repeating multi-second whole-pack template searches on huge graphs.
+        long firstElapsed = Math.max(0L, System.nanoTime() - started);
+        if (firstElapsed > 1_500_000_000L) {
+            return Optional.empty();
+        }
+
+        long inferredBatch = CraftPlannerV2.inferExactTemplateBatch(graph, target);
+        if (inferredBatch > 1L) {
+            var scaled = recoverScaledBatch(graph, target, amount, stock, inferredBatch, false);
+            if (scaled.isPresent()) return scaled;
+            if (System.nanoTime() - started < 2_000_000_000L) {
+                scaled = recoverScaledBatch(graph, target, amount, stock, inferredBatch, true);
+                if (scaled.isPresent()) return scaled;
+            }
+        }
+        if (System.nanoTime() - started < 2_000_000_000L) {
+            var unitQuota = recoverScaledBatch(graph, target, amount, stock, 1L, false);
+            if (unitQuota.isPresent()) return unitQuota;
+        }
+        return Optional.empty();
     }
 
     static <K> Optional<BigCraftingPlanner.Result<K>> fromTemplate(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
             CraftPlan<K> template) {
-        var counts = new IdentityHashMap<CraftPattern<K>, BigInteger>();
-        template.firings().forEach((pattern, times) -> counts.put(pattern, BigInteger.valueOf(times)));
-        var supplied = new LinkedHashMap<K, BigInteger>(stock);
-        supplied.remove(target);
-        closeSeeds(counts, graph, supplied, amount);
-        var certified = BigExecutionProgram.certify(counts, supplied);
+        var certified = certifyTemplate(graph, target, amount, stock, template);
         if (certified.isEmpty()) return Optional.empty();
+        var supplied = suppliedStock(stock, target);
         BigInteger output = certified.get().delta().getOrDefault(target, ZERO);
         if (output.signum() <= 0) return Optional.empty();
         BigInteger repetitions = amount.subtract(ONE).divide(output).add(ONE);
+        var repeatedRaw = repeatAsRawBlock(certified.get(), repetitions);
+        if (repeatedRaw.isEmpty()) return Optional.empty();
+        return assembleVerifiedRawResult(List.of(repeatedRaw.get()), target, amount, supplied);
+    }
+
+    /**
+     * Plans a {@code batchAmount}-unit main block repeated {@code floor(amount / batchOutput)} times
+     * under exact per-batch stock quotas, then covers any positive remainder with a tail block from
+     * residual exact inventory. Final acceptance verifies the assembled blocks against original stock.
+     */
+    private static <K> Optional<BigCraftingPlanner.Result<K>> recoverScaledBatch(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
+            long batchAmount, boolean keepSubBatchSeeds) {
+        var templateOpt = CraftPlannerV2.findScaledExactExecutionTemplate(
+                graph, target, amount, batchAmount, stock, keepSubBatchSeeds);
+        if (templateOpt.isEmpty()) return Optional.empty();
+        var supplied = suppliedStock(stock, target);
+        var certifiedMain = certifyTemplate(graph, target, amount, stock, templateOpt.get());
+        if (certifiedMain.isEmpty()) return Optional.empty();
+        var mainProgram = certifiedMain.get();
+        BigInteger mainOut = mainProgram.delta().getOrDefault(target, ZERO);
+        if (mainOut.signum() <= 0) return Optional.empty();
+
+        BigInteger[] divRem = amount.divideAndRemainder(mainOut);
+        BigInteger fullReps = divRem[0];
+        BigInteger remainder = divRem[1];
+        if (remainder.signum() == 0) {
+            var rawOpt = repeatAsRawBlock(mainProgram, fullReps);
+            if (rawOpt.isEmpty()) return Optional.empty();
+            return assembleVerifiedRawResult(List.of(rawOpt.get()), target, amount, supplied);
+        }
+        // First check if simply rounding up by 1 batch fits original exact stock.
+        BigInteger ceilReps = fullReps.add(ONE);
+        var ceilRawOpt = repeatAsRawBlock(mainProgram, ceilReps);
+        if (ceilRawOpt.isPresent()) {
+            var rounded = assembleVerifiedRawResult(List.of(ceilRawOpt.get()), target, amount, supplied);
+            if (rounded.isPresent()) return rounded;
+        }
+        if (fullReps.signum() == 0 || remainder.compareTo(BigInteger.valueOf(Sat.SAT - 1)) > 0) {
+            return Optional.empty();
+        }
+        var mainRawOpt = repeatAsRawBlock(mainProgram, fullReps);
+        if (mainRawOpt.isEmpty()) return Optional.empty();
+        var mainProgramRepeated = BigExecutionProgram.ofRaw(List.of(mainRawOpt.get()));
+        for (var entry : mainProgramRepeated.required().entrySet()) {
+            PlanningCancellation.check();
+            if (entry.getValue().compareTo(supplied.getOrDefault(entry.getKey(), ZERO)) > 0) {
+                return Optional.empty();
+            }
+        }
+
+        // Compute residual exact stock after executing the main block, then plan the exact tail.
+        var residualStock = new LinkedHashMap<K, BigInteger>(supplied);
+        BigExecutionProgram.apply(residualStock, mainProgramRepeated.delta(), ONE);
+        residualStock.remove(target);
+
+        long remLong = remainder.longValueExact();
+        var tailPlanOpt = CraftPlannerV2.findResidualExactPlan(graph, target, remLong, residualStock);
+        if (tailPlanOpt.isEmpty()) return Optional.empty();
+        var certifiedTail = certifyTemplate(graph, target, remainder, residualStock, tailPlanOpt.get());
+        if (certifiedTail.isEmpty()) return Optional.empty();
+
+        var rawBlocks = new ArrayList<BigExecutionProgram.PendingBlock<K>>(
+                1 + certifiedTail.get().blocks().size());
+        rawBlocks.add(mainRawOpt.get());
+        for (var tb : certifiedTail.get().blocks()) {
+            rawBlocks.add(new BigExecutionProgram.PendingBlock<>(tb.steps(), tb.repetitions()));
+        }
+        return assembleVerifiedRawResult(rawBlocks, target, amount, supplied);
+    }
+
+    private static <K> Optional<BigExecutionProgram<K>> certifyTemplate(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
+            CraftPlan<K> template) {
+        var counts = new IdentityHashMap<CraftPattern<K>, BigInteger>();
+        template.firings().forEach((pattern, times) -> counts.put(pattern, BigInteger.valueOf(times)));
+        var supplied = suppliedStock(stock, target);
+        closeSeeds(counts, graph, supplied, amount);
+        return BigExecutionProgram.certify(counts, supplied);
+    }
+
+    private static <K> Map<K, BigInteger> suppliedStock(Map<K, BigInteger> stock, K target) {
+        var supplied = new LinkedHashMap<K, BigInteger>(stock);
+        supplied.remove(target);
+        return supplied;
+    }
+
+    private static <K> Optional<BigExecutionProgram.PendingBlock<K>> repeatAsRawBlock(
+            BigExecutionProgram<K> certified, BigInteger repetitions) {
+        var blocks = certified.blocks();
+        if (blocks.size() == 1) {
+            var only = blocks.getFirst();
+            return Optional.of(new BigExecutionProgram.PendingBlock<>(
+                    only.steps(), only.repetitions().multiply(repetitions)));
+        }
         var steps = new ArrayList<BigExecutionProgram.Step<K>>();
-        for (var block : certified.get().blocks()) {
+        for (var block : blocks) {
             int room = (MAX_TEMPLATE_STEPS - steps.size()) / block.steps().size();
             if (block.repetitions().compareTo(BigInteger.valueOf(room)) > 0) return Optional.empty();
             for (int repeat = block.repetitions().intValueExact(); repeat > 0; repeat--) {
@@ -41,7 +155,13 @@ final class BigExecutionRecovery {
                 steps.addAll(block.steps());
             }
         }
-        var program = BigExecutionProgram.of(List.of(BigExecutionProgram.block(steps, repetitions)));
+        return Optional.of(new BigExecutionProgram.PendingBlock<>(steps, repetitions));
+    }
+
+    private static <K> Optional<BigCraftingPlanner.Result<K>> assembleVerifiedRawResult(
+            List<BigExecutionProgram.PendingBlock<K>> rawBlocks, K target, BigInteger amount,
+            Map<K, BigInteger> supplied) {
+        var program = BigExecutionProgram.ofRaw(rawBlocks);
         for (var entry : program.required().entrySet()) {
             PlanningCancellation.check();
             if (entry.getValue().compareTo(supplied.getOrDefault(entry.getKey(), ZERO)) > 0) {
@@ -53,8 +173,11 @@ final class BigExecutionRecovery {
             return Optional.empty();
         }
         var firings = new IdentityHashMap<CraftPattern<K>, BigInteger>();
-        for (var step : steps) {
-            firings.merge(step.recipe(), step.copies().multiply(repetitions), BigInteger::add);
+        for (var block : program.blocks()) {
+            BigInteger reps = block.repetitions();
+            for (var step : block.steps()) {
+                firings.merge(step.recipe(), step.copies().multiply(reps), BigInteger::add);
+            }
         }
         var gross = new HashMap<K, BigInteger>();
         gross.put(target, amount);

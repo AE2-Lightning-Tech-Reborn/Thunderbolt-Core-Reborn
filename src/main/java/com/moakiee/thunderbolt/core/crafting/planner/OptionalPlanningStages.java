@@ -73,9 +73,11 @@ final class OptionalPlanningStages {
                 || amount >= Sat.SAT
                 || session.consumptionOptimizationProbes >= probeLimit)
             return initial;
-        // Fixed ordinary chains need no optional scan or second planning pass.
+        // Fixed ordinary chains (and active plans whose touched closure has no alternatives or byproducts)
+        // need no optional scan or second planning pass.
         if (initial.diagnostics().contendedOutputs() == 0) return initial;
         if (initial.plan() == session.conservativeRingOptimalPlan) return initial;
+        if (!hasActiveAlternativeRoute(graph, initial.plan())) return initial;
         long remaining = PlanningCancellation.remainingNanos(Long.MAX_VALUE);
         long reserve = Math.max(FeasibleConsumptionOptimizer.EXPORT_RESERVE_NANOS, remaining / 10);
         long allowance = Math.min(FeasibleConsumptionOptimizer.MAX_NANOS - session.consumptionOptimizationNanos,
@@ -153,6 +155,14 @@ final class OptionalPlanningStages {
         return new PlanningResult<>(optimized.plan(), initial.diagnostics().withConsumptionOptimization(
                 probes, improvements, System.nanoTime() - optimizationStarted,
                 System.nanoTime() - started));
+    }
+
+    static <K> boolean hasActiveAlternativeRoute(CraftGraph<K> graph, CraftPlan<K> plan) {
+        if (graph.hasByproducts()) return true;
+        for (K key : plan.grossDemand().keySet()) {
+            if (graph.patternsFor(key).size() > 1) return true;
+        }
+        return false;
     }
 
     static <K> boolean canSkipGeneralOptimization(CraftGraph<K> graph, K target,

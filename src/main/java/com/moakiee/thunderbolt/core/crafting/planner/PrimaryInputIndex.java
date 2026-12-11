@@ -24,6 +24,7 @@ final class PrimaryInputIndex<K> {
 
     final List<K> keys;
     final Map<K, Integer> keyIds;
+    final boolean primitiveKeyIds;
     final int[] distances;
     final int patternCount;
     final int inputCount;
@@ -35,7 +36,8 @@ final class PrimaryInputIndex<K> {
 
     /**
      * Read-only topological snapshot for an acyclic, single-route ordinary DAG (no alternative
-     * routes, no stateful inputs, no byproducts, no execution slots, and no virtual tag edges).
+     * routes, no execution slots, no virtual tag edges; permits isolated unconsumed byproducts and
+     * pure infinite-use catalysts that never mix with normal consumption or the target).
      * When all edges go to strictly deeper BFS layers, {@code topoOrder} is {@code null} and BFS
      * index order {@code 0..keys.length-1} is already a valid topological order.
      */
@@ -49,25 +51,38 @@ final class PrimaryInputIndex<K> {
         final int[] inputStarts;
         final int[] inputKeyIds;
         final int[] topoOrder;
-        final int patternCount;
+        /** Low 30 bits store patternCount; bits 30..31 store catalystMode (0=none, 1=independent, 2=shared). */
+        final int patternCountAndFlags;
         final int inputCount;
 
         @SuppressWarnings("unchecked")
         DeterministicOrdinaryDag(Object[] keys, CraftPattern<?>[] patterns,
                 int[] inputStarts, int[] inputKeyIds, int[] topoOrder,
-                int patternCount, int inputCount) {
+                int patternCount, int inputCount, int catalystMode) {
             this.keys = keys;
             this.patterns = (CraftPattern<K>[]) patterns;
             this.inputStarts = inputStarts;
             this.inputKeyIds = inputKeyIds;
             this.topoOrder = topoOrder;
-            this.patternCount = patternCount;
+            this.patternCountAndFlags = (patternCount & 0x3FFF_FFFF) | (catalystMode << 30);
             this.inputCount = inputCount;
+        }
+
+        int patternCount() {
+            return patternCountAndFlags & 0x3FFF_FFFF;
+        }
+
+        boolean hasSimpleCatalysts() {
+            return (patternCountAndFlags >>> 30) != 0;
+        }
+
+        boolean hasSharedSimpleCatalysts() {
+            return (patternCountAndFlags >>> 30) == 2;
         }
 
         static <K> DeterministicOrdinaryDag<K> singleLeaf(K target) {
             return new DeterministicOrdinaryDag<>(
-                    new Object[] {target}, LEAF_PATTERNS, LEAF_INPUT_STARTS, EMPTY_INTS, null, 0, 0);
+                    new Object[] {target}, LEAF_PATTERNS, LEAF_INPUT_STARTS, EMPTY_INTS, null, 0, 0, 0);
         }
     }
 
@@ -79,11 +94,12 @@ final class PrimaryInputIndex<K> {
         }
     }
 
-    private PrimaryInputIndex(List<K> keys, Map<K, Integer> keyIds, int[] distances,
+    private PrimaryInputIndex(List<K> keys, Map<K, Integer> keyIds, boolean primitiveKeyIds, int[] distances,
             int patternCount, int inputCount, int[] patternStarts, int[] inputStarts, int[] inputKeys,
             boolean hasStatefulInputs) {
         this.keys = keys;
         this.keyIds = keyIds;
+        this.primitiveKeyIds = primitiveKeyIds;
         this.distances = distances;
         this.patternCount = patternCount;
         this.inputCount = inputCount;
@@ -91,6 +107,12 @@ final class PrimaryInputIndex<K> {
         this.inputStarts = inputStarts;
         this.inputKeys = inputKeys;
         this.hasStatefulInputs = hasStatefulInputs;
+    }
+
+    int keyId(K key) {
+        if (primitiveKeyIds) return PrimitiveMapOps.getKeyId(keyIds, key);
+        Integer id = keyIds.get(key);
+        return id == null ? -1 : id.intValue();
     }
 
     int[] output() {
@@ -108,7 +130,7 @@ final class PrimaryInputIndex<K> {
     Map<K, Integer> distancesMap() {
         Map<K, Integer> view = distancesMap;
         if (view == null) {
-            view = new DistanceMap<>(keys, keyIds, distances);
+            view = new DistanceMap<>(keys, keyIds, primitiveKeyIds, distances);
             distancesMap = view;
         }
         return view;
@@ -140,23 +162,21 @@ final class PrimaryInputIndex<K> {
                     : new EntryScan<>(1, 0, 0, 0, Map.of(target, 0), null,
                             DeterministicOrdinaryDag.singleLeaf(target));
         }
-        var keyIds = new HashMap<K, Integer>();
+        HashMap<K, Integer> keyIds = new HashMap<>();
         var keys = new ArrayList<K>(16);
         var dists = new IntBuffer(16);
         keyIds.put(target, 0);
         keys.add(target);
         dists.add(0);
 
-        boolean recording = false;
         boolean hasNonForward = false;
         boolean hasStateful = false;
         boolean deterministicDag = rootRoutes.size() <= 1;
+        boolean fastHasSimpleCatalysts = false;
+        ArrayList<K> fastByproducts = null;
         CraftPattern<?>[] singlePatterns = deterministicDag ? new CraftPattern<?>[16] : null;
         IntBuffer fastInputStarts = deterministicDag ? new IntBuffer(16) : null;
         IntBuffer fastInputKeys = deterministicDag ? new IntBuffer(16) : null;
-        IntBuffer patternStarts = null;
-        IntBuffer inputStarts = null;
-        IntBuffer inputKeys = null;
         long work = 0L;
         int patCount = 0;
         int inCount = 0;
@@ -167,7 +187,6 @@ final class PrimaryInputIndex<K> {
             int curDist = dists.data[k];
             int nextDist = curDist + 1;
             if (++work > maxWork) return EntryScan.overLimit(maxWork);
-            if (recording) patternStarts.add(patCount);
             if (deterministicDag) fastInputStarts.add(fastInputKeys.size);
             List<CraftPattern<K>> routes = k == 0 ? rootRoutes : graph.patternsFor(keys.get(k));
             int rLen = routes.size();
@@ -179,13 +198,18 @@ final class PrimaryInputIndex<K> {
                     fastInputKeys = null;
                 } else if (rLen == 1) {
                     CraftPattern<K> only = routes.get(0);
-                    if (only.hasStatefulInputs() || !only.byproducts().isEmpty()
-                            || !only.executionSlots().isEmpty() || only.executionCost() <= 0) {
+                    boolean stateful = only.hasStatefulInputs();
+                    if (!only.executionSlots().isEmpty() || only.executionCost() <= 0
+                            || (stateful && !onlySimpleCatalysts(only))) {
                         deterministicDag = false;
                         singlePatterns = null;
                         fastInputStarts = null;
                         fastInputKeys = null;
                     } else {
+                        if (stateful) fastHasSimpleCatalysts = true;
+                        if (!only.byproducts().isEmpty()) {
+                            fastByproducts = collectByproductKeys(fastByproducts, only.byproducts());
+                        }
                         if (k >= singlePatterns.length) {
                             singlePatterns = Arrays.copyOf(
                                     singlePatterns, Math.max(k + 1, Math.multiplyExact(singlePatterns.length, 2)));
@@ -199,7 +223,6 @@ final class PrimaryInputIndex<K> {
                 if (++work > maxWork) return EntryScan.overLimit(maxWork);
                 if ((patCount & 1023) == 0) PlanningCancellation.check();
                 if (!hasStateful && pattern.hasStatefulInputs()) hasStateful = true;
-                if (recording) inputStarts.add(inCount);
                 List<CraftInput<K>> inputs = pattern.inputs();
                 int iLen = inputs.size();
                 for (int slot = 0; slot < iLen; slot++) {
@@ -220,7 +243,6 @@ final class PrimaryInputIndex<K> {
                     if (deterministicDag) {
                         fastInputKeys.add(id);
                     }
-                    if (recording) inputKeys.add(id);
                 }
                 patCount++;
                 inCount += iLen;
@@ -231,12 +253,14 @@ final class PrimaryInputIndex<K> {
                     if (work > maxWork) return EntryScan.overLimit(maxWork);
                 }
             }
-            if (!recording && hasNonForward && work > INDEX_MIN_WORK) {
-                patternStarts = new IntBuffer(Math.max(64, keys.size() + 1));
-                inputStarts = new IntBuffer(Math.max(64, patCount + 1));
-                inputKeys = new IntBuffer(Math.max(64, inCount));
-                backfillPrefix(graph, keys, keyIds, k, patternStarts, inputStarts, inputKeys);
-                recording = true;
+            if (!deterministicDag && work > INDEX_MIN_WORK) {
+                Map<K, Integer> primitiveMap = PrimitiveMapOps.upgradeKeyIdMap(keyIds, Math.max(64, keys.size() * 2));
+                IntBuffer patternStarts = new IntBuffer(Math.max(64, keys.size() + 1));
+                IntBuffer inputStarts = new IntBuffer(Math.max(64, patCount + 1));
+                IntBuffer inputKeys = new IntBuffer(Math.max(64, inCount));
+                backfillPrefix(graph, keys, primitiveMap, true, k, patternStarts, inputStarts, inputKeys);
+                return scanReachableLarge(graph, maxWork, k + 1, keys, primitiveMap, dists,
+                        patternStarts, inputStarts, inputKeys, work, patCount, inCount, bpCount, hasStateful);
             }
         }
 
@@ -244,24 +268,152 @@ final class PrimaryInputIndex<K> {
         DeterministicOrdinaryDag<K> fastDag = null;
         if (deterministicDag) {
             fastInputStarts.add(fastInputKeys.size);
-            int[] topoOrder = hasNonForward
-                    ? computeTopoOrder(keys.size(), fastInputStarts.data, fastInputKeys.data)
-                    : null;
-            if (!hasNonForward || topoOrder != null) {
-                fastDag = new DeterministicOrdinaryDag<>(
-                        keys.toArray(), singlePatterns, fastInputStarts.data, fastInputKeys.data,
-                        topoOrder, patCount, inCount);
+            int catalystMode = (fastByproducts == null && !fastHasSimpleCatalysts)
+                    ? 0
+                    : validateExtraordinaryDeterministicDag(
+                            keys.size(), keyIds, singlePatterns, fastInputStarts.data, fastInputKeys.data,
+                            fastByproducts, fastHasSimpleCatalysts);
+            if (catalystMode >= 0) {
+                int[] topoOrder = hasNonForward
+                        ? computeTopoOrder(keys.size(), fastInputStarts.data, fastInputKeys.data)
+                        : null;
+                if (!hasNonForward || topoOrder != null) {
+                    fastDag = new DeterministicOrdinaryDag<>(
+                            keys.toArray(), singlePatterns, fastInputStarts.data, fastInputKeys.data,
+                            topoOrder, patCount, inCount, catalystMode);
+                }
             }
         }
-        if (recording) {
-            patternStarts.add(patCount);
-            inputStarts.add(inCount);
-            var index = new PrimaryInputIndex<>(keys, keyIds, dists.data, patCount, inCount,
-                    patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
-            return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index, fastDag);
-        }
-        Map<K, Integer> distMap = buildLightweightDistanceMap(keys, keyIds, dists.data);
+        Map<K, Integer> distMap = buildLightweightDistanceMap(keys, keyIds, false, dists.data);
         return new EntryScan<>(finalWork, patCount, inCount, bpCount, distMap, null, fastDag);
+    }
+
+    private static <K> int validateExtraordinaryDeterministicDag(
+            int n,
+            HashMap<K, Integer> keyIds,
+            CraftPattern<?>[] singlePatterns,
+            int[] inputStarts,
+            int[] inputKeys,
+            ArrayList<K> fastByproducts,
+            boolean fastHasSimpleCatalysts) {
+        if (fastByproducts != null) {
+            for (int b = 0, bSize = fastByproducts.size(); b < bSize; b++) {
+                if (keyIds.containsKey(fastByproducts.get(b))) {
+                    return -1;
+                }
+            }
+        }
+        return fastHasSimpleCatalysts
+                ? classifyCatalystRoles(n, singlePatterns, inputStarts, inputKeys)
+                : 0;
+    }
+
+    private static <K> ArrayList<K> collectByproductKeys(ArrayList<K> list, List<CraftOutput<K>> bps) {
+        if (list == null) list = new ArrayList<>(bps.size());
+        for (int b = 0, bSize = bps.size(); b < bSize; b++) {
+            list.add(bps.get(b).key());
+        }
+        return list;
+    }
+
+    /** Admits only patterns whose stateful inputs are pure infinite-use catalysts without remainders or host pools. */
+    private static <K> boolean onlySimpleCatalysts(CraftPattern<K> pattern) {
+        List<CraftInput<K>> inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> in = inputs.get(s);
+            if (in.remainder() != null || in.reusableStockSource() != null) return false;
+            if (in.returned() && in.uses() != CraftInput.INFINITE_USES) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Ensures every catalyst key is strictly disjoint from normal consumption and from the target
+     * (id 0). Returns {@code -1} on role conflict, {@code 1} if every catalyst appears in a single
+     * input slot, or {@code 2} if any catalyst is shared across multiple input slots.
+     */
+    private static int classifyCatalystRoles(
+            int n, CraftPattern<?>[] patterns, int[] inputStarts, int[] inputKeys) {
+        byte[] roles = new byte[n];
+        roles[0] = 1; // target is always a normal demand
+        int mode = 1;
+        int pLimit = Math.min(n, patterns.length);
+        for (int k = 0; k < pLimit; k++) {
+            CraftPattern<?> p = patterns[k];
+            if (p == null) continue;
+            var inputs = p.inputs();
+            int start = inputStarts[k];
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                int inId = inputKeys[start + s];
+                if (inputs.get(s).returned()) {
+                    byte prev = roles[inId];
+                    if ((prev & 1) != 0) return -1;
+                    if (prev == 2) {
+                        roles[inId] = 4;
+                        mode = 2;
+                    } else if (prev == 0) {
+                        roles[inId] = 2;
+                    }
+                } else {
+                    byte prev = roles[inId];
+                    if ((prev & 6) != 0) return -1;
+                    roles[inId] = 1;
+                }
+            }
+        }
+        return mode;
+    }
+
+    /** Dedicated branch-free primitive-map continuation once a non-deterministic graph crosses {@link #INDEX_MIN_WORK}. */
+    private static <K> EntryScan<K> scanReachableLarge(
+            CraftGraph<K> graph, int maxWork, int startK,
+            ArrayList<K> keys, Map<K, Integer> keyIds, IntBuffer dists,
+            IntBuffer patternStarts, IntBuffer inputStarts, IntBuffer inputKeys,
+            long work, int patCount, int inCount, int bpCount, boolean hasStateful) {
+        for (int k = startK; k < keys.size(); k++) {
+            PlanningCancellation.check();
+            int nextDist = dists.data[k] + 1;
+            if (++work > maxWork) return EntryScan.overLimit(maxWork);
+            patternStarts.add(patCount);
+            List<CraftPattern<K>> routes = graph.patternsFor(keys.get(k));
+            int rLen = routes.size();
+            for (int r = 0; r < rLen; r++) {
+                CraftPattern<K> pattern = routes.get(r);
+                if (++work > maxWork) return EntryScan.overLimit(maxWork);
+                if ((patCount & 1023) == 0) PlanningCancellation.check();
+                if (!hasStateful && pattern.hasStatefulInputs()) hasStateful = true;
+                inputStarts.add(inCount);
+                List<CraftInput<K>> inputs = pattern.inputs();
+                int iLen = inputs.size();
+                for (int slot = 0; slot < iLen; slot++) {
+                    if (++work > maxWork) return EntryScan.overLimit(maxWork);
+                    if (((inCount + slot) & 4095) == 0) PlanningCancellation.check();
+                    K inKey = inputs.get(slot).key();
+                    int id = PrimitiveMapOps.getKeyId(keyIds, inKey);
+                    if (id < 0) {
+                        id = keys.size();
+                        PrimitiveMapOps.putKeyId(keyIds, inKey, id);
+                        keys.add(inKey);
+                        dists.add(nextDist);
+                    }
+                    inputKeys.add(id);
+                }
+                patCount++;
+                inCount += iLen;
+                int bLen = pattern.byproducts().size();
+                if (bLen > 0) {
+                    bpCount += bLen;
+                    work += bLen;
+                    if (work > maxWork) return EntryScan.overLimit(maxWork);
+                }
+            }
+        }
+        int finalWork = Math.max(1, (int) work);
+        patternStarts.add(patCount);
+        inputStarts.add(inCount);
+        var index = new PrimaryInputIndex<>(keys, keyIds, true, dists.data, patCount, inCount,
+                patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
+        return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index, null);
     }
 
     /** Kahn topological sort over compact single-route edges; returns {@code null} iff cyclic. */
@@ -288,7 +440,7 @@ final class PrimaryInputIndex<K> {
     }
 
     private static <K> void backfillPrefix(CraftGraph<K> graph, List<K> keys, Map<K, Integer> keyIds,
-            int throughKey, IntBuffer patternStarts, IntBuffer inputStarts, IntBuffer inputKeys) {
+            boolean primitiveKeyIds, int throughKey, IntBuffer patternStarts, IntBuffer inputStarts, IntBuffer inputKeys) {
         int pIdx = 0;
         for (int bk = 0; bk <= throughKey; bk++) {
             if ((bk & 255) == 0) PlanningCancellation.check();
@@ -298,7 +450,8 @@ final class PrimaryInputIndex<K> {
                 inputStarts.add(inputKeys.size);
                 List<CraftInput<K>> inputs = routes.get(r).inputs();
                 for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
-                    inputKeys.add(keyIds.get(inputs.get(s).key()).intValue());
+                    K key = inputs.get(s).key();
+                    inputKeys.add(primitiveKeyIds ? PrimitiveMapOps.getKeyId(keyIds, key) : keyIds.get(key).intValue());
                 }
                 pIdx++;
             }
@@ -306,8 +459,8 @@ final class PrimaryInputIndex<K> {
     }
 
     private static <K> Map<K, Integer> buildLightweightDistanceMap(
-            List<K> keys, Map<K, Integer> keyIds, int[] distances) {
-        return new DistanceMap<>(keys, keyIds, distances);
+            List<K> keys, Map<K, Integer> keyIds, boolean primitiveKeyIds, int[] distances) {
+        return new DistanceMap<>(keys, keyIds, primitiveKeyIds, distances);
     }
 
     static <K> PrimaryInputIndex<K> build(CraftGraph<K> graph, K target) {
@@ -316,13 +469,17 @@ final class PrimaryInputIndex<K> {
 
     static <K> PrimaryInputIndex<K> build(CraftGraph<K> graph, K target, int keyHint) {
         int keysCap = Math.max(16, keyHint);
-        var ids = keyHint > 16 ? HashMap.<K, Integer>newHashMap(keyHint) : new HashMap<K, Integer>();
+        boolean primitiveIds = keyHint > PrimitiveMapOps.LARGE_THRESHOLD;
+        Map<K, Integer> ids = primitiveIds
+                ? PrimitiveMapOps.newKeyIdMap(keysCap)
+                : (keyHint > 16 ? HashMap.<K, Integer>newHashMap(keyHint) : new HashMap<>());
         var keys = new ArrayList<K>(keysCap);
         var dists = new IntBuffer(keysCap);
         var patternStarts = new IntBuffer(Math.max(64, keysCap + 1));
         var inputStarts = new IntBuffer(Math.max(64, keysCap + 1));
         var inputKeys = new IntBuffer(Math.max(64, Math.min(keysCap * 2, 1 << 22)));
-        ids.put(target, 0);
+        if (primitiveIds) PrimitiveMapOps.putKeyId(ids, target, 0);
+        else ids.put(target, 0);
         keys.add(target);
         dists.add(0);
         int patCount = 0;
@@ -343,20 +500,37 @@ final class PrimaryInputIndex<K> {
                     var input = inputs.get(slot);
                     if ((inputKeys.size & 4095) == 0) PlanningCancellation.check();
                     K inKey = input.key();
-                    Integer id = ids.get(inKey);
-                    if (id == null) {
-                        id = keys.size();
-                        ids.put(inKey, id);
-                        keys.add(inKey);
-                        dists.add(nextDist);
+                    int id;
+                    if (primitiveIds) {
+                        id = PrimitiveMapOps.getKeyId(ids, inKey);
+                        if (id < 0) {
+                            id = keys.size();
+                            PrimitiveMapOps.putKeyId(ids, inKey, id);
+                            keys.add(inKey);
+                            dists.add(nextDist);
+                        }
+                    } else {
+                        Integer idObj = ids.get(inKey);
+                        if (idObj == null) {
+                            id = keys.size();
+                            ids.put(inKey, id);
+                            keys.add(inKey);
+                            dists.add(nextDist);
+                            if (id == PrimitiveMapOps.LARGE_THRESHOLD) {
+                                ids = PrimitiveMapOps.upgradeKeyIdMap(ids, id * 2);
+                                primitiveIds = true;
+                            }
+                        } else {
+                            id = idObj.intValue();
+                        }
                     }
-                    inputKeys.add(id.intValue());
+                    inputKeys.add(id);
                 }
             }
         }
         patternStarts.add(patCount);
         inputStarts.add(inputKeys.size);
-        return new PrimaryInputIndex<>(keys, ids, dists.data, patCount, inputKeys.size,
+        return new PrimaryInputIndex<>(keys, ids, primitiveIds, dists.data, patCount, inputKeys.size,
                 patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
     }
 
@@ -484,11 +658,13 @@ final class PrimaryInputIndex<K> {
     private static final class DistanceMap<K> extends AbstractMap<K, Integer> {
         private final List<K> keys;
         private final Map<K, Integer> keyIds;
+        private final boolean primitiveKeyIds;
         private final int[] distances;
 
-        DistanceMap(List<K> keys, Map<K, Integer> keyIds, int[] distances) {
+        DistanceMap(List<K> keys, Map<K, Integer> keyIds, boolean primitiveKeyIds, int[] distances) {
             this.keys = keys;
             this.keyIds = keyIds;
+            this.primitiveKeyIds = primitiveKeyIds;
             this.distances = distances;
         }
 
@@ -498,12 +674,20 @@ final class PrimaryInputIndex<K> {
 
         @Override
         public Integer get(Object key) {
+            if (primitiveKeyIds) {
+                int id = PrimitiveMapOps.getKeyId(keyIds, key);
+                return id < 0 ? null : distances[id];
+            }
             Integer id = keyIds.get(key);
             return id == null ? null : distances[id.intValue()];
         }
 
         @Override
         public Integer getOrDefault(Object key, Integer defaultValue) {
+            if (primitiveKeyIds) {
+                int id = PrimitiveMapOps.getKeyId(keyIds, key);
+                return id < 0 ? defaultValue : distances[id];
+            }
             Integer id = keyIds.get(key);
             return id == null ? defaultValue : distances[id.intValue()];
         }

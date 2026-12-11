@@ -133,8 +133,10 @@ final class CycleAnalysis<K> {
 
     private List<K> orderedCuts(List<K> roots) {
         List<K> ordered = new ArrayList<>(roots);
-        ordered.sort(java.util.Comparator.comparingInt(key ->
-                index.keyIds.getOrDefault(key, Integer.MAX_VALUE)));
+        ordered.sort(java.util.Comparator.comparingInt(key -> {
+            int id = index.keyId(key);
+            return id >= 0 ? id : Integer.MAX_VALUE;
+        }));
         return List.copyOf(ordered);
     }
 
@@ -314,8 +316,8 @@ final class CycleAnalysis<K> {
                 if (internalCount != 1) return Kind.COMPLEX;
                 var byproducts = pattern.byproducts();
                 for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
-                    Integer bk = index.keyIds.get(byproducts.get(b).key());
-                    if (bk != null && componentIds[bk.intValue()] == cid) return Kind.COMPLEX;
+                    int bk = index.keyId(byproducts.get(b).key());
+                    if (bk >= 0 && componentIds[bk] == cid) return Kind.COMPLEX;
                 }
 
                 InternalMode thisMode;
