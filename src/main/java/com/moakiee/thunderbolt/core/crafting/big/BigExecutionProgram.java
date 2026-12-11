@@ -145,17 +145,39 @@ public record BigExecutionProgram<K>(
     }
 
     public static <K> Block<K> block(List<Step<K>> steps, BigInteger repetitions) {
+        return block(steps, repetitions, null);
+    }
+
+    private static <K> Block<K> block(
+            List<Step<K>> steps, BigInteger repetitions, Map<CraftPattern<K>, Summary<K>> recipeArcs) {
         if (steps.isEmpty()) throw new IllegalArgumentException("empty block");
-        var s = repeat(compose(steps), repetitions);
+        var s = repeat(compose(steps, recipeArcs), repetitions);
         return new Block<>(steps, repetitions, s.required(), s.delta());
     }
 
     public static <K> BigExecutionProgram<K> of(List<Block<K>> blocks) {
         var pre = new LinkedHashMap<K, BigInteger>();
         var delta = new LinkedHashMap<K, BigInteger>();
-        var verified = new ArrayList<Block<K>>();
+        var verified = new ArrayList<Block<K>>(blocks.size());
+        var verifyArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>();
         for (var block : blocks) {
-            var checked = block(block.steps(), block.repetitions());
+            var checked = block(block.steps(), block.repetitions(), verifyArcs);
+            verified.add(checked);
+            append(pre, delta, new Summary<>(checked.required(), checked.delta()));
+        }
+        pre.values().removeIf(n -> n.signum() == 0);
+        delta.values().removeIf(n -> n.signum() == 0);
+        return new BigExecutionProgram<>(verified, pre, delta);
+    }
+
+    /** Rebuilds and verifies raw step/repetition specs once, avoiding double block composition. */
+    static <K> BigExecutionProgram<K> ofRaw(List<PendingBlock<K>> rawBlocks) {
+        var pre = new LinkedHashMap<K, BigInteger>();
+        var delta = new LinkedHashMap<K, BigInteger>();
+        var verified = new ArrayList<Block<K>>(rawBlocks.size());
+        var verifyArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>();
+        for (var raw : rawBlocks) {
+            var checked = block(raw.steps(), raw.repetitions(), verifyArcs);
             verified.add(checked);
             append(pre, delta, new Summary<>(checked.required(), checked.delta()));
         }
@@ -229,7 +251,7 @@ public record BigExecutionProgram<K>(
         }
     }
 
-    private record PendingBlock<K>(List<Step<K>> steps, BigInteger repetitions) {}
+    record PendingBlock<K>(List<Step<K>> steps, BigInteger repetitions) {}
 
     /**
      * Orders a candidate and accelerates repeatable sweeps. Failure is not an unreachability proof.
@@ -302,13 +324,15 @@ public record BigExecutionProgram<K>(
             }
         }
         // Rebuild every block from its recipes at the public verification boundary. The cached
-        // arcs and internally assembled summaries above are not trusted by this final proof.
+        // arcs and internally assembled summaries above are not trusted by this final proof;
+        // deduplicate physical recipe summaries strictly within this independent verification pass.
         var pre = new LinkedHashMap<K, BigInteger>();
         var delta = new LinkedHashMap<K, BigInteger>();
         var verified = new ArrayList<Block<K>>(pendingBlocks.size());
+        var finalVerifyArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>();
         for (int i = 0, len = pendingBlocks.size(); i < len; i++) {
             var pb = pendingBlocks.get(i);
-            var checked = block(pb.steps(), pb.repetitions());
+            var checked = block(pb.steps(), pb.repetitions(), finalVerifyArcs);
             verified.add(checked);
             append(pre, delta, new Summary<>(checked.required(), checked.delta()));
         }

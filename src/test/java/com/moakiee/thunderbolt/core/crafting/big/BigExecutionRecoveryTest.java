@@ -66,6 +66,99 @@ class BigExecutionRecoveryTest {
         assertEquals(before, fixture.stock());
     }
 
+    @Test
+    void scaledBatchAndRemainderTailRecoverBidirectionalCompressionOrder() {
+        // Bidirectional 9:1 ingot <-> block <-> nugget loop; each target needs 8 nuggets + 1 ingot
+        // (= 17/9 ingots = 17/81 blocks), so only ceil(2 * amount / 9) blocks are provided.
+        BigInteger amount = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.valueOf(10)); // 2^63 + 9
+        BigInteger nine = BigInteger.valueOf(9);
+        BigInteger blocksNeeded = amount.multiply(BigInteger.TWO).add(BigInteger.valueOf(8)).divide(nine);
+        var b2i = new CraftPattern<>("ingot", 9, List.of(CraftInput.of("block", 1)), new Object());
+        var i2b = new CraftPattern<>("block", 1, List.of(CraftInput.of("ingot", 9)), new Object());
+        var i2n = new CraftPattern<>("nugget", 9, List.of(CraftInput.of("ingot", 1)), new Object());
+        var n2i = new CraftPattern<>("ingot", 1, List.of(CraftInput.of("nugget", 9)), new Object());
+        var make = new CraftPattern<>("target", 1,
+                List.of(CraftInput.of("ingot", 1), CraftInput.of("nugget", 8)), new Object());
+        var stock = Map.of("block", blocksNeeded);
+        var builder = CraftGraph.<String>builder();
+        for (var p : List.of(b2i, i2b, i2n, n2i, make)) builder.pattern(p);
+        stock.forEach(builder::stockExact);
+
+        var result = BigCraftingPlanner.plan(builder.build(), "target", amount, stock);
+        assertTrue(result.verified());
+        assertTrue(result.executable());
+        assertTrue(result.missing().isEmpty());
+        assertTrue(result.program().delta().get("target").compareTo(amount) >= 0);
+        assertTrue(result.program().required().get("block").compareTo(blocksNeeded) <= 0);
+
+        // One block short must fail closed.
+        var shortStock = Map.of("block", blocksNeeded.subtract(BigInteger.ONE));
+        var shortBuilder = CraftGraph.<String>builder();
+        for (var p : List.of(b2i, i2b, i2n, n2i, make)) shortBuilder.pattern(p);
+        shortStock.forEach(shortBuilder::stockExact);
+        assertFalse(BigCraftingPlanner.plan(shortBuilder.build(), "target", amount, shortStock).executable());
+    }
+
+    @Test
+    void scarceSharedQuotaCapsEnergyCellWithoutStarvingBulkStock() {
+        BigInteger amount = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.TWO);
+        // Expensive route consumes 4 energy cells; efficient route consumes 2 energy cells + bulk ore.
+        var expensive = new CraftPattern<>("target", 1, List.of(CraftInput.of("energy", 4)), new Object());
+        var efficient = new CraftPattern<>("target", 1,
+                List.of(CraftInput.of("energy", 2), CraftInput.of("bulk", 1000)), new Object());
+        var stock = Map.of(
+                "energy", amount.multiply(BigInteger.TWO),
+                "bulk", amount.multiply(BigInteger.valueOf(1000)));
+        var builder = CraftGraph.<String>builder()
+                .pattern(expensive).pattern(efficient)
+                .stockExact("energy", stock.get("energy"))
+                .stockExact("bulk", stock.get("bulk"));
+
+        var result = BigExecutionRecovery.recover(builder.build(), "target", amount, stock).orElseThrow();
+        assertTrue(result.executable());
+        assertEquals(amount, result.program().delta().get("target"));
+        assertEquals(stock.get("energy"), result.program().required().get("energy"));
+    }
+
+    @Test
+    void exactDeterministicOrdinaryDagFastPathMatchesGeneralDiagnosticAcrossStockShortageAndEmitters() {
+        BigInteger amount = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.valueOf(17));
+        var r1 = new CraftPattern<>("target", 1,
+                List.of(CraftInput.of("mid", 2), CraftInput.of("emit", 3)), new Object());
+        var r2 = new CraftPattern<>("mid", 2,
+                List.of(CraftInput.of("leaf", 5), CraftInput.of("stocked", 4)), new Object());
+        var graph = CraftGraph.<String>builder()
+                .pattern(r1).pattern(r2)
+                .stockExact("mid", BigInteger.valueOf(100))
+                .stockExact("stocked", amount.multiply(BigInteger.valueOf(10)))
+                .stockExact("leaf", BigInteger.valueOf(50))
+                .build();
+
+        var fastSession = new CraftPlannerV2.PlanningSession<String>();
+        var fastPlan = CraftPlannerV2.planExactDiagnostic(graph, "target", amount, fastSession, Set.of("emit"));
+
+        // Adding a non-consumed byproduct forces the general ExactDiagnosticPlanner path without changing demand.
+        var r1General = new CraftPattern<>("target", 1,
+                List.of(CraftInput.of("mid", 2), CraftInput.of("emit", 3)),
+                List.of(CraftOutput.of("waste", 1)), new Object());
+        var generalGraph = CraftGraph.<String>builder()
+                .pattern(r1General).pattern(r2)
+                .stockExact("mid", BigInteger.valueOf(100))
+                .stockExact("stocked", amount.multiply(BigInteger.valueOf(10)))
+                .stockExact("leaf", BigInteger.valueOf(50))
+                .build();
+        var fullPlan = CraftPlannerV2.planExactDiagnostic(
+                generalGraph, "target", amount, new CraftPlannerV2.PlanningSession<>(), Set.of("emit"));
+
+        assertFalse(fastPlan.incomplete());
+        assertEquals(fullPlan.incomplete(), fastPlan.incomplete());
+        assertEquals(fullPlan.usedStock(), fastPlan.usedStock());
+        assertEquals(fullPlan.missing(), fastPlan.missing());
+        assertEquals(fullPlan.grossDemand(), fastPlan.grossDemand());
+        assertEquals(amount, fastPlan.firings().get(r1));
+        assertEquals(fullPlan.firings().get(r2), fastPlan.firings().get(r2));
+    }
+
     private record Fixture(CraftGraph<String> graph, Map<String, BigInteger> stock,
                            List<CraftPattern<String>> recipes) {}
 
