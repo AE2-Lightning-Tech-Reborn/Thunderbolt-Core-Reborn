@@ -1,11 +1,13 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import com.google.common.collect.Maps;
+import java.lang.ref.WeakReference;
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
@@ -18,6 +20,8 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import org.jetbrains.annotations.Nullable;
 
 import appeng.api.config.Actionable;
@@ -40,6 +44,7 @@ import com.moakiee.thunderbolt.core.crafting.pattern.FuzzyPatternInputs;
 import com.moakiee.thunderbolt.core.crafting.pattern.IWrappedPatternDetails;
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockPattern;
 import com.moakiee.thunderbolt.core.crafting.support.CraftingPatternDelegates;
+import com.moakiee.thunderbolt.core.crafting.support.CraftingProviderRevision;
 
 /**
  * Adapts AE2 per-amount attempts to a Thunderbolt graph and exports {@link CraftingPlan}s.
@@ -233,32 +238,37 @@ public final class FastCraftingPlanner {
         }
 
         PlanningCancellation.report(PLANNING_DIAGNOSTIC);
-        CraftPlan<AEKey> plan;
-        if (session.solverKind == CalculationSession.SolverKind.CP_SAT) {
-            CpSatRankedFlowSolver.Result<AEKey> solved =
-                    CpSatRankedFlowSolver.solve(compiled.graph, output, amount, session.cpSatSession);
-            if (solved.status() != CpSatRankedFlowSolver.Status.SOLVED
-                    || solved.plan() == null) {
-                return FastAttempt.decline();
-            }
-            plan = solved.plan();
-        } else {
-            PlanningResult<AEKey> planning = CraftPlannerV2.planDetailed(
-                    compiled.graph, output, amount,
-                    Objects.requireNonNull(session.plannerSession));
-            plan = planning.plan();
-        }
-        if (!plan.supported()) {
-            return FastAttempt.decline();
-        }
-        boolean needsExact = ExactPlanPreview.needsExact(plan);
-        plan = IdOnlyInputGroups.project(plan);
         boolean multi = (compiled.pathFlags & MULTIPLE_PATHS) != 0;
         boolean v2 = session.solverKind == CalculationSession.SolverKind.V2;
-        long bytes = v2 && (amount >= Sat.SAT || needsExact) ? Long.MAX_VALUE
-                : computeBytes(plan, compiled.durability, compiled.patternSources,
-                        (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0,
-                        (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0);
+        CraftPlan<AEKey> plan = null;
+        long bytes;
+        if (amount >= Sat.SAT && v2) {
+            bytes = Long.MAX_VALUE;
+        } else {
+            if (session.solverKind == CalculationSession.SolverKind.CP_SAT) {
+                CpSatRankedFlowSolver.Result<AEKey> solved =
+                        CpSatRankedFlowSolver.solve(compiled.graph, output, amount, session.cpSatSession);
+                if (solved.status() != CpSatRankedFlowSolver.Status.SOLVED
+                        || solved.plan() == null) {
+                    return FastAttempt.decline();
+                }
+                plan = solved.plan();
+            } else {
+                PlanningResult<AEKey> planning = CraftPlannerV2.planDetailed(
+                        compiled.graph, output, amount,
+                        Objects.requireNonNull(session.plannerSession));
+                plan = planning.plan();
+            }
+            if (!plan.supported()) {
+                return FastAttempt.decline();
+            }
+            boolean needsExact = ExactPlanPreview.needsExact(plan);
+            plan = IdOnlyInputGroups.project(plan);
+            bytes = v2 && needsExact ? Long.MAX_VALUE
+                    : computeBytes(plan, compiled.durability, compiled.patternSources,
+                            (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0,
+                            (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0);
+        }
         if (v2 && bytes == Long.MAX_VALUE) {
             var exact = CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
                     BigInteger.valueOf(amount), session.plannerSession, compiled.emittable);
@@ -306,7 +316,7 @@ public final class FastCraftingPlanner {
         Map<AEKey, RequirementMode> forcedRequirementModes = new HashMap<>();
         GraphExportBudget exportBudget = new GraphExportBudget(MAX_GRAPH_EXPORT_WORK);
         PrimaryIdentityCraftables primaryIdentityCraftables = new PrimaryIdentityCraftables(
-                () -> craftingService.getCraftables(ignored -> true), exportBudget);
+                craftingService, exportBudget);
         GraphBuild graphBuild;
         try {
             while (true) {
@@ -448,7 +458,7 @@ public final class FastCraftingPlanner {
         // Memoized network availability ranks fuzzy substitutes before the bounded route set.
         Map<AEKey, Long> availability = new HashMap<>();
         Map<AEKey, Boolean> lateBoundOutputs = new HashMap<>();
-        IdOnlyInputGroups idOnlyGroups = new IdOnlyInputGroups();
+        IdOnlyInputGroups idOnlyGroups = null;
         RequirementModes requirementModes = new RequirementModes(root, forcedRequirementModes);
         Map<AEKey, Long> supplementalSelfSeedStock = new HashMap<>();
         // Never count the same physical stock in both units: durability links use remaining uses,
@@ -595,6 +605,9 @@ public final class FastCraftingPlanner {
                 boolean craftingPattern = isCraftingPattern(providerDetails);
                 List<List<SlotChoice>> slotOptions = new ArrayList<>(inputs.length);
                 List<RequirementMode> slotRequirementModes = new ArrayList<>(inputs.length);
+                int firstDeferredSlot = -1;
+                List<CraftInput<AEKey>> firstDeferredOpts = null;
+                List<DeferredTagSlot> extraDeferredTagSlots = null;
                 long combos = 1;
                 boolean patternUnsatisfiable = false;
                 for (int slot = 0; slot < inputs.length; slot++) {
@@ -709,8 +722,8 @@ public final class FastCraftingPlanner {
                         patternUnsatisfiable = true; // this recipe can't be fired; surfaces as missing
                         break;
                     }
-                    if (sameIdClosure && opts.stream().allMatch(option ->
-                            in.getRemainingKey(LateBoundOutputKey.physical(option.key())) == null)) {
+                    if (sameIdClosure && noRemainingKey(in, opts)) {
+                        if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
                         AEKey group = idOnlyGroups.register(opts, builder, candidate -> {
                             requirementModes.require(candidate, RequirementMode.ID_ONLY);
                             if (seen.add(candidate)) queue.add(candidate);
@@ -723,10 +736,6 @@ public final class FastCraftingPlanner {
                             continue;
                         }
                     }
-                    // Rank this slot's substitutes most-available-first. When the full OR-product
-                    // overruns the budget we keep only the best `FUZZY_NONCYCLE_STEPS` combinations
-                    // (lowest rank-sum), so the cheapest/in-stock routes survive instead of the recipe
-                    // being dropped wholesale.
                     if (opts.size() > 1) {
                         for (CraftInput<AEKey> o : opts) {
                             availability.computeIfAbsent(o.key(),
@@ -735,6 +744,34 @@ public final class FastCraftingPlanner {
                         }
                         opts.sort(Comparator.comparingLong(
                             (CraftInput<AEKey> o) -> availability.get(o.key())).reversed());
+                        if (!sameIdClosure && noRemainingKey(in, opts)) {
+                            long slotUnits = Math.max(1, in.getMultiplier());
+                            if (slotUnits > 1 || opts.size() > 4) {
+                                if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
+                                AEKey group = idOnlyGroups.registerTagGroup(opts, builder, candidate -> {
+                                    requirementModes.require(candidate, RequirementMode.STRICT);
+                                    if (seen.add(candidate)) queue.add(candidate);
+                                }, exportBudget::consume);
+                                if (group != null) {
+                                    slotOptions.add(List.of(new SlotChoice(List.of(
+                                            CraftInput.of(group, slotUnits)))));
+                                    slotRequirementModes.add(RequirementMode.STRICT);
+                                    pathFlags[0] |= MULTIPLE_PATHS;
+                                    continue;
+                                }
+                            } else {
+                                if (firstDeferredSlot < 0) {
+                                    firstDeferredSlot = slotOptions.size();
+                                    firstDeferredOpts = opts;
+                                } else {
+                                    if (extraDeferredTagSlots == null) extraDeferredTagSlots = new ArrayList<>(2);
+                                    extraDeferredTagSlots.add(new DeferredTagSlot(slotOptions.size(), opts, slotUnits));
+                                }
+                                slotOptions.add(null);
+                                slotRequirementModes.add(RequirementMode.STRICT);
+                                continue;
+                            }
+                        }
                     }
                     List<SlotChoice> choices = expandSlotChoices(opts, in.getMultiplier(), availability);
                     slotOptions.add(choices);
@@ -747,6 +784,19 @@ public final class FastCraftingPlanner {
                 }
                 if (patternUnsatisfiable) {
                     continue; // skip this recipe; if nothing else makes `key` it surfaces as missing
+                }
+                if (firstDeferredSlot >= 0) {
+                    if (extraDeferredTagSlots == null && combos <= 1) {
+                        List<SlotChoice> choices = expandSlotChoices(firstDeferredOpts, 1L, availability);
+                        slotOptions.set(firstDeferredSlot, choices);
+                        combos = Sat.mul(combos, choices.size());
+                    } else {
+                        if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
+                        combos = resolveDeferredTagSlots(
+                                firstDeferredSlot, firstDeferredOpts, extraDeferredTagSlots, combos,
+                                slotOptions, idOnlyGroups, builder,
+                                requirementModes, seen, queue, availability, exportBudget, pathFlags);
+                    }
                 }
                 if (combos > 1) {
                     pathFlags[0] |= MULTIPLE_PATHS; // fuzzy expanded into competing recipes
@@ -776,6 +826,72 @@ public final class FastCraftingPlanner {
      * {@link FuzzyPatternInputs}: arbitrary accepted-key sets work through the native {@code IInput}
      * contract, while the optional fuzzy declaration is reserved for late-bound output compatibility.
      */
+    private static long resolveDeferredTagSlots(
+            int firstSlot,
+            List<CraftInput<AEKey>> firstOpts,
+            @Nullable List<DeferredTagSlot> extraSlots,
+            long combos,
+            List<List<SlotChoice>> slotOptions,
+            IdOnlyInputGroups idOnlyGroups,
+            CraftGraph.Builder<AEKey> builder,
+            RequirementModes requirementModes,
+            Set<AEKey> seen,
+            Deque<AEKey> queue,
+            Map<AEKey, Long> availability,
+            GraphExportBudget exportBudget,
+            int[] pathFlags) {
+        combos = applyTagGroupOrExpand(
+                firstSlot, firstOpts, 1L, combos, slotOptions, idOnlyGroups, builder,
+                requirementModes, seen, queue, availability, exportBudget, pathFlags);
+        if (extraSlots != null) {
+            for (int i = 0; i < extraSlots.size(); i++) {
+                DeferredTagSlot deferred = extraSlots.get(i);
+                combos = applyTagGroupOrExpand(
+                        deferred.slotIndex, deferred.opts, deferred.units, combos, slotOptions, idOnlyGroups,
+                        builder, requirementModes, seen, queue, availability, exportBudget, pathFlags);
+            }
+        }
+        return combos;
+    }
+
+    private static long applyTagGroupOrExpand(
+            int slotIndex,
+            List<CraftInput<AEKey>> opts,
+            long units,
+            long combos,
+            List<List<SlotChoice>> slotOptions,
+            IdOnlyInputGroups idOnlyGroups,
+            CraftGraph.Builder<AEKey> builder,
+            RequirementModes requirementModes,
+            Set<AEKey> seen,
+            Deque<AEKey> queue,
+            Map<AEKey, Long> availability,
+            GraphExportBudget exportBudget,
+            int[] pathFlags) {
+        AEKey group = idOnlyGroups.registerTagGroup(opts, builder, candidate -> {
+            requirementModes.require(candidate, RequirementMode.STRICT);
+            if (seen.add(candidate)) queue.add(candidate);
+        }, exportBudget::consume);
+        if (group != null) {
+            slotOptions.set(slotIndex, List.of(new SlotChoice(List.of(
+                    CraftInput.of(group, units)))));
+            pathFlags[0] |= MULTIPLE_PATHS;
+            return combos;
+        }
+        List<SlotChoice> choices = expandSlotChoices(opts, units, availability);
+        slotOptions.set(slotIndex, choices);
+        return Sat.mul(combos, choices.size());
+    }
+
+    private static boolean noRemainingKey(IPatternDetails.IInput in, List<CraftInput<AEKey>> opts) {
+        for (int i = 0; i < opts.size(); i++) {
+            if (in.getRemainingKey(LateBoundOutputKey.physical(opts.get(i).key())) != null) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static List<GenericStack> inputTemplates(
             IPatternDetails.IInput in,
             ChildCraftingSimulationState snapshot,
@@ -959,21 +1075,52 @@ public final class FastCraftingPlanner {
      * cannot prevent an earlier input from seeing an accepted component variant.
      */
     static final class PrimaryIdentityCraftables {
-        private final Supplier<? extends Iterable<AEKey>> source;
-        private final GraphExportBudget exportBudget;
-        private final Map<AEKey, Set<AEKey>> byproducts = new HashMap<>();
-        private final Set<AEKey> lateBoundByproducts = new HashSet<>();
+        private static final Cache<ICraftingService, CatalogSlot> CATALOG_CACHE =
+                CacheBuilder.newBuilder().weakKeys().build();
+        private static final int RECENT_CLEANUP_MASK = 255;
+        private static volatile @Nullable RecentCatalog recentCatalog;
+        private static int recentHitCounter;
+
+        private record CachedCatalog(long revision, Map<AEKey, List<AEKey>> byIdentity) {}
+
+        private static final class CatalogSlot {
+            volatile @Nullable CachedCatalog current;
+        }
+
+        private static final class RecentCatalog {
+            final WeakReference<ICraftingService> service;
+            final WeakReference<CachedCatalog> snapshot;
+
+            RecentCatalog(ICraftingService service, CachedCatalog snapshot) {
+                this.service = new WeakReference<>(service);
+                this.snapshot = new WeakReference<>(snapshot);
+            }
+        }
+
+        private final @Nullable ICraftingService craftingService;
+        private final @Nullable Supplier<? extends Iterable<AEKey>> source;
+        private final @Nullable GraphExportBudget exportBudget;
+        private @Nullable Map<AEKey, Set<AEKey>> byproducts;
+        private @Nullable Set<AEKey> lateBoundByproducts;
         private final Set<AEKey> queriedIdentities = new HashSet<>();
         private boolean lateByproducts;
-        private Map<AEKey, List<AEKey>> byIdentity;
+        private @Nullable Map<AEKey, List<AEKey>> byIdentity;
 
         PrimaryIdentityCraftables(Supplier<? extends Iterable<AEKey>> source) {
-            this(source, null);
+            this(null, source, null);
+        }
+
+        PrimaryIdentityCraftables(
+                ICraftingService craftingService,
+                @Nullable GraphExportBudget exportBudget) {
+            this(Objects.requireNonNull(craftingService, "craftingService"), null, exportBudget);
         }
 
         private PrimaryIdentityCraftables(
-                Supplier<? extends Iterable<AEKey>> source,
+                @Nullable ICraftingService craftingService,
+                @Nullable Supplier<? extends Iterable<AEKey>> source,
                 @Nullable GraphExportBudget exportBudget) {
+            this.craftingService = craftingService;
             this.source = source;
             this.exportBudget = exportBudget;
         }
@@ -986,9 +1133,13 @@ public final class FastCraftingPlanner {
         void addByproduct(AEKey output) {
             AEKey physical = LateBoundOutputKey.physical(output);
             AEKey identity = physical.dropSecondary();
+            if (byproducts == null) byproducts = new HashMap<>();
             boolean changed = byproducts.computeIfAbsent(identity,
                     ignored -> new java.util.LinkedHashSet<>()).add(physical);
-            if (output instanceof LateBoundOutputKey) changed |= lateBoundByproducts.add(physical);
+            if (output instanceof LateBoundOutputKey) {
+                if (lateBoundByproducts == null) lateBoundByproducts = new HashSet<>();
+                changed |= lateBoundByproducts.add(physical);
+            }
             if (changed && queriedIdentities.contains(identity)) lateByproducts = true;
         }
 
@@ -997,57 +1148,107 @@ public final class FastCraftingPlanner {
         }
 
         boolean hasLateBoundByproduct(AEKey key) {
-            return lateBoundByproducts.contains(key);
+            return lateBoundByproducts != null && lateBoundByproducts.contains(key);
         }
 
         List<AEKey> get(AEKey identity) {
             queriedIdentities.add(identity);
             if (byIdentity == null) {
-                var craftables = source.get();
-                Map<AEKey, List<AEKey>> built;
-                if (craftables == null || (craftables instanceof Collection<?> c && c.isEmpty())) {
-                    built = Map.of();
-                } else {
-                    Map<AEKey, List<AEKey>> map = craftables instanceof Collection<?> c && c.size() <= 12
-                            ? Maps.newHashMapWithExpectedSize(c.size())
-                            : new HashMap<>();
-                    List<AEKey> multiMemberKeys = null;
-                    for (var craftable : craftables) {
-                        if (exportBudget != null) exportBudget.consume();
-                        else PlanningCancellation.check();
-                        if (craftable == null) continue;
-                        AEKey primary = craftable.dropSecondary();
-                        List<AEKey> existing = map.get(primary);
-                        if (existing == null) {
-                            map.put(primary, List.of(craftable));
-                        } else if (existing instanceof ArrayList<AEKey> list) {
-                            list.add(craftable);
-                        } else {
-                            var list = new ArrayList<AEKey>();
-                            list.add(existing.get(0));
-                            list.add(craftable);
-                            map.put(primary, list);
-                            if (multiMemberKeys == null) multiMemberKeys = new ArrayList<>();
-                            multiMemberKeys.add(primary);
-                        }
-                    }
-                    if (multiMemberKeys != null) {
-                        for (int i = 0; i < multiMemberKeys.size(); i++) {
-                            if ((i & 255) == 0) PlanningCancellation.check();
-                            AEKey key = multiMemberKeys.get(i);
-                            map.put(key, List.copyOf(map.get(key)));
-                        }
-                    }
-                    built = map.isEmpty() ? Map.of() : map;
-                }
-                byIdentity = built;
+                byIdentity = resolveNativeCatalog();
             }
-            var primary = byIdentity.getOrDefault(identity, List.of());
-            var secondary = byproducts.get(identity);
+            List<AEKey> primary = byIdentity.get(identity);
+            if (primary == null) primary = List.of();
+            Set<AEKey> secondary = byproducts == null ? null : byproducts.get(identity);
             if (secondary == null) return primary;
-            var combined = new java.util.LinkedHashSet<>(primary);
+            var combined = new java.util.LinkedHashSet<AEKey>(primary);
             combined.addAll(secondary);
             return List.copyOf(combined);
+        }
+
+        private Map<AEKey, List<AEKey>> resolveNativeCatalog() {
+            if (craftingService instanceof CraftingProviderRevision tracked) {
+                long revisionBefore = tracked.thunderbolt$getCraftingProviderRevision();
+                RecentCatalog recent = recentCatalog;
+                if (recent != null && recent.service.get() == craftingService) {
+                    CachedCatalog cached = recent.snapshot.get();
+                    if (cached != null && cached.revision == revisionBefore) {
+                        if ((++recentHitCounter & RECENT_CLEANUP_MASK) == 0) {
+                            CATALOG_CACHE.cleanUp();
+                        }
+                        return cached.byIdentity;
+                    }
+                }
+                CatalogSlot slot = CATALOG_CACHE.getIfPresent(craftingService);
+                if (slot != null) {
+                    CachedCatalog cached = slot.current;
+                    if (cached != null && cached.revision == revisionBefore) {
+                        recentCatalog = new RecentCatalog(craftingService, cached);
+                        return cached.byIdentity;
+                    }
+                } else {
+                    slot = CATALOG_CACHE.asMap().computeIfAbsent(
+                            craftingService, ignored -> new CatalogSlot());
+                }
+                synchronized (slot) {
+                    long lockedRevision = tracked.thunderbolt$getCraftingProviderRevision();
+                    CachedCatalog cached = slot.current;
+                    if (cached != null && cached.revision == lockedRevision) {
+                        recentCatalog = new RecentCatalog(craftingService, cached);
+                        return cached.byIdentity;
+                    }
+                    Map<AEKey, List<AEKey>> built = scanCatalog(
+                            craftingService.getCraftables(ignored -> true), null);
+                    if (tracked.thunderbolt$getCraftingProviderRevision() == lockedRevision) {
+                        CachedCatalog published = new CachedCatalog(lockedRevision, built);
+                        slot.current = published;
+                        recentCatalog = new RecentCatalog(craftingService, published);
+                    }
+                    return built;
+                }
+            }
+            Iterable<AEKey> craftables = craftingService != null
+                    ? craftingService.getCraftables(ignored -> true)
+                    : Objects.requireNonNull(source).get();
+            return scanCatalog(craftables, exportBudget);
+        }
+
+        private static Map<AEKey, List<AEKey>> scanCatalog(
+                @Nullable Iterable<AEKey> craftables,
+                @Nullable GraphExportBudget budget) {
+            if (craftables == null || (craftables instanceof Collection<?> c && c.isEmpty())) {
+                return Map.of();
+            }
+            Map<AEKey, List<AEKey>> map = craftables instanceof Collection<?> c && c.size() <= 12
+                    ? Maps.newHashMapWithExpectedSize(c.size())
+                    : new HashMap<>();
+            List<AEKey> multiMemberKeys = null;
+            for (var craftable : craftables) {
+                if (budget != null) budget.consume();
+                else PlanningCancellation.check();
+                if (craftable == null) continue;
+                AEKey primary = craftable.dropSecondary();
+                List<AEKey> existing = map.get(primary);
+                if (existing == null) {
+                    map.put(primary, List.of(craftable));
+                } else if (existing instanceof ArrayList<AEKey> list) {
+                    list.add(craftable);
+                } else {
+                    var list = new ArrayList<AEKey>();
+                    list.add(existing.get(0));
+                    list.add(craftable);
+                    map.put(primary, list);
+                    if (multiMemberKeys == null) multiMemberKeys = new ArrayList<>();
+                    multiMemberKeys.add(primary);
+                }
+            }
+            if (multiMemberKeys != null) {
+                for (int i = 0; i < multiMemberKeys.size(); i++) {
+                    if ((i & 255) == 0) PlanningCancellation.check();
+                    AEKey key = multiMemberKeys.get(i);
+                    map.put(key, List.copyOf(map.get(key)));
+                }
+            }
+            return map.isEmpty() ? Map.of() : Collections.unmodifiableMap(map);
         }
     }
 
@@ -1379,6 +1580,8 @@ public final class FastCraftingPlanner {
             inputs = List.copyOf(inputs);
         }
     }
+
+    private record DeferredTagSlot(int slotIndex, List<CraftInput<AEKey>> opts, long units) {}
 
     /**
      * Expands a slot multiplier into bounded integer partitions across its concrete substitutes.
