@@ -1,0 +1,262 @@
+{
+  "schema": 2,
+  "id": "optimization-core-v2",
+  "query_count": 24,
+  "big_query_count": 3,
+  "datasets": [
+    {
+      "dataset": "player-tech-tree-dag-seed20261206",
+      "awr_sha256": "ee4112eb6f0c809ebdf1bb1d8d0dedf89637728464c816fc4827bf6027c11d09",
+      "queries": [
+        {
+          "key": "raw-ready/1503/64",
+          "name": "player/simple-local-part",
+          "tier": "P0",
+          "scenarios": ["S1", "S12"]
+        },
+        {
+          "key": "mid-partial/1502/257",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S2", "S3", "S11"]
+        },
+        {
+          "key": "one-short/1502/1",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S3", "S4"]
+        },
+        {
+          "key": "empty-preview/1502/1",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S4"]
+        }
+      ],
+      "big_queries": [
+        {
+          "key": "exact-big-dag/1502/9223372036854775825",
+          "name": "player/advanced-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S11.2"]
+        },
+        {
+          "key": "exact-big-shortage/1502/9223372036854775841",
+          "name": "player/advanced-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S4", "S11.2"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-sparse-alternatives-seed20261206",
+      "awr_sha256": "cc1086368b8d0f074b7c57c4cadd493e9937b3bd5f6abfcb24e05b45607b4d4b",
+      "queries": [
+        {
+          "key": "primary-ready/1/65",
+          "name": "player/sparse-alt-reactor",
+          "tier": "P0",
+          "scenarios": ["S5"]
+        },
+        {
+          "key": "fallback-mix/1/65",
+          "name": "player/sparse-alt-reactor",
+          "tier": "P0",
+          "scenarios": ["S5"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-compression-dag-seed20261206",
+      "awr_sha256": "58f12c7dd8fffbef3a80ab2f8635d9d491c811dee803ce10e0a6bd4c7be47a4e",
+      "queries": [
+        {
+          "key": "scattered-tiers/266/128",
+          "name": "player/compressed-machine",
+          "tier": "P0",
+          "scenarios": ["S7"]
+        },
+        {
+          "key": "cycle-no-seed/266/1",
+          "name": "player/compressed-machine",
+          "tier": "P0",
+          "scenarios": ["S4", "S7"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-mixed-byproduct-tag-seed20261206",
+      "awr_sha256": "1a619f3dfed4dd428194e6d7b9400e4ce5cdfddb87658e70b3b9030d52a3a07c",
+      "queries": [
+        {
+          "key": "coop-stock/283/64",
+          "name": "player/chem-plant-core",
+          "tier": "P0",
+          "scenarios": ["S6", "S8"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-vanilla",
+      "awr_sha256": "8bd1e983507b136deb56302a66f586952547832644498483cbe1f756a3cb7c4b",
+      "queries": [
+        {
+          "key": "leaves/1227/100000",
+          "name": "Warped Sign",
+          "tier": "P1",
+          "scenarios": ["S1", "S11"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-small",
+      "awr_sha256": "6552eb0b44dd0fd51f868440d23f427c8bb87ccb563364dd84274985caa75484",
+      "queries": [
+        {
+          "key": "none/376/1",
+          "name": "Chemical Oxidizer",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-nast",
+      "awr_sha256": "5c6222b0005fdfc20c86e722cc207d06fbd6b51145bc720045ca9cd5b30de5b4",
+      "queries": [
+        {
+          "key": "random20/1073/100000",
+          "name": "Blasting Upgrade",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-atm",
+      "awr_sha256": "f9b86268b28a237d12540da957c4861f47a64fe5019e893f87361cb1080de0ff",
+      "queries": [
+        {
+          "key": "leaves/37246/1",
+          "name": "Bucket of Molten Crimson Steel",
+          "tier": "P0",
+          "scenarios": ["S9", "S10"]
+        },
+        {
+          "key": "random20/4520/100000",
+          "name": "Cika Fancy Crafter",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        },
+        {
+          "key": "none/24721/1",
+          "name": "Glyph of Contingency: Fall",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        }
+      ]
+    },
+    {
+      "dataset": "stress-byproduct-mesh-s3-seed20261106",
+      "awr_sha256": "eb66853d807d1b857245d4667b723e1473187e51efb7d0ee67a3c2de581fa25d",
+      "queries": [
+        {
+          "key": "witness/833/191",
+          "name": "stress-byproduct-mesh-s3-seed20261106",
+          "tier": "P1",
+          "scenarios": ["S8"]
+        }
+      ]
+    },
+    {
+      "dataset": "stress-layered-s3-seed20261106",
+      "awr_sha256": "ec49b820374e490f7816c4e61f18142590d888d9e4ee57ab634664c96071ee06",
+      "queries": [
+        {
+          "key": "buffered/673/257",
+          "name": "stress-layered-s3-seed20261106",
+          "tier": "P2"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-batch-frontier-s3-seed20261106",
+      "awr_sha256": "87f0bc095338585af8417720f3dd652c9c4c9176db196872a52b19c53367fa09",
+      "queries": [
+        {
+          "key": "witness/2/4093",
+          "name": "stress-batch-frontier-s3-seed20261106",
+          "tier": "P2"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-tag-contention-s3-seed20261106",
+      "awr_sha256": "918845793db151d1781d515d763344e1a550ec4fb02d5528ca8105d51da85482",
+      "queries": [
+        {
+          "key": "witness/129/127",
+          "name": "stress-tag-contention-s3-seed20261106",
+          "tier": "P2"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-feedback-rings-s3-seed20261106",
+      "awr_sha256": "dd2a9577cf284d1ca56f28b9de0bf986e0f301f98afaf076a533b4974773e4e8",
+      "queries": [
+        {
+          "key": "buffered/1060/211",
+          "name": "stress-feedback-rings-s3-seed20261106",
+          "tier": "P2"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-exact-cover-s3-seed20261106",
+      "awr_sha256": "0f73b84cc4a049e441c8a0401972ecbf891c4e9065a3617fd3bf9510bca39502",
+      "queries": [
+        {
+          "key": "resource-cut/75/1",
+          "name": "stress-exact-cover-s3-seed20261106",
+          "tier": "P2"
+        }
+      ]
+    },
+    {
+      "dataset": "industrial-pack-s3-seed20261108",
+      "awr_sha256": "b3c74ee2d29abacd3dfc803619ebbf22ba152bdbbc4b27697c8c1f762182d4d8",
+      "queries": [
+        {
+          "key": "frontier/25965/4096",
+          "name": "endgame/power-grid",
+          "tier": "P1",
+          "scenarios": ["S10"]
+        },
+        {
+          "key": "cold-start/25964/4096",
+          "name": "endgame/orbital-frame",
+          "tier": "P1",
+          "scenarios": ["S9", "S10"]
+        },
+        {
+          "key": "power-cut/25963/4096",
+          "name": "endgame/fusion-coil",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        }
+      ],
+      "big_queries": [
+        {
+          "key": "exact-frontier/25967/9223372036854775809",
+          "name": "endgame/quantum-computer",
+          "witness_ref": "frontier/25967/1",
+          "tier": "P1",
+          "scenarios": ["S10", "S11.2"]
+        }
+      ]
+    }
+  ]
+}

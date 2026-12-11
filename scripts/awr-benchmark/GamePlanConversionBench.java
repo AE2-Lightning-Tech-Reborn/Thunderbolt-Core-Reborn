@@ -10,6 +10,7 @@ import appeng.api.stacks.GenericStack;
 import appeng.crafting.inv.ChildCraftingSimulationState;
 import appeng.crafting.inv.ListCraftingInventory;
 import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
+import com.moakiee.thunderbolt.core.crafting.support.CraftingProviderRevision;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
@@ -45,6 +46,9 @@ public final class GamePlanConversionBench {
         LoadingModList.of(List.of(), List.of(), new EarlyLoadingException("benchmark bootstrap", null, List.of()));
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
+        // Real AE2 always loads multiple AEKey subclasses (AEItemKey, AEFluidKey, ...); load a
+        // second bench subclass before timing so A/B do not diverge on single-subclass CHA.
+        sink = new AuxiliaryKey("aux");
         boolean skipProjection = args.length > 0 && args[0].equals("skip-projection");
         if (args.length > 0 && !skipProjection) scenarioPrefix = args[0];
         for (int depth : new int[] {1, 8}) {
@@ -66,12 +70,14 @@ public final class GamePlanConversionBench {
             inventory.insert(keys[depth], stock, Actionable.MODULATE);
             var network = new ChildCraftingSimulationState(inventory);
             var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
-                    GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                    GamePlanConversionBench.class.getClassLoader(),
+                    new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
                     (proxy, method, arguments) -> switch (method.getName()) {
                         case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
                         case "getCraftables" -> patterns.keySet();
                         case "canEmitFor" -> false;
                         case "getFuzzyCraftable" -> null;
+                        case "thunderbolt$getCraftingProviderRevision" -> 1L;
                         default -> throw new UnsupportedOperationException(method.getName());
                     });
             var session = new FastCraftingPlanner.CalculationSession();
@@ -142,6 +148,7 @@ public final class GamePlanConversionBench {
         runByproducts();
         runScaledInputs();
         runCatalog(args);
+        runPlayerInteractive();
     }
 
     private static void runScaledInputs() throws Throwable {
@@ -332,12 +339,14 @@ public final class GamePlanConversionBench {
             inventory.insert(raw, 16, Actionable.MODULATE);
             var network = new ChildCraftingSimulationState(inventory);
             var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
-                    GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                    GamePlanConversionBench.class.getClassLoader(),
+                    new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
                     (proxy, method, arguments) -> switch (method.getName()) {
                         case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
                         case "getCraftables" -> craftables;
                         case "canEmitFor" -> false;
                         case "getFuzzyCraftable" -> null;
+                        case "thunderbolt$getCraftingProviderRevision" -> 1L;
                         default -> throw new UnsupportedOperationException(method.getName());
                     });
             var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
@@ -354,12 +363,14 @@ public final class GamePlanConversionBench {
 
     private static ICraftingService singlePatternService(AEKey target, IPatternDetails source, Set<AEKey> craftables) {
         return (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
-                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                GamePlanConversionBench.class.getClassLoader(),
+                new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "getCraftingFor" -> target.equals(arguments[0]) ? List.of(source) : List.of();
                     case "getCraftables" -> craftables;
                     case "canEmitFor" -> false;
                     case "getFuzzyCraftable" -> null;
+                    case "thunderbolt$getCraftingProviderRevision" -> 1L;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
     }
@@ -385,12 +396,14 @@ public final class GamePlanConversionBench {
         inventory.insert(keys[depth], 16, Actionable.MODULATE);
         var network = new ChildCraftingSimulationState(inventory);
         var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
-                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                GamePlanConversionBench.class.getClassLoader(),
+                new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
                     case "getCraftables" -> patterns.keySet();
                     case "canEmitFor" -> false;
                     case "getFuzzyCraftable" -> null;
+                    case "thunderbolt$getCraftingProviderRevision" -> 1L;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 1, false);
@@ -419,6 +432,11 @@ public final class GamePlanConversionBench {
             var extras = new LinkedHashSet<AEKey>();
             for (int i = 0; i < unrelated; i++) extras.add(new TestKey("unrelated-" + i));
             runCatalogCase("game-catalog-" + unrelated, extras);
+        }
+        {
+            var largeExtras = new LinkedHashSet<AEKey>();
+            for (int i = 0; i < 4096; i++) largeExtras.add(new TestKey("unrelated-lg-" + i));
+            runCatalogCase("game-catalog-4096", largeExtras);
         }
         var mixedVariants = new LinkedHashSet<AEKey>();
         for (int i = 0; i < 512; i++) mixedVariants.add(new TestKey("unrelated-" + i));
@@ -454,12 +472,14 @@ public final class GamePlanConversionBench {
         inventory.insert(raw, 32, Actionable.MODULATE);
         var network = new ChildCraftingSimulationState(inventory);
         var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
-                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                GamePlanConversionBench.class.getClassLoader(),
+                new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
                     case "getCraftables" -> craftables;
                     case "canEmitFor" -> false;
                     case "getFuzzyCraftable" -> null;
+                    case "thunderbolt$getCraftingProviderRevision" -> 1L;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
@@ -477,6 +497,205 @@ public final class GamePlanConversionBench {
                 service, network, null, target, 1, false, null, session), 1, 512);
     }
 
+    private static void runPlayerInteractive() throws Throwable {
+        // 1. Missing preview (empty stock / simulate=true)
+        if ("game-missing-preview-first".startsWith(scenarioPrefix)
+                || "game-missing-preview-probe".startsWith(scenarioPrefix)
+                || scenarioPrefix.startsWith("game-missing-preview")) {
+            int depth = 6;
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            AEKey[] keys = new AEKey[depth + 1];
+            for (int i = 0; i <= depth; i++) keys[i] = new TestKey("mp" + i);
+            for (int i = 0; i < depth; i++) {
+                var src = new FakePattern(keys[i], new IPatternDetails.IInput[] {
+                        new FakeInput(new GenericStack(keys[i + 1], 2))});
+                patterns.put(keys[i], List.of(src));
+            }
+            var inventory = new ListCraftingInventory(key -> {});
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = mapService(patterns, patterns.keySet());
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 1, true);
+            if (!check.handled() || check.plan() == null || !check.plan().simulation()
+                    || check.plan().missingItems().get(keys[depth]) != (1L << depth)) {
+                throw new AssertionError("unexpected missing-preview game fixture");
+            }
+            var session = new FastCraftingPlanner.CalculationSession();
+            runBatched("game-missing-preview-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], 1, true), 1, 2_000);
+            runBatched("game-missing-preview-probe", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], 1, true, null, session), 1, 4_000);
+        }
+        // 2. CRAFT_LESS binary-search probe series
+        if ("game-craftless-bisect".startsWith(scenarioPrefix)
+                || scenarioPrefix.startsWith("game-craftless-bisect")) {
+            AEKey target = new TestKey("cl-target");
+            AEKey mid = new TestKey("cl-mid");
+            AEKey raw = new TestKey("cl-raw");
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            patterns.put(target, List.of(new FakePattern(target, new IPatternDetails.IInput[] {
+                    new FakeInput(new GenericStack(mid, 2))})));
+            patterns.put(mid, List.of(new FakePattern(mid, new IPatternDetails.IInput[] {
+                    new FakeInput(new GenericStack(raw, 3))})));
+            var inventory = new ListCraftingInventory(key -> {});
+            inventory.insert(raw, 37 * 6L, Actionable.MODULATE);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = mapService(patterns, patterns.keySet());
+            long[] probes = {64L, 32L, 48L, 40L, 36L, 38L, 37L};
+            var checkSession = new FastCraftingPlanner.CalculationSession();
+            for (long amt : probes) {
+                var res = FastCraftingPlanner.tryAttempt(service, network, null, target, amt, false, null, checkSession);
+                if (!res.handled() || (res.plan() != null) != (amt <= 37L)) {
+                    throw new AssertionError("unexpected craftless-bisect outcome for " + amt);
+                }
+            }
+            runBatched("game-craftless-bisect", () -> {
+                var series = new FastCraftingPlanner.CalculationSession();
+                for (long amt : probes) {
+                    sink = FastCraftingPlanner.tryAttempt(service, network, null, target, amt, false, null, series);
+                }
+            }, probes.length, 1_000);
+        }
+        // 3. Container return & refill cycle via getRemainingKey (1 filled bucket reused across 12 crafts)
+        if ("game-container-cycle-first".startsWith(scenarioPrefix)
+                || scenarioPrefix.startsWith("game-container-cycle")) {
+            AEKey target = new TestKey("cc-plate");
+            AEKey raw = new TestKey("cc-dust");
+            AEKey filled = new TestKey("cc-water-bucket");
+            AEKey empty = new TestKey("cc-empty-bucket");
+            AEKey waterCell = new TestKey("cc-water-cell");
+            var bucketSlot = new IPatternDetails.IInput() {
+                private final GenericStack[] possible = {new GenericStack(filled, 1)};
+                @Override public GenericStack[] getPossibleInputs() { return possible; }
+                @Override public long getMultiplier() { return 1; }
+                @Override public boolean isValid(AEKey key, Level level) { return filled.equals(key); }
+                @Override public AEKey getRemainingKey(AEKey template) { return filled.equals(template) ? empty : null; }
+            };
+            var craftPlate = new FakePattern(target, new IPatternDetails.IInput[] {
+                    new FakeInput(new GenericStack(raw, 2)), bucketSlot});
+            var refillBucket = new FakePattern(filled, new IPatternDetails.IInput[] {
+                    new FakeInput(new GenericStack(empty, 1)),
+                    new FakeInput(new GenericStack(waterCell, 1))});
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            patterns.put(target, List.of(craftPlate));
+            patterns.put(filled, List.of(refillBucket));
+            var inventory = new ListCraftingInventory(key -> {});
+            inventory.insert(raw, 64, Actionable.MODULATE);
+            inventory.insert(filled, 1, Actionable.MODULATE);
+            inventory.insert(waterCell, 32, Actionable.MODULATE);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = mapService(patterns, patterns.keySet());
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 12, false);
+            if (!check.handled() || check.plan() == null || check.plan().simulation()
+                    || !check.plan().missingItems().isEmpty()
+                    || check.plan().usedItems().get(filled) != 1L
+                    || check.plan().patternTimes().get(craftPlate) != 12L) {
+                throw new AssertionError("unexpected container-cycle game fixture");
+            }
+            runBatched("game-container-cycle-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, target, 12, false), 1, 1_000);
+        }
+        // 4. Multi-step chain with isolated unconsumed byproducts
+        if ("game-isolated-byproduct-chain-first".startsWith(scenarioPrefix)
+                || scenarioPrefix.startsWith("game-isolated-byproduct")) {
+            int depth = 4;
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            AEKey[] keys = new AEKey[depth + 1];
+            for (int i = 0; i <= depth; i++) keys[i] = new TestKey("ib" + i);
+            for (int i = 0; i < depth; i++) {
+                var in = new IPatternDetails.IInput[] {new FakeInput(new GenericStack(keys[i + 1], 2))};
+                var out = new GenericStack[] {new GenericStack(keys[i], 1), new GenericStack(new TestKey("ib-waste-" + i), 1)};
+                patterns.put(keys[i], List.of(new IPatternDetails() {
+                    @Override public AEItemKey getDefinition() { return null; }
+                    @Override public IInput[] getInputs() { return in; }
+                    @Override public GenericStack[] getOutputs() { return out; }
+                }));
+            }
+            var inventory = new ListCraftingInventory(key -> {});
+            inventory.insert(keys[depth], 256, Actionable.MODULATE);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = mapService(patterns, patterns.keySet());
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 2, false);
+            if (!check.handled() || check.plan() == null || check.plan().simulation()
+                    || !check.plan().missingItems().isEmpty()) {
+                throw new AssertionError("unexpected isolated-byproduct-chain game fixture");
+            }
+            runBatched("game-isolated-byproduct-chain-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], 2, false), 1, 1_000);
+        }
+        // 5. Sequential different orders sharing a 2,048-entry catalog
+        if ("game-multi-target-sequential".startsWith(scenarioPrefix)
+                || scenarioPrefix.startsWith("game-multi-target")) {
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            var craftables = new LinkedHashSet<AEKey>();
+            AEKey[] targets = new AEKey[4];
+            var inventory = new ListCraftingInventory(key -> {});
+            for (int t = 0; t < 4; t++) {
+                targets[t] = new TestKey("seq-target-" + t);
+                AEKey raw = new TestKey("seq-raw-" + t);
+                patterns.put(targets[t], List.of(new FakePattern(targets[t], new IPatternDetails.IInput[] {
+                        new FakeInput(new GenericStack(raw, 2))})));
+                craftables.add(targets[t]);
+                inventory.insert(raw, 64, Actionable.MODULATE);
+            }
+            for (int i = 0; i < 2048; i++) craftables.add(new TestKey("seq-noise-" + i));
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = mapService(patterns, craftables);
+            for (AEKey t : targets) {
+                var check = FastCraftingPlanner.tryAttempt(service, network, null, t, 4, false);
+                if (!check.handled() || check.plan() == null || check.plan().simulation()) {
+                    throw new AssertionError("unexpected multi-target-sequential fixture for " + t);
+                }
+            }
+            runBatched("game-multi-target-sequential", () -> {
+                for (AEKey t : targets) {
+                    sink = FastCraftingPlanner.tryAttempt(service, network, null, t, 4, false);
+                }
+            }, targets.length, 200);
+        }
+        // 6. Saturated big-amount preview (amount >= Sat.SAT) on a multi-tier chain
+        if ("game-exact-big-preview-first".startsWith(scenarioPrefix)
+                || "game-exact-big-preview-probe".startsWith(scenarioPrefix)
+                || scenarioPrefix.startsWith("game-exact-big-preview")) {
+            int depth = 6;
+            var patterns = new HashMap<AEKey, List<IPatternDetails>>();
+            AEKey[] keys = new AEKey[depth + 1];
+            for (int i = 0; i <= depth; i++) keys[i] = new TestKey("eb" + i);
+            for (int i = 0; i < depth; i++) {
+                var src = new FakePattern(keys[i], new IPatternDetails.IInput[] {
+                        new FakeInput(new GenericStack(keys[i + 1], 2))});
+                patterns.put(keys[i], List.of(src));
+            }
+            var inventory = new ListCraftingInventory(key -> {});
+            inventory.insert(keys[depth], 1024, Actionable.MODULATE);
+            var network = new ChildCraftingSimulationState(inventory);
+            var service = mapService(patterns, patterns.keySet());
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], Sat.SAT, false);
+            if (!check.handled() || check.plan() == null || !check.plan().simulation()
+                    || com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports.get(check.plan()) == null) {
+                throw new AssertionError("unexpected exact-big-preview game fixture");
+            }
+            var session = new FastCraftingPlanner.CalculationSession();
+            runBatched("game-exact-big-preview-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], Sat.SAT, false), 1, 1_000);
+            runBatched("game-exact-big-preview-probe", () -> sink = FastCraftingPlanner.tryAttempt(
+                    service, network, null, keys[0], Sat.SAT, false, null, session), 1, 2_000);
+        }
+    }
+
+    private static ICraftingService mapService(Map<AEKey, List<IPatternDetails>> patterns, Set<AEKey> craftables) {
+        return (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
+                GamePlanConversionBench.class.getClassLoader(),
+                new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "getCraftingFor" -> patterns.getOrDefault(arguments[0], List.of());
+                    case "getCraftables" -> craftables;
+                    case "canEmitFor" -> false;
+                    case "getFuzzyCraftable" -> null;
+                    case "thunderbolt$getCraftingProviderRevision" -> 1L;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
     private static void runFuzzy() throws Throwable {
         AEKey output = new TestKey("fuzzy-target");
         AEKey raw = new TestKey("fuzzy-raw");
@@ -488,12 +707,14 @@ public final class GamePlanConversionBench {
         inventory.insert(other, 1, Actionable.MODULATE);
         var network = new ChildCraftingSimulationState(inventory);
         var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
-                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                GamePlanConversionBench.class.getClassLoader(),
+                new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "getCraftingFor" -> output.equals(arguments[0]) ? List.of(source) : List.of();
                     case "getCraftables" -> Set.of(output);
                     case "canEmitFor" -> false;
                     case "getFuzzyCraftable" -> null;
+                    case "thunderbolt$getCraftingProviderRevision" -> 1L;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         run("game-fuzzy-first", () -> sink = FastCraftingPlanner.tryAttempt(
@@ -503,6 +724,38 @@ public final class GamePlanConversionBench {
             for (int amount = 1; amount <= 2; amount++) sink = FastCraftingPlanner.tryAttempt(
                     service, network, null, output, amount, false, null, session);
         }, 2);
+        // Multi-plank chest-like fuzzy slot (4 substitutes, multiplier=8) satisfied by a 4-way mix
+        {
+            AEKey chest = new TestKey("fuzzy-chest");
+            AEKey[] planks = {
+                    new TestKey("fuzzy-oak"), new TestKey("fuzzy-spruce"),
+                    new TestKey("fuzzy-birch"), new TestKey("fuzzy-acacia")};
+            var chestSlot = new IPatternDetails.IInput() {
+                private final GenericStack[] possible = {
+                        new GenericStack(planks[0], 1), new GenericStack(planks[1], 1),
+                        new GenericStack(planks[2], 1), new GenericStack(planks[3], 1)};
+                @Override public GenericStack[] getPossibleInputs() { return possible; }
+                @Override public long getMultiplier() { return 8; }
+                @Override public boolean isValid(AEKey key, Level level) {
+                    for (AEKey p : planks) if (p.equals(key)) return true;
+                    return false;
+                }
+                @Override public AEKey getRemainingKey(AEKey template) { return null; }
+            };
+            var chestPattern = new FakePattern(chest, new IPatternDetails.IInput[] {chestSlot});
+            var chestInv = new ListCraftingInventory(key -> {});
+            for (AEKey p : planks) chestInv.insert(p, 24, Actionable.MODULATE);
+            var chestNet = new ChildCraftingSimulationState(chestInv);
+            var chestSvc = singlePatternService(chest, chestPattern, Set.of(chest));
+            var check = FastCraftingPlanner.tryAttempt(chestSvc, chestNet, null, chest, 8, false);
+            if (!check.handled() || check.plan() == null || check.plan().simulation()
+                    || !check.plan().missingItems().isEmpty()
+                    || check.plan().patternTimes().get(chestPattern) != 8L) {
+                throw new AssertionError("unexpected fuzzy-multi-plank fixture plan");
+            }
+            runBatched("game-fuzzy-multi-plank-first", () -> sink = FastCraftingPlanner.tryAttempt(
+                    chestSvc, chestNet, null, chest, 8, false), 1, 1_000);
+        }
     }
 
     private static void runAlternatives() throws Throwable {
@@ -518,12 +771,14 @@ public final class GamePlanConversionBench {
         inventory.insert(other, 100, Actionable.MODULATE);
         var network = new ChildCraftingSimulationState(inventory);
         var service = (ICraftingService) java.lang.reflect.Proxy.newProxyInstance(
-                GamePlanConversionBench.class.getClassLoader(), new Class<?>[] {ICraftingService.class},
+                GamePlanConversionBench.class.getClassLoader(),
+                new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "getCraftingFor" -> output.equals(arguments[0]) ? List.of(first, second) : List.of();
                     case "getCraftables" -> Set.of(output);
                     case "canEmitFor" -> false;
                     case "getFuzzyCraftable" -> null;
+                    case "thunderbolt$getCraftingProviderRevision" -> 1L;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         run("game-alternatives-first", () -> sink = FastCraftingPlanner.tryAttempt(
@@ -590,6 +845,20 @@ public final class GamePlanConversionBench {
             return obj instanceof TestKey other && id.equals(other.id) && Objects.equals(variant, other.variant);
         }
         @Override public int hashCode() { return variant == null ? id.hashCode() : 31 * id.hashCode() + variant.hashCode(); }
+    }
+    private static final class AuxiliaryKey extends AEKey {
+        private final String id;
+        private AuxiliaryKey(String id) { this.id = id; }
+        @Override public AEKeyType getType() { return TestKey.TYPE; }
+        @Override public AEKey dropSecondary() { return this; }
+        @Override public CompoundTag toTag() { return new CompoundTag(); }
+        @Override public Object getPrimaryKey() { return id; }
+        @Override public ResourceLocation getId() { return new ResourceLocation("thunderbolt_test", id); }
+        @Override public void writeToPacket(FriendlyByteBuf data) {}
+        @Override protected Component computeDisplayName() { return Component.literal(id); }
+        @Override public void addDrops(long amount, List<ItemStack> drops, Level level, BlockPos pos) {}
+        @Override public boolean equals(Object obj) { return obj instanceof AuxiliaryKey other && id.equals(other.id); }
+        @Override public int hashCode() { return id.hashCode(); }
     }
     private static final class TestKeyType extends AEKeyType {
         private TestKeyType() { super(new ResourceLocation("thunderbolt_test", "simulation_key"),

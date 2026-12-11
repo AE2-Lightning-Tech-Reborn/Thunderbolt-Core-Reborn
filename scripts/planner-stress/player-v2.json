@@ -1,0 +1,275 @@
+{
+  "schema": 2,
+  "id": "player-v2",
+  "query_count": 30,
+  "big_query_count": 5,
+  "datasets": [
+    {
+      "dataset": "player-tech-tree-dag-seed20261206",
+      "awr_sha256": "ee4112eb6f0c809ebdf1bb1d8d0dedf89637728464c816fc4827bf6027c11d09",
+      "queries": [
+        {
+          "key": "raw-ready/1503/64",
+          "name": "player/simple-local-part",
+          "tier": "P0",
+          "scenarios": ["S1", "S12"]
+        },
+        {
+          "key": "raw-ready/1502/257",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S1", "S2", "S3", "S11"]
+        },
+        {
+          "key": "mid-partial/1502/1",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S2", "S3"]
+        },
+        {
+          "key": "mid-partial/1502/257",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S2", "S3", "S11"]
+        },
+        {
+          "key": "one-short/1502/1",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S3", "S4"]
+        },
+        {
+          "key": "empty-preview/1502/1",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S4"]
+        }
+      ],
+      "big_queries": [
+        {
+          "key": "exact-big-dag/1502/9223372036854775825",
+          "name": "player/advanced-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S11.2"]
+        },
+        {
+          "key": "exact-mid-overflow/1502/1000000000000000000",
+          "name": "player/advanced-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S11.2"]
+        },
+        {
+          "key": "exact-big-partial/1502/13835058055282163721",
+          "name": "player/advanced-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S11.2"]
+        },
+        {
+          "key": "exact-big-shortage/1502/9223372036854775841",
+          "name": "player/advanced-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S4", "S11.2"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-sparse-alternatives-seed20261206",
+      "awr_sha256": "cc1086368b8d0f074b7c57c4cadd493e9937b3bd5f6abfcb24e05b45607b4d4b",
+      "queries": [
+        {
+          "key": "primary-ready/1/1",
+          "name": "player/sparse-alt-reactor",
+          "tier": "P0",
+          "scenarios": ["S5"]
+        },
+        {
+          "key": "primary-ready/1/65",
+          "name": "player/sparse-alt-reactor",
+          "tier": "P0",
+          "scenarios": ["S5", "S11"]
+        },
+        {
+          "key": "fallback-mix/1/65",
+          "name": "player/sparse-alt-reactor",
+          "tier": "P0",
+          "scenarios": ["S5"]
+        },
+        {
+          "key": "all-short/1/1",
+          "name": "player/sparse-alt-reactor",
+          "tier": "P0",
+          "scenarios": ["S4", "S5"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-compression-dag-seed20261206",
+      "awr_sha256": "58f12c7dd8fffbef3a80ab2f8635d9d491c811dee803ce10e0a6bd4c7be47a4e",
+      "queries": [
+        {
+          "key": "scattered-tiers/266/1",
+          "name": "player/compressed-machine",
+          "tier": "P0",
+          "scenarios": ["S7"]
+        },
+        {
+          "key": "scattered-tiers/266/128",
+          "name": "player/compressed-machine",
+          "tier": "P0",
+          "scenarios": ["S7", "S11"]
+        },
+        {
+          "key": "cycle-no-seed/266/1",
+          "name": "player/compressed-machine",
+          "tier": "P0",
+          "scenarios": ["S4", "S7"]
+        }
+      ],
+      "big_queries": [
+        {
+          "key": "exact-big-compression/266/9223372036854775817",
+          "name": "player/compressed-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S7", "S11.2"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-mixed-byproduct-tag-seed20261206",
+      "awr_sha256": "1a619f3dfed4dd428194e6d7b9400e4ce5cdfddb87658e70b3b9030d52a3a07c",
+      "queries": [
+        {
+          "key": "coop-stock/283/1",
+          "name": "player/chem-plant-core",
+          "tier": "P0",
+          "scenarios": ["S6", "S8"]
+        },
+        {
+          "key": "coop-stock/283/64",
+          "name": "player/chem-plant-core",
+          "tier": "P0",
+          "scenarios": ["S6", "S8", "S11"]
+        },
+        {
+          "key": "tag-short/283/1",
+          "name": "player/chem-plant-core",
+          "tier": "P0",
+          "scenarios": ["S4", "S6", "S8"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-vanilla",
+      "awr_sha256": "8bd1e983507b136deb56302a66f586952547832644498483cbe1f756a3cb7c4b",
+      "queries": [
+        {
+          "key": "leaves/1227/100000",
+          "name": "Warped Sign",
+          "tier": "P1",
+          "scenarios": ["S1", "S11"]
+        },
+        {
+          "key": "none/97/1",
+          "name": "Black Carpet",
+          "tier": "P1",
+          "scenarios": ["S4"]
+        },
+        {
+          "key": "random20/247/100000",
+          "name": "Cobblestone Stairs",
+          "tier": "P1",
+          "scenarios": ["S3", "S11"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-small",
+      "awr_sha256": "6552eb0b44dd0fd51f868440d23f427c8bb87ccb563364dd84274985caa75484",
+      "queries": [
+        {
+          "key": "random20/2089/1",
+          "name": "White Candle",
+          "tier": "P1",
+          "scenarios": ["S3", "S4"]
+        },
+        {
+          "key": "leaves/504/100000",
+          "name": "Cosmic Replicating Factory",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        },
+        {
+          "key": "none/376/1",
+          "name": "Chemical Oxidizer",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-nast",
+      "awr_sha256": "5c6222b0005fdfc20c86e722cc207d06fbd6b51145bc720045ca9cd5b30de5b4",
+      "queries": [
+        {
+          "key": "leaves/1073/1",
+          "name": "Blasting Upgrade",
+          "tier": "P0",
+          "scenarios": ["S10"]
+        },
+        {
+          "key": "random20/1073/100000",
+          "name": "Blasting Upgrade",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        },
+        {
+          "key": "none/3891/1",
+          "name": "Ender Star",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        },
+        {
+          "key": "random20/3360/100000",
+          "name": "Dirty Osmium Dust",
+          "tier": "P1",
+          "scenarios": ["S8", "S10"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-atm",
+      "awr_sha256": "f9b86268b28a237d12540da957c4861f47a64fe5019e893f87361cb1080de0ff",
+      "queries": [
+        {
+          "key": "leaves/37246/1",
+          "name": "Bucket of Molten Crimson Steel",
+          "tier": "P0",
+          "scenarios": ["S9", "S10"]
+        },
+        {
+          "key": "random20/4520/100000",
+          "name": "Cika Fancy Crafter",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        },
+        {
+          "key": "none/24721/1",
+          "name": "Glyph of Contingency: Fall",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        },
+        {
+          "key": "leaves/15302/1",
+          "name": "Crimson Planks Lower Base Roof",
+          "tier": "P1",
+          "scenarios": ["S6", "S10"]
+        }
+      ]
+    }
+  ]
+}

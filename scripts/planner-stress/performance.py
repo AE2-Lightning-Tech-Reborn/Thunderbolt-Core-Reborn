@@ -63,7 +63,7 @@ def analyze(directory):
                              "budget_exhausted_samples": sum(queries[key]["budget_exhausted_samples"] for key in keys)}
     growth = {}
     for family in sorted({q["family"] for q in queries.values() if q["scale"]}):
-        if summary["configuration"].get("profile") in ("optimization", "extended"):
+        if summary["configuration"].get("profile") in ("optimization", "extended", "player"):
             continue
         scales = sorted({q["scale"] for q in queries.values() if q["family"] == family})
         if len(scales) < 2:
@@ -118,7 +118,7 @@ def render(report):
              "Cells show the sum of per-query median ms / allocated MiB; query counts are retained in performance.json.", "",
              "| Family | " + " | ".join(f"S{s} ms / MiB" for s in all_scales) + " | Last/first time | Last/first allocation |",
              "| --- | " + " | ".join("---:" for _ in all_scales) + " | ---: | ---: |"]
-    if report["configuration"].get("profile") in ("optimization", "extended"):
+    if report["configuration"].get("profile") in ("optimization", "extended", "player"):
         lines[2] += " Optimization scales select different requests; scale-growth ratios are omitted."
     for family in sorted({q["family"] for q in report["queries"].values() if q["scale"]}):
         growth = report["growth"].get(family, {})

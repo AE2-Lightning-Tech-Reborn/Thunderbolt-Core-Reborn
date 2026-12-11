@@ -1,9 +1,12 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.moakiee.thunderbolt.core.crafting.big.BigCraftingPlanner;
 import java.lang.management.ManagementFactory;
+import java.math.BigInteger;
 import java.util.List;
+import java.util.Map;
 
-/** Batched ordinary-order measurements; each invocation is an independent JVM. */
+/** Batched ordinary-order & player-scenario core measurements; each invocation is an independent JVM. */
 public final class CommonOrdersBench {
     private static volatile Object sink;
     private static String scenario;
@@ -14,6 +17,7 @@ public final class CommonOrdersBench {
 
     public static void main(String[] args) {
         scenario = args.length == 0 ? null : args[0];
+        // Original 13 scenarios (names preserved for historical comparability)
         measure("chain8-stock-first", chain(256), "L0", 1, false);
         measure("chain8-missing-first", chain(255), "L0", 1, false);
         measure("chain8-stock-probe", chain(4096), "L0", 1, true);
@@ -33,7 +37,7 @@ public final class CommonOrdersBench {
             var verify = CraftPlannerV2.planDetailed(midGraph, "L0", 1, new CraftPlannerV2.PlanningSession<>());
             if (!verify.plan().feasible() || verify.plan().itemsProcessed() != 2
                     || verify.plan().firings().size() != 1
-                    || !verify.plan().grossDemand().equals(java.util.Map.of("L0", 1L, "L1", 1L))) {
+                    || !verify.plan().grossDemand().equals(Map.of("L0", 1L, "L1", 1L))) {
                 throw new AssertionError("unexpected mid-stock plan at depth " + depth);
             }
             measure("midstock-chain" + depth + "-probe", midGraph, "L0", 1, true);
@@ -41,6 +45,178 @@ public final class CommonOrdersBench {
         measure("midstock-chain8-first", unitMidStockChain(8, 1), "L0", 1, false);
         measureSeries("midstock-chain8-probes4", unitMidStockChain(8, 4), 4);
         measureSeries("midstock-chain8-probes8", unitMidStockChainWithLeaf(8, 4, 4), 8);
+
+        // Player-scenario core benchmarks aligned with tbv2-optimization-roadmap-and-acceptance.zh-CN.md
+        var diamond = diamondSharedBatchGraph();
+        var diamondCheck = CraftPlannerV2.planDetailed(diamond, "machine", 65, new CraftPlannerV2.PlanningSession<>());
+        if (!diamondCheck.plan().feasible()) {
+            throw new AssertionError("unexpected infeasible diamond-shared-batch fixture");
+        }
+        measure("diamond-shared-batch-first", diamond, "machine", 65, false);
+        measure("diamond-shared-batch-probe", diamond, "machine", 65, true);
+
+        var isoByproduct = isolatedByproductChainGraph();
+        var isoCheck = CraftPlannerV2.planDetailed(isoByproduct, "B0", 16, new CraftPlannerV2.PlanningSession<>());
+        if (!isoCheck.plan().feasible()) {
+            throw new AssertionError("unexpected infeasible isolated-byproduct-chain fixture");
+        }
+        measure("isolated-byproduct-chain-first", isoByproduct, "B0", 16, false);
+
+        var reusableTool = reusableToolChainGraph();
+        var toolCheck = CraftPlannerV2.planDetailed(reusableTool, "T0", 32, new CraftPlannerV2.PlanningSession<>());
+        if (!toolCheck.plan().feasible()) {
+            throw new AssertionError("unexpected infeasible reusable-tool-chain fixture");
+        }
+        measure("reusable-tool-chain-first", reusableTool, "T0", 32, false);
+
+        var durabilityContainer = durabilityContainerChainGraph();
+        var dcCheck = CraftPlannerV2.planDetailed(durabilityContainer, "D0", 20, new CraftPlannerV2.PlanningSession<>());
+        if (!dcCheck.plan().feasible()) {
+            throw new AssertionError("unexpected infeasible durability-container-chain fixture");
+        }
+        measure("durability-container-chain-first", durabilityContainer, "D0", 20, false);
+
+        var largeCatalog = largeCatalogLocalGraph(2000);
+        var catCheck = CraftPlannerV2.planDetailed(largeCatalog, "L0", 16, new CraftPlannerV2.PlanningSession<>());
+        if (!catCheck.plan().feasible()) {
+            throw new AssertionError("unexpected infeasible large-catalog-local fixture");
+        }
+        measure("large-catalog-local-first", largeCatalog, "L0", 16, false);
+        measure("large-catalog-local-probe", largeCatalog, "L0", 16, true);
+
+        measureCraftLessBisect("craftless-bisect-series", diamondWithRawLimit(37));
+        measureBigOrdinaryDag("big-ordinary-dag-first");
+    }
+
+    private static CraftGraph<String> diamondSharedBatchGraph() {
+        // Cross-tier shared steel plates & basic circuits with batch rounding (4/8) and partial mid-tier stock.
+        return CraftGraph.<String>builder()
+                .pattern("machine", 1, List.of(
+                        CraftInput.of("adv_circuit", 2),
+                        CraftInput.of("frame", 1),
+                        CraftInput.of("steel_plate", 4)))
+                .pattern("adv_circuit", 2, List.of(
+                        CraftInput.of("basic_circuit", 4),
+                        CraftInput.of("steel_plate", 2),
+                        CraftInput.of("gold_wire", 4)))
+                .pattern("frame", 1, List.of(
+                        CraftInput.of("steel_plate", 6),
+                        CraftInput.of("iron_gear", 2)))
+                .pattern("basic_circuit", 4, List.of(
+                        CraftInput.of("steel_plate", 2),
+                        CraftInput.of("copper_wire", 4),
+                        CraftInput.of("redstone", 4)))
+                .pattern("steel_plate", 4, List.of(CraftInput.of("steel_ingot", 4)))
+                .pattern("iron_gear", 2, List.of(CraftInput.of("iron_ingot", 8)))
+                .pattern("copper_wire", 8, List.of(CraftInput.of("copper_ingot", 4)))
+                .pattern("gold_wire", 8, List.of(CraftInput.of("gold_ingot", 4)))
+                .stock("adv_circuit", 20)
+                .stock("basic_circuit", 32)
+                .stock("steel_plate", 100)
+                .stock("steel_ingot", 10_000)
+                .stock("iron_ingot", 10_000)
+                .stock("copper_ingot", 10_000)
+                .stock("gold_ingot", 10_000)
+                .stock("redstone", 10_000)
+                .build();
+    }
+
+    private static CraftGraph<String> diamondWithRawLimit(long maxMachines) {
+        return CraftGraph.<String>builder()
+                .pattern("L0", 1, List.of(CraftInput.of("L1", 2), CraftInput.of("L2", 1)))
+                .pattern("L1", 1, List.of(CraftInput.of("L2", 1), CraftInput.of("raw", 2)))
+                .pattern("L2", 1, List.of(CraftInput.of("raw", 3)))
+                .stock("raw", maxMachines * 13L)
+                .build();
+    }
+
+    private static CraftGraph<String> isolatedByproductChainGraph() {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < 6; i++) {
+            builder.pattern(new CraftPattern<>(
+                    "B" + i,
+                    1,
+                    List.of(CraftInput.of("B" + (i + 1), 2)),
+                    List.of(CraftOutput.of("waste_" + i, 1)),
+                    null));
+        }
+        return builder.stock("B6", 4096).build();
+    }
+
+    private static CraftGraph<String> reusableToolChainGraph() {
+        return CraftGraph.<String>builder()
+                .pattern("T0", 1, List.of(CraftInput.of("T1", 2), CraftInput.returned("press_mold", 1)))
+                .pattern("T1", 2, List.of(CraftInput.of("T2", 2), CraftInput.returned("wire_die", 1)))
+                .pattern("T2", 4, List.of(CraftInput.of("raw_ingot", 4)))
+                .stock("press_mold", 1)
+                .stock("wire_die", 1)
+                .stock("raw_ingot", 1024)
+                .build();
+    }
+
+    private static CraftGraph<String> durabilityContainerChainGraph() {
+        return CraftGraph.<String>builder()
+                .pattern("D0", 1, List.of(
+                        CraftInput.of("D1", 1),
+                        CraftInput.finiteUse("hammer", 1, 8)))
+                .pattern("D1", 1, List.of(
+                        CraftInput.of("raw_dust", 2),
+                        CraftInput.consumedReturning("water_bucket", 1, "empty_bucket")))
+                .pattern("water_bucket", 1, List.of(
+                        CraftInput.of("empty_bucket", 1),
+                        CraftInput.of("water_cell", 1)))
+                .stock("hammer", 4)
+                .stock("water_bucket", 1)
+                .stock("water_cell", 64)
+                .stock("raw_dust", 128)
+                .build();
+    }
+
+    private static CraftGraph<String> largeCatalogLocalGraph(int unrelatedCount) {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < 4; i++) {
+            builder.pattern("L" + i, 1, List.of(CraftInput.of("L" + (i + 1), 2)));
+        }
+        for (int i = 0; i < unrelatedCount; i++) {
+            builder.pattern("noise_" + i, 1, List.of(CraftInput.of("noise_raw_" + (i & 255), 2)));
+        }
+        return builder.stock("L4", 4096).build();
+    }
+
+    private static void measureCraftLessBisect(String name, CraftGraph<String> graph) {
+        long[] probes = {64L, 32L, 48L, 40L, 36L, 38L, 37L};
+        var verifySession = new CraftPlannerV2.PlanningSession<String>();
+        for (long amt : probes) {
+            var res = CraftPlannerV2.planDetailed(graph, "L0", amt, verifySession);
+            boolean expected = amt <= 37L;
+            if (res.plan().feasible() != expected) {
+                throw new AssertionError("unexpected craftless bisect result for " + amt);
+            }
+        }
+        run(name, () -> {
+            var session = new CraftPlannerV2.PlanningSession<String>();
+            for (long amt : probes) {
+                sink = CraftPlannerV2.planDetailed(graph, "L0", amt, session);
+            }
+        }, probes.length);
+    }
+
+    private static void measureBigOrdinaryDag(String name) {
+        BigInteger amount = BigInteger.ONE.shiftLeft(63).add(BigInteger.valueOf(17));
+        BigInteger stockAmt = amount.multiply(BigInteger.valueOf(32));
+        var graph = CraftGraph.<String>builder()
+                .pattern("B0", 1, List.of(CraftInput.of("B1", 2), CraftInput.of("B2", 1)))
+                .pattern("B1", 2, List.of(CraftInput.of("B2", 2), CraftInput.of("B3", 2)))
+                .pattern("B2", 4, List.of(CraftInput.of("B3", 4), CraftInput.of("raw", 4)))
+                .pattern("B3", 2, List.of(CraftInput.of("raw", 2)))
+                .stockExact("raw", stockAmt)
+                .build();
+        Map<String, BigInteger> exactStock = Map.of("raw", stockAmt);
+        var check = BigCraftingPlanner.plan(graph, "B0", amount, exactStock);
+        if (!check.executable()) {
+            throw new AssertionError("unexpected non-executable big-ordinary-dag fixture");
+        }
+        run(name, () -> sink = BigCraftingPlanner.plan(graph, "B0", amount, exactStock), 1);
     }
 
     private static CraftGraph<String> unitMidStockChain(int depth, long l1Stock) {
@@ -86,10 +262,13 @@ public final class CommonOrdersBench {
         int batch = switch (name) {
             case "chain8-stock-first", "chain8-stock-probe" -> 200_000;
             case "chain8-probes4" -> 100_000;
-            case "chain8-missing-probe" -> 20_000;
-            case "chain8-probes8" -> 5_000;
+            case "chain8-missing-probe", "diamond-shared-batch-probe", "large-catalog-local-probe" -> 20_000;
+            case "chain8-probes8", "diamond-shared-batch-first", "large-catalog-local-first",
+                    "craftless-bisect-series" -> 5_000;
             case "midstock-chain8-probe", "midstock-chain64-probe", "midstock-chain256-probe",
                     "midstock-chain8-first", "midstock-chain8-probes4", "midstock-chain8-probes8" -> 4_096;
+            case "big-ordinary-dag-first", "durability-container-chain-first",
+                    "isolated-byproduct-chain-first", "reusable-tool-chain-first" -> 1_000;
             default -> 2_000;
         };
         long thread = Thread.currentThread().getId();

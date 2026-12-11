@@ -1,0 +1,178 @@
+{
+  "schema": 2,
+  "id": "smoke-v2",
+  "query_count": 14,
+  "big_query_count": 1,
+  "datasets": [
+    {
+      "dataset": "player-tech-tree-dag-seed20261206",
+      "awr_sha256": "ee4112eb6f0c809ebdf1bb1d8d0dedf89637728464c816fc4827bf6027c11d09",
+      "queries": [
+        {
+          "key": "mid-partial/1502/257",
+          "name": "player/advanced-machine",
+          "tier": "P0",
+          "scenarios": ["S1", "S2", "S3", "S11", "S12"]
+        }
+      ],
+      "big_queries": [
+        {
+          "key": "exact-big-dag/1502/9223372036854775825",
+          "name": "player/advanced-machine",
+          "witness_ref": null,
+          "tier": "P0",
+          "scenarios": ["S11.2"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-sparse-alternatives-seed20261206",
+      "awr_sha256": "cc1086368b8d0f074b7c57c4cadd493e9937b3bd5f6abfcb24e05b45607b4d4b",
+      "queries": [
+        {
+          "key": "fallback-mix/1/65",
+          "name": "player/sparse-alt-reactor",
+          "tier": "P0",
+          "scenarios": ["S5"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-compression-dag-seed20261206",
+      "awr_sha256": "58f12c7dd8fffbef3a80ab2f8635d9d491c811dee803ce10e0a6bd4c7be47a4e",
+      "queries": [
+        {
+          "key": "scattered-tiers/266/128",
+          "name": "player/compressed-machine",
+          "tier": "P0",
+          "scenarios": ["S7"]
+        }
+      ]
+    },
+    {
+      "dataset": "player-mixed-byproduct-tag-seed20261206",
+      "awr_sha256": "1a619f3dfed4dd428194e6d7b9400e4ce5cdfddb87658e70b3b9030d52a3a07c",
+      "queries": [
+        {
+          "key": "coop-stock/283/64",
+          "name": "player/chem-plant-core",
+          "tier": "P0",
+          "scenarios": ["S6", "S8"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-vanilla",
+      "awr_sha256": "8bd1e983507b136deb56302a66f586952547832644498483cbe1f756a3cb7c4b",
+      "queries": [
+        {
+          "key": "leaves/1227/100000",
+          "name": "Warped Sign",
+          "tier": "P1",
+          "scenarios": ["S1", "S11"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-small",
+      "awr_sha256": "6552eb0b44dd0fd51f868440d23f427c8bb87ccb563364dd84274985caa75484",
+      "queries": [
+        {
+          "key": "random20/2089/1",
+          "name": "White Candle",
+          "tier": "P1",
+          "scenarios": ["S3", "S4"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-nast",
+      "awr_sha256": "5c6222b0005fdfc20c86e722cc207d06fbd6b51145bc720045ca9cd5b30de5b4",
+      "queries": [
+        {
+          "key": "random20/1073/100000",
+          "name": "Blasting Upgrade",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        }
+      ]
+    },
+    {
+      "dataset": "stress-layered-s1-seed20261106",
+      "awr_sha256": "2a15693eca660f72663fd2d084abc009593c9c5db6863b629afa2d51ec491a6c",
+      "queries": [
+        {
+          "key": "buffered/57/17",
+          "name": "stress-layered-s1-seed20261106",
+          "tier": "P1"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-batch-frontier-s1-seed20261106",
+      "awr_sha256": "256d8fbd014b25846392be7895049fcf09c8dc8fa9fdf0c78c1f67cea3f7b5a8",
+      "queries": [
+        {
+          "key": "witness/2/257",
+          "name": "stress-batch-frontier-s1-seed20261106",
+          "tier": "P1"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-tag-contention-s1-seed20261106",
+      "awr_sha256": "c13ad2597218d098641fe48ddaebb1c84871bd811f0bbc4e1ec8a62bd3b90b38",
+      "queries": [
+        {
+          "key": "witness/17/7",
+          "name": "stress-tag-contention-s1-seed20261106",
+          "tier": "P1"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-byproduct-mesh-s1-seed20261106",
+      "awr_sha256": "86befa07f8300b20e102885decd921aabdad9c17bf66ef6278a2ced90aa2e8f7",
+      "queries": [
+        {
+          "key": "witness/49/11",
+          "name": "stress-byproduct-mesh-s1-seed20261106",
+          "tier": "P1"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-feedback-rings-s1-seed20261106",
+      "awr_sha256": "cdda2f05cb6910b7cebf384356452e6b6a838af103fba2067d8c464696e4d6f0",
+      "queries": [
+        {
+          "key": "buffered/24/13",
+          "name": "stress-feedback-rings-s1-seed20261106",
+          "tier": "P1"
+        }
+      ]
+    },
+    {
+      "dataset": "stress-exact-cover-s1-seed20261106",
+      "awr_sha256": "25c4094aa0e1349a0e11876dff5e65e38b31413d4f7f3fd3635f32dc6db7d67d",
+      "queries": [
+        {
+          "key": "resource-cut/21/1",
+          "name": "stress-exact-cover-s1-seed20261106",
+          "tier": "P2"
+        }
+      ]
+    },
+    {
+      "dataset": "industrial-pack-s1-seed20261108",
+      "awr_sha256": "69db6a3a291b02d25de79b1c4c9af969929ca790faceb8b06e600f2a9f43b983",
+      "queries": [
+        {
+          "key": "frontier/1027/1",
+          "name": "endgame/fusion-coil",
+          "tier": "P1"
+        }
+      ]
+    }
+  ]
+}
