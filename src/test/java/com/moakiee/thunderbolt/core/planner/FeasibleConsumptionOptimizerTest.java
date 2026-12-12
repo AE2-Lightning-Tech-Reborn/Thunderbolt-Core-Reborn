@@ -65,6 +65,75 @@ class FeasibleConsumptionOptimizerTest {
     }
 
     @Test
+    void provesJointShortageBeforeCallingTheOracleWithReducedStock() {
+        for (boolean alternateAnchor : new boolean[] {false, true}) {
+            for (long ore : new long[] {16, 23}) {
+                var graph = jointGraph(8, ore, alternateAnchor);
+                var initial = baseline(graph, "target", 8);
+                assertTrue(initial.feasible());
+                var result = FeasibleConsumptionOptimizer.optimize(graph, "target", 8, initial, 32, projected -> {
+                    assertTrue(projected.stock("main") > 0, "infeasible joint probe reached the oracle");
+                    var tags = projected.patternsFor("tag");
+                    if (tags.size() == 1) {
+                        assertNotEquals("exact", tags.getFirst().inputs().getFirst().key(),
+                                "the exact slot already consumes every exact member");
+                    }
+                    return baseline(projected, "target", 8);
+                });
+                assertTrue(result.pruned() > 0);
+                assertBalance(graph, result.plan(), "target", 8);
+                assertEquals(initial.executionCount(), result.plan().executionCount());
+            }
+        }
+    }
+
+    @Test
+    void sharedOreIsAggregatedAfterAllowingForIntermediateStockAndBatchRounding() {
+        for (long ore : new long[] {11, 12}) {
+            var graph = CraftGraph.<String>builder()
+                    .pattern("target", 1, List.of(CraftInput.of("main", 1), CraftInput.of("side", 1)))
+                    .pattern("main", 1, List.of(CraftInput.of("washed", 1), CraftInput.of("ore", 1)),
+                            List.of(CraftOutput.of("side", 1)))
+                    .pattern("washed", 2, List.of(CraftInput.of("ore", 3)))
+                    .pattern(CraftPattern.weighted("side", 1, List.of(CraftInput.of("ore", 1)), List.of(), null, 5))
+                    .pattern(CraftPattern.weighted("side", 1, List.of(CraftInput.of("ore", 2)), List.of(), null, 6))
+                    .stock("main", 6).stock("washed", 3).stock("ore", ore).build();
+            var initial = baseline(graph, "target", 6);
+            assertTrue(initial.feasible());
+            var calls = new AtomicInteger();
+            var result = FeasibleConsumptionOptimizer.optimize(graph, "target", 6, initial, 1, projected -> {
+                if (projected.stock("main") == 0) calls.incrementAndGet();
+                return baseline(projected, "target", 6);
+            });
+            assertEquals(ore == 11 ? 0 : 1, calls.get());
+            assertBalance(graph, result.plan(), "target", 6);
+            if (ore == 12) assertTrue(result.plan().executionCount().compareTo(initial.executionCount()) < 0);
+        }
+    }
+
+    @Test
+    void differentSecondarySupplyDoesNotForceThePrimaryRawCost() {
+        var target = new CraftPattern<>("target", 1, List.of(CraftInput.of("main", 1), CraftInput.of("side", 1)), null);
+        var separate = CraftPattern.weighted("side", 1, List.of(CraftInput.of("ore", 2)), List.of(), null, 5);
+        var joint = new CraftPattern<>("side", 1, List.of(CraftInput.of("dust", 1)),
+                List.of(CraftOutput.of("main", 1)), null);
+        var graph = CraftGraph.<String>builder().pattern(target).pattern(separate).pattern(joint)
+                .pattern("main", 1, List.of(CraftInput.of("ore", 3)), List.of(CraftOutput.of("side", 1)))
+                .stock("main", 1).stock("ore", 2).stock("dust", 1).build();
+        var initial = new CraftPlan<>(true, true, Map.of(target, 1L, separate, 1L),
+                Map.of("main", 1L, "ore", 2L), Map.of(), Map.of(),
+                Map.of("target", 1L, "main", 1L, "side", 1L), 0, false);
+        var result = FeasibleConsumptionOptimizer.optimize(graph, "target", 1, initial, 1, projected -> {
+            assertEquals(0, projected.stock("main"));
+            assertEquals(1, projected.stock("dust"));
+            return new CraftPlan<>(true, true, Map.of(target, 1L, joint, 1L),
+                    Map.of("dust", 1L), Map.of(), Map.of(), Map.of(), 0, false);
+        });
+        assertEquals(1, result.improvements());
+        assertBalance(graph, result.plan(), "target", 1);
+    }
+
+    @Test
     void jointProposalHonorsTheProbeBudgetAndPreservesTheOriginalOnCutoff() {
         var graph = jointGraph(8, 24, false);
         var initial = baseline(graph, "target", 8);
