@@ -38,7 +38,7 @@
 离线 AWR 图无法直接表达游戏端导图、耐久降级链、容器返还、不消耗模具与 `CRAFT_LESS` 会话连续探测，这部分由统一微测入口 `scripts/planner-stress/run_micro.py` 驱动以下两套微测并输出分层对比报告：
 
 - **`CommonOrdersBench.java`（22 项核心场景）**：保留原有 13 项普通链/缺料/中间库存探测微测，新增跨层菱形共享与批次取整（`diamond-shared-batch-*`）、无消费副产物链（`isolated-byproduct-chain-first`）、不消耗模具链（`reusable-tool-chain-first`）、耐久工具+容器返还链（`durability-container-chain-first`）、2,000 项无关目录局部单（`large-catalog-local-*`）、`CRAFT_LESS` 二分探测串（`craftless-bisect-series`）以及超 `long` 普通共享 DAG（`big-ordinary-dag-first`）。
-- **`GamePlanConversionBench.java`（49 项游戏端场景）**：保留原有 41 项导图/转换/目录/组合/倍率/模糊/副产物微测，新增 4,096 项大目录简单单与复用探测（`game-catalog-4096-*`）、空库存缺料预览（`game-missing-preview-*`）、AE2 `CRAFT_LESS` 二分试探串（`game-craftless-bisect`）、容器返还与再灌装循环（`game-container-cycle-first`）、多层无消费副产物链（`game-isolated-byproduct-chain-first`）以及 2,048 目录多目标连续下单（`game-multi-target-sequential`）。
+- **`GamePlanConversionBench.java`（52 项游戏端场景）** 覆盖导图、转换、组合、倍率、模糊输入和副产物，还包括 4,096 项目录简单单与复用探测（`game-catalog-4096-*`）、空库存预览（`game-missing-preview-*`）、二分试探（`game-craftless-bisect`）、容器循环（`game-container-cycle-first`）、多层孤立副产物（`game-isolated-byproduct-chain-first`）、多目标连续下单（`game-multi-target-sequential`）、模糊木板输入（`game-fuzzy-multi-plank-first`）和大数预览（`game-exact-big-preview-*`）。
 
 ## 结构化压力图（108 请求）
 
