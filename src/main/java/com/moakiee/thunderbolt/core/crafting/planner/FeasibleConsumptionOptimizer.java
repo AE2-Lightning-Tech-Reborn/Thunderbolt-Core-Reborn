@@ -47,6 +47,10 @@ final class FeasibleConsumptionOptimizer {
     static final int MAX_WITHDRAWN = 4;
     /** Larger graphs retain their existing probe allocation and local-search behavior. */
     private static final int MAX_MIXED_PATTERNS = 16;
+    /** Bound the extra stock projection and the per-output scans of each joint recipe. */
+    private static final int MAX_JOINT_PATTERNS = 256;
+    private static final int MAX_JOINT_KEYS = 512;
+    private static final int MAX_JOINT_SLOT_VISITS = 4096;
 
     // Evaluation-only trace.
     static final boolean TRACE = Boolean.getBoolean("thunderbolt.feasibleOptimizationTrace");
@@ -569,6 +573,12 @@ final class FeasibleConsumptionOptimizer {
                 stop = "fixed"; // Fixed ordinary recipe chains have no allocation to improve.
                 return;
             }
+            if (graph.hasByproducts() && tryJointProduction()) {
+                targetOptimal = true;
+                stop = "joint-lb";
+                return;
+            }
+            if (exhausted || probes >= limit) return;
 
             propagateStock();
             if (!graph.hasByproducts() && index.patterns.size() <= MAX_REGION_PATTERNS) {
@@ -626,6 +636,108 @@ final class FeasibleConsumptionOptimizer {
 
         private boolean targetOnlyBound() {
             return FeasibleConsumptionOptimizer.targetOnlyBound(graph, target, amount, best);
+        }
+
+        /**
+         * Drawing a stocked intermediate can force a separate, expensive recipe for its sibling.
+         * Try one ordinary plan without those draws. The oracle still checks actual inventory and
+         * execution order. Only a matching lower bound can end the remaining search.
+         */
+        private boolean tryJointProduction() {
+            if (index.primaryOnly || index.sideKey.length == 0 || !best.usedReusableStock().isEmpty()
+                    || graph.stock(target) > 0 || index.patterns.size() > MAX_JOINT_PATTERNS
+                    || index.keys.size() > MAX_JOINT_KEYS)
+                return false;
+            var withheld = new HashSet<K>();
+            long visits = 0;
+            for (var pattern : index.patterns) {
+                PlanningCancellation.check();
+                long sides = pattern.byproducts().size();
+                visits += (pattern.inputs().size() + sides) * (2 + sides);
+                if (visits > MAX_JOINT_SLOT_VISITS || pattern.hasStatefulInputs()) return false;
+                for (var side : pattern.byproducts()) {
+                    if (side.key().equals(pattern.output())) return false;
+                    if (best.usedStock().containsKey(pattern.output()) && best.grossDemand().containsKey(side.key()))
+                        withheld.add(pattern.output());
+                }
+            }
+            if (withheld.isEmpty()) return false;
+            // AE2 registers only the primary output. Include secondary producers in each
+            // price constraint without exposing them as independently fireable recipes.
+            var secondary = new HashMap<K, List<CraftPattern<K>>>();
+            for (var pattern : index.patterns)
+                for (var side : pattern.byproducts())
+                    secondary.computeIfAbsent(side.key(), ignored -> new ArrayList<>()).add(pattern);
+            long[] price = new long[index.keys.size()];
+            var stock = new HashMap<K, Long>();
+            long scale = 1;
+            for (int k = 0; k < index.keys.size(); k++) {
+                K key = index.keys.get(k);
+                long value = graph.stock(key);
+                if (value == 0) continue;
+                scale = Sat.add(scale, value);
+                if (index.producerStart[k] == index.producerStart[k + 1] && !secondary.containsKey(key))
+                    price[k] = 1;
+                if (!withheld.contains(key)) stock.put(key, value);
+            }
+            if (Sat.isSaturated(scale)) return false;
+            long bound = jointLowerBound(price, scale, secondary);
+            if (bound <= 0 || Sat.isSaturated(bound) || bound / scale >= bestExecutionCount()) return false;
+            if (!probe(graph.withStockLimits(stock))) return false;
+            return bound == Sat.add(Sat.mul(scale, bestExecutionCount()), bestStockCount());
+        }
+
+        /**
+         * One execution outweighs all reachable stock. Stocked keys have price at most one.
+         * Summing the verified inequalities over any plan bounds the target price by scaled
+         * executions plus stock draws. At equality every drawn unit is needed, so neither
+         * componentwise stock draws nor positive net losses can improve at the same cost.
+         */
+        private long jointLowerBound(long[] price, long scale, Map<K, List<CraftPattern<K>>> secondary) {
+            boolean[] needed = new boolean[price.length];
+            needed[index.keyId(target)] = true;
+            for (int key : index.needKey) needed[key] = true;
+            // Reverse discovery order usually prices inputs first. Verification below is
+            // independent of that order, including when a co-product has several anchors.
+            for (int k = price.length - 1; k >= 0; k--) {
+                PlanningCancellation.check();
+                K key = index.keys.get(k);
+                if (!needed[k] || graph.stock(key) > 0) continue;
+                long unit = Sat.SAT;
+                for (int i = index.producerStart[k]; i < index.producerStart[k + 1]; i++) {
+                    var pattern = index.patterns.get(index.producer[i]);
+                    long credit = jointCredit(pattern, price, scale);
+                    if (credit < 0) return 0;
+                    unit = Math.min(unit, credit / pattern.outputAmount());
+                }
+                for (var pattern : secondary.getOrDefault(key, List.of())) {
+                    long credit = jointCredit(pattern, price, scale)
+                            - Sat.mul(pattern.outputAmount(), price[index.keyId(pattern.output())]);
+                    if (credit < 0) return 0;
+                    for (var side : pattern.byproducts())
+                        if (side.key().equals(key)) unit = Math.min(unit, credit / side.amount());
+                }
+                if (!Sat.isSaturated(unit)) price[k] = unit;
+            }
+            for (int p = 0; p < index.patterns.size(); p++) {
+                PlanningCancellation.check();
+                var pattern = index.patterns.get(p);
+                if (jointCredit(pattern, price, scale) < Sat.mul(price[index.out[p]], pattern.outputAmount()))
+                    return 0;
+            }
+            return Sat.mul(amount, price[index.keyId(target)]);
+        }
+
+        private long jointCredit(CraftPattern<K> pattern, long[] price, long scale) {
+            long credit = Sat.mul(scale, pattern.executionCost());
+            for (var input : pattern.inputs())
+                credit = Sat.add(credit, Sat.mul(input.amount(), price[index.keyId(input.key())]));
+            if (Sat.isSaturated(credit)) return -1;
+            for (var side : pattern.byproducts()) {
+                credit -= Sat.mul(side.amount(), price[index.keyId(side.key())]);
+                if (credit < 0) return -1;
+            }
+            return credit;
         }
 
         private boolean propagateStock() {

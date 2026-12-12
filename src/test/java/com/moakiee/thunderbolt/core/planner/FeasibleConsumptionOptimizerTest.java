@@ -16,6 +16,68 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class FeasibleConsumptionOptimizerTest {
+    private static CraftGraph<String> jointGraph(long mainStock, long oreStock, boolean alternateAnchor) {
+        var inputs = List.of(CraftInput.of("ore", 3));
+        Object source = new Object();
+        var graph = CraftGraph.<String>builder()
+                .pattern("target", 1, List.of(CraftInput.of("main", 1), CraftInput.of("side", 1),
+                        CraftInput.of("exact", 1), CraftInput.of("tag", 1)))
+                .pattern(CraftPattern.weighted("main", 1, inputs, List.of(CraftOutput.of("side", 1)), source, 3))
+                .pattern(CraftPattern.weighted("side", 1, List.of(CraftInput.of("ore", 2)), List.of(), null, 4))
+                .pattern(CraftPattern.tagConversion("exact", "tag", "exact"))
+                .pattern(CraftPattern.tagConversion("alternate", "tag", "alternate"))
+                .stock("main", mainStock).stock("ore", oreStock).stock("exact", 8).stock("alternate", 8);
+        if (alternateAnchor)
+            graph.pattern(CraftPattern.weighted("side", 1, inputs, List.of(CraftOutput.of("main", 1)), source, 3));
+        return graph.build();
+    }
+
+    @Test
+    void jointProductionAvoidsSeparateSideRecipeWithEitherRegistrationModel() {
+        for (boolean alternateAnchor : new boolean[] {false, true}) {
+            for (long stock : new long[] {1, 4, 8}) {
+                var graph = jointGraph(stock, 24, alternateAnchor);
+                var initial = baseline(graph, "target", 8);
+                assertTrue(initial.feasible());
+                var result = CraftPlannerV2.planDetailed(graph, "target", 8);
+                assertTrue(result.plan().feasible());
+                assertBalance(graph, result.plan(), "target", 8);
+                assertEquals(BigInteger.valueOf(32), result.plan().executionCount());
+                assertEquals(Map.of("ore", 24L, "exact", 8L, "alternate", 8L), result.plan().usedStock());
+                assertEquals(stock, graph.stock("main"));
+                assertEquals(1, result.diagnostics().consumptionOptimizationProbes());
+                assertEquals(1, result.diagnostics().consumptionOptimizationImprovements());
+            }
+        }
+    }
+
+    @Test
+    void insufficientOreKeepsTheStockedMainAndSeparateSidePlan() {
+        var graph = jointGraph(8, 16, false);
+        var initial = baseline(graph, "target", 8);
+        assertTrue(initial.feasible());
+        var result = CraftPlannerV2.planDetailed(graph, "target", 8);
+        assertTrue(result.plan().feasible());
+        assertBalance(graph, result.plan(), "target", 8);
+        assertEquals(initial.executionCount(), result.plan().executionCount());
+        assertEquals(8L, result.plan().usedStock().get("main"));
+        assertEquals(16L, result.plan().usedStock().get("ore"));
+    }
+
+    @Test
+    void jointProposalHonorsTheProbeBudgetAndPreservesTheOriginalOnCutoff() {
+        var graph = jointGraph(8, 24, false);
+        var initial = baseline(graph, "target", 8);
+        var result = FeasibleConsumptionOptimizer.optimize(graph, "target", 8, initial, 1, projected -> {
+            assertEquals(0, projected.stock("main"));
+            assertEquals(24, projected.stock("ore"));
+            return null;
+        });
+        assertSame(initial, result.plan());
+        assertEquals(1, result.probes());
+        assertEquals(0, result.improvements());
+    }
+
     @Test
     void configuredAllowanceMatchesTheRetainedForgeJvmOverride() {
         assertEquals(Math.max(1_000_000L,
