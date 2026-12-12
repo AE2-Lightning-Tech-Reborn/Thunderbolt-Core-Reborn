@@ -225,8 +225,8 @@ class FeasibleConsumptionOptimizerTest {
             }
             var expectedPatterns = (List<?>) indexField(expected, "patterns");
             var actualPatterns = (List<?>) indexField(actual, "patterns");
-            var expectedIds = (Map<?, ?>) indexField(expected, "patternIds");
-            var actualIds = (Map<?, ?>) indexField(actual, "patternIds");
+            var expectedIds = checkedPatternIds(expected);
+            var actualIds = checkedPatternIds(actual);
             assertEquals(expectedPatterns.size(), actualPatterns.size());
             assertEquals(expectedIds.size(), actualIds.size());
             for (int i = 0; i < expectedPatterns.size(); i++) {
@@ -265,8 +265,8 @@ class FeasibleConsumptionOptimizerTest {
         indexMember.set(state, index);
         var graft = search.getDeclaredMethod("graft", int[].class, CraftPlan.class);
         graft.setAccessible(true);
-        var ids = (Map<?, ?>) indexField(index, "patternIds");
-        int withdrawn = (Integer) ids.get(graph.patternsFor("left" + (layers / 2)).get(0));
+        var ids = checkedPatternIds(index);
+        int withdrawn = ids.get(graph.patternsFor("left" + (layers / 2)).get(0));
         int[] checks = {0};
         var context = new com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext() {
             public long deadlineNanos() { return Long.MAX_VALUE; }
@@ -518,6 +518,63 @@ class FeasibleConsumptionOptimizerTest {
         return build.invoke(null, graph, target);
     }
 
+    @SuppressWarnings("unchecked")
+    private static Map<CraftPattern<String>, Integer> checkedPatternIds(Object index)
+            throws ReflectiveOperationException {
+        var lookup = index.getClass().getDeclaredMethod("patternId", CraftPattern.class);
+        lookup.setAccessible(true);
+        var patterns = (List<CraftPattern<String>>) indexField(index, "patterns");
+        var ids = new java.util.IdentityHashMap<CraftPattern<String>, Integer>();
+        for (int i = 0; i < patterns.size(); i++) {
+            assertEquals(i, lookup.invoke(index, patterns.get(i)));
+            assertNull(ids.put(patterns.get(i), i));
+        }
+        return ids;
+    }
+
+    @Test
+    void cancelledWideLookupCanRebuildWithoutPublishingPartialIds() throws ReflectiveOperationException {
+        var graph = CraftGraph.<String>builder();
+        for (int i = 0; i < 1100; i++) graph.pattern("T", 1, List.of(CraftInput.of("raw", i + 1)));
+        var snapshot = graph.build();
+        Object index = indexFor(snapshot, "T");
+        var last = snapshot.patternsFor("T").getLast();
+        var lookup = index.getClass().getDeclaredMethod("patternId", CraftPattern.class);
+        lookup.setAccessible(true);
+        var context = new com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext() {
+            int checks;
+            public long deadlineNanos() { return Long.MAX_VALUE; }
+            public void report(com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot snapshot) {}
+            public void checkpoint() {
+                if (++checks == 2) throw new CancellationException();
+            }
+        };
+        try (var ignored = PlanningCancellation.bind(context)) {
+            var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> lookup.invoke(index, last));
+            assertInstanceOf(CancellationException.class, failure.getCause());
+        }
+        assertEquals(1099, lookup.invoke(index, last));
+    }
+
+    @Test
+    void patternLookupPreservesRegistrationIdentityAcrossWideAndNarrowOutputs() throws ReflectiveOperationException {
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("narrow", 1), CraftInput.of("wide", 1)));
+        var inputs = List.of(CraftInput.of("raw", 1));
+        for (int i = 0; i < 65; i++) {
+            var pattern = new CraftPattern<>(i < 32 ? "narrow" : "wide", 1, inputs, "same-source");
+            graph.pattern(pattern);
+            if (i >= 32) graph.pattern(pattern);
+        }
+        Object index = indexFor(graph.build(), "T");
+        assertEquals(66, checkedPatternIds(index).size());
+        var lookup = index.getClass().getDeclaredMethod("patternId", CraftPattern.class);
+        lookup.setAccessible(true);
+        for (String key : List.of("narrow", "wide", "absent"))
+            assertEquals(-1, lookup.invoke(index, new CraftPattern<>(key, 1, inputs, "same-source")));
+    }
+
     private static Object indexField(Object index, String name) throws ReflectiveOperationException {
         var field = index.getClass().getDeclaredField(name);
         field.setAccessible(true);
@@ -570,7 +627,7 @@ class FeasibleConsumptionOptimizerTest {
         }
         assertEquals(new ArrayList<>(keys), indexField(index, "keys"));
         assertEquals(patterns, indexField(index, "patterns"));
-        assertEquals(Map.of(patterns.get(0), 0, patterns.get(1), 1), indexField(index, "patternIds"));
+        assertEquals(Map.of(patterns.get(0), 0, patterns.get(1), 1), checkedPatternIds(index));
         assertEquals(true, indexField(index, "choices"));
         assertEquals(List.of("T", "T"), indexKeyVector(index, "out"));
         assertArrayEquals(produced.stream().mapToDouble(Long::doubleValue).toArray(), (double[]) indexField(index, "outAmount"));
@@ -1114,8 +1171,7 @@ class FeasibleConsumptionOptimizerTest {
             }
             var graph = builder.build();
             var index = new FeasibleConsumptionOptimizer.IndexCache<String>().get(graph, "T");
-            @SuppressWarnings("unchecked")
-            var patternIds = (Map<CraftPattern<String>, Integer>) indexField(index, "patternIds");
+            var patternIds = checkedPatternIds(index);
             var statefulArr = (boolean[]) indexField(index, "stateful");
 
             var initialFirings = new LinkedHashMap<CraftPattern<String>, Long>();
@@ -1597,7 +1653,7 @@ class FeasibleConsumptionOptimizerTest {
         var keys = (List<?>) indexField(index, "keys");
         var idsMap = (Map<Object, Integer>) indexField(index, "ids");
         var patterns = (List<?>) indexField(index, "patterns");
-        var patternIds = (Map<?, Integer>) indexField(index, "patternIds");
+        var patternIds = checkedPatternIds(index);
         var out = (int[]) indexField(index, "out");
         var stateful = (boolean[]) indexField(index, "stateful");
         var needStart = (int[]) indexField(index, "needStart");
@@ -1954,11 +2010,7 @@ class FeasibleConsumptionOptimizerTest {
         propagateStock.invoke(state);
         sharedRegion.invoke(state);
 
-        var patIdsField = index.getClass().getDeclaredField("patternIds");
-        patIdsField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Map<CraftPattern<String>, Integer> idsByPattern =
-                (Map<CraftPattern<String>, Integer>) patIdsField.get(index);
+        var idsByPattern = checkedPatternIds(index);
 
         int idIncT = idsByPattern.get(pIncT);
         int idByprodT = idsByPattern.get(pByprodT);
