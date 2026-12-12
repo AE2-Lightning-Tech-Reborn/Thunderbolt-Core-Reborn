@@ -3499,8 +3499,7 @@ final class FeasibleConsumptionOptimizer {
         final Map<K, Integer> ids;
         final boolean primitiveIds;
         final ArrayList<CraftPattern<K>> patterns;
-        final Map<CraftPattern<K>, Integer> patternIds;
-        final boolean primitivePatternIds;
+        private Map<K, Map<CraftPattern<K>, Integer>> widePatternIds;
         boolean choices;
         int[] out;
         int[] executionCost;
@@ -3518,6 +3517,7 @@ final class FeasibleConsumptionOptimizer {
         /** Byproducts other than the output key. */
         int[] sideStart, sideKey;
         int[] producerStart, producer;
+        private boolean producersInOrder;
         final boolean primaryOnly;
         private Topology fullTopology;
         private BigInteger potentialScale;
@@ -3552,24 +3552,17 @@ final class FeasibleConsumptionOptimizer {
                 this.primitiveIds = false;
             }
             this.patterns = patterns == 0 ? new ArrayList<>() : new ArrayList<>(patterns);
-            if (patterns > PrimitiveMapOps.LARGE_THRESHOLD) {
-                this.patternIds = PrimitiveMapOps.newPatternIdMap(patterns);
-                this.primitivePatternIds = true;
-            } else {
-                this.patternIds = patterns == 0 ? new IdentityHashMap<>() : new IdentityHashMap<>(patterns);
-                this.primitivePatternIds = false;
-            }
         }
 
         Topology fullTopology() {
             if (fullTopology != null) return fullTopology;
             PlanningCancellation.check();
             int n = keys.size(), m = patterns.size();
-            int[] all = new int[m];
+            int[] all = producersInOrder ? producer : new int[m];
             int[] head = new int[n + 1];
             for (int p = 0; p < m; p++) {
                 if ((p & 4095) == 0) PlanningCancellation.check();
-                all[p] = p;
+                if (!producersInOrder) all[p] = p;
                 for (int j = needStart[p]; j < needStart[p + 1]; j++) head[needKey[j] + 1]++;
             }
             for (int k = 0; k < n; k++) head[k + 1] += head[k];
@@ -3621,14 +3614,29 @@ final class FeasibleConsumptionOptimizer {
         }
 
         int patternId(CraftPattern<K> pattern) {
-            if (primitivePatternIds) return PrimitiveMapOps.getPatternId(patternIds, pattern);
-            Integer id = patternIds.get(pattern);
-            return id == null ? -1 : id.intValue();
-        }
-
-        void putPatternId(CraftPattern<K> pattern, int id) {
-            if (primitivePatternIds) PrimitiveMapOps.putPatternId(patternIds, pattern, id);
-            else patternIds.put(pattern, id);
+            int key = keyId(pattern.output());
+            if (key < 0) return -1;
+            int start = producerStart[key], end = producerStart[key + 1];
+            if (end - start > LINEAR_SLOT_LIMIT) {
+                // Most producers never occur in a witness. Index only queried wide outputs.
+                if (widePatternIds == null) widePatternIds = new HashMap<>();
+                var ids = widePatternIds.get(pattern.output());
+                if (ids == null) {
+                    ids = PrimitiveMapOps.newPatternIdMap(end - start);
+                    for (int j = start; j < end; j++) {
+                        if ((j & 1023) == 0) PlanningCancellation.check();
+                        int id = producer[j];
+                        PrimitiveMapOps.putPatternId(ids, patterns.get(id), id);
+                    }
+                    widePatternIds.put(pattern.output(), ids);
+                }
+                return PrimitiveMapOps.getPatternId(ids, pattern);
+            }
+            for (int j = start; j < end; j++) {
+                int id = producer[j];
+                if (patterns.get(id) == pattern) return id;
+            }
+            return -1;
         }
 
         private int id(K key) {
@@ -3674,9 +3682,21 @@ final class FeasibleConsumptionOptimizer {
         private void finishProducers() {
             int n = keys.size();
             producerStart = new int[n + 1];
-            for (int key : out) producerStart[key + 1]++;
+            // Side outputs can number keys ahead of their primary BFS visit. Otherwise the
+            // producer table is also the full propagation order, including after deduplication.
+            producersInOrder = true;
+            int previous = -1;
+            for (int key : out) {
+                producerStart[key + 1]++;
+                if (key < previous) producersInOrder = false;
+                previous = key;
+            }
             for (int k = 0; k < n; k++) producerStart[k + 1] += producerStart[k];
             producer = new int[out.length];
+            if (producersInOrder) {
+                for (int p = 0; p < out.length; p++) producer[p] = p;
+                return;
+            }
             int[] fill = Arrays.copyOf(producerStart, n);
             for (int p = 0; p < out.length; p++) producer[fill[out[p]]++] = p;
         }
@@ -3748,6 +3768,7 @@ final class FeasibleConsumptionOptimizer {
         }
 
         boolean scan(CraftGraph<K> graph, K target) {
+            Map<Integer, IdentityHashMap<CraftPattern<K>, Boolean>> scratch = null;
             if (!sharedKeys) {
                 int targetId = index.id(target);
                 if (entry == null) enqueued.set(targetId);
@@ -3761,28 +3782,43 @@ final class FeasibleConsumptionOptimizer {
                 var routes = graph.patternsFor(index.keys.get(keyId));
                 index.choices |= routes.size() > 1;
                 int firstPosition = entry == null ? 0 : entry.patternStarts[position];
+                int firstId = index.patterns.size();
+                // Each output is visited once. Deduplicate in its contiguous range, using
+                // size-bucketed scratch for wide tags so clearing stays linear in route count.
+                IdentityHashMap<CraftPattern<K>, Boolean> wide = null;
+                if (routes.size() > Index.LINEAR_SLOT_LIMIT) {
+                    if (scratch == null) scratch = new HashMap<>();
+                    wide = scratch.computeIfAbsent(Integer.numberOfLeadingZeros(routes.size()),
+                            ignored -> new IdentityHashMap<>(routes.size()));
+                    wide.clear();
+                }
                 for (int route = 0; route < routes.size(); route++) {
-                    if (!append(routes.get(route), keyId, firstPosition + route)) return false;
+                    if ((route & 1023) == 1023) PlanningCancellation.check();
+                    var pattern = routes.get(route);
+                    if (primary && pattern.hasStatefulInputs()) continue;
+                    if (wide == null ? registered(pattern, firstId) : wide.put(pattern, Boolean.TRUE) != null) continue;
+                    if (!append(pattern, keyId, firstPosition + route)) return false;
                 }
             }
             return true;
         }
 
+        private boolean registered(CraftPattern<K> pattern, int firstId) {
+            for (int id = firstId; id < index.patterns.size(); id++)
+                if (index.patterns.get(id) == pattern) return true;
+            return false;
+        }
+
         private boolean append(CraftPattern<K> pattern, int keyId, int routePosition) {
-            boolean stateful = pattern.hasStatefulInputs();
-            // Repeated registration shares the original firing variable. Distinct fuzzy
-            // expansions retain distinct identities.
-            if ((primary && stateful) || index.patternIds.containsKey(pattern)) return true;
             long produced = pattern.outputAmount();
             if (produced >= Sat.SAT) return false;
             produced = appendSides(pattern, keyId, produced);
             if (produced < 0 || !appendInputs(pattern, routePosition)) return false;
-            index.putPatternId(pattern, index.patterns.size());
             index.patterns.add(pattern);
             outs.add(keyId);
             executionCosts.add(pattern.executionCost());
             outAmounts.add(produced);
-            states.add(stateful);
+            states.add(pattern.hasStatefulInputs());
             if (!ordinaryInputs) needStart.add(needKey.size);
             useStart.add(useKey.size);
             sideStart.add(sideKey.size);
