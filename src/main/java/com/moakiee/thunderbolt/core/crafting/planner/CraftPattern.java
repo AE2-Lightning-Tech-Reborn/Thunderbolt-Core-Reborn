@@ -60,15 +60,19 @@ public final class CraftPattern<K> {
         }
         this.exactOutputAmount = outputAmount;
         this.outputAmount = outputAmount.min(BigInteger.valueOf(Long.MAX_VALUE)).longValueExact();
-        this.inputs = List.copyOf(inputs);
+        var snapshot = List.copyOf(inputs);
         boolean stateful = false;
         boolean hostFeedbackSeed = false;
-        for (int slot = 0; slot < this.inputs.size(); slot++) {
-            CraftInput<K> input = this.inputs.get(slot);
+        int catalystSlots = 0;
+        for (int slot = 0; slot < snapshot.size(); slot++) {
+            CraftInput<K> input = snapshot.get(slot);
             stateful |= input.returned() || input.remainder() != null || input.reusableStockSource() != null;
-            hostFeedbackSeed |= input.returned() && input.uses() == CraftInput.INFINITE_USES
-                    && input.reusableStockSource() != null;
+            if (input.returned() && input.uses() == CraftInput.INFINITE_USES) {
+                if (input.reusableStockSource() != null) hostFeedbackSeed = true;
+                else if (input.remainder() == null) catalystSlots++;
+            }
         }
+        this.inputs = catalystSlots > 1 ? combineSimultaneousCatalysts(snapshot) : snapshot;
         this.hasStatefulInputs = stateful;
         this.hasHostFeedbackSeed = hostFeedbackSeed;
         this.byproducts = normalizeByproducts(this.inputs, byproducts);
@@ -76,6 +80,25 @@ public final class CraftPattern<K> {
         this.executionSlots = executionSlots.isEmpty() ? List.of()
                 : executionSlots.stream().map(List::copyOf).toList();
         this.executionCost = executionCost;
+    }
+
+    private static <K> List<CraftInput<K>> combineSimultaneousCatalysts(List<CraftInput<K>> inputs) {
+        var positions = new LinkedHashMap<K, Integer>();
+        var result = new ArrayList<CraftInput<K>>(inputs.size());
+        for (var input : inputs) {
+            if (input.returned() && input.uses() == CraftInput.INFINITE_USES
+                    && input.reusableStockSource() == null && input.remainder() == null) {
+                Integer position = positions.putIfAbsent(input.key(), result.size());
+                if (position != null) {
+                    var previous = result.get(position);
+                    result.set(position, new CraftInput<>(input.key(), Sat.add(previous.amount(), input.amount()),
+                            true, CraftInput.INFINITE_USES, null, null, previous.exactAmount().add(input.exactAmount())));
+                    continue;
+                }
+            }
+            result.add(input);
+        }
+        return result.size() == inputs.size() ? inputs : List.copyOf(result);
     }
 
     /**

@@ -1467,11 +1467,11 @@ public final class CraftPlannerV2<K> {
         // Ordinary side outputs lack a monotone recipe policy, but a fully replayed calculation
         // with the exact proposed supplement is still a replenishment witness. Stateful tools and
         // private pools retain their established path rather than being folded into this probe.
-        if (!plan.usedReusableStock().isEmpty()) return plan;
+        if (!plan.usedReusableStock().isEmpty() || !linearContainerBootstrapReserves.isEmpty()) return plan;
         for (var patterns : patternsByOutput.values()) for (var pattern : patterns) {
             PlanningCancellation.check();
             for (var input : pattern.inputs()) {
-                if (input.returned() || input.remainder() != null || input.reusableStockSource() != null)
+                if (input.returned() || input.reusableStockSource() != null)
                     return plan;
             }
         }
@@ -10193,6 +10193,7 @@ public final class CraftPlannerV2<K> {
 
         long inputUnmet = 0;
         List<CraftInput<K>> orderedInputs = inputAcquisitionOrder(r);
+        List<PendingSeedReturn<K>> seedReturns = null;
         for (int s = 0, sLen = orderedInputs.size(); s < sLen; s++) {
             CraftInput<K> in = orderedInputs.get(s);
             PlanningCancellation.check();
@@ -10225,33 +10226,16 @@ public final class CraftPlannerV2<K> {
             if (search && (searchBudget.exhausted() || diagnostics.resolutionExhausted())) {
                 return inputUnmet;
             }
-            if (in.returned() && in.uses() == CraftInput.INFINITE_USES) {
-                // true catalyst/container: the seed is handed back, net consumption zero —
-                // return what we actually got into the pool for reuse downstream. A finite-use
-                // tool is degraded (consumed) by these firings, so nothing goes back.
-                long returned = amt - unmet;
-                if (returned > 0) {
-                    if (in.reusableStockSource() != null) {
-                        var source = in.reusableStockSource();
-                        var route = new ReusableStockRouteKey<K>(source, in.key());
-                        if (reusableAcquisition.sharedReturnable() > 0) {
-                            bump(reusablePool,
-                                    new ReusableStockKey<>(source.poolScope(), in.key()),
-                                    reusableAcquisition.sharedReturnable());
-                        }
-                        if (reusableAcquisition.privateReturnable() > 0) {
-                            bump(reusablePrivatePool, route,
-                                    reusableAcquisition.privateReturnable());
-                        }
-                    } else {
-                        int inId = indexedRecursive ? recItemId(in.key()) : -1;
-                        bumpBpPool(inId, in.key(), returned);
-                    }
-                }
-            }
             if (search && (inputUnmet > 0 || missingTotal > entryMissing)) {
                 return inputUnmet; // a shortfall appeared; bail early, the caller will roll back
             }
+            if (in.returned() && in.uses() == CraftInput.INFINITE_USES && amt > unmet) {
+                if (seedReturns == null) seedReturns = new ArrayList<>();
+                seedReturns.add(new PendingSeedReturn<>(in, amt - unmet, reusableAcquisition));
+            }
+        }
+        if (seedReturns != null) {
+            for (var pending : seedReturns) returnSeed(pending);
         }
 
         long produced = Sat.mul(times, r.outputAmount());
@@ -10269,6 +10253,24 @@ public final class CraftPlannerV2<K> {
             }
         }
         return inputUnmet;
+    }
+
+    private record PendingSeedReturn<K>(CraftInput<K> input, long amount, ReusableSeedAcquisition acquisition) {}
+
+    private void returnSeed(PendingSeedReturn<K> pending) {
+        K key = pending.input().key();
+        var source = pending.input().reusableStockSource();
+        if (source == null) {
+            bumpBpPool(indexedRecursive ? recItemId(key) : -1, key, pending.amount());
+            return;
+        }
+        var acquisition = pending.acquisition();
+        if (acquisition.sharedReturnable() > 0) {
+            bump(reusablePool, new ReusableStockKey<>(source.poolScope(), key), acquisition.sharedReturnable());
+        }
+        if (acquisition.privateReturnable() > 0) {
+            bump(reusablePrivatePool, new ReusableStockRouteKey<>(source, key), acquisition.privateReturnable());
+        }
     }
 
     /**

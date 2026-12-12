@@ -189,7 +189,7 @@ public final class GamePlanConversionBench {
                 var network = new ChildCraftingSimulationState(inventory);
                 var service = singlePatternService(target, source, Set.of(target));
                 var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 4, false);
-                long expectedRaw = 2 * multiplier * (mode.equals("returned") ? 1 : 4);
+                long expectedRaw = mode.equals("returned") ? multiplier * 5 : 2 * multiplier * 4;
                 if (!check.handled() || check.plan() == null || check.plan().simulation()
                         || !check.plan().missingItems().isEmpty()
                         || check.plan().usedItems().get(raw) != expectedRaw

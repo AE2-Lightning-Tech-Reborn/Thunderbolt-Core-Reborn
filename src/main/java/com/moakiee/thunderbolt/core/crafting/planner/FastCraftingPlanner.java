@@ -278,29 +278,19 @@ public final class FastCraftingPlanner {
         }
         // Emittable shortfalls are supplied by emitters, not crafted, so they don't make a plan
         // infeasible — only a non-emittable shortfall does.
-        if (plan.feasible() || noNonEmittableMissing(plan, compiled.emittable)) {
-            return FastAttempt.handled(
-                    toAe2Plan(output, amount, plan, multi, false, compiled.durability,
-                            bytes, compiled.emittable, snapshot, reservedStock),
-                    plan.usedReusableStock());
+        boolean missing = !plan.feasible() && !noNonEmittableMissing(plan, compiled.emittable);
+        var converted = toAe2Plan(output, amount, plan, multi, missing, compiled.durability,
+                bytes, compiled.emittable, snapshot, reservedStock);
+        if ((compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0) {
+            chargeAvailableFuzzyStock(converted.patternTimes(), converted.usedItems(), snapshot, reservedStock, level);
         }
-        // Infeasible at this amount. A completed search reports proven shortfalls; a budget-limited
-        // search reports the missing leaves of its best concrete diagnostic route. In both cases keep
-        // the attempt inside Thunderbolt so AE2 can show replenishment targets without re-entering the
-        // exhaustive simulator that this fast path is protecting.
-        if (!simulate) {
+        if (missing && !simulate) {
             // AE2 asks for this exact amount again with simulate=true to build the missing-material
             // page. Build that cheap representation now while the graph/snapshot are still available;
             // CraftingCalculationMixin reuses it instead of rebuilding and replanning the same graph.
-            return FastAttempt.infeasible(
-                    toAe2Plan(output, amount, plan, multi, true, compiled.durability,
-                            bytes, compiled.emittable, snapshot, reservedStock),
-                    plan.usedReusableStock());
+            return FastAttempt.infeasible(converted, plan.usedReusableStock());
         }
-        return FastAttempt.handled(
-                toAe2Plan(output, amount, plan, multi, true, compiled.durability,
-                        bytes, compiled.emittable, snapshot, reservedStock),
-                plan.usedReusableStock()); // partial + missing
+        return FastAttempt.handled(converted, plan.usedReusableStock());
     }
 
     private static CompiledGraph compileGraph(
@@ -656,6 +646,8 @@ public final class FastCraftingPlanner {
                             in, templates, craftingService, snapshot, level,
                             conservativeDurabilityItems, exportBudget);
                     List<CraftInput<AEKey>> opts = new ArrayList<>(templates.size());
+                    boolean allowGrouping = true;
+                    boolean hasBundledRemainder = false;
                     for (GenericStack template : templates) {
                         exportBudget.consume();
                         AEKey inputKey = template.what();
@@ -692,19 +684,17 @@ public final class FastCraftingPlanner {
                                 opts.add(CraftInput.of(new LateBoundOutputKey(inputKey), template.amount()));
                             }
                         } else if (remaining.equals(inputKey)) {
-                            // Returned unchanged: a true catalyst / non-degrading container. One seed
-                            // serves the whole batch (AE2's limitQty), modelled as a returned input.
+                            allowGrouping = false;
                             if (details instanceof ReusableStockPattern seeded
-                                    && seeded.reusableStockRequirements()
-                                            .getOrDefault(inputKey, 0L) > 0) {
-                                opts.add(CraftInput.returnedFrom(
-                                        inputKey, template.amount(), seeded.reusableStockSource()));
+                                    && seeded.reusableStockRequirements().getOrDefault(inputKey, 0L) > 0) {
+                                opts.add(CraftInput.returnedFrom(inputKey, template.amount(), seeded.reusableStockSource()));
                             } else {
                                 opts.add(CraftInput.returned(inputKey, template.amount()));
                             }
                         } else if (sameItem(inputKey, remaining)) {
                             if (inputKey instanceof AEItemKey itemKey
                                     && conservativeDurabilityItems.contains(itemKey.getItem())) {
+                                allowGrouping = false;
                                 // Local conflict fallback: consume one concrete tool per firing and
                                 // deliberately ignore its damaged return in the planning graph. Runtime
                                 // still returns that tool, so this can only over-prepare tools; it cannot
@@ -719,6 +709,8 @@ public final class FastCraftingPlanner {
                             // full input and hand back the remainder as a byproduct, so refilling it
                             // closes a cycle the planner resolves instead of declining.
                             opts.add(CraftInput.consumedReturning(inputKey, template.amount(), remaining));
+                            hasBundledRemainder |= template.amount() > 1;
+                            primaryIdentityCraftables.addByproduct(remaining);
                         }
                     }
                     if (patternUnsatisfiable) {
@@ -728,7 +720,7 @@ public final class FastCraftingPlanner {
                         patternUnsatisfiable = true; // this recipe can't be fired; surfaces as missing
                         break;
                     }
-                    if (sameIdClosure && noRemainingKey(in, opts)) {
+                    if (sameIdClosure && allowGrouping && !hasBundledRemainder) {
                         if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
                         AEKey group = idOnlyGroups.register(opts, builder, candidate -> {
                             requirementModes.require(candidate, RequirementMode.ID_ONLY);
@@ -750,34 +742,34 @@ public final class FastCraftingPlanner {
                         }
                         opts.sort(Comparator.comparingLong(
                             (CraftInput<AEKey> o) -> availability.get(o.key())).reversed());
-                        if (!sameIdClosure && noRemainingKey(in, opts)) {
-                            long slotUnits = Math.max(1, in.getMultiplier());
-                            if (slotUnits > 1 || opts.size() > 4) {
-                                if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
-                                AEKey group = idOnlyGroups.registerTagGroup(opts, builder, candidate -> {
-                                    requirementModes.require(candidate, RequirementMode.STRICT);
+                    }
+                    if (hasBundledRemainder) {
+                        if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
+                        if (opts.size() > 1) pathFlags[0] |= MULTIPLE_PATHS;
+                        RequirementMode mode = sameIdClosure ? RequirementMode.ID_ONLY : RequirementMode.STRICT;
+                        opts = idOnlyGroups.normalizeContainerBundles(opts, !sameIdClosure && allowGrouping,
+                                availability, builder, candidate -> {
+                                    requirementModes.require(candidate, mode);
                                     if (seen.add(candidate)) queue.add(candidate);
                                 }, exportBudget::consume);
-                                if (group != null) {
-                                    slotOptions.add(List.of(new SlotChoice(List.of(
-                                            CraftInput.of(group, slotUnits)))));
-                                    slotRequirementModes.add(RequirementMode.STRICT);
-                                    pathFlags[0] |= MULTIPLE_PATHS;
-                                    continue;
-                                }
-                            } else {
-                                if (firstDeferredSlot < 0) {
-                                    firstDeferredSlot = slotOptions.size();
-                                    firstDeferredOpts = opts;
-                                } else {
-                                    if (extraDeferredTagSlots == null) extraDeferredTagSlots = new ArrayList<>(2);
-                                    extraDeferredTagSlots.add(new DeferredTagSlot(slotOptions.size(), opts, slotUnits));
-                                }
-                                slotOptions.add(null);
-                                slotRequirementModes.add(RequirementMode.STRICT);
-                                continue;
-                            }
+                    } else if (opts.size() > 1 && !sameIdClosure && allowGrouping) {
+                        long slotUnits = Math.max(1, in.getMultiplier());
+                        int slotIndex = slotOptions.size();
+                        slotOptions.add(null);
+                        slotRequirementModes.add(RequirementMode.STRICT);
+                        if (slotUnits > 1 || opts.size() > 4) {
+                            if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
+                            combos = applyTagGroupOrExpand(slotIndex, opts, slotUnits, combos,
+                                    slotOptions, idOnlyGroups, builder, requirementModes, seen, queue,
+                                    availability, exportBudget, pathFlags);
+                        } else if (firstDeferredSlot < 0) {
+                            firstDeferredSlot = slotIndex;
+                            firstDeferredOpts = opts;
+                        } else {
+                            if (extraDeferredTagSlots == null) extraDeferredTagSlots = new ArrayList<>(2);
+                            extraDeferredTagSlots.add(new DeferredTagSlot(slotIndex, opts, slotUnits));
                         }
+                        continue;
                     }
                     List<SlotChoice> choices = expandSlotChoices(opts, in.getMultiplier(), availability);
                     slotOptions.add(choices);
@@ -878,28 +870,18 @@ public final class FastCraftingPlanner {
             Map<AEKey, Long> availability,
             GraphExportBudget exportBudget,
             int[] pathFlags) {
-        AEKey group = idOnlyGroups.registerTagGroup(opts, builder, candidate -> {
+        CraftInput<AEKey> groupInput = idOnlyGroups.registerTagGroup(opts, units, builder, candidate -> {
             requirementModes.require(candidate, RequirementMode.STRICT);
             if (seen.add(candidate)) queue.add(candidate);
         }, exportBudget::consume);
-        if (group != null) {
-            slotOptions.set(slotIndex, List.of(new SlotChoice(List.of(
-                    CraftInput.of(group, units)))));
+        if (groupInput != null) {
+            slotOptions.set(slotIndex, List.of(new SlotChoice(List.of(groupInput))));
             pathFlags[0] |= MULTIPLE_PATHS;
             return combos;
         }
         List<SlotChoice> choices = expandSlotChoices(opts, units, availability);
         slotOptions.set(slotIndex, choices);
         return Sat.mul(combos, choices.size());
-    }
-
-    private static boolean noRemainingKey(IPatternDetails.IInput in, List<CraftInput<AEKey>> opts) {
-        for (int i = 0; i < opts.size(); i++) {
-            if (in.getRemainingKey(LateBoundOutputKey.physical(opts.get(i).key())) != null) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static List<GenericStack> inputTemplates(
@@ -942,14 +924,15 @@ public final class FastCraftingPlanner {
             if (template == null || template.what() == null) {
                 continue;
             }
-            byKey.putIfAbsent(template.what(), template);
+            if (!byKey.containsKey(template.what()) && in.isValid(template.what(), level)) {
+                byKey.put(template.what(), template);
+            }
             var stocked = stockedVariants.apply(template.what());
             if (stocked != null) {
                 for (AEKey candidate : stocked) {
                     consumeExportWork(exportBudget);
-                    if (candidate != null && in.isValid(candidate, level)) {
-                        byKey.putIfAbsent(
-                                candidate, new GenericStack(candidate, template.amount()));
+                    if (candidate != null && !byKey.containsKey(candidate) && in.isValid(candidate, level)) {
+                        byKey.put(candidate, new GenericStack(candidate, template.amount()));
                     }
                 }
             }
@@ -958,9 +941,8 @@ public final class FastCraftingPlanner {
             if (craftables != null) {
                 for (AEKey candidate : craftables) {
                     consumeExportWork(exportBudget);
-                    if (candidate != null && in.isValid(candidate, level)) {
-                        byKey.putIfAbsent(
-                                candidate, new GenericStack(candidate, template.amount()));
+                    if (candidate != null && !byKey.containsKey(candidate) && in.isValid(candidate, level)) {
+                        byKey.put(candidate, new GenericStack(candidate, template.amount()));
                     }
                 }
             }
@@ -1606,7 +1588,7 @@ public final class FastCraftingPlanner {
             Map<AEKey, Long> availability) {
         long units = Math.max(1, multiplier);
         if (options.size() == 1) {
-            return List.of(new SlotChoice(List.of(scaleInput(options.get(0), units))));
+            return List.of(new SlotChoice(templateInputs(options.get(0), units)));
         }
 
         int limit = (int) FUZZY_NONCYCLE_STEPS;
@@ -1628,7 +1610,7 @@ public final class FastCraftingPlanner {
             List<CraftInput<AEKey>> inputs = new ArrayList<>();
             for (int i = 0; i < allocation.length; i++) {
                 if (allocation[i] > 0) {
-                    inputs.add(scaleInput(options.get(i), allocation[i]));
+                    inputs.addAll(templateInputs(options.get(i), allocation[i]));
                 }
             }
             choices.add(new SlotChoice(inputs));
@@ -1667,9 +1649,12 @@ public final class FastCraftingPlanner {
         counts[index] = 0;
     }
 
-    private static CraftInput<AEKey> scaleInput(CraftInput<AEKey> input, long units) {
-        if (units == 1 && input.amount() <= Sat.SAT) return input;
-        return input.scaled(units);
+    private static List<CraftInput<AEKey>> templateInputs(CraftInput<AEKey> template, long units) {
+        if (template.returned() && template.reusableStockSource() == null && template.amount() > 1) {
+            var consumed = CraftInput.of(template.key(), template.amount() - 1);
+            return List.of(CraftInput.returned(template.key(), units), consumed.scaled(units));
+        }
+        return List.of(units == 1 && template.amount() <= Sat.SAT ? template : template.scaled(units));
     }
 
     private static long immediatelySupportedFirings(
@@ -1717,11 +1702,6 @@ public final class FastCraftingPlanner {
             }
         }
 
-        // AE2 extracts ordinary fuzzy-slot stock before deciding how much must be crafted.
-        // Preserve that observable behavior: charge any still-unused accepted stock up to the slot's
-        // aggregate demand, even when the compact planner found a more economical concrete mix.
-        chargeAvailableFuzzyStock(patternTimes, usedItems, snapshot, reservedStock);
-
         KeyCounter missingItems = new KeyCounter();
         for (Map.Entry<AEKey, Long> e : plan.missing().entrySet()) {
             PlanningCancellation.check();
@@ -1758,7 +1738,8 @@ public final class FastCraftingPlanner {
             Map<IPatternDetails, Long> patternTimes,
             KeyCounter usedItems,
             ChildCraftingSimulationState snapshot,
-            @Nullable CraftingStockPolicy reservedStock) {
+            @Nullable CraftingStockPolicy reservedStock,
+            Level level) {
         for (var sourceEntry : patternTimes.entrySet()) {
             PlanningCancellation.check();
             long times = sourceEntry.getValue();
@@ -1779,7 +1760,10 @@ public final class FastCraftingPlanner {
                 long remainingUnits = Sat.mul(times, Math.max(1, slot.getMultiplier()));
                 for (GenericStack option : possible) {
                     long unitAmount = Math.max(1, option.amount());
-                    remainingUnits = Math.max(0, remainingUnits - usedItems.get(option.what()) / unitAmount);
+                    long used = usedItems.get(option.what());
+                    if (used > 0 && slot.isValid(option.what(), level)) {
+                        remainingUnits = Math.max(0, remainingUnits - used / unitAmount);
+                    }
                 }
                 for (GenericStack option : possible) {
                     if (remainingUnits <= 0) break;
@@ -1788,7 +1772,7 @@ public final class FastCraftingPlanner {
                     long availableStock = usableStock(snapshot, option.what(), reservedStock);
                     long unusedStock = Math.max(0, availableStock - alreadyUsed);
                     long extraUnits = Math.min(remainingUnits, unusedStock / unitAmount);
-                    if (extraUnits > 0) {
+                    if (extraUnits > 0 && slot.isValid(option.what(), level)) {
                         usedItems.add(option.what(), Sat.mul(extraUnits, unitAmount));
                         remainingUnits -= extraUnits;
                     }
