@@ -802,7 +802,7 @@ final class UnorderedByproductSafety {
                 var inList = pattern.inputs();
                 for (int s = 0, sLen = inList.size(); s < sLen; s++) {
                     var input = inList.get(s);
-                    if (input.returned() || input.remainder() != null || input.reusableStockSource() != null
+                    if (input.returned() || input.reusableStockSource() != null
                             || !input.exactAmount().equals(BigInteger.valueOf(input.amount()))) return false;
                     int k = indices.get(input.key()); inputs[r][k] = Math.addExact(inputs[r][k], input.amount());
                 }

@@ -50,7 +50,7 @@ final class SmallConservativeSearch {
                 patterns.add(pattern);
                 for (var input : pattern.inputs()) {
                     if ((++inputIndex & 255) == 0) PlanningCancellation.check();
-                    if (input.returned() || input.remainder() != null || input.reusableStockSource() != null)
+                    if (input.returned() || input.reusableStockSource() != null)
                         return null;
                     if (!indices.containsKey(input.key())) {
                         if (keys.size() == MAX_ITEMS) return null;
@@ -65,12 +65,14 @@ final class SmallConservativeSearch {
         if (m == 0) return null;
         var inputs = new int[m][n]; var outputs = new int[m][n];
         boolean nonGrowing = true;
+        boolean onlyContainerGrowth = true;
         boolean terminalOnly = true;
         for (int r = 0; r < m; r++) {
             PlanningCancellation.check();
             var pattern = patterns.get(r);
             terminalOnly &= pattern.output().equals(target) && pattern.byproducts().isEmpty();
             BigInteger consumed = BigInteger.ZERO, produced = pattern.exactOutputAmount();
+            BigInteger containers = BigInteger.ZERO;
             if (produced.signum() <= 0 || produced.compareTo(BigInteger.valueOf(MAX_STOCK)) > 0) return null;
             outputs[r][indices.get(pattern.output())] = produced.intValueExact();
             for (var input : pattern.inputs()) {
@@ -78,6 +80,7 @@ final class SmallConservativeSearch {
                 if (input.exactAmount().signum() <= 0
                         || input.exactAmount().compareTo(BigInteger.valueOf(MAX_STOCK)) > 0) return null;
                 consumed = consumed.add(input.exactAmount());
+                if (input.remainder() != null) containers = containers.add(input.exactAmount());
                 inputs[r][indices.get(input.key())] += input.exactAmount().intValueExact();
                 if (consumed.compareTo(BigInteger.valueOf(MAX_STOCK)) > 0) return null;
             }
@@ -90,12 +93,9 @@ final class SmallConservativeSearch {
                 if (index != null) outputs[r][index] += output.exactAmount().intValueExact();
             }
             nonGrowing &= produced.compareTo(consumed) <= 0;
+            onlyContainerGrowth &= produced.subtract(containers).compareTo(consumed) <= 0;
         }
-        // Cycles still require the exact positive potential w=(1,...,1), including side outputs.
-        // A direct target batch cannot feed another firing: all its inputs come from inventory.
-        // It may grow the item count, but the same state/depth/stock bounds keep this search finite
-        // and its integer balances bounded by 256 + MAX_FIRINGS * 256. Final replay remains required.
-        if (!nonGrowing && !terminalOnly) return null;
+        if (!onlyContainerGrowth && !terminalOnly) return null;
         int[] stock = new int[n]; int total = 0;
         for (int i = 0; i < n; i++) {
             BigInteger available = graph.exactStock(keys.get(i));

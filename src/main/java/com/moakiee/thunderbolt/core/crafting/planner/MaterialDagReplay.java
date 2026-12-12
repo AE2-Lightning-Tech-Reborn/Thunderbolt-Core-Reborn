@@ -62,7 +62,8 @@ final class MaterialDagReplay {
             edge(edges, indegree, node, new ItemNode<>(pattern.output()));
             for (var input : pattern.inputs()) {
                 if ((++slotIndex & 255) == 0) PlanningCancellation.check();
-                if (input.returned() || input.remainder() != null || input.reusableStockSource() != null)
+                if (input.returned() || input.reusableStockSource() != null
+                        || (!proveEveryOrder && input.remainder() != null))
                     return null;
                 add(demand, input.key(), input.exactAmount().multiply(times));
                 edge(edges, indegree, new ItemNode<>(input.key()), node);

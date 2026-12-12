@@ -60,18 +60,33 @@ final class IdOnlyInputGroups {
         return group.key;
     }
 
-    AEKey registerTagGroup(List<CraftInput<AEKey>> options, CraftGraph.Builder<AEKey> builder,
+    List<CraftInput<AEKey>> normalizeContainerBundles(List<CraftInput<AEKey>> options, boolean allowGrouping,
+            Map<AEKey, Long> availability, CraftGraph.Builder<AEKey> builder,
             Consumer<AEKey> discover, Runnable chargeWork) {
-        if (options.size() <= 1) {
-            return null;
+        if (allowGrouping) {
+            var group = registerTagGroup(options, 1, builder, discover, chargeWork);
+            if (group != null) return List.of(group);
         }
+        for (int index = 0; index < options.size(); index++) {
+            var input = options.get(index);
+            if (input.remainder() == null || input.amount() == 1) continue;
+            AEKey bundle = registerMembers(List.of(input.key()), input.amount(), builder, discover, chargeWork);
+            options.set(index, CraftInput.consumedReturning(bundle, 1, input.remainder()));
+            availability.put(bundle, availability.getOrDefault(input.key(), 0L) / input.amount());
+        }
+        return options;
+    }
+
+    @Nullable CraftInput<AEKey> registerTagGroup(List<CraftInput<AEKey>> options, long units,
+            CraftGraph.Builder<AEKey> builder, Consumer<AEKey> discover, Runnable chargeWork) {
         CraftInput<AEKey> first = options.getFirst();
         long unitAmount = first.amount();
         BigInteger exactUnit = first.exactAmount();
         List<AEKey> members = new ArrayList<>(options.size());
         for (int i = 0; i < options.size(); i++) {
             CraftInput<AEKey> option = options.get(i);
-            if (option.returned() || option.remainder() != null || option.reusableStockSource() != null
+            if (option.returned() || !Objects.equals(option.remainder(), first.remainder())
+                    || option.reusableStockSource() != null
                     || option.amount() != unitAmount
                     || !option.exactAmount().equals(exactUnit)
                     || option.key() instanceof LateBoundOutputKey) {
@@ -79,16 +94,22 @@ final class IdOnlyInputGroups {
             }
             members.add(option.key());
         }
-        DemandKey proposed = DemandKey.tagGroup(List.copyOf(members), unitAmount);
+        AEKey group = registerMembers(List.copyOf(members), unitAmount, builder, discover, chargeWork);
+        return first.remainder() == null ? CraftInput.of(group, units)
+                : CraftInput.consumedReturning(group, units, first.remainder());
+    }
+
+    private AEKey registerMembers(List<AEKey> members, long unitAmount, CraftGraph.Builder<AEKey> builder,
+            Consumer<AEKey> discover, Runnable chargeWork) {
+        DemandKey proposed = DemandKey.tagGroup(members, unitAmount);
         if (tagGroups == null) tagGroups = new HashMap<>();
-        DemandKey existing = tagGroups.get(proposed);
-        if (existing != null) {
-            return existing;
+        DemandKey group = tagGroups.putIfAbsent(proposed, proposed);
+        if (group != null) {
+            if (members.size() == 1) discover.accept(members.getFirst());
+            return group;
         }
-        tagGroups.put(proposed, proposed);
-        for (int i = 0; i < members.size(); i++) {
+        for (AEKey member : members) {
             chargeWork.run();
-            AEKey member = members.get(i);
             builder.pattern(CraftPattern.tagConversion(member, unitAmount, proposed, proposed));
             discover.accept(member);
         }
