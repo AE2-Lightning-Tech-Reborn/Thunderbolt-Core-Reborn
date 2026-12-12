@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
+
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;

@@ -1,14 +1,15 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
 
 import com.google.common.collect.Maps;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
 
 import java.math.BigInteger;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /** Positive raw-material weights for an ordinary DAG, including fractional costs of batch outputs. */
-final class RawResourcePotential {
+public final class RawResourcePotential {
     private static final int MAX_BITS = 256;
 
     /** Exact non-negative rational with a primitive long fast path and transparent BigInteger fallback. */
@@ -144,7 +145,7 @@ final class RawResourcePotential {
     private RawResourcePotential() { }
 
     /** Empty means the optional bound is unavailable. The order must put consumers before producers. */
-    static <K> Map<K, BigInteger> weights(List<K> order, Map<K, List<CraftPattern<K>>> producers) {
+    public static <K> Map<K, BigInteger> weights(List<K> order, Map<K, List<CraftPattern<K>>> producers) {
         int n = order.size();
         var costs = Maps.<K, Cost>newHashMapWithExpectedSize(n);
         long scaleL = 1L;

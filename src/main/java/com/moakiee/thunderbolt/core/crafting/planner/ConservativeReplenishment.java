@@ -1,6 +1,8 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import com.google.common.collect.Maps;
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
+import com.moakiee.thunderbolt.core.crafting.planner.flow.RawResourcePotential;
 
 import java.math.BigInteger;
 import java.util.HashMap;

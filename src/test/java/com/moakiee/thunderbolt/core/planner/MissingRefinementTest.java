@@ -2,6 +2,8 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
+
 import com.moakiee.thunderbolt.api.crafting.PlanningExitException;
 import java.time.Duration;
 import java.util.ArrayList;

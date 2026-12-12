@@ -8,11 +8,9 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -126,26 +124,9 @@ class PreparedGraphIndexAndPagedLinearTest {
         var session = new CraftPlannerV2.PlanningSession<String>();
         session.optimizeFeasible = false;
         CraftPlannerV2.planDetailed(graph, "T", 1, session);
-        Object prepared = onlyPrepared(session);
-
-        Class<?> diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> searchBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-        var diagCtor = diagnosticsType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
-        diagCtor.setAccessible(true);
-        var plannerCtor = CraftPlannerV2.class.getDeclaredConstructor(prepared.getClass(), int.class,
-                searchBudgetType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
-        plannerCtor.setAccessible(true);
-        Object planner = plannerCtor.newInstance(prepared, 1, null, null,
-                diagCtor.newInstance(1, 1, session));
-
         @SuppressWarnings("unchecked")
-        List<String> order = field(prepared, "order");
-        Class<?> lazyClass = Class.forName(CraftPlannerV2.class.getName() + "$LazyDiagnosticUnitCosts");
-        var lazyCtor = lazyClass.getDeclaredConstructor(CraftPlannerV2.class, List.class);
-        lazyCtor.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Supplier<Map<String, Long>> lazy = (Supplier<Map<String, Long>>) lazyCtor.newInstance(planner, order);
+        var prepared = (PreparedGraph<String>) onlyPrepared(session);
+        var lazy = new LazyDiagnosticUnitCosts<>(prepared.order, prepared, prepared.patternsByOutput);
 
         Map<String, Long> costs = lazy.get();
         assertSame(costs, lazy.get());
@@ -155,10 +136,8 @@ class PreparedGraphIndexAndPagedLinearTest {
         assertEquals(4L, costs.get("B"));
         assertEquals(10L, costs.get("T"));
 
-        Method rawCost = lazyClass.getDeclaredMethod("rawCost", CraftPattern.class, long.class);
-        rawCost.setAccessible(true);
         CraftPattern<String> top = graph.patternsFor("T").get(0);
-        assertEquals(20L, (long) rawCost.invoke(lazy, top, 2L));
+        assertEquals(20L, lazy.rawCost(top, 2L));
     }
 
     @Test

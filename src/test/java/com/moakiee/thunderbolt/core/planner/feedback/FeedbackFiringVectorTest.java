@@ -1,6 +1,10 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.feedback;
 
 import static org.junit.jupiter.api.Assertions.*;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftInput;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
+
 import java.util.*;
 import java.lang.reflect.Method;
 import org.junit.jupiter.api.Test;

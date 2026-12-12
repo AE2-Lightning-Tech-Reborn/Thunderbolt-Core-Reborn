@@ -15,8 +15,8 @@ import java.util.Map;
  * fixtures), while giving medium and large modpack graphs monomorphic concrete open-addressing
  * lookups with zero {@link Integer} boxing.
  */
-final class PrimitiveMapOps {
-    static final int LARGE_THRESHOLD = 64;
+public final class PrimitiveMapOps {
+    public static final int LARGE_THRESHOLD = 64;
 
     private PrimitiveMapOps() {
     }
@@ -45,7 +45,7 @@ final class PrimitiveMapOps {
     }
 
     @SuppressWarnings("unchecked")
-    static <K> int getKeyId(Map<K, Integer> map, Object key) {
+    public static <K> int getKeyId(Map<K, Integer> map, Object key) {
         return ((Object2IntOpenHashMap<K>) map).getInt(key);
     }
 
@@ -54,7 +54,7 @@ final class PrimitiveMapOps {
         ((Object2IntOpenHashMap<K>) map).put(key, id);
     }
 
-    static <K> boolean isPrimitiveKeyIdMap(Map<K, Integer> map) {
+    public static <K> boolean isPrimitiveKeyIdMap(Map<K, Integer> map) {
         return map instanceof Object2IntOpenHashMap<?> primitive && primitive.defaultReturnValue() < 0;
     }
 

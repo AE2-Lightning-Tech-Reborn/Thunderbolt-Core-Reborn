@@ -1,22 +1,59 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/**
- * Stateless graph and diagnostic helpers extracted from {@link CraftPlannerV2} to keep the core
- * planner class modular and comfortably below JVM class-loading size thresholds.
- */
-final class PlannerGraphHelpers {
+/** Shared graph traversal, distance ranking and diagnostic operations. */
+public final class PlannerGraphHelpers {
     private static final Object[] EMPTY_SHARED_INPUTS = new Object[0];
 
     private PlannerGraphHelpers() {}
+
+    public static <K> Map<K, Integer> shortestInputDistances(CraftGraph<K> graph, K target) {
+        Map<K, Integer> distances = new LinkedHashMap<>();
+        Deque<K> queue = new ArrayDeque<>();
+        distances.put(target, 0);
+        queue.addLast(target);
+        while (!queue.isEmpty()) {
+            PlanningCancellation.check();
+            K output = queue.removeFirst();
+            int nextDistance = distances.get(output) + 1;
+            for (CraftPattern<K> pattern : graph.patternsFor(output)) {
+                for (CraftInput<K> input : pattern.inputs()) {
+                    Integer previous = distances.get(input.key());
+                    if (previous == null || nextDistance < previous) {
+                        distances.put(input.key(), nextDistance);
+                        queue.addLast(input.key());
+                    }
+                }
+            }
+        }
+        return Map.copyOf(distances);
+    }
+
+    public static int compareGraded(
+            java.util.NavigableMap<Integer, Long> left,
+            java.util.NavigableMap<Integer, Long> right,
+            boolean deepestFirst) {
+        java.util.NavigableSet<Integer> tiers = new java.util.TreeSet<>(left.keySet());
+        tiers.addAll(right.keySet());
+        Iterable<Integer> orderedTiers = deepestFirst ? tiers.descendingSet() : tiers;
+        for (int tier : orderedTiers) {
+            int comparison = Long.compare(
+                    left.getOrDefault(tier, 0L), right.getOrDefault(tier, 0L));
+            if (comparison != 0) return comparison;
+        }
+        return 0;
+    }
 
     /** Iterative Tarjan SCC on a dense integer CSR graph; returns component ID per vertex. */
     static int[] tarjanScc(int n, int[] head, int[] to) {

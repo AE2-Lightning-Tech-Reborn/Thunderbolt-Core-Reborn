@@ -3,6 +3,8 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
+
 import java.util.List;
 
 import org.junit.jupiter.api.BeforeAll;

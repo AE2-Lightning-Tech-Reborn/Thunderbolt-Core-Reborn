@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
 import com.moakiee.thunderbolt.api.crafting.PlanningExitException;
-import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -22,7 +21,7 @@ class ByproductScheduleMetadataTest {
     private static final List<String> ORIGINAL_ORDER = List.of("empty", "P", "full");
 
     @Test
-    void ordinaryGraphKeepsItsOrderAndReturnsAnImmutableEmptySchedule() throws Exception {
+    void ordinaryGraphKeepsItsOrderAndReturnsAnImmutableEmptySchedule() {
         var graph = CraftGraph.<String>builder().pattern(ordinary()).build();
         var order = new ArrayList<>(ORIGINAL_ORDER);
         assertFalse(graph.hasByproducts());
@@ -34,7 +33,7 @@ class ByproductScheduleMetadataTest {
     }
 
     @Test
-    void normalizedContainerRemainderStillGetsItsProducerPrecedence() throws Exception {
+    void normalizedContainerRemainderStillGetsItsProducerPrecedence() {
         var returning = container();
         assertEquals(List.of(CraftOutput.of("empty", 1)), returning.byproducts());
         var graph = CraftGraph.<String>builder().pattern(returning).build();
@@ -43,8 +42,7 @@ class ByproductScheduleMetadataTest {
     }
 
     @Test
-    void recipeProjectionCanIntroduceAndRemoveByproductsWithoutChangingEarlierSnapshots()
-            throws Exception {
+    void recipeProjectionCanIntroduceAndRemoveByproductsWithoutChangingEarlierSnapshots() {
         var ordinary = ordinary();
         var original = CraftGraph.<String>builder().pattern(ordinary).build();
         var returning = container();
@@ -60,7 +58,7 @@ class ByproductScheduleMetadataTest {
     }
 
     @Test
-    void stockProjectionsRetainContainerByproductMetadata() throws Exception {
+    void stockProjectionsRetainContainerByproductMetadata() {
         var returning = container();
         var graph = CraftGraph.<String>builder().pattern(returning).stock("full", 2).build();
         assertContainerSchedule(graph.withAdditionalStock(Map.of("full", 1L)), returning);
@@ -101,7 +99,7 @@ class ByproductScheduleMetadataTest {
     }
 
     @Test
-    void pruningUnsafeLinksKeepsSharedSafeBarriersAndOrdinaryDependencies() throws Exception {
+    void pruningUnsafeLinksKeepsSharedSafeBarriersAndOrdinaryDependencies() {
         var safe = new CraftPattern<>("P", 1, List.of(CraftInput.of("R", 1)),
                 List.of(CraftOutput.of("B", 1)), "safe");
         var duplicate = new CraftPattern<>("P", 1, List.of(CraftInput.of("R", 1)),
@@ -125,7 +123,7 @@ class ByproductScheduleMetadataTest {
     }
 
     @Test
-    void singletonAndUpgradedByproductSetsRemainImmutableAndDeduplicateByValue() throws Exception {
+    void singletonAndUpgradedByproductSetsRemainImmutableAndDeduplicateByValue() {
         var singleDup = new CraftPattern<>("P1", 1, List.of(CraftInput.of("R", 1)),
                 List.of(CraftOutput.of(new String("B1"), 1), CraftOutput.of(new String("B1"), 2)), "single-dup");
         var multi = new CraftPattern<>("P2", 1, List.of(CraftInput.of("R", 1)),
@@ -156,7 +154,7 @@ class ByproductScheduleMetadataTest {
     }
 
     private static void assertContainerSchedule(
-            CraftGraph<String> graph, CraftPattern<String> returning) throws Exception {
+            CraftGraph<String> graph, CraftPattern<String> returning) {
         assertTrue(graph.hasByproducts());
         var schedule = schedule(graph, ORIGINAL_ORDER);
         assertEquals(List.of("P", "empty", "full"), schedule.order());
@@ -167,45 +165,13 @@ class ByproductScheduleMetadataTest {
         assertTrue(schedule.unsafe().isEmpty());
     }
 
-    @SuppressWarnings("unchecked")
-    private static ScheduleView schedule(CraftGraph<String> graph, List<String> order)
-            throws Exception {
-        Class<?> diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> searchBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-        var diagnosticsConstructor = diagnosticsType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
-        diagnosticsConstructor.setAccessible(true);
-        var diagnostics = diagnosticsConstructor.newInstance(
-                1, 1, new CraftPlannerV2.PlanningSession<String>());
-        var constructor = CraftPlannerV2.class.getDeclaredConstructor(CraftGraph.class, int.class,
-                searchBudgetType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
-        constructor.setAccessible(true);
-        var planner = constructor.newInstance(graph, 1, null, null, diagnostics);
-        var patternsField = CraftPlannerV2.class.getDeclaredField("patternsByOutput");
-        patternsField.setAccessible(true);
-        var patterns = (Map<String, List<CraftPattern<String>>>) patternsField.get(planner);
+    private static ScheduleView schedule(CraftGraph<String> graph, List<String> order) {
+        var patterns = new java.util.HashMap<String, List<CraftPattern<String>>>();
         for (String key : order) patterns.put(key, graph.patternsFor(key));
-
-        var method = CraftPlannerV2.class.getDeclaredMethod("lowWidthByproductSchedule", List.class);
-        method.setAccessible(true);
-        Object result;
-        try {
-            result = method.invoke(planner, order);
-        } catch (InvocationTargetException exception) {
-            if (exception.getCause() instanceof RuntimeException cause) throw cause;
-            if (exception.getCause() instanceof Error cause) throw cause;
-            throw exception;
-        }
-        return new ScheduleView((List<String>) component(result, "order"),
-                (Map<CraftPattern<String>, Set<String>>) component(result, "reusableByproducts"),
-                (Map<CraftPattern<String>, Set<String>>) component(result, "speculativeByproducts"),
-                (Set<String>) component(result, "unsafeItems"));
-    }
-
-    private static Object component(Object record, String name) throws Exception {
-        var method = record.getClass().getDeclaredMethod(name);
-        method.setAccessible(true);
-        return method.invoke(record);
+        var result = ByproductSchedule.build(graph, order, patterns, null, null, false, null,
+                Map.of(), CraftPlannerV2.MAX_BYPRODUCT_SCHEDULE_WORK);
+        return new ScheduleView(result.order(), result.reusableByproducts(),
+                result.speculativeByproducts(), result.unsafeItems());
     }
 
     private record ScheduleView(List<String> order,

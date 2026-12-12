@@ -1,14 +1,13 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import com.google.common.collect.Maps;
-
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -60,7 +59,7 @@ public final class CraftGraph<K> {
     }
 
     /** Immutable recipe metadata; stock projections cannot introduce a side-output edge. */
-    boolean hasByproducts() { return hasByproducts; }
+    public boolean hasByproducts() { return hasByproducts; }
 
     /** A converter bootstrap must find a returned, unlimited host-backed seed in some recipe. */
     boolean hasHostFeedbackSeeds() { return hasHostFeedbackSeeds; }

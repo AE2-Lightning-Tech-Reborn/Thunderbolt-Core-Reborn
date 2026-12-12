@@ -1,8 +1,14 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
-
-import com.google.common.collect.Sets;
+package com.moakiee.thunderbolt.core.crafting.planner.feedback;
 
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftInput;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftOutput;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
+import com.moakiee.thunderbolt.core.crafting.planner.PrimitiveMapOps;
+import com.moakiee.thunderbolt.core.crafting.planner.Sat;
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -12,7 +18,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,7 +36,7 @@ import java.util.Set;
  * canonical replay that extracts repeatable seed/loss prefixes in closed form; it may overstate the
  * initial marking but never reports an unexecutable firing multiset as ready.
  */
-final class ConservativeFeedbackAnalysis<K> {
+public final class ConservativeFeedbackAnalysis<K> {
 
     /** Exact per-firing replay is limited to one primitive weighted round, never the request size. */
     private static final int MAX_PRIMITIVE_ROUND_FIRINGS = 4_096;
@@ -50,26 +55,26 @@ final class ConservativeFeedbackAnalysis<K> {
     private static final long MAX_POTENTIAL_CELL_WORK = 16_777_216L;
 
     /** Prefix marking and net change of one deterministic execution block. */
-    record ScheduleOption<K>(Map<K, BigInteger> required, Map<K, BigInteger> delta) {
-        ScheduleOption {
+    public record ScheduleOption<K>(Map<K, BigInteger> required, Map<K, BigInteger> delta) {
+        public ScheduleOption {
             required = Map.copyOf(required);
             delta = Map.copyOf(delta);
         }
     }
 
-    record RoundVector<K>(Map<CraftPattern<K>, Long> firings) {
-        RoundVector {
+    public record RoundVector<K>(Map<CraftPattern<K>, Long> firings) {
+        public RoundVector {
             firings = Map.copyOf(firings);
         }
     }
 
-    record Component<K>(Set<K> states,
+    public record Component<K>(Set<K> states,
                         List<K> stateOrder,
                         List<CraftPattern<K>> patterns,
                         List<Transition<K>> cycle,
                         List<RoundVector<K>> firingVectors,
                         boolean hasExternalProducer) {
-        Component {
+        public Component {
             states = Set.copyOf(states);
             stateOrder = List.copyOf(stateOrder);
             patterns = List.copyOf(patterns);
@@ -79,11 +84,11 @@ final class ConservativeFeedbackAnalysis<K> {
     }
 
     /** Any proven non-growing ordinary SCC that is not a strict marked cycle. */
-    record FallbackComponent<K>(Set<K> states,
+    public record FallbackComponent<K>(Set<K> states,
                                 List<K> stateOrder,
                                 List<CraftPattern<K>> patterns,
                                 Map<K, Long> placePotential) {
-        FallbackComponent {
+        public FallbackComponent {
             states = Set.copyOf(states);
             stateOrder = List.copyOf(stateOrder);
             patterns = List.copyOf(patterns);
@@ -91,17 +96,17 @@ final class ConservativeFeedbackAnalysis<K> {
         }
     }
 
-    record Analysis<K>(List<Component<K>> components,
+    public record Analysis<K>(List<Component<K>> components,
                        List<FallbackComponent<K>> fallbacks,
                        List<Set<K>> cyclicComponents) {
-        Analysis {
+        public Analysis {
             components = List.copyOf(components);
             fallbacks = List.copyOf(fallbacks);
             cyclicComponents = cyclicComponents.stream().map(Set::copyOf).toList();
         }
     }
 
-    record Transition<K>(CraftPattern<K> pattern, K input, long inputAmount,
+    public record Transition<K>(CraftPattern<K> pattern, K input, long inputAmount,
                          K output, long outputAmount) {
     }
 
@@ -169,7 +174,7 @@ final class ConservativeFeedbackAnalysis<K> {
     private ConservativeFeedbackAnalysis() {
     }
 
-    static <K> Analysis<K> analyzeAll(
+    public static <K> Analysis<K> analyzeAll(
             List<K> itemOrder,
             Map<K, List<CraftPattern<K>>> patternsByOutput) {
         int orderSize = itemOrder.size();
@@ -182,14 +187,14 @@ final class ConservativeFeedbackAnalysis<K> {
     }
 
     /** Internal overload reusing a caller-supplied read-only rank map aligned with {@code itemOrder}. */
-    static <K> Analysis<K> analyzeAll(
+    public static <K> Analysis<K> analyzeAll(
             List<K> itemOrder,
             Map<K, List<CraftPattern<K>>> patternsByOutput,
             Map<K, Integer> itemRank) {
         return analyzeAll(itemOrder, patternsByOutput, itemRank, null);
     }
 
-    static <K> Analysis<K> analyzeAll(
+    public static <K> Analysis<K> analyzeAll(
             List<K> itemOrder,
             Map<K, List<CraftPattern<K>>> patternsByOutput,
             Map<K, Integer> itemRank,
@@ -868,7 +873,7 @@ final class ConservativeFeedbackAnalysis<K> {
      * When a primitive vector is too wide for exact per-firing replay, grouped rotations remain a
      * sound (possibly non-minimal) fallback.
      */
-    static <K> List<ScheduleOption<K>> scheduleOptions(
+    public static <K> List<ScheduleOption<K>> scheduleOptions(
             Component<K> component, Map<CraftPattern<K>, Long> fired) {
         List<Transition<K>> cycle = component.cycle();
         int size = cycle.size();
@@ -931,7 +936,7 @@ final class ConservativeFeedbackAnalysis<K> {
      * stable order and topped up conservatively. Every returned marking is therefore executable;
      * only its minimality may degrade on a complicated Petri net.
      */
-    static <K> List<ScheduleOption<K>> scheduleOptions(
+    public static <K> List<ScheduleOption<K>> scheduleOptions(
             FallbackComponent<K> component, Map<CraftPattern<K>, Long> fired) {
         return fixedCountSchedules(component.states(), component.patterns(), fired);
     }

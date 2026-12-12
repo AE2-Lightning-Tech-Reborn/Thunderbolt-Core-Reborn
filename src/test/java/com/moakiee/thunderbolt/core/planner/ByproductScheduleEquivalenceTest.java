@@ -3,8 +3,6 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -23,7 +21,7 @@ import org.junit.jupiter.api.Test;
 class ByproductScheduleEquivalenceTest {
 
     @Test
-    void integerIndexedScheduleMatchesReferenceAcrossRandomByproductGraphs() throws Exception {
+    void integerIndexedScheduleMatchesReferenceAcrossRandomByproductGraphs() {
         Random random = new Random(20261128L);
         for (int trial = 0; trial < 512; trial++) {
             int n = 4 + random.nextInt(18);
@@ -91,13 +89,13 @@ class ByproductScheduleEquivalenceTest {
         // Row 3: [1, 3, 1, 0, 0, 3] -> [1, 3, 0]
         int[] head = {0, 5, 5, 8, 14};
         int[] to = {2, 1, 2, 0, 1, 2, 2, 2, 1, 3, 1, 0, 0, 3};
-        int unique = CraftPlannerV2.compactOutgoingEdgesInPlace(4, head, to);
+        int unique = ByproductSchedule.compactOutgoingEdgesInPlace(4, head, to);
         assertEquals(7, unique);
         assertArrayEquals(new int[] {0, 3, 3, 4, 7}, head);
         assertArrayEquals(new int[] {2, 1, 0, 2, 1, 3, 0}, java.util.Arrays.copyOf(to, unique));
 
         int[] emptyHead = {0};
-        assertEquals(0, CraftPlannerV2.compactOutgoingEdgesInPlace(0, emptyHead, new int[0]));
+        assertEquals(0, ByproductSchedule.compactOutgoingEdgesInPlace(0, emptyHead, new int[0]));
         assertArrayEquals(new int[] {0}, emptyHead);
     }
 
@@ -111,45 +109,15 @@ class ByproductScheduleEquivalenceTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private static ScheduleSnapshot invokeActualSchedule(
             CraftGraph<String> graph,
             List<String> order,
             Map<String, List<CraftPattern<String>>> patternsByOutput,
-            Map<CraftPattern<String>, Set<String>> suppressed) throws Exception {
-        Class<?> diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> searchBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-        var diagnosticsCtor = diagnosticsType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
-        diagnosticsCtor.setAccessible(true);
-        var diagnostics = diagnosticsCtor.newInstance(1, 1, new CraftPlannerV2.PlanningSession<String>());
-        var ctor = CraftPlannerV2.class.getDeclaredConstructor(CraftGraph.class, int.class,
-                searchBudgetType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
-        ctor.setAccessible(true);
-        var planner = ctor.newInstance(graph, 1, null, null, diagnostics);
-
-        Field patternsField = CraftPlannerV2.class.getDeclaredField("patternsByOutput");
-        patternsField.setAccessible(true);
-        ((Map<String, List<CraftPattern<String>>>) patternsField.get(planner)).putAll(patternsByOutput);
-
-        Field suppressedField = CraftPlannerV2.class.getDeclaredField("suppressedPositiveFeedbackOutputs");
-        suppressedField.setAccessible(true);
-        ((Map<CraftPattern<String>, Set<String>>) suppressedField.get(planner)).putAll(suppressed);
-
-        Method method = CraftPlannerV2.class.getDeclaredMethod("lowWidthByproductSchedule", List.class);
-        method.setAccessible(true);
-        Object result = method.invoke(planner, order);
-        return new ScheduleSnapshot(
-                (List<String>) accessor(result, "order"),
-                (Map<CraftPattern<String>, Set<String>>) accessor(result, "reusableByproducts"),
-                (Map<CraftPattern<String>, Set<String>>) accessor(result, "speculativeByproducts"),
-                (Set<String>) accessor(result, "unsafeItems"));
-    }
-
-    private static Object accessor(Object record, String name) throws Exception {
-        Method m = record.getClass().getDeclaredMethod(name);
-        m.setAccessible(true);
-        return m.invoke(record);
+            Map<CraftPattern<String>, Set<String>> suppressed) {
+        var result = ByproductSchedule.build(graph, order, patternsByOutput, null, null, false, null,
+                suppressed, CraftPlannerV2.MAX_BYPRODUCT_SCHEDULE_WORK);
+        return new ScheduleSnapshot(result.order(), result.reusableByproducts(),
+                result.speculativeByproducts(), result.unsafeItems());
     }
 
     private interface RefNode {}

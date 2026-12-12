@@ -2,6 +2,8 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproductSafety;
+
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;

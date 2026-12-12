@@ -383,7 +383,8 @@ class DeterministicOrdinaryDagFastPathTest {
             @Override public void report(PlanningDiagnosticSnapshot snapshot) {}
             @Override public void checkpoint() {
                 boolean sweeping = StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                        frame.getMethodName().equals("tryDeterministicOrdinaryDag")));
+                        frame.getClassName().equals(OrdinaryDagPlanner.class.getName())
+                                && frame.getMethodName().equals("tryPlan")));
                 if (sweeping && ++sweepChecks == 2) throw new CancellationException("sweep cancelled");
             }
         };

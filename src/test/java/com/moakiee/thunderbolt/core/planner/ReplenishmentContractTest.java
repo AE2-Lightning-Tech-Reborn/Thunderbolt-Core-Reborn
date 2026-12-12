@@ -2,6 +2,8 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.moakiee.thunderbolt.core.crafting.planner.flow.RawResourcePotential;
+
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
