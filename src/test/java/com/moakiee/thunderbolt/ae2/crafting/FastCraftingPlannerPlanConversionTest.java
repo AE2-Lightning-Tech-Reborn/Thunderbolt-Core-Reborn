@@ -499,6 +499,22 @@ class FastCraftingPlannerPlanConversionTest {
     }
 
     @Test
+    void repeatedSourceAddsNoBytesButAnEqualSiblingStillDoes() {
+        var slots = new IPatternDetails.IInput[] {new FakeInput(new GenericStack(A, 1))};
+        var first = new FakePattern(TARGET, slots);
+        var sibling = new FakePattern(TARGET, slots);
+        var inventory = new appeng.crafting.inv.ListCraftingInventory(key -> {});
+        inventory.insert(A, 1, Actionable.MODULATE);
+        var network = new ChildCraftingSimulationState(inventory);
+        var repeated = FastCraftingPlanner.tryAttempt(
+                service(Map.of(TARGET, List.of(first, first))), network, null, TARGET, 1, false);
+        var distinct = FastCraftingPlanner.tryAttempt(
+                service(Map.of(TARGET, List.of(first, sibling, first))), network, null, TARGET, 1, false);
+        assertEquals(17L + (long) Math.ceil(16.0 / A.getType().getAmountPerByte()), repeated.plan().bytes());
+        assertEquals(repeated.plan().bytes() + 8, distinct.plan().bytes());
+    }
+
+    @Test
     void unusableSiblingStillContributesItsDeclaredInputNode() {
         var target = new FakePattern(TARGET, new IPatternDetails.IInput[] {
                 new FakeInput(new GenericStack(A, 1))});

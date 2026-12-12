@@ -430,10 +430,7 @@ public final class FastCraftingPlanner {
             this.graph = graph;
             this.pathFlags = pathFlags;
             this.durability = Map.copyOf(durability);
-            Map<AEKey, Set<IPatternDetails>> frozenSources = new HashMap<>();
-            patternSources.forEach((key, value) -> frozenSources.put(
-                    key, java.util.Collections.unmodifiableSet(value)));
-            this.patternSources = Map.copyOf(frozenSources);
+            this.patternSources = Map.copyOf(patternSources);
             this.emittable = Set.copyOf(emittable);
         }
 
@@ -573,6 +570,8 @@ public final class FastCraftingPlanner {
             // Count only the primary-output views we actually register (see restriction below); the raw
             // getCraftingFor count would over-report "multiple paths" for secondary-output aliases.
             int registeredForKey = 0;
+            IPatternDetails firstSource = null;
+            Set<IPatternDetails> alternatives = null;
 
             for (IPatternDetails details : patterns) {
                 exportBudget.consume();
@@ -595,10 +594,17 @@ public final class FastCraftingPlanner {
                                 details, key, requirementModes.modeFor(key), exportBudget)) {
                     continue;
                 }
-                Set<IPatternDetails> sources = patternSources.computeIfAbsent(key,
-                        ignored -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
-                sources.add(details);
-                if (sources.size() > 1) pathFlags[0] |= ALTERNATIVE_PATTERN_SOURCES;
+                // Only sibling sources can add unused nodes. Count them before checking the
+                // slots, since AE2 also charges for siblings with no usable input combination.
+                if (firstSource == null) {
+                    firstSource = details;
+                } else if (details != firstSource) {
+                    if (alternatives == null) {
+                        alternatives = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                        alternatives.add(firstSource);
+                    }
+                    alternatives.add(details);
+                }
                 List<GenericStack> outputs = details.getOutputs();
                 GenericStack primary = null;
                 List<CraftOutput<AEKey>> byproducts = new ArrayList<>(Math.max(0, outputs.size() - 1));
@@ -877,6 +883,10 @@ public final class FastCraftingPlanner {
                         builder, seen, queue, key, outAmount, byproducts, slotOptions,
                         slotRequirementModes, requirementModes, details, exportBudget);
                 registeredForKey++;
+            }
+            if (alternatives != null) {
+                patternSources.put(key, Collections.unmodifiableSet(alternatives));
+                pathFlags[0] |= ALTERNATIVE_PATTERN_SOURCES;
             }
             if (registeredForKey > 1) {
                 pathFlags[0] |= MULTIPLE_PATHS; // genuinely distinct recipes whose primary output is `key`
@@ -1955,6 +1965,7 @@ public final class FastCraftingPlanner {
         for (Map.Entry<CraftPattern<AEKey>, Long> entry : plan.firings().entrySet()) {
             if (entry.getValue() <= 0) continue;
             CraftPattern<AEKey> pattern = entry.getKey();
+            if (!patternSources.containsKey(pattern.output())) continue;
             selectedByOutput.computeIfAbsent(pattern.output(),
                     ignored -> java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))
                     .add((IPatternDetails) pattern.source());
