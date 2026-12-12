@@ -333,6 +333,9 @@ final class FeasibleConsumptionOptimizer {
 
         private Index<K> index;
         private long[] limits;
+        private Map<K, List<CraftPattern<K>>> jointSecondary;
+        private long[] jointDemand;
+        private boolean[] jointCharged;
         private int[] limited;
         private boolean availableStock = true;
         private double policyCap = Double.POSITIVE_INFINITY;
@@ -683,8 +686,79 @@ final class FeasibleConsumptionOptimizer {
             if (Sat.isSaturated(scale)) return false;
             long bound = jointLowerBound(price, scale, secondary);
             if (bound <= 0 || Sat.isSaturated(bound) || bound / scale >= bestExecutionCount()) return false;
+            jointDemand = new long[index.keys.size()];
+            jointCharged = new boolean[index.patterns.size()];
+            if (jointRawShortage(stock, secondary, -1)) {
+                jointSecondary = secondary;
+                pruned++;
+                return false;
+            }
             if (!probe(graph.withStockLimits(stock))) return false;
             return bound == Sat.add(Sat.mul(scale, bestExecutionCount()), bestStockCount());
+        }
+
+        /**
+         * Propagate mandatory demand once in discovery order. Later arrivals at an already
+         * expanded key only weaken the bound. Check raw totals after all parents contributed.
+         * A shortage rejects only this stock projection, never the original order.
+         */
+        private boolean jointRawShortage(Map<K, Long> stock, Map<K, List<CraftPattern<K>>> secondary, int excluded) {
+            long[] demand = jointDemand;
+            boolean[] charged = jointCharged;
+            Arrays.fill(demand, 0L);
+            Arrays.fill(charged, false);
+            demand[index.keyId(target)] = amount;
+            for (int k = 0; k < demand.length; k++) {
+                if (demand[k] == 0) continue;
+                PlanningCancellation.check();
+                K key = index.keys.get(k);
+                long missing = demand[k] - stock.getOrDefault(key, 0L);
+                int start = index.producerStart[k];
+                int end = index.producerStart[k + 1];
+                if (missing <= 0) continue;
+                if (start < end && index.producer[start] == excluded) start++;
+                else if (start < end && index.producer[end - 1] == excluded) end--;
+                if (end - start > 1) continue;
+                var alternatives = secondary.getOrDefault(key, List.of());
+                if (start == end && alternatives.size() != 1) continue;
+                int id = start == end ? index.patternId(alternatives.get(0)) : index.producer[start];
+                if (charged[id]) continue;
+                var route = index.patterns.get(id);
+                long output = start == end ? jointYield(route, key) : route.outputAmount();
+                if (output <= 0 || !sameJointInputs(key, route, output, alternatives, charged)) continue;
+
+                // One firing may satisfy several siblings. Charge each possible producer
+                // to at most one output, even when the graph exposes alternate anchors.
+                charged[id] = true;
+                for (var other : alternatives) charged[index.patternId(other)] = true;
+                long batches = Sat.ceilDiv(missing, output);
+                for (var input : route.inputs()) {
+                    int j = index.keyId(input.key());
+                    demand[j] = Sat.add(demand[j], Sat.mul(batches, input.amount()));
+                }
+            }
+            for (int k = 0; k < demand.length; k++) {
+                if (demand[k] == 0 || index.producerStart[k] != index.producerStart[k + 1]) continue;
+                K key = index.keys.get(k);
+                if (!secondary.containsKey(key) && demand[k] > stock.getOrDefault(key, 0L)) return true;
+            }
+            return false;
+        }
+
+        private long jointYield(CraftPattern<K> route, K key) {
+            long produced = 0;
+            for (var side : route.byproducts())
+                if (side.key().equals(key)) produced = Sat.add(produced, side.amount());
+            return produced;
+        }
+
+        private boolean sameJointInputs(K key, CraftPattern<K> route, long output,
+                List<CraftPattern<K>> alternatives, boolean[] charged) {
+            for (var other : alternatives) {
+                if (charged[index.patternId(other)] || !route.inputs().equals(other.inputs())) return false;
+                if (jointYield(other, key) > output) return false;
+            }
+            return true;
         }
 
         /**
@@ -1117,7 +1191,12 @@ final class FeasibleConsumptionOptimizer {
                 withdrawn = chains.pollFirst();
                 if (withdrawn == null) return false;
             }
-            if (!localWorthwhileExcluding(withdrawn)) {
+            // Dropping a tag member can force the remaining member to cover both
+            // exact and fuzzy slots. Prove shortage on the full graph minus that edge,
+            // a superset of the restricted region and its grafts.
+            if (!localWorthwhileExcluding(withdrawn)
+                    || (jointSecondary != null && withdrawn.length == 1
+                        && jointRawShortage(best.usedStock(), jointSecondary, withdrawn[0]))) {
                 pruned++;
                 return true;
             }
