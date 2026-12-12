@@ -1,9 +1,11 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 
 import java.util.List;
 import java.util.Random;

@@ -1,4 +1,4 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;

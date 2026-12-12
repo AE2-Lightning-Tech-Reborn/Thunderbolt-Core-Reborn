@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
+
 import java.util.List;
 import java.util.Map;
 import java.util.function.IntPredicate;

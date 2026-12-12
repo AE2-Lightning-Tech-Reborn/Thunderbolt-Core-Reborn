@@ -1,4 +1,10 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.feedback;
+
+import com.moakiee.thunderbolt.core.crafting.planner.CraftGraph;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPlan;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
+import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -20,16 +26,16 @@ import java.util.Set;
  * order can finish: a minimal remaining producer always has its net inputs and its seed available.
  * Work depends on graph size and integer bit length, never the requested firing count.
  */
-final class UnorderedByproductSafety {
+public final class UnorderedByproductSafety {
     private UnorderedByproductSafety() {}
 
     /** Certifies the expanded recipe vector for stock-backed rings under partial-batch dispatch. */
-    static <K> CraftPlan<K> protectTokenRings(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
+    public static <K> CraftPlan<K> protectTokenRings(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             Map<K, Long> used, CraftPattern<K> assembly, long amount) {
         return protectTokenRings(graph, counts, used, assembly, amount, null);
     }
 
-    static <K> CraftPlan<K> protectTokenRingTails(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
+    public static <K> CraftPlan<K> protectTokenRingTails(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             Map<K, Long> used, CraftPattern<K> assembly, long amount, Set<K> states) {
         return protectTokenRings(graph, counts, used, assembly, amount, states);
     }
@@ -178,7 +184,7 @@ final class UnorderedByproductSafety {
         }
     }
 
-    static <K> CraftPlan<K> protect(CraftGraph<K> graph, CraftPlan<K> plan, K target, long amount) {
+    public static <K> CraftPlan<K> protect(CraftGraph<K> graph, CraftPlan<K> plan, K target, long amount) {
         if (!graph.hasByproducts() || !plan.supported() || !plan.usedReusableStock().isEmpty()
                 || plan.firings().isEmpty()) return plan;
         boolean hasByproducts = false;
@@ -757,12 +763,12 @@ final class UnorderedByproductSafety {
     }
 
     /** Optional exact proof for tiny plans; exceeding either fixed bound retains the DAG certificate. */
-    static <K> boolean allOrdersFinishSmall(CraftPlan<K> plan, K target, long amount) {
+    public static <K> boolean allOrdersFinishSmall(CraftPlan<K> plan, K target, long amount) {
         return allOrdersFinishSmall(plan, target, amount, false);
     }
 
     /** Retain the ordinary executor's stronger whole-pattern-batch contract during cycle recovery. */
-    static <K> boolean allBatchOrdersFinishSmall(CraftPlan<K> plan, K target, long amount) {
+    public static <K> boolean allBatchOrdersFinishSmall(CraftPlan<K> plan, K target, long amount) {
         return allOrdersFinishSmall(plan, target, amount, true);
     }
 

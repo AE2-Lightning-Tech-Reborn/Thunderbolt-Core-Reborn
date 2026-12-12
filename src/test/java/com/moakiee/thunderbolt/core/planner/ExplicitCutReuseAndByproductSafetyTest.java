@@ -7,6 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproductSafety;
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
+
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -285,10 +288,7 @@ class ExplicitCutReuseAndByproductSafetyTest {
                 graph, CraftPlannerV2.DEFAULT_VISIT_CAP, searchBudget,
                 BoundedIntegerLinearSolver.WorkBudget.unlimited(), diag);
 
-        Method shortestDist = CraftPlannerV2.class.getDeclaredMethod(
-                "shortestInputDistances", CraftGraph.class, Object.class);
-        shortestDist.setAccessible(true);
-        setField(planner, "objectiveDistances", shortestDist.invoke(null, graph, target));
+        setField(planner, "objectiveDistances", PlannerGraphHelpers.shortestInputDistances(graph, target));
         setField(planner, "explicitCuts", !priorityRoots.isEmpty());
         setField(planner, "producibilityRanked", ranked);
         setField(planner, "explicitCutCycleAnalysis", cycleAnalysis);

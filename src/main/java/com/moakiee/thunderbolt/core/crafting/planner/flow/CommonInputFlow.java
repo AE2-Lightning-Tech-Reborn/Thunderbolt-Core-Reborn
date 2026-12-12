@@ -1,4 +1,10 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
+
+import com.moakiee.thunderbolt.core.crafting.planner.CraftGraph;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftInput;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
+import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -9,10 +15,10 @@ import java.util.List;
 import java.util.Map;
 
 /** Factors mandatory common inputs from shallow alternatives before integral flow. */
-final class CommonInputFlow {
+public final class CommonInputFlow {
     private CommonInputFlow() {}
 
-    static <K> UnitMaterialFlow.Result<K> trySolve(CraftGraph<K> graph, List<K> items,
+    public static <K> UnitMaterialFlow.Result<K> trySolve(CraftGraph<K> graph, List<K> items,
             List<CraftPattern<K>> patterns, Map<K, Long> demand, Map<K, Long> supply,
             BoundedIntegerLinearSolver.WorkBudget budget) {
         if (patterns.isEmpty()) return null;

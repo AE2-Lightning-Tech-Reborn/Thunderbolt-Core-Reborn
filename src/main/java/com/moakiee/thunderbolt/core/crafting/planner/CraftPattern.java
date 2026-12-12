@@ -142,7 +142,7 @@ public final class CraftPattern<K> {
         return executionCost;
     }
 
-    boolean hasStatefulInputs() {
+    public boolean hasStatefulInputs() {
         return hasStatefulInputs;
     }
 

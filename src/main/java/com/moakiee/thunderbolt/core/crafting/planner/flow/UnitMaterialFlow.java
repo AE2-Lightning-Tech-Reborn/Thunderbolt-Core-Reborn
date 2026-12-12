@@ -1,4 +1,9 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
+
+import com.moakiee.thunderbolt.core.crafting.planner.CraftGraph;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
+import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -9,20 +14,20 @@ import java.util.List;
 import java.util.Map;
 
 /** Sparse integral flow for single-input DAG recipes with a consistent batch size for each material. */
-final class UnitMaterialFlow {
-    record Result<K>(BoundedIntegerLinearSolver.Status status, Map<CraftPattern<K>, Long> firings,
+public final class UnitMaterialFlow {
+    public record Result<K>(BoundedIntegerLinearSolver.Status status, Map<CraftPattern<K>, Long> firings,
             Map<CraftPattern<K>, Long> leafSupplyFirings) {}
 
     private UnitMaterialFlow() {}
 
     /** Null means this component needs the general solver. A cutoff is never infeasibility. */
-    static <K> Result<K> trySolve(CraftGraph<K> graph, List<K> items, List<CraftPattern<K>> patterns,
+    public static <K> Result<K> trySolve(CraftGraph<K> graph, List<K> items, List<CraftPattern<K>> patterns,
             Map<K, Long> demand, Map<K, Long> supply, BoundedIntegerLinearSolver.WorkBudget budget) {
         return trySolve(graph, items, patterns, demand, supply, budget, false);
     }
 
     /** Supplemented counts are a separate diagnosis proposal, never an actual-stock solution. */
-    static <K> Result<K> trySolveWithLeafSupply(CraftGraph<K> graph, List<K> items,
+    public static <K> Result<K> trySolveWithLeafSupply(CraftGraph<K> graph, List<K> items,
             List<CraftPattern<K>> patterns, Map<K, Long> demand, Map<K, Long> supply,
             BoundedIntegerLinearSolver.WorkBudget budget) {
         return trySolve(graph, items, patterns, demand, supply, budget, true);

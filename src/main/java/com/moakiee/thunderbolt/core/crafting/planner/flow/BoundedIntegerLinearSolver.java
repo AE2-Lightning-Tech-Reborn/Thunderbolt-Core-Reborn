@@ -1,4 +1,6 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
+
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
 
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadMXBean;
@@ -24,12 +26,12 @@ import java.util.concurrent.CancellationException;
  * far more work than one graph visit. Exhausting any budget returns a cutoff; it is never reported
  * as an infeasibility proof.
  */
-final class BoundedIntegerLinearSolver {
+public final class BoundedIntegerLinearSolver {
 
     private static final int MIN_SIMPLEX_PIVOT_BUDGET = 64;
     private static final int MAX_SIMPLEX_PIVOT_BUDGET = 1_024;
 
-    enum Status {
+    public enum Status {
         SOLVED,
         INFEASIBLE,
         BUDGET_EXHAUSTED,
@@ -38,13 +40,13 @@ final class BoundedIntegerLinearSolver {
         INTERNAL_ERROR
     }
 
-    static final class Constraint {
+    public static final class Constraint {
         private final int variableCount;
         private final int[] columns;
         private final long[] values;
         private final long minimum;
 
-        Constraint(long[] coefficients, long minimum) {
+        public Constraint(long[] coefficients, long minimum) {
             this(Objects.requireNonNull(coefficients, "coefficients").length, null, coefficients, minimum);
         }
 
@@ -55,7 +57,7 @@ final class BoundedIntegerLinearSolver {
             this.minimum = minimum;
         }
 
-        static Constraint sparse(int variableCount, int[] columns, long[] values, long minimum) {
+        public static Constraint sparse(int variableCount, int[] columns, long[] values, long minimum) {
             if (columns.length != values.length) throw new IllegalArgumentException("mismatched terms");
             int previous = -1;
             for (int term = 0; term < columns.length; term++) {
@@ -71,9 +73,9 @@ final class BoundedIntegerLinearSolver {
         int termCount() { return values.length; }
         int column(int term) { return columns == null ? term : columns[term]; }
         long value(int term) { return values[term]; }
-        long minimum() { return minimum; }
+        public long minimum() { return minimum; }
 
-        long[] coefficients() {
+        public long[] coefficients() {
             if (columns == null) return values.clone();
             long[] dense = new long[variableCount];
             for (int term = 0; term < columns.length; term++) dense[columns[term]] = values[term];
@@ -81,8 +83,8 @@ final class BoundedIntegerLinearSolver {
         }
     }
 
-    record Result(Status status, long[] values, int visitedNodes) {
-        Result {
+    public record Result(Status status, long[] values, int visitedNodes) {
+        public Result {
             Objects.requireNonNull(status, "status");
             values = values == null ? new long[0] : values.clone();
             if (status == Status.SOLVED && values.length == 0) {
@@ -95,7 +97,7 @@ final class BoundedIntegerLinearSolver {
             return values.clone();
         }
 
-        boolean solved() {
+        public boolean solved() {
             return status == Status.SOLVED;
         }
     }
@@ -103,7 +105,7 @@ final class BoundedIntegerLinearSolver {
     private BoundedIntegerLinearSolver() {
     }
 
-    static Result solve(
+    public static Result solve(
             int variableCount,
             List<Constraint> constraints,
             long maxValue,
@@ -116,7 +118,7 @@ final class BoundedIntegerLinearSolver {
                 WorkBudget.unlimited());
     }
 
-    static Result solve(
+    public static Result solve(
             int variableCount,
             List<Constraint> constraints,
             long maxValue,
@@ -686,7 +688,7 @@ final class BoundedIntegerLinearSolver {
      * and the monotonic deadline catches coefficient growth that a cell count cannot predict. A
      * rejected or exhausted solve is only a cutoff; the planner retains its ordinary fallback.
      */
-    static final class WorkBudget {
+    public static final class WorkBudget {
         private static final long TIME_CHECK_INTERVAL = 256L;
         private static final ThreadMXBean THREADS = ManagementFactory.getThreadMXBean();
 
@@ -712,12 +714,12 @@ final class BoundedIntegerLinearSolver {
             this.maxNanos = maxNanos;
         }
 
-        static WorkBudget unlimited() {
+        public static WorkBudget unlimited() {
             return new WorkBudget(
                     true, false, Long.MAX_VALUE, Long.MAX_VALUE, Long.MAX_VALUE);
         }
 
-        static WorkBudget bounded(
+        public static WorkBudget bounded(
                 long maxTableauCells,
                 long cellWork,
                 long maxNanos) {
@@ -730,7 +732,7 @@ final class BoundedIntegerLinearSolver {
         }
 
         /** Wall-clock variant for a user-visible local latency envelope. */
-        static WorkBudget wallClockBounded(
+        public static WorkBudget wallClockBounded(
                 long maxTableauCells,
                 long cellWork,
                 long maxNanos) {
@@ -754,7 +756,7 @@ final class BoundedIntegerLinearSolver {
             return cells <= maxTableauCells && tryConsume(cells);
         }
 
-        boolean tryConsume(long cellWork) {
+        public boolean tryConsume(long cellWork) {
             PlanningCancellation.check();
             if (unlimited) {
                 return true;

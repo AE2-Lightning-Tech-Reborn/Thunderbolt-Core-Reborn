@@ -1,4 +1,9 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
+
+import com.moakiee.thunderbolt.core.crafting.planner.CraftGraph;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
+import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -9,7 +14,7 @@ import java.util.List;
 import java.util.Map;
 
 /** A bounded witness search for shallow ordinary alternatives sharing several raw materials. */
-final class WholeBatchAllocation {
+public final class WholeBatchAllocation {
     private static final int MAX_GROUPS = 128;
     private static final int MAX_ROUTES = 16;
     private static final int MAX_CELLS = 16_384;
@@ -19,7 +24,7 @@ final class WholeBatchAllocation {
 
     // Each output uses one route for its entire batch. Failure is NOT an infeasibility proof:
     // a valid allocation may split a batch between routes. Leave that to the existing solver.
-    static <K> UnitMaterialFlow.Result<K> trySolve(CraftGraph<K> graph, List<K> items,
+    public static <K> UnitMaterialFlow.Result<K> trySolve(CraftGraph<K> graph, List<K> items,
             List<CraftPattern<K>> patterns, Map<K, Long> demand, Map<K, Long> supply,
             BoundedIntegerLinearSolver.WorkBudget budget) {
         var groups = new LinkedHashMap<K, List<CraftPattern<K>>>();

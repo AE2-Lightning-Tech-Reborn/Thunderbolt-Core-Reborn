@@ -1,38 +1,40 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.feedback;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.moakiee.thunderbolt.core.crafting.planner.CraftGraph;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftInput;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftOutput;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
+import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
 import com.moakiee.thunderbolt.api.crafting.PlanningExitException;
-import java.lang.reflect.InvocationTargetException;
 import java.math.BigInteger;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class PositiveFeedbackIndexTest {
     @Test
-    void ratioBoundUsesExactProductsAcrossTheEntireNonnegativeLongRange() throws Exception {
-        var method = CraftPlannerV2.class.getDeclaredMethod("positiveProductGreater",
-                long.class, long.class, long.class, long.class);
-        method.setAccessible(true);
+    void ratioBoundUsesExactProductsAcrossTheEntireNonnegativeLongRange() {
         long[] edges = {0, 1, 2, Integer.MAX_VALUE, 1L << 32, Sat.SAT, Long.MAX_VALUE};
         for (long a : edges) for (long b : edges) for (long c : edges) for (long d : edges)
             assertEquals(BigInteger.valueOf(a).multiply(BigInteger.valueOf(b))
                             .compareTo(BigInteger.valueOf(c).multiply(BigInteger.valueOf(d))) > 0,
-                    method.invoke(null, a, b, c, d));
+                    PositiveFeedbackIndex.positiveProductGreater(a, b, c, d));
         var random = new Random(2026101523L);
         for (int i = 0; i < 10000; i++) {
             long a = random.nextLong() & Long.MAX_VALUE, b = random.nextLong() & Long.MAX_VALUE;
             long c = random.nextLong() & Long.MAX_VALUE, d = random.nextLong() & Long.MAX_VALUE;
             assertEquals(BigInteger.valueOf(a).multiply(BigInteger.valueOf(b))
                             .compareTo(BigInteger.valueOf(c).multiply(BigInteger.valueOf(d))) > 0,
-                    method.invoke(null, a, b, c, d));
+                    PositiveFeedbackIndex.positiveProductGreater(a, b, c, d));
         }
     }
 
     @Test
-    void aSaturatedMaximumRatioCannotHideAGainThroughASmallerBatch() throws Exception {
+    void aSaturatedMaximumRatioCannotHideAGainThroughASmallerBatch() {
         var consumer = new CraftPattern<>("T", 1, List.of(CraftInput.of("A", Sat.SAT / 2)),
                 List.of(CraftOutput.of("B", 1)), "consumer");
         var small = new CraftPattern<>("A", Sat.SAT - 1, List.of(CraftInput.of("B", 1)), "small");
@@ -48,12 +50,12 @@ class PositiveFeedbackIndexTest {
     }
 
     @Test
-    void wideRecipesVisitSparseFeedbackEdgesWithoutAnInputByproductCrossProduct() throws Exception {
+    void wideRecipesVisitSparseFeedbackEdgesWithoutAnInputByproductCrossProduct() {
         long small = sparseFeedbackWork(128), large = sparseFeedbackWork(512);
         assertTrue(large <= small * 5, () -> "key lookups grew from " + small + " to " + large);
     }
 
-    private static long sparseFeedbackWork(int width) throws Exception {
+    private static long sparseFeedbackWork(int width) {
         var builder = CraftGraph.<CountingKey>builder();
         var inputs = new ArrayList<CraftInput<CountingKey>>();
         var sides = new ArrayList<CraftOutput<CountingKey>>();
@@ -81,7 +83,7 @@ class PositiveFeedbackIndexTest {
     }
 
     @Test
-    void indexedPairsMatchIndependentSaturatedRoundArithmetic() throws Exception {
+    void indexedPairsMatchIndependentSaturatedRoundArithmetic() {
         var random = new Random(2026101509L);
         long[] quantities = {1, 2, 7, Sat.SAT - 1, Sat.SAT, Long.MAX_VALUE};
         for (int sample = 0; sample < 256; sample++) {
@@ -124,7 +126,7 @@ class PositiveFeedbackIndexTest {
     }
 
     @Test
-    void aRefillRemovedByTheDagCannotSuppressItsFormerReturn() throws Exception {
+    void aRefillRemovedByTheDagCannotSuppressItsFormerReturn() {
         var consumer = new CraftPattern<>("T", 1, List.of(CraftInput.of("A", 1)),
                 List.of(CraftOutput.of("B", 1)), "consumer");
         var refill = new CraftPattern<>("A", 2, List.of(CraftInput.of("B", 1)), "refill");
@@ -135,7 +137,7 @@ class PositiveFeedbackIndexTest {
     }
 
     @Test
-    void aCutConsumerRetainsFeedbackMetadataWhileItsRefillSurvives() throws Exception {
+    void aCutConsumerRetainsFeedbackMetadataWhileItsRefillSurvives() {
         var consumer = new CraftPattern<>("T", 1, List.of(CraftInput.of("A", 1)),
                 List.of(CraftOutput.of("B", 1)), "consumer");
         var refill = new CraftPattern<>("A", 2, List.of(CraftInput.of("B", 1)), "refill");
@@ -154,7 +156,7 @@ class PositiveFeedbackIndexTest {
             public void report(PlanningDiagnosticSnapshot snapshot) {}
             public void checkpoint() {
                 if (StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                        frame.getClassName().equals(CraftPlannerV2.class.getName())
+                        frame.getClassName().equals(PositiveFeedbackIndex.class.getName())
                                 && frame.getMethodName().equals("feedbackRefills")))) throw exit;
             }
         };
@@ -165,7 +167,7 @@ class PositiveFeedbackIndexTest {
     }
 
     @Test
-    void ringGraphWithAlternateRefillRoutesMatchesPerRecipeSuppressedKeys() throws Exception {
+    void ringGraphWithAlternateRefillRoutesMatchesPerRecipeSuppressedKeys() {
         var c1 = new CraftPattern<>("T1", 1, List.of(CraftInput.of("A", 2)),
                 List.of(CraftOutput.of("B", 1), CraftOutput.of("D", 1)), "c1");
         var c2 = new CraftPattern<>("T2", 1, List.of(CraftInput.of("A", 1)),
@@ -238,7 +240,7 @@ class PositiveFeedbackIndexTest {
     }
 
     @Test
-    void singleSlotFastPathAndReusedScratchBuffersMatchOracleAcrossCutAndUncutViews() throws Exception {
+    void singleSlotFastPathAndReusedScratchBuffersMatchOracleAcrossCutAndUncutViews() {
         // 1x1 ordinary gain, 1x1 ordinary non-gain, 1x1 returned, 1x1 finite-use, 1x1 remainder.
         var oneGain = new CraftPattern<>("O1", 1, List.of(CraftInput.of("A", 1)),
                 List.of(CraftOutput.of("B", 1)), "1x1-gain");
@@ -361,38 +363,13 @@ class PositiveFeedbackIndexTest {
         return expected;
     }
 
-    @SuppressWarnings("unchecked")
     private static <K> Map<CraftPattern<K>, Set<K>> suppressed(CraftGraph<K> graph,
-            Map<K, List<CraftPattern<K>>> selected, K target, boolean compiled) throws Exception {
-        Class<?> diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> budgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-        var dc = diagnosticsType.getDeclaredConstructor(int.class, int.class, CraftPlannerV2.PlanningSession.class);
-        dc.setAccessible(true);
-        var constructor = CraftPlannerV2.class.getDeclaredConstructor(CraftGraph.class, int.class,
-                budgetType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
-        constructor.setAccessible(true);
-        var planner = constructor.newInstance(graph, 1, null, null,
-                dc.newInstance(1, 1, new CraftPlannerV2.PlanningSession<K>()));
-        var patterns = CraftPlannerV2.class.getDeclaredField("patternsByOutput"); patterns.setAccessible(true);
-        ((Map<K, List<CraftPattern<K>>>) patterns.get(planner)).putAll(selected);
-        var method = CraftPlannerV2.class.getDeclaredMethod("identifyPositiveFeedbackByproducts", Object.class, boolean.class);
-        method.setAccessible(true);
-        var result = CraftPlannerV2.class.getDeclaredField("suppressedPositiveFeedbackOutputs"); result.setAccessible(true);
-        if (compiled) {
-            method.invoke(planner, target, false);
-            var raw = new IdentityHashMap<CraftPattern<K>, Set<K>>();
-            var mutable = (Map<CraftPattern<K>, Set<K>>) result.get(planner);
-            mutable.forEach((pattern, keys) -> raw.put(pattern, Set.copyOf(keys)));
-            var facts = CraftPlannerV2.class.getDeclaredField("uncutPositiveFeedbackOutputs"); facts.setAccessible(true);
-            facts.set(planner, Collections.unmodifiableMap(raw));
-            mutable.clear();
-        }
-        try { method.invoke(planner, target, compiled); }
-        catch (InvocationTargetException e) {
-            if (e.getCause() instanceof RuntimeException cause) throw cause;
-            if (e.getCause() instanceof Error cause) throw cause;
-            throw e;
-        }
-        return (Map<CraftPattern<K>, Set<K>>) result.get(planner);
+            Map<K, List<CraftPattern<K>>> selected, K target, boolean compiled) {
+        var raw = new IdentityHashMap<CraftPattern<K>, Set<K>>();
+        PositiveFeedbackIndex.scan(graph, target, raw);
+        if (!compiled) return raw;
+        var result = new IdentityHashMap<CraftPattern<K>, Set<K>>();
+        PositiveFeedbackIndex.recheck(selected, raw, result);
+        return result;
     }
 }

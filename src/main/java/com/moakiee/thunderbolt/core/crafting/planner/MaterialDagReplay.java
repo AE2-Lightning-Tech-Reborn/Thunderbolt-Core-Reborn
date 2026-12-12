@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproductSafety;
+
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.HashMap;

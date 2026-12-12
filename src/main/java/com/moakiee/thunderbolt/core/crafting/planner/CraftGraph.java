@@ -56,7 +56,7 @@ public final class CraftGraph<K> {
     }
 
     /** Immutable recipe metadata; stock projections cannot introduce a side-output edge. */
-    boolean hasByproducts() { return hasByproducts; }
+    public boolean hasByproducts() { return hasByproducts; }
 
     /** A converter bootstrap must find a returned, unlimited host-backed seed in some recipe. */
     boolean hasHostFeedbackSeeds() { return hasHostFeedbackSeeds; }
