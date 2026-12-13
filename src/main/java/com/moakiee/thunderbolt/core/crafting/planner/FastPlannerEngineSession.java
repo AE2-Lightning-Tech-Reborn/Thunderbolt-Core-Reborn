@@ -40,15 +40,45 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
 
             @Override
             public FastCraftingPlanner.FastAttempt attempt(long amount, boolean simulate) {
+                boolean craftLessProbe = request.strategy() == CalculationStrategy.CRAFT_LESS
+                        && amount != request.requestedAmount();
+                // Once CRAFT_LESS has discovered automatic loops on the full request, probe the
+                // loop sessions directly instead of re-solving the cyclic raw graph on every bit.
+                if (craftLessProbe && retries != null && !retries.isEmpty()) {
+                    for (var retry : retries) {
+                        PlanningCancellation.check();
+                        var candidate = run(retry.session(), amount, simulate);
+                        var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
+                        if (plan == null) continue;
+                        if (!plan.simulation() && plan.missingItems().isEmpty()
+                                && (retry.alternative().accepts().test(plan) || !usesAnyClosedLoop(plan))) {
+                            return candidate;
+                        }
+                    }
+                    return FastCraftingPlanner.FastAttempt.infeasible(null, Map.of());
+                }
                 var ordinary = run(graphSession, amount, simulate);
                 var incomplete = ordinary.simulationFallback() != null
                         ? ordinary.simulationFallback() : ordinary.plan();
-                if (fallback == null || incomplete == null || incomplete.missingItems().isEmpty()
-                        || ExactPlanReports.get(incomplete) != null) return ordinary;
+                if (fallback == null || incomplete == null || incomplete.missingItems().isEmpty()) return ordinary;
                 // CRAFT_LESS probes share the catalog without publishing virtual patterns to the grid.
                 if (retries == null) {
                     retries = fallback.discover(graphSession.graph(), incomplete).stream()
                             .map(Retry::new).toList();
+                }
+                if (retries.isEmpty()) return ordinary;
+                // Oversized exact previews are display-only: contract discovered loops directly
+                // without wasting a mixed-graph V2 solve.
+                if (ExactPlanReports.get(incomplete) != null) {
+                    for (var retry : retries) {
+                        PlanningCancellation.check();
+                        var candidate = run(retry.session().loopPreview(), amount, simulate);
+                        var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
+                        if (plan != null && retry.alternative().accepts().test(plan)) {
+                            return candidate;
+                        }
+                    }
+                    return ordinary;
                 }
                 FastCraftingPlanner.FastAttempt preview = null;
                 for (var retry : retries) {
@@ -64,7 +94,7 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                 if (preview != null && !hasMissingCraftable(preview, graphSession.graph())) return preview;
                 // A cheaper raw shortage can cut a cycle at an intermediate. Diagnose full
                 // orders with contracted routes only after every host failed to supply a plan.
-                if (request.strategy() == CalculationStrategy.CRAFT_LESS && amount != request.requestedAmount()) {
+                if (craftLessProbe) {
                     return preview != null ? preview : ordinary;
                 }
                 for (var retry : retries) {
@@ -77,6 +107,15 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                     }
                 }
                 return preview != null ? preview : ordinary;
+            }
+
+            private static boolean usesAnyClosedLoop(CraftingPlan plan) {
+                for (var pattern : plan.patternTimes().keySet()) {
+                    if (pattern instanceof com.moakiee.thunderbolt.core.crafting.loop.ClosedLoopPatternDetails) {
+                        return true;
+                    }
+                }
+                return false;
             }
 
             private static boolean hasMissingCraftable(FastCraftingPlanner.FastAttempt attempt, CraftGraph<AEKey> graph) {

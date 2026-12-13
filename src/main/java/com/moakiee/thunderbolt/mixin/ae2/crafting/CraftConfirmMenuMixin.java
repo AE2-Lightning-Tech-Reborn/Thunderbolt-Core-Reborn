@@ -70,6 +70,7 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
     @Shadow private IActionSource getActionSrc() { throw new AssertionError(); }
 
     @Unique private BigInteger thunderbolt$requestAmount;
+    @Unique private CalculationStrategy thunderbolt$requestStrategy = CalculationStrategy.REPORT_MISSING_ITEMS;
     @Unique private boolean thunderbolt$planningLong;
     @Unique private ExactCraftingBackend thunderbolt$exactBackend;
     @Unique @GuiSync(30_001) private boolean thunderbolt$exactRequest;
@@ -86,6 +87,7 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
         if (requested.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0)
             return thunderbolt$planExact(key, requested);
         thunderbolt$requestAmount = requested;
+        thunderbolt$requestStrategy = strategy;
         thunderbolt$exactRequest = false;
         thunderbolt$exactBackend = null;
         thunderbolt$requestError = Component.empty();
@@ -141,7 +143,7 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
         if (isClientSide() || thunderbolt$requestAmount == null) return;
         boolean planned = thunderbolt$exactRequest
                 ? thunderbolt$planExact(whatToCraft, thunderbolt$requestAmount)
-                : thunderbolt$planRequest(whatToCraft, thunderbolt$requestAmount, CalculationStrategy.CRAFT_LESS);
+                : thunderbolt$planRequest(whatToCraft, thunderbolt$requestAmount, thunderbolt$requestStrategy);
         if (!planned) ((CraftConfirmMenu) (Object) this).goBack();
         ci.cancel();
     }

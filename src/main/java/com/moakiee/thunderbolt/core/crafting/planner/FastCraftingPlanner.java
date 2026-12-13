@@ -161,10 +161,17 @@ public final class FastCraftingPlanner {
         private Thread owner;
         private CompiledGraph compiledGraph;
         private Map<AEKey, List<IPatternDetails>> extraPatterns = Map.of();
+        private boolean contractLoops;
 
         static CalculationSession withPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
             var session = new CalculationSession();
             session.extraPatterns = Map.copyOf(patterns);
+            return session;
+        }
+
+        static CalculationSession withContractedPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
+            var session = withPatterns(patterns);
+            session.contractLoops = true;
             return session;
         }
 
@@ -174,10 +181,19 @@ public final class FastCraftingPlanner {
 
         /** Reuse the captured inputs but keep the loop contracted when diagnosing shortages. */
         CalculationSession loopPreview() {
+            if (compiledGraph == null) {
+                return withContractedPatterns(extraPatterns);
+            }
+            var preview = new CalculationSession();
+            preview.compiledGraph = contract(compiledGraph, extraPatterns);
+            return preview;
+        }
+
+        private static CompiledGraph contract(CompiledGraph source, Map<AEKey, List<IPatternDetails>> extraPatterns) {
             var routes = new HashMap<AEKey, List<CraftPattern<AEKey>>>();
-            for (var key : graph().outputKeys()) {
+            for (var key : source.graph.outputKeys()) {
                 PlanningCancellation.check();
-                var patterns = graph().patternsFor(key);
+                var patterns = source.graph.patternsFor(key);
                 var loops = extraPatterns.get(key);
                 if (loops != null) {
                     var contracted = patterns.stream()
@@ -186,10 +202,8 @@ public final class FastCraftingPlanner {
                 }
                 routes.put(key, patterns);
             }
-            var preview = new CalculationSession();
-            preview.compiledGraph = new CompiledGraph(graph().withPatterns(routes), compiledGraph.pathFlags,
-                    compiledGraph.durability, compiledGraph.patternSources, compiledGraph.emittable);
-            return preview;
+            return new CompiledGraph(source.graph.withPatterns(routes), source.pathFlags,
+                    source.durability, source.patternSources, source.emittable);
         }
         private final SolverKind solverKind;
         @Nullable
@@ -323,6 +337,9 @@ public final class FastCraftingPlanner {
                     level,
                     output,
                     reservedStock, session.extraPatterns);
+            if (session.contractLoops && !session.extraPatterns.isEmpty()) {
+                compiled = CalculationSession.contract(compiled, session.extraPatterns);
+            }
             session.compiledGraph = compiled;
         }
 
