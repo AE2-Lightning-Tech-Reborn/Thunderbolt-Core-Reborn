@@ -2,7 +2,10 @@ package com.moakiee.thunderbolt.ae2.crafting;
 
 import java.math.BigInteger;
 import java.util.Map;
+import java.util.Set;
+
 import appeng.api.crafting.IPatternDetails;
+import appeng.api.networking.crafting.ICraftingPlan;
 import com.google.common.collect.MapMaker;
 
 /** Weak identity attachments survive plan finalization without retaining closed menus or jobs. */
@@ -33,6 +36,11 @@ public final class ExactPlanReports {
         if (owner == null) return Map.of();
         var firings = FIRINGS.get(owner);
         return firings == null ? Map.of() : firings;
+    }
+
+    /** Exact previews keep their firings outside AE2's executable task map. */
+    public static Set<IPatternDetails> patterns(ICraftingPlan plan) {
+        return plan.patternTimes().isEmpty() ? firings(plan).keySet() : plan.patternTimes().keySet();
     }
 
     public static ExactPlanReport.Amounts amounts(Object entry) {

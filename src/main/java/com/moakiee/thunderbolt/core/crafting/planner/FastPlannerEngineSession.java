@@ -1,8 +1,8 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.IdentityHashMap;
-import java.util.Map;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import appeng.api.networking.crafting.CalculationStrategy;
@@ -42,97 +42,77 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
             public FastCraftingPlanner.FastAttempt attempt(long amount, boolean simulate) {
                 boolean craftLessProbe = request.strategy() == CalculationStrategy.CRAFT_LESS
                         && amount != request.requestedAmount();
-                // Once CRAFT_LESS has discovered automatic loops on the full request, probe the
-                // loop sessions directly instead of re-solving the cyclic raw graph on every bit.
-                if (craftLessProbe && retries != null && !retries.isEmpty()) {
-                    for (var retry : retries) {
-                        PlanningCancellation.check();
-                        var candidate = run(retry.session(), amount, simulate);
-                        var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
-                        if (plan == null) continue;
-                        if (!plan.simulation() && plan.missingItems().isEmpty()
-                                && (retry.alternative().accepts().test(plan) || !usesAnyClosedLoop(plan))) {
-                            return candidate;
-                        }
+                // Binary search reuses the full order's catalog and per-host sessions.
+                boolean reuse = craftLessProbe && retries != null && !retries.isEmpty();
+                FastCraftingPlanner.FastAttempt ordinary = null;
+                if (!reuse) {
+                    ordinary = run(graphSession, amount, simulate);
+                    var incomplete = ordinary.simulationFallback() != null
+                            ? ordinary.simulationFallback() : ordinary.plan();
+                    if (fallback == null || incomplete == null || incomplete.missingItems().isEmpty()) return ordinary;
+                    if (retries == null) {
+                        retries = fallback.discover(graphSession.graph(), incomplete).stream()
+                                .map(Retry::new).toList();
                     }
-                    return FastCraftingPlanner.FastAttempt.infeasible(null, Map.of());
-                }
-                var ordinary = run(graphSession, amount, simulate);
-                var incomplete = ordinary.simulationFallback() != null
-                        ? ordinary.simulationFallback() : ordinary.plan();
-                if (fallback == null || incomplete == null || incomplete.missingItems().isEmpty()) return ordinary;
-                // CRAFT_LESS probes share the catalog without publishing virtual patterns to the grid.
-                if (retries == null) {
-                    retries = fallback.discover(graphSession.graph(), incomplete).stream()
-                            .map(Retry::new).toList();
-                }
-                if (retries.isEmpty()) return ordinary;
-                // Oversized exact previews are display-only: contract discovered loops directly
-                // without wasting a mixed-graph V2 solve.
-                if (ExactPlanReports.get(incomplete) != null) {
-                    for (var retry : retries) {
-                        PlanningCancellation.check();
-                        var candidate = run(retry.session().loopPreview(), amount, simulate);
-                        var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
-                        if (plan != null && retry.alternative().accepts().test(plan)) {
-                            return candidate;
-                        }
+                    if (retries.isEmpty()) return ordinary;
+                    if (ExactPlanReports.get(incomplete) != null) {
+                        return contractedPreview(amount, simulate, ordinary);
                     }
-                    return ordinary;
                 }
+
+                FastCraftingPlanner.FastAttempt oversized = null;
                 FastCraftingPlanner.FastAttempt preview = null;
+                Retry previewHost = null;
                 for (var retry : retries) {
                     PlanningCancellation.check();
                     var candidate = run(retry.session(), amount, simulate);
                     var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
-                    if (plan == null || !retry.alternative().accepts().test(plan)) continue;
-                    if (!plan.simulation() && plan.missingItems().isEmpty()) return candidate;
-                    if (preview == null && plan.simulation() && !plan.missingItems().isEmpty()) {
+                    if (plan == null) continue;
+                    if (!retry.alternative().accepts().test(plan)) {
+                        if (reuse && !plan.simulation() && plan.missingItems().isEmpty()
+                                && !usesAnyClosedLoop(plan)) return candidate;
+                        continue;
+                    }
+                    if (!plan.simulation() && plan.missingItems().isEmpty()) {
+                        if (plan.bytes() <= retry.alternative().availableBytes()) return candidate;
+                        // Retain the material plan for AE2's CPU-size diagnostic if no host fits.
+                        if (oversized == null) oversized = candidate;
+                    } else if (preview == null && plan.simulation() && !plan.missingItems().isEmpty()) {
                         preview = candidate;
+                        previewHost = retry;
                     }
                 }
-                if (preview != null && !needsContractedPreview(preview, graphSession.graph(), retries)) return preview;
-                // A cheaper raw shortage can cut a cycle at an intermediate or mix raw cycle
-                // patterns with the loop. Diagnose full orders with contracted routes only after
-                // every host failed to supply a plan.
-                if (craftLessProbe) {
+                if (oversized != null) return oversized;
+                if (reuse) return FastCraftingPlanner.FastAttempt.infeasible(null, Map.of());
+                if (craftLessProbe || (preview != null
+                        && !needsContractedPreview(preview, graphSession.graph(), previewHost.alternative()))) {
                     return preview != null ? preview : ordinary;
                 }
+                return contractedPreview(amount, simulate, preview != null ? preview : ordinary);
+            }
+
+            private FastCraftingPlanner.FastAttempt contractedPreview(long amount, boolean simulate,
+                    FastCraftingPlanner.FastAttempt fallback) {
+                FastCraftingPlanner.FastAttempt best = null;
+                CraftingPlan bestPlan = null;
                 for (var retry : retries) {
                     PlanningCancellation.check();
                     var candidate = run(retry.session().loopPreview(), amount, simulate);
                     var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
-                    if (plan != null && plan.simulation() && !plan.missingItems().isEmpty()
-                            && retry.alternative().accepts().test(plan)) {
-                        return candidate;
+                    if (plan == null || !plan.simulation() || !retry.alternative().accepts().test(plan)) continue;
+                    if (plan.missingItems().isEmpty()) return candidate;
+                    if (bestPlan == null || reducesShortage(plan, bestPlan)) {
+                        best = candidate;
+                        bestPlan = plan;
                     }
                 }
-                return preview != null ? preview : ordinary;
+                return best != null ? best : fallback;
             }
 
             private static boolean usesAnyClosedLoop(CraftingPlan plan) {
                 for (var pattern : plan.patternTimes().keySet()) {
                     if (pattern instanceof com.moakiee.thunderbolt.core.crafting.loop.ClosedLoopPatternDetails) {
                         return true;
-                    }
-                }
-                return false;
-            }
-
-            private static boolean needsContractedPreview(
-                    FastCraftingPlanner.FastAttempt attempt, CraftGraph<AEKey> graph, List<Retry> retries) {
-                var plan = attempt.plan() != null ? attempt.plan() : attempt.simulationFallback();
-                if (plan == null) return true;
-                for (var missing : plan.missingItems()) {
-                    if (!graph.patternsFor(missing.getKey()).isEmpty()) return true;
-                }
-                for (var retry : retries) {
-                    var recipes = retry.alternative().recipes();
-                    for (var pattern : plan.patternTimes().keySet()) {
-                        var primary = pattern.getPrimaryOutput();
-                        if (primary == null) continue;
-                        var loops = recipes.get(primary.what());
-                        if (loops != null && !loops.contains(pattern)) return true;
                     }
                 }
                 return false;
@@ -146,6 +126,35 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                         request.requester() instanceof CraftingStockPolicy policy ? policy : null, session);
             }
         });
+    }
+
+    // Preserve host priority for ties and incomparable shortages (e.g. fluid vs item).
+    private static boolean reducesShortage(CraftingPlan candidate, CraftingPlan current) {
+        boolean improved = false;
+        for (var missing : current.missingItems()) {
+            if (candidate.missingItems().get(missing.getKey()) < missing.getLongValue()) improved = true;
+        }
+        if (!improved) return false;
+        for (var missing : candidate.missingItems()) {
+            if (current.missingItems().get(missing.getKey()) < missing.getLongValue()) return false;
+        }
+        return true;
+    }
+
+    static boolean needsContractedPreview(FastCraftingPlanner.FastAttempt attempt, CraftGraph<AEKey> graph,
+            V2LoopFallback.Alternative host) {
+        var plan = attempt.plan() != null ? attempt.plan() : attempt.simulationFallback();
+        if (plan == null) return true;
+        for (var missing : plan.missingItems()) {
+            if (!graph.patternsFor(missing.getKey()).isEmpty()) return true;
+        }
+        for (var pattern : ExactPlanReports.patterns(plan)) {
+            var primary = pattern.getPrimaryOutput();
+            if (primary == null) continue;
+            var loops = host.recipes().get(primary.what());
+            if (loops != null && !loops.contains(pattern)) return true;
+        }
+        return false;
     }
 
     private record Retry(V2LoopFallback.Alternative alternative, FastCraftingPlanner.CalculationSession session) {

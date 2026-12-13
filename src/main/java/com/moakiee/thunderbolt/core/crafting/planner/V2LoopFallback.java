@@ -19,7 +19,12 @@ public interface V2LoopFallback {
         V2LoopFallback capture(IGrid grid, PlanningRequest request);
     }
 
-    record Alternative(Map<AEKey, List<IPatternDetails>> recipes, Predicate<CraftingPlan> accepts) {
+    record Alternative(Map<AEKey, List<IPatternDetails>> recipes, Predicate<CraftingPlan> accepts,
+            long availableBytes) {
+        public Alternative(Map<AEKey, List<IPatternDetails>> recipes, Predicate<CraftingPlan> accepts) {
+            this(recipes, accepts, Long.MAX_VALUE);
+        }
+
         public Alternative {
             var copy = new LinkedHashMap<AEKey, List<IPatternDetails>>();
             recipes.forEach((key, patterns) -> copy.put(key, List.copyOf(patterns)));
