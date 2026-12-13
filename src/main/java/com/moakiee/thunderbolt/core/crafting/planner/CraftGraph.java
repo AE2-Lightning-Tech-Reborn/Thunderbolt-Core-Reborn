@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Immutable snapshot the planner runs against: patterns indexed by their output item, plus a
@@ -74,6 +75,10 @@ public final class CraftGraph<K> {
             return overridePatterns;
         }
         return patternsByOutput.getOrDefault(key, List.of());
+    }
+
+    public Set<K> outputKeys() {
+        return patternsByOutput.keySet();
     }
 
     Iterable<List<CraftPattern<K>>> outputRoutes() {

@@ -2,12 +2,14 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.Objects;
 
 import appeng.api.networking.crafting.ICraftingPlan;
 import appeng.api.stacks.AEKey;
 import appeng.crafting.CraftingPlan;
 
+import com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports;
 import com.moakiee.thunderbolt.api.crafting.PlanningAttempt;
 import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
@@ -27,11 +29,54 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
 
     FastPlannerEngineSession(
             PlanningRequest request, FastCraftingPlanner.CalculationSession graphSession) {
-        this((amount, simulate) -> FastCraftingPlanner.tryAttempt(
-                request.craftingService(), request.networkInventory(), request.level(),
-                request.output(), amount, simulate,
-                request.requester() instanceof CraftingStockPolicy policy ? policy : null,
-                graphSession));
+        this(request, graphSession, null);
+    }
+
+    FastPlannerEngineSession(PlanningRequest request, FastCraftingPlanner.CalculationSession graphSession,
+            V2LoopFallback fallback) {
+        this(new Probe() {
+            private List<Retry> retries;
+
+            @Override
+            public FastCraftingPlanner.FastAttempt attempt(long amount, boolean simulate) {
+                var ordinary = run(graphSession, amount, simulate);
+                var incomplete = ordinary.simulationFallback() != null
+                        ? ordinary.simulationFallback() : ordinary.plan();
+                if (fallback == null || incomplete == null || incomplete.missingItems().isEmpty()
+                        || ExactPlanReports.get(incomplete) != null) return ordinary;
+                // CRAFT_LESS probes share the catalog without publishing virtual patterns to the grid.
+                if (retries == null) {
+                    retries = fallback.discover(graphSession.graph(), incomplete).stream()
+                            .map(Retry::new).toList();
+                }
+                FastCraftingPlanner.FastAttempt preview = null;
+                for (var retry : retries) {
+                    PlanningCancellation.check();
+                    var candidate = run(retry.session(), amount, simulate);
+                    var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
+                    if (plan == null || !retry.alternative().accepts().test(plan)) continue;
+                    if (!plan.simulation() && plan.missingItems().isEmpty()) return candidate;
+                    if (preview == null && plan.simulation() && !plan.missingItems().isEmpty()) {
+                        preview = candidate;
+                    }
+                }
+                return preview != null ? preview : ordinary;
+            }
+
+            private FastCraftingPlanner.FastAttempt run(FastCraftingPlanner.CalculationSession session,
+                    long amount, boolean simulate) {
+                return FastCraftingPlanner.tryAttempt(
+                        request.craftingService(), request.networkInventory(), request.level(),
+                        request.output(), amount, simulate,
+                        request.requester() instanceof CraftingStockPolicy policy ? policy : null, session);
+            }
+        });
+    }
+
+    private record Retry(V2LoopFallback.Alternative alternative, FastCraftingPlanner.CalculationSession session) {
+        Retry(V2LoopFallback.Alternative alternative) {
+            this(alternative, FastCraftingPlanner.CalculationSession.withPatterns(alternative.recipes()));
+        }
     }
 
     FastPlannerEngineSession(Probe probe) {

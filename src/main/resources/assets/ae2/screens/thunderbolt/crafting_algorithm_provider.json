@@ -3,7 +3,7 @@
   "includes": ["../common/common.json"],
   "generatedBackground": {
     "width": 200,
-    "height": 106
+    "height": 150
   },
   "text": {
     "dialog_title": {

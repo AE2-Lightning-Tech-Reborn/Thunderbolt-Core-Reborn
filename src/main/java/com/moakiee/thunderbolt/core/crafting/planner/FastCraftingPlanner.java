@@ -160,6 +160,17 @@ public final class FastCraftingPlanner {
         private CraftingStockPolicy reservedStock;
         private Thread owner;
         private CompiledGraph compiledGraph;
+        private Map<AEKey, List<IPatternDetails>> extraPatterns = Map.of();
+
+        static CalculationSession withPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
+            var session = new CalculationSession();
+            session.extraPatterns = Map.copyOf(patterns);
+            return session;
+        }
+
+        CraftGraph<AEKey> graph() {
+            return compiledGraph.graph;
+        }
         private final SolverKind solverKind;
         @Nullable
         private final CraftPlannerV2.PlanningSession<AEKey> plannerSession;
@@ -291,7 +302,7 @@ public final class FastCraftingPlanner {
                     new ChildCraftingSimulationState(networkInv),
                     level,
                     output,
-                    reservedStock);
+                    reservedStock, session.extraPatterns);
             session.compiledGraph = compiled;
         }
 
@@ -357,7 +368,8 @@ public final class FastCraftingPlanner {
             ChildCraftingSimulationState reusableSeedSnapshot,
             Level level,
             AEKey output,
-            @Nullable CraftingStockPolicy reservedStock) {
+            @Nullable CraftingStockPolicy reservedStock,
+            Map<AEKey, List<IPatternDetails>> extraPatterns) {
         // A durability item can occasionally be used under incompatible semantics in the same
         // reachable graph. Rediscover only those items using conservative whole-item semantics.
         Set<Item> conservativeDurabilityItems = new HashSet<>();
@@ -375,7 +387,7 @@ public final class FastCraftingPlanner {
                         craftingService, snapshot, reusableSeedSnapshot, level, output,
                         graphBuild.builder, graphBuild.pathFlags, graphBuild.durability,
                         graphBuild.patternSources, graphBuild.emittable, conservativeDurabilityItems,
-                        forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock);
+                        forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock, extraPatterns);
                 boolean durabilityChanged = conservativeDurabilityItems.addAll(
                         discovery.durabilityConflicts());
                 boolean requirementChanged = mergeForcedRequirementModes(
@@ -497,7 +509,8 @@ public final class FastCraftingPlanner {
                                       Map<AEKey, RequirementMode> forcedRequirementModes,
                                       PrimaryIdentityCraftables primaryIdentityCraftables,
                                       GraphExportBudget exportBudget,
-                                      @Nullable CraftingStockPolicy reservedStock) {
+                                      @Nullable CraftingStockPolicy reservedStock,
+                                      Map<AEKey, List<IPatternDetails>> extraPatterns) {
         Set<AEKey> seen = new HashSet<>();
         Deque<AEKey> queue = new ArrayDeque<>();
         // Memoized "how much is already in the network" per key (SIMULATE probe), used to rank fuzzy
@@ -557,6 +570,12 @@ public final class FastCraftingPlanner {
             }
 
             Collection<IPatternDetails> patterns = craftingService.getCraftingFor(catalogKey);
+            var extra = extraPatterns.isEmpty() ? null : extraPatterns.get(catalogKey);
+            if (extra != null) {
+                var combined = new ArrayList<>(extra);
+                combined.addAll(patterns);
+                patterns = combined;
+            }
             // Count only the primary-output views we actually register (see restriction below); the raw
             // getCraftingFor count would over-report "multiple paths" for secondary-output aliases.
             int registeredForKey = 0;

@@ -1,6 +1,10 @@
 package com.moakiee.thunderbolt.core.crafting.algorithm.client;
 
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.Tooltip;
+import com.moakiee.thunderbolt.core.crafting.algorithm.menu.AutoLoopSettings;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Inventory;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -64,6 +68,59 @@ public final class CraftingAlgorithmProviderScreen
                         SwitchGuisPacket.openSubMenu(PriorityMenu.TYPE))));
     }
 
+    private Button autoLoop;
+    private Button decrease;
+    private Button increase;
+    private EditBox seedLimit;
+    private boolean syncing;
+
+    @Override
+    protected void init() {
+        super.init();
+        autoLoop = addRenderableWidget(Button.builder(Component.empty(),
+                button -> menu.setAutoLoop(!menu.autoLoopEnabled()))
+                .bounds(leftPos + 8, topPos + 100, 184, 19).build());
+        autoLoop.setTooltip(Tooltip.create(Component.translatable("gui.thunderbolt.auto_loop.warning")));
+        decrease = adjustButton("-", 104, -1);
+        increase = adjustButton("+", 174, 1);
+        seedLimit = addRenderableWidget(new EditBox(font, leftPos + 125, topPos + 123, 46, 18,
+                Component.translatable("gui.thunderbolt.auto_loop.limit")));
+        seedLimit.setMaxLength(5);
+        seedLimit.setFilter(text -> text.isEmpty() || (text.matches("[1-9][0-9]{0,4}")
+                && Integer.parseInt(text) <= AutoLoopSettings.MAX));
+        seedLimit.setResponder(text -> {
+            if (!syncing && !text.isEmpty()) menu.setSeedLimit(Integer.parseInt(text));
+        });
+        seedLimit.setTooltip(Tooltip.create(Component.translatable("gui.thunderbolt.auto_loop.limit_hint")));
+        updateLoopControls();
+    }
+
+    private Button adjustButton(String label, int x, int delta) {
+        return addRenderableWidget(Button.builder(Component.literal(label),
+                button -> menu.setSeedLimit(menu.seedLimit() + delta))
+                .bounds(leftPos + x, topPos + 123, 18, 18).build());
+    }
+
+    private void updateLoopControls() {
+        if (autoLoop == null) return;
+        boolean visible = menu.showAutoLoop();
+        autoLoop.visible = decrease.visible = increase.visible = seedLimit.visible = visible;
+        if (!visible) {
+            if (seedLimit.isFocused()) setFocused(null);
+            return;
+        }
+        autoLoop.setMessage(Component.translatable("gui.thunderbolt.auto_loop",
+                Component.translatable(menu.autoLoopEnabled() ? "options.on" : "options.off")));
+        decrease.active = menu.seedLimit() > 1;
+        increase.active = menu.seedLimit() < AutoLoopSettings.MAX;
+        String value = Integer.toString(menu.seedLimit());
+        if (!seedLimit.isFocused() && !value.equals(seedLimit.getValue())) {
+            syncing = true;
+            seedLimit.setValue(value);
+            syncing = false;
+        }
+    }
+
     private void sendButton(int id) {
         if (minecraft != null && minecraft.gameMode != null) {
             minecraft.gameMode.handleInventoryButtonClick(menu.containerId, id);
@@ -91,6 +148,10 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     public void drawFG(GuiGraphics guiGraphics, int offsetX, int offsetY, int mouseX, int mouseY) {
         // Note: the pose is already translated by (leftPos, topPos) here, so draw in dialog-local coordinates
+        if (menu.showAutoLoop()) {
+            guiGraphics.drawString(font, Component.translatable("gui.thunderbolt.auto_loop.limit"),
+                    9, 128, style.getColor(PaletteColor.TEXTFIELD_TEXT).toARGB(), false);
+        }
         var name = menu.selectedAlgorithmName().getString();
         int maxWidth = FIELD_RIGHT - FIELD_LEFT - 2 * FIELD_PADDING;
         int color = style.getColor(PaletteColor.TEXTFIELD_TEXT).toARGB();
@@ -118,6 +179,7 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     protected void updateBeforeRender() {
         super.updateBeforeRender();
+        updateLoopControls();
 
         setTextContent("availability", Component.translatable(menu.selectedAlgorithmIsPublic()
                 ? "gui.thunderbolt.algorithm_provider.public"
