@@ -48,8 +48,6 @@ public final class CraftingAlgorithmProviderScreen
     private AE2Button accept;
     private AE2Button cancel;
     private ToggleButton autoLoop;
-    private AE2Button decrease;
-    private AE2Button increase;
     private AETextField seedLimit;
     private boolean syncing;
 
@@ -112,8 +110,6 @@ public final class CraftingAlgorithmProviderScreen
             confirmLoop(false);
         });
         cancel = widgets.addButton("cancelAutoLoop", Component.translatable("gui.cancel"), () -> confirmLoop(false));
-        decrease = widgets.addButton("seedDecrease", Component.literal("-"), () -> menu.setSeedLimit(menu.seedLimit() - 1));
-        increase = widgets.addButton("seedIncrease", Component.literal("+"), () -> menu.setSeedLimit(menu.seedLimit() + 1));
         seedLimit = widgets.addTextField("seedLimit");
         seedLimit.setBordered(false);
         seedLimit.setMaxLength(5);
@@ -131,14 +127,12 @@ public final class CraftingAlgorithmProviderScreen
         if (!menu.showAutoLoop() || menu.autoLoopEnabled()) confirming = false;
         accept.visible = cancel.visible = confirming;
         boolean visible = menu.showAutoLoop() && !confirming;
-        autoLoop.visible = decrease.visible = increase.visible = seedLimit.visible = visible;
+        autoLoop.visible = seedLimit.visible = visible;
         if (!visible) {
             if (seedLimit.isFocused()) setFocused(null);
             return;
         }
         autoLoop.setState(menu.autoLoopEnabled());
-        decrease.active = menu.seedLimit() > 1;
-        increase.active = menu.seedLimit() < AutoLoopSettings.MAX;
         String value = Integer.toString(menu.seedLimit());
         if (!seedLimit.isFocused() && !value.equals(seedLimit.getValue())) {
             syncing = true;
