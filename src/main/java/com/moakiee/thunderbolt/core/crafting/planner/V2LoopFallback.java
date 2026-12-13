@@ -33,4 +33,6 @@ public interface V2LoopFallback {
     }
 
     List<Alternative> discover(CraftGraph<AEKey> graph, CraftingPlan incomplete);
+
+    default void onMissingPlan(CraftingPlan plan) {}
 }

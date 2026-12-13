@@ -39,6 +39,11 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
             private List<Retry> retries;
 
             @Override
+            public void onMissingPlan(CraftingPlan plan) {
+                if (retries != null) fallback.onMissingPlan(plan);
+            }
+
+            @Override
             public FastCraftingPlanner.FastAttempt attempt(long amount, boolean simulate) {
                 boolean craftLessProbe = request.strategy() == CalculationStrategy.CRAFT_LESS
                         && amount != request.requestedAmount();
@@ -198,6 +203,9 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
     public ICraftingPlan finish(ICraftingPlan result, PlanningAttemptContext context) {
         context.report(PlanningDiagnosticSnapshot.phase("finishing"));
         if (result instanceof CraftingPlan craftingPlan) {
+            if (craftingPlan.simulation() && !craftingPlan.missingItems().isEmpty()) {
+                probe.onMissingPlan(craftingPlan);
+            }
             var used = reusableStock.get(craftingPlan);
             if (used != null) {
                 PlanningMetadataStore.record(craftingPlan, used);
@@ -214,5 +222,7 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
     @FunctionalInterface
     interface Probe {
         FastCraftingPlanner.FastAttempt attempt(long amount, boolean simulate);
+
+        default void onMissingPlan(CraftingPlan plan) {}
     }
 }
