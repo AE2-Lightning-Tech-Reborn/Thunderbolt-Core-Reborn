@@ -91,9 +91,10 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                         preview = candidate;
                     }
                 }
-                if (preview != null && !hasMissingCraftable(preview, graphSession.graph())) return preview;
-                // A cheaper raw shortage can cut a cycle at an intermediate. Diagnose full
-                // orders with contracted routes only after every host failed to supply a plan.
+                if (preview != null && !needsContractedPreview(preview, graphSession.graph(), retries)) return preview;
+                // A cheaper raw shortage can cut a cycle at an intermediate or mix raw cycle
+                // patterns with the loop. Diagnose full orders with contracted routes only after
+                // every host failed to supply a plan.
                 if (craftLessProbe) {
                     return preview != null ? preview : ordinary;
                 }
@@ -118,11 +119,21 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                 return false;
             }
 
-            private static boolean hasMissingCraftable(FastCraftingPlanner.FastAttempt attempt, CraftGraph<AEKey> graph) {
+            private static boolean needsContractedPreview(
+                    FastCraftingPlanner.FastAttempt attempt, CraftGraph<AEKey> graph, List<Retry> retries) {
                 var plan = attempt.plan() != null ? attempt.plan() : attempt.simulationFallback();
-                if (plan == null) return false;
+                if (plan == null) return true;
                 for (var missing : plan.missingItems()) {
                     if (!graph.patternsFor(missing.getKey()).isEmpty()) return true;
+                }
+                for (var retry : retries) {
+                    var recipes = retry.alternative().recipes();
+                    for (var pattern : plan.patternTimes().keySet()) {
+                        var primary = pattern.getPrimaryOutput();
+                        if (primary == null) continue;
+                        var loops = recipes.get(primary.what());
+                        if (loops != null && !loops.contains(pattern)) return true;
+                    }
                 }
                 return false;
             }
