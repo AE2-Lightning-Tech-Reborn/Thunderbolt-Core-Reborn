@@ -68,10 +68,16 @@
       "width": 18,
       "height": 18
     },
-    "seedLimit": {
+    "seedMode": {
       "left": 146,
-      "top": 122,
+      "top": 119,
       "width": 62,
+      "height": 18
+    },
+    "seedLimit": {
+      "left": 96,
+      "top": 122,
+      "width": 46,
       "height": 12
     },
     "confirmAutoLoop": {

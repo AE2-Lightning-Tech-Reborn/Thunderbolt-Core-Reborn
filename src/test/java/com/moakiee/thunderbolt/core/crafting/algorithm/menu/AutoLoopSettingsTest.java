@@ -7,14 +7,26 @@ import org.junit.jupiter.api.Test;
 
 class AutoLoopSettingsTest {
     @Test
-    void olderSavesDefaultToDisabledAndInvalidValuesCannotEnableLoops() {
+    void defaultsToDisabledAndInvalidValuesCannotEnableLoops() {
         var tag = new CompoundTag();
-        assertEquals(new AutoLoopSettings(false, 64), AutoLoopSettings.load(tag));
+        assertEquals(new AutoLoopSettings(false, 64, true), AutoLoopSettings.load(tag));
         tag.putBoolean("AutoLoop", true);
         for (int invalid : new int[] {-1, 0, AutoLoopSettings.MAX + 1, Integer.MAX_VALUE}) {
             tag.putInt("AutoLoopMultiplier", invalid);
             assertEquals(AutoLoopSettings.DEFAULT, AutoLoopSettings.load(tag));
             assertThrows(IllegalArgumentException.class, () -> new AutoLoopSettings(true, invalid));
+        }
+    }
+
+    @Test
+    void modeAndRememberedLimitRoundTripIndependently() {
+        var tag = new CompoundTag();
+        for (var smart : new boolean[] {true, false}) {
+            for (int limit : new int[] {1, 64, 32767}) {
+                var settings = new AutoLoopSettings(true, limit, smart);
+                settings.save(tag);
+                assertEquals(settings, AutoLoopSettings.load(tag));
+            }
         }
     }
 

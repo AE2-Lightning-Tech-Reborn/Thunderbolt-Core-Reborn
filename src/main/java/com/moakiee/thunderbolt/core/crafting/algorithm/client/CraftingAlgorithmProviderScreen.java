@@ -48,6 +48,7 @@ public final class CraftingAlgorithmProviderScreen
     private AE2Button accept;
     private AE2Button cancel;
     private ToggleButton autoLoop;
+    private AE2Button seedMode;
     private AETextField seedLimit;
     private boolean syncing;
 
@@ -110,6 +111,8 @@ public final class CraftingAlgorithmProviderScreen
             confirmLoop(false);
         });
         cancel = widgets.addButton("cancelAutoLoop", Component.translatable("gui.cancel"), () -> confirmLoop(false));
+        seedMode = widgets.addButton("seedMode", Component.empty(), () -> menu.setSmartSeeds(!menu.smartSeeds()));
+        seedMode.setTooltip(net.minecraft.client.gui.components.Tooltip.create(loopText("mode_hint")));
         seedLimit = widgets.addTextField("seedLimit");
         seedLimit.setBordered(false);
         seedLimit.setMaxLength(5);
@@ -127,11 +130,11 @@ public final class CraftingAlgorithmProviderScreen
         if (!menu.showAutoLoop() || menu.autoLoopEnabled()) confirming = false;
         accept.visible = cancel.visible = confirming;
         boolean visible = menu.showAutoLoop() && !confirming;
-        autoLoop.visible = seedLimit.visible = visible;
-        if (!visible) {
-            if (seedLimit.isFocused()) setFocused(null);
-            return;
-        }
+        autoLoop.visible = seedMode.visible = visible;
+        seedLimit.visible = visible && !menu.smartSeeds();
+        if (!seedLimit.visible && seedLimit.isFocused()) setFocused(null);
+        if (!visible) return;
+        seedMode.setMessage(loopText(menu.smartSeeds() ? "smart" : "manual"));
         autoLoop.setState(menu.autoLoopEnabled());
         String value = Integer.toString(menu.seedLimit());
         if (!seedLimit.isFocused() && !value.equals(seedLimit.getValue())) {
