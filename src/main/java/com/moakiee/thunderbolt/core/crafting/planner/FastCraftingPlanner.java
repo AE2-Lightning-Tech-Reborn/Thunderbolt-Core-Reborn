@@ -38,6 +38,8 @@ import appeng.crafting.inv.CraftingSimulationState;
 import appeng.crafting.pattern.AECraftingPattern;
 
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
+import com.moakiee.thunderbolt.core.crafting.loop.ClosedLoopPatternDetails;
+import com.moakiee.thunderbolt.core.crafting.loop.ReusableSeedPattern;
 import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
 import com.moakiee.thunderbolt.core.crafting.pattern.FuzzyPatternInputs;
 import com.moakiee.thunderbolt.core.crafting.pattern.IWrappedPatternDetails;
@@ -190,6 +192,16 @@ public final class FastCraftingPlanner {
         }
 
         private static CompiledGraph contract(CompiledGraph source, Map<AEKey, List<IPatternDetails>> extraPatterns) {
+            var seedMembers = new HashMap<AEKey, Set<IPatternDetails>>();
+            for (var alternatives : extraPatterns.values()) {
+                for (var pattern : alternatives) {
+                    if (pattern instanceof ClosedLoopPatternDetails loop && pattern instanceof ReusableSeedPattern seeds) {
+                        for (var key : seeds.totalReusableSeedRequirements().keySet()) {
+                            seedMembers.computeIfAbsent(key, ignored -> new HashSet<>()).addAll(loop.memberPatterns());
+                        }
+                    }
+                }
+            }
             var routes = new HashMap<AEKey, List<CraftPattern<AEKey>>>();
             for (var key : source.graph.outputKeys()) {
                 PlanningCancellation.check();
@@ -199,8 +211,12 @@ public final class FastCraftingPlanner {
                     var contracted = patterns.stream()
                             .filter(pattern -> loops.contains(pattern.source())).toList();
                     if (!contracted.isEmpty()) patterns = contracted;
+                } else if (seedMembers.containsKey(key)) {
+                    // Independent recipes can still supply the startup seed.
+                    var members = seedMembers.get(key);
+                    patterns = patterns.stream().filter(route -> !members.contains(route.source())).toList();
                 }
-                routes.put(key, patterns);
+                if (!patterns.isEmpty()) routes.put(key, patterns);
             }
             return new CompiledGraph(source.graph.withPatterns(routes), source.pathFlags,
                     source.durability, source.patternSources, source.emittable);
