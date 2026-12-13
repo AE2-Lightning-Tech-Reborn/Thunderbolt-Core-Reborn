@@ -171,6 +171,26 @@ public final class FastCraftingPlanner {
         CraftGraph<AEKey> graph() {
             return compiledGraph.graph;
         }
+
+        /** Reuse the captured inputs but keep the loop contracted when diagnosing shortages. */
+        CalculationSession loopPreview() {
+            var routes = new HashMap<AEKey, List<CraftPattern<AEKey>>>();
+            for (var key : graph().outputKeys()) {
+                PlanningCancellation.check();
+                var patterns = graph().patternsFor(key);
+                var loops = extraPatterns.get(key);
+                if (loops != null) {
+                    var contracted = patterns.stream()
+                            .filter(pattern -> loops.contains(pattern.source())).toList();
+                    if (!contracted.isEmpty()) patterns = contracted;
+                }
+                routes.put(key, patterns);
+            }
+            var preview = new CalculationSession();
+            preview.compiledGraph = new CompiledGraph(graph().withPatterns(routes), compiledGraph.pathFlags,
+                    compiledGraph.durability, compiledGraph.patternSources, compiledGraph.emittable);
+            return preview;
+        }
         private final SolverKind solverKind;
         @Nullable
         private final CraftPlannerV2.PlanningSession<AEKey> plannerSession;
@@ -519,7 +539,6 @@ public final class FastCraftingPlanner {
         Map<AEKey, Boolean> lateBoundOutputs = new HashMap<>();
         IdOnlyInputGroups idOnlyGroups = null;
         RequirementModes requirementModes = new RequirementModes(root, forcedRequirementModes);
-        Map<AEKey, Long> supplementalSelfSeedStock = new HashMap<>();
         // Unit-system bookkeeping. A durability chain prices its links in USES (carrier pool); every
         // other node is priced in whole ITEMS. The same physical stock must never be counted under
         // both systems (or under two incompatible chains), so we track:
@@ -669,11 +688,7 @@ public final class FastCraftingPlanner {
                                 selfSeedRequired,
                                 usableStock(reusableSeedSnapshot, key, reservedStock),
                                 usableStock(snapshot, key, reservedStock));
-                        long previous = supplementalSelfSeedStock.getOrDefault(key, 0L);
-                        if (supplemental > previous) {
-                            builder.stock(key, supplemental - previous);
-                            supplementalSelfSeedStock.put(key, supplemental);
-                        }
+                        builder.selfSeedStock(key, supplemental);
                     }
                 }
 

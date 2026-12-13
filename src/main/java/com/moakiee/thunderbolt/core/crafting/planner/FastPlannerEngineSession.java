@@ -5,6 +5,7 @@ import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 
+import appeng.api.networking.crafting.CalculationStrategy;
 import appeng.api.networking.crafting.ICraftingPlan;
 import appeng.api.stacks.AEKey;
 import appeng.crafting.CraftingPlan;
@@ -60,7 +61,22 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                         preview = candidate;
                     }
                 }
-                return preview != null ? preview : ordinary;
+                if (preview != null) return preview;
+                // A cheaper raw shortage can cut the cycle at an intermediate. Diagnose full
+                // orders with contracted routes only after every host failed to supply a plan.
+                if (request.strategy() == CalculationStrategy.CRAFT_LESS && amount != request.requestedAmount()) {
+                    return ordinary;
+                }
+                for (var retry : retries) {
+                    PlanningCancellation.check();
+                    var candidate = run(retry.session().loopPreview(), amount, simulate);
+                    var plan = candidate.plan() != null ? candidate.plan() : candidate.simulationFallback();
+                    if (plan != null && plan.simulation() && !plan.missingItems().isEmpty()
+                            && retry.alternative().accepts().test(plan)) {
+                        return candidate;
+                    }
+                }
+                return ordinary;
             }
 
             private FastCraftingPlanner.FastAttempt run(FastCraftingPlanner.CalculationSession session,
