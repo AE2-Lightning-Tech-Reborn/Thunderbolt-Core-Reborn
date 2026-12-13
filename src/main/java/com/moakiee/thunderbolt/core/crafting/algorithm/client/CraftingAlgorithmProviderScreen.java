@@ -13,6 +13,7 @@ import net.neoforged.neoforge.network.PacketDistributor;
 import appeng.client.gui.AEBaseScreen;
 import appeng.client.gui.Icon;
 import appeng.client.gui.implementations.AESubScreen;
+import appeng.client.gui.style.BackgroundGenerator;
 import appeng.client.gui.style.Blitter;
 import appeng.client.gui.style.PaletteColor;
 import appeng.client.gui.style.ScreenStyle;
@@ -43,6 +44,16 @@ public final class CraftingAlgorithmProviderScreen
     /** Never shrink the algorithm name below this factor; longer names are ellipsized instead. */
     private static final float MIN_NAME_SCALE = 0.6f;
     private static final String ELLIPSIS = "…";
+
+    static final class LoopLayout {
+        static final int COMPACT_HEIGHT = 94;
+        static final int WARNING_TOP = 64;
+
+        static float warningScale(int lines, int spacing) {
+            // Reserve three pixels above the confirmation buttons.
+            return Math.min(1f, (115f - WARNING_TOP) / Math.max(1, lines * spacing));
+        }
+    }
 
     private boolean confirming;
     private AE2Button accept;
@@ -153,7 +164,11 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     public void drawBG(GuiGraphics guiGraphics, int offsetX, int offsetY, int mouseX, int mouseY,
             float partialTicks) {
-        super.drawBG(guiGraphics, offsetX, offsetY, mouseX, mouseY, partialTicks);
+        if (!menu.showAutoLoop() && style.getGeneratedBackground() != null) {
+            BackgroundGenerator.draw(imageWidth, imageHeight, guiGraphics, offsetX, offsetY);
+        } else {
+            super.drawBG(guiGraphics, offsetX, offsetY, mouseX, mouseY, partialTicks);
+        }
 
         // Recessed display field behind the algorithm name, tiled from AE2's text-field sprite.
         // The sprite band is only 128px wide, so the (uniform) inner column is stretched to fill
@@ -174,11 +189,17 @@ public final class CraftingAlgorithmProviderScreen
         int ink = style.getColor(PaletteColor.DEFAULT_TEXT_COLOR).toARGB();
         if (confirming) {
             guiGraphics.drawString(font, loopText("confirm"), 10, 52, 0xFF873100, false);
-            int y = 69;
-            for (var line : font.split(loopText("warning"), 198)) {
-                guiGraphics.drawString(font, line, 10, y, ink, false);
-                y += 11;
+            var lines = font.split(loopText("warning"), 198);
+            int spacing = font.lineHeight + 1;
+            float scale = LoopLayout.warningScale(lines.size(), spacing);
+            var pose = guiGraphics.pose();
+            pose.pushPose();
+            pose.translate(10, LoopLayout.WARNING_TOP, 0);
+            pose.scale(scale, scale, 1);
+            for (int i = 0; i < lines.size(); i++) {
+                guiGraphics.drawString(font, lines.get(i), 0, i * spacing, ink, false);
             }
+            pose.popPose();
         } else if (menu.showAutoLoop()) {
             guiGraphics.hLine(10, 207, 89, 0x550F143B);
             guiGraphics.hLine(10, 207, 90, 0x88FFFFFF);
@@ -215,6 +236,10 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     protected void updateBeforeRender() {
         super.updateBeforeRender();
+        // Keep the selector row stationary when switching algorithms.
+        if (style.getGeneratedBackground() != null) {
+            imageHeight = menu.showAutoLoop() ? style.getGeneratedBackground().getHeight() : LoopLayout.COMPACT_HEIGHT;
+        }
         updateLoopControls();
         if (confirming) {
             setTextContent("availability", Component.empty());
