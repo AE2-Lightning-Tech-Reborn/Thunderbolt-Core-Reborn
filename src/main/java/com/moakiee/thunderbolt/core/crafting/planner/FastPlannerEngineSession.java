@@ -61,11 +61,11 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                         preview = candidate;
                     }
                 }
-                if (preview != null) return preview;
-                // A cheaper raw shortage can cut the cycle at an intermediate. Diagnose full
+                if (preview != null && !hasMissingCraftable(preview, graphSession.graph())) return preview;
+                // A cheaper raw shortage can cut a cycle at an intermediate. Diagnose full
                 // orders with contracted routes only after every host failed to supply a plan.
                 if (request.strategy() == CalculationStrategy.CRAFT_LESS && amount != request.requestedAmount()) {
-                    return ordinary;
+                    return preview != null ? preview : ordinary;
                 }
                 for (var retry : retries) {
                     PlanningCancellation.check();
@@ -76,7 +76,16 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                         return candidate;
                     }
                 }
-                return ordinary;
+                return preview != null ? preview : ordinary;
+            }
+
+            private static boolean hasMissingCraftable(FastCraftingPlanner.FastAttempt attempt, CraftGraph<AEKey> graph) {
+                var plan = attempt.plan() != null ? attempt.plan() : attempt.simulationFallback();
+                if (plan == null) return false;
+                for (var missing : plan.missingItems()) {
+                    if (!graph.patternsFor(missing.getKey()).isEmpty()) return true;
+                }
+                return false;
             }
 
             private FastCraftingPlanner.FastAttempt run(FastCraftingPlanner.CalculationSession session,
