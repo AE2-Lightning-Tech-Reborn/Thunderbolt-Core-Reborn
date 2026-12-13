@@ -1,8 +1,4 @@
 {
-  "gui.thunderbolt.auto_loop": "自动闭环（实验性） %s",
-  "gui.thunderbolt.auto_loop.warning": "普通样板可直接成环。回流不足可能导致任务停滞。",
-  "gui.thunderbolt.auto_loop.limit": "最大种子倍率",
-  "gui.thunderbolt.auto_loop.limit_hint": "单个任务最多借用的种子套数，库存不足时自动降低。",
   "gui.thunderbolt.algorithm_provider.title": "合成算法",
   "gui.thunderbolt.algorithm_provider.algorithm": "当前选择的算法",
   "gui.thunderbolt.algorithm_provider.previous": "切换到上一个算法",

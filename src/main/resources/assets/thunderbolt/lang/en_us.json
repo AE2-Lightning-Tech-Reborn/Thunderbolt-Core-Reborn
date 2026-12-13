@@ -1,8 +1,4 @@
 {
-  "gui.thunderbolt.auto_loop": "Auto-loop (experimental) %s",
-  "gui.thunderbolt.auto_loop.warning": "Uses ordinary patterns. Missing returns can stall crafting.",
-  "gui.thunderbolt.auto_loop.limit": "Max seed sets",
-  "gui.thunderbolt.auto_loop.limit_hint": "Caps seed sets per job. Fewer sets are used when stock is low.",
   "gui.thunderbolt.algorithm_provider.title": "Crafting Algorithm",
   "gui.thunderbolt.algorithm_provider.algorithm": "Selected algorithm",
   "gui.thunderbolt.algorithm_provider.previous": "Switch to previous algorithm",

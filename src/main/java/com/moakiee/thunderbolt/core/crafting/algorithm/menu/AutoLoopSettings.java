@@ -22,6 +22,7 @@ public record AutoLoopSettings(boolean enabled, int multiplier) {
     }
 
     public interface Host {
+        String autoLoopTranslationPrefix();
         AutoLoopSettings autoLoopSettings();
         void setAutoLoopSettings(AutoLoopSettings settings);
     }

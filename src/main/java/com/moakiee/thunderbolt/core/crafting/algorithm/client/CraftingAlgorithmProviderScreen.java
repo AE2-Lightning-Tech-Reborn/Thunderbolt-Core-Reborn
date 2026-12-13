@@ -1,9 +1,10 @@
 package com.moakiee.thunderbolt.core.crafting.algorithm.client;
 
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.EditBox;
-import net.minecraft.client.gui.components.Tooltip;
+import java.util.List;
+import appeng.client.gui.widgets.AE2Button;
+import appeng.client.gui.widgets.AETextField;
+import appeng.client.gui.widgets.ToggleButton;
 import com.moakiee.thunderbolt.core.crafting.algorithm.menu.AutoLoopSettings;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Inventory;
@@ -36,12 +37,21 @@ public final class CraftingAlgorithmProviderScreen
 
     // Selector row layout in dialog-local coordinates, kept in sync with the style JSON.
     private static final int FIELD_LEFT = 34;
-    private static final int FIELD_RIGHT = 166;
-    private static final int FIELD_TOP = 39;
+    private static final int FIELD_RIGHT = 184;
+    private static final int FIELD_TOP = 26;
     private static final int FIELD_PADDING = 4;
     /** Never shrink the algorithm name below this factor; longer names are ellipsized instead. */
     private static final float MIN_NAME_SCALE = 0.6f;
     private static final String ELLIPSIS = "…";
+
+    private boolean confirming;
+    private AE2Button accept;
+    private AE2Button cancel;
+    private ToggleButton autoLoop;
+    private AE2Button decrease;
+    private AE2Button increase;
+    private AETextField seedLimit;
+    private boolean syncing;
 
     public CraftingAlgorithmProviderScreen(
             CraftingAlgorithmProviderMenu menu, Inventory inventory, Component title, ScreenStyle style) {
@@ -66,51 +76,67 @@ public final class CraftingAlgorithmProviderScreen
                 Component.translatable("gui.thunderbolt.algorithm_provider.selection_priority"),
                 ignored -> PacketDistributor.sendToServer(
                         SwitchGuisPacket.openSubMenu(PriorityMenu.TYPE))));
+        if (menu.getHost() instanceof AutoLoopSettings.Host) addLoopControls();
     }
 
-    private Button autoLoop;
-    private Button decrease;
-    private Button increase;
-    private EditBox seedLimit;
-    private boolean syncing;
+    private Component loopText(String key, Object... args) {
+        var host = (AutoLoopSettings.Host) menu.getHost();
+        return Component.translatable(host.autoLoopTranslationPrefix() + key, args);
+    }
+
+    private void confirmLoop(boolean show) {
+        confirming = show;
+        setFocused(null);
+        updateLoopControls();
+    }
 
     @Override
-    protected void init() {
-        super.init();
-        autoLoop = addRenderableWidget(Button.builder(Component.empty(),
-                button -> menu.setAutoLoop(!menu.autoLoopEnabled()))
-                .bounds(leftPos + 8, topPos + 100, 184, 19).build());
-        autoLoop.setTooltip(Tooltip.create(Component.translatable("gui.thunderbolt.auto_loop.warning")));
-        decrease = adjustButton("-", 104, -1);
-        increase = adjustButton("+", 174, 1);
-        seedLimit = addRenderableWidget(new EditBox(font, leftPos + 125, topPos + 123, 46, 18,
-                Component.translatable("gui.thunderbolt.auto_loop.limit")));
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (confirming && keyCode == org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE) {
+            confirmLoop(false);
+            return true;
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
+    }
+
+    private void addLoopControls() {
+        autoLoop = new ToggleButton(Icon.REDSTONE_ON, Icon.REDSTONE_OFF, enabled -> {
+            if (enabled) confirmLoop(true);
+            else menu.setAutoLoop(false);
+        });
+        autoLoop.setTooltipOn(List.of(loopText("toggle"), loopText("hint")));
+        autoLoop.setTooltipOff(List.of(loopText("toggle"), loopText("hint")));
+        widgets.add("autoLoop", autoLoop);
+        accept = widgets.addButton("confirmAutoLoop", loopText("accept"), () -> {
+            if (confirming && menu.showAutoLoop()) menu.setAutoLoop(true);
+            confirmLoop(false);
+        });
+        cancel = widgets.addButton("cancelAutoLoop", Component.translatable("gui.cancel"), () -> confirmLoop(false));
+        decrease = widgets.addButton("seedDecrease", Component.literal("-"), () -> menu.setSeedLimit(menu.seedLimit() - 1));
+        increase = widgets.addButton("seedIncrease", Component.literal("+"), () -> menu.setSeedLimit(menu.seedLimit() + 1));
+        seedLimit = widgets.addTextField("seedLimit");
+        seedLimit.setBordered(false);
         seedLimit.setMaxLength(5);
         seedLimit.setFilter(text -> text.isEmpty() || (text.matches("[1-9][0-9]{0,4}")
                 && Integer.parseInt(text) <= AutoLoopSettings.MAX));
         seedLimit.setResponder(text -> {
             if (!syncing && !text.isEmpty()) menu.setSeedLimit(Integer.parseInt(text));
         });
-        seedLimit.setTooltip(Tooltip.create(Component.translatable("gui.thunderbolt.auto_loop.limit_hint")));
+        seedLimit.setTooltipMessage(List.of(loopText("limit_hint")));
         updateLoopControls();
-    }
-
-    private Button adjustButton(String label, int x, int delta) {
-        return addRenderableWidget(Button.builder(Component.literal(label),
-                button -> menu.setSeedLimit(menu.seedLimit() + delta))
-                .bounds(leftPos + x, topPos + 123, 18, 18).build());
     }
 
     private void updateLoopControls() {
         if (autoLoop == null) return;
-        boolean visible = menu.showAutoLoop();
+        if (!menu.showAutoLoop() || menu.autoLoopEnabled()) confirming = false;
+        accept.visible = cancel.visible = confirming;
+        boolean visible = menu.showAutoLoop() && !confirming;
         autoLoop.visible = decrease.visible = increase.visible = seedLimit.visible = visible;
         if (!visible) {
             if (seedLimit.isFocused()) setFocused(null);
             return;
         }
-        autoLoop.setMessage(Component.translatable("gui.thunderbolt.auto_loop",
-                Component.translatable(menu.autoLoopEnabled() ? "options.on" : "options.off")));
+        autoLoop.setState(menu.autoLoopEnabled());
         decrease.active = menu.seedLimit() > 1;
         increase.active = menu.seedLimit() < AutoLoopSettings.MAX;
         String value = Integer.toString(menu.seedLimit());
@@ -148,9 +174,22 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     public void drawFG(GuiGraphics guiGraphics, int offsetX, int offsetY, int mouseX, int mouseY) {
         // Note: the pose is already translated by (leftPos, topPos) here, so draw in dialog-local coordinates
-        if (menu.showAutoLoop()) {
-            guiGraphics.drawString(font, Component.translatable("gui.thunderbolt.auto_loop.limit"),
-                    9, 128, style.getColor(PaletteColor.TEXTFIELD_TEXT).toARGB(), false);
+        int ink = style.getColor(PaletteColor.DEFAULT_TEXT_COLOR).toARGB();
+        if (confirming) {
+            guiGraphics.drawString(font, loopText("confirm"), 10, 52, 0xFF873100, false);
+            int y = 69;
+            for (var line : font.split(loopText("warning"), 198)) {
+                guiGraphics.drawString(font, line, 10, y, ink, false);
+                y += 11;
+            }
+        } else if (menu.showAutoLoop()) {
+            guiGraphics.hLine(10, 207, 89, 0x550F143B);
+            guiGraphics.hLine(10, 207, 90, 0x88FFFFFF);
+            guiGraphics.drawString(font, loopText("toggle"), 10, 100, ink, false);
+            var state = Component.translatable(menu.autoLoopEnabled() ? "options.on" : "options.off");
+            guiGraphics.drawString(font, state, 184 - font.width(state), 100,
+                    menu.autoLoopEnabled() ? 0xFF175C38 : ink, false);
+            guiGraphics.drawString(font, loopText("limit"), 10, 124, ink, false);
         }
         var name = menu.selectedAlgorithmName().getString();
         int maxWidth = FIELD_RIGHT - FIELD_LEFT - 2 * FIELD_PADDING;
@@ -180,6 +219,12 @@ public final class CraftingAlgorithmProviderScreen
     protected void updateBeforeRender() {
         super.updateBeforeRender();
         updateLoopControls();
+        if (confirming) {
+            setTextContent("availability", Component.empty());
+            setTextContent("algorithm_priority", Component.empty());
+            setTextContent("player_priority", Component.empty());
+            return;
+        }
 
         setTextContent("availability", Component.translatable(menu.selectedAlgorithmIsPublic()
                 ? "gui.thunderbolt.algorithm_provider.public"
