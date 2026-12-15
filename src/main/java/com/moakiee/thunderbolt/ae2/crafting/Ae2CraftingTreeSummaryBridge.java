@@ -29,6 +29,9 @@ final class Ae2CraftingTreeSummaryBridge {
         }
 
         try {
+            if (summaryView.getMethod("getJob").invoke(summary) != null) {
+                return;
+            }
             Object tree = recipeHelper
                     .getMethod("fromCraftingPlan", CraftingPlan.class)
                     .invoke(null, CraftingPlanSummaryAdapter.adapt(plan));
