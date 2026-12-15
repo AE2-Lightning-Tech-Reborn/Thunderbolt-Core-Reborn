@@ -6,6 +6,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.math.BigInteger;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -14,7 +15,11 @@ import org.jetbrains.annotations.Nullable;
 
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.networking.crafting.ICraftingProvider;
+import appeng.api.networking.energy.IEnergyService;
+import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
+import appeng.crafting.inv.ListCraftingInventory;
+import com.moakiee.thunderbolt.core.crafting.batch.SharedBatchInputs;
 import net.minecraft.world.level.Level;
 
 /** Reflective boundary for NeoECO's CPU-allocated facade; no optional types escape into core. */
@@ -29,6 +34,29 @@ final class NeoEcoAllocatedApi {
     private final Class<?> providerType, reservationType, energyType;
     private final @Nullable Class<?> indeterminateType;
     private final Method prepare, count, submit;
+    private final @Nullable SharedApi shared;
+
+    private record SharedApi(Method prepare, Method inputs, Method returns) {
+        static @Nullable SharedApi find(Class<?> facade, Class<?> batch) {
+            try {
+                var method = facade.getMethod("prepare", ICraftingProvider.class, IPatternDetails.class,
+                        KeyCounter[].class, KeyCounter.class, KeyCounter.class, ListCraftingInventory.class,
+                        long.class, double.class, IEnergyService.class, Level.class, UUID.class);
+                if (!Modifier.isStatic(method.getModifiers()) || method.getReturnType() != batch) return null;
+                return new SharedApi(method, instanceMethod(batch, "inputTotal", List.class),
+                        instanceMethod(batch, "remainders", List.class));
+            } catch (ReflectiveOperationException | LinkageError absent) {
+                return null;
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        boolean matches(Object batch, NeoEcoFastPathBatchAdapter.SharedAllocation allocation, long copies) {
+            return allocation.matches(copies, (List<GenericStack>) invoke(inputs, batch),
+                    (List<GenericStack>) invoke(returns, batch));
+        }
+    }
+
     private final @Nullable Method exactPrepare, exactCount, exactSubmit;
     private final @Nullable Class<?> parallelType;
     private final @Nullable Method parallelFind, parallelSlots, parallelPush;
@@ -40,6 +68,7 @@ final class NeoEcoAllocatedApi {
         energyType = Class.forName(API + "ECOFastPathFacade$EnergyAccount", false, loader);
         prepare = facade.getMethod("prepareAllocated", ICraftingProvider.class, IPatternDetails.class,
                 KeyCounter[].class, long.class, Level.class, UUID.class);
+        shared = SharedApi.find(facade, prepare.getReturnType());
         count = instanceMethod(prepare.getReturnType(), "craftCount", long.class);
         submit = instanceMethod(prepare.getReturnType(), "submit", boolean.class, energyType);
         var reserve = instanceMethod(energyType, "reserve", reservationType, double.class);
@@ -126,6 +155,7 @@ final class NeoEcoAllocatedApi {
     }
 
     boolean supports(Object provider) { return providerType.isInstance(provider); }
+    boolean supportsShared(Object provider) { return shared != null && supports(provider); }
     boolean hasExactApi() { return exactPrepare != null; }
 
     @Nullable Object parallel(ICraftingProvider provider) {
@@ -147,6 +177,25 @@ final class NeoEcoAllocatedApi {
     @Nullable Prepared prepareAllocated(ICraftingProvider provider, IPatternDetails pattern,
             KeyCounter[] inputs, long copies, Level level, @Nullable UUID id) {
         if (!supports(provider) || copies <= 0) return null;
+        if (SharedBatchInputs.hasSharedInputs(pattern)) {
+            if (shared == null) return null;
+            // Give the facade a private ledger of the inputs already extracted by the CPU.
+            var ledger = new ListCraftingInventory(ignored -> {});
+            NeoEcoFastPathBatchAdapter.SharedAllocation allocation;
+            try {
+                allocation = NeoEcoFastPathBatchAdapter.SharedAllocation.from(pattern, inputs);
+                if (allocation == null) return null;
+                ledger.list.addAll(allocation.inputs(copies));
+            } catch (ArithmeticException overflow) {
+                return null;
+            }
+            var batch = invoke(shared.prepare(), null, provider, pattern, NeoEcoBatchApi.cloneInputs(inputs, 1),
+                    allocation.outputs(), allocation.catalysts(), ledger, copies, 0d, null, level, id);
+            if (batch == null) return null;
+            long admitted = (long) invoke(count, batch);
+            if (admitted <= 0 || admitted > copies || !shared.matches(batch, allocation, admitted)) return null;
+            return new Prepared(batch, admitted);
+        }
         var value = invoke(prepare, null, provider, pattern,
                 NeoEcoBatchApi.cloneInputs(inputs, 1), copies, level, id);
         if (value == null) return null;

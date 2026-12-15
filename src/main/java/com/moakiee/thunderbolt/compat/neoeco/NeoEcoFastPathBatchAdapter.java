@@ -10,7 +10,10 @@ import org.jetbrains.annotations.Nullable;
 
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.networking.crafting.ICraftingProvider;
+import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
+import com.moakiee.thunderbolt.core.crafting.batch.SharedBatchInputPattern;
+import com.moakiee.thunderbolt.core.crafting.batch.SharedBatchInputs;
 import com.moakiee.thunderbolt.api.crafting.batch.BatchJobView;
 import com.moakiee.thunderbolt.api.crafting.batch.BatchProviderResolver;
 import com.moakiee.thunderbolt.api.crafting.batch.IBatchCraftingProvider;
@@ -35,6 +38,60 @@ public final class NeoEcoFastPathBatchAdapter implements BatchProviderResolver {
         catch (RuntimeException unavailable) { return null; }
     }
 
+    // The CPU lends one template. Only unchanged, self-returning keys can be owned once
+    // for the whole batch. ECO may admit a prefix, so verify its physical totals before submit.
+    record SharedAllocation(KeyCounter consumables, KeyCounter catalysts, KeyCounter outputs) {
+        static @Nullable SharedAllocation from(IPatternDetails pattern, KeyCounter[] template) {
+            var inputs = pattern.getInputs();
+            if (inputs.length != template.length) return null;
+            var consumables = new KeyCounter();
+            var catalysts = new KeyCounter();
+            var outputs = new KeyCounter();
+            for (int slot = 0; slot < template.length; slot++) {
+                for (var entry : template[slot]) {
+                    var key = entry.getKey();
+                    var remainder = inputs[slot].getRemainingKey(key);
+                    boolean shared = SharedBatchInputs.isSharedInput(pattern, slot, key);
+                    if (shared ? !key.equals(remainder) : remainder != null) return null;
+                    var counter = shared ? catalysts : consumables;
+                    counter.set(key, Math.addExact(counter.get(key), entry.getLongValue()));
+                }
+            }
+            if (catalysts.isEmpty()) return null;
+            for (var output : pattern.getOutputs()) {
+                if (pattern instanceof SharedBatchInputPattern explicit
+                        && explicit.sharedBatchOutputAmount(output.what()) > 0) return null;
+                outputs.set(output.what(), Math.addExact(outputs.get(output.what()), output.amount()));
+            }
+            return new SharedAllocation(consumables, catalysts, outputs);
+        }
+
+        KeyCounter inputs(long copies) {
+            var total = new KeyCounter();
+            total.addAll(catalysts);
+            for (var entry : consumables) {
+                var key = entry.getKey();
+                total.set(key, Math.addExact(total.get(key), Math.multiplyExact(copies, entry.getLongValue())));
+            }
+            return total;
+        }
+
+        private static boolean matches(KeyCounter expected, List<GenericStack> actual) {
+            for (var stack : actual) {
+                if (stack.amount() <= 0 || stack.amount() > expected.get(stack.what())) return false;
+                expected.remove(stack.what(), stack.amount());
+            }
+            expected.removeZeros();
+            return expected.isEmpty();
+        }
+
+        boolean matches(long copies, List<GenericStack> inputs, List<GenericStack> returns) {
+            var remaining = new KeyCounter();
+            remaining.addAll(catalysts);
+            return matches(inputs(copies), inputs) && matches(remaining, returns);
+        }
+    }
+
     static final class AdaptedProvider implements IBatchCraftingProvider {
         private final ICraftingProvider delegate;
         private final NeoEcoAllocatedApi api;
@@ -55,6 +112,7 @@ public final class NeoEcoFastPathBatchAdapter implements BatchProviderResolver {
         }
 
         @Override public List<IPatternDetails> getAvailablePatterns() { return delegate.getAvailablePatterns(); }
+        @Override public boolean supportsSharedBatchInputs() { return api.supportsShared(delegate); }
         @Override public boolean isBusy() { return delegate.isBusy(); }
 
         @Override
@@ -97,7 +155,7 @@ public final class NeoEcoFastPathBatchAdapter implements BatchProviderResolver {
                         return pushSingleCopy(details, inputs, offered, craftingId);
                     });
                 }
-                var parallel = api.parallel(delegate);
+                var parallel = SharedBatchInputs.hasSharedInputs(details) ? null : api.parallel(delegate);
                 if (parallel != null && details.supportsPushInputsToExternalInventory()) {
                     long capacity = Math.min(maxCraft, api.parallelCapacity(parallel));
                     if (capacity > 0) return prepared(capacity, offered -> {

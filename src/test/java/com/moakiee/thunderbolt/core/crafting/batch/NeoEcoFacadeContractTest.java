@@ -75,6 +75,48 @@ class NeoEcoFacadeContractTest {
     @BeforeEach void open() throws Exception { fixture = new Fixture("Provider"); }
     @AfterEach void close() throws Exception { fixture.close(); }
 
+    @Test
+    void sharedCatalystIsChargedAndReturnedOnceEvenWhenOnlyAPrefixFits() throws Exception {
+        var base = AEItemKey.of(Items.WHITE_DYE);
+        var tool = AEItemKey.of(Items.STICK);
+        var dye = AEItemKey.of(Items.PINK_DYE);
+        record Input(AEKey key, long getMultiplier, boolean reusable) implements IPatternDetails.IInput {
+            @Override public GenericStack[] getPossibleInputs() {
+                return new GenericStack[] { new GenericStack(key, 1) };
+            }
+            @Override public boolean isValid(AEKey candidate, Level level) { return key.equals(candidate); }
+            @Override public AEKey getRemainingKey(AEKey candidate) { return reusable ? key : null; }
+        }
+        var pattern = new IPatternDetails() {
+            @Override public AEItemKey getDefinition() { return null; }
+            @Override public IInput[] getInputs() {
+                return new IInput[] { new Input(base, 4, false), new Input(tool, 1, true) };
+            }
+            @Override public GenericStack[] getOutputs() { return new GenericStack[]{new GenericStack(dye, 4)}; }
+        };
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.list.add(base, 40);
+        inventory.list.add(tool, 1);
+        var endpoint = fixture.endpoint();
+        assertTrue(endpoint.supportsSharedBatchInputs());
+        var result = ParallelBatchCpuHelper.bulkExtract(pattern, inventory, 10, true, Map.of(), null);
+        assertEquals(10, result.actualCopies);
+        var template = ParallelBatchCpuHelper.cloneSingleCopy(result);
+        var batch = endpoint.prepareBatch(pattern, template, 10, fixture.cpu());
+        assertEquals(8, batch.capacity());
+        assertEquals(0, batch.push(3));
+        assertEquals(2, fixture.get("preparations"));
+        assertEquals(3L, fixture.get("accepted"));
+        assertEquals(fixture.jobId, fixture.get("jobId"));
+        fixture.set("duplicateTool", true);
+        assertEquals(1, endpoint.prepareBatch(pattern, template, 7, fixture.cpu()).capacity());
+        assertEquals(1, fixture.get("submissions"));
+        ParallelBatchCpuHelper.markDispatched(result, 3);
+        ParallelBatchCpuHelper.reinject(result, 7, inventory);
+        assertEquals(28, inventory.list.get(base));
+        assertEquals(0, inventory.list.get(tool));
+    }
+
     @Test void rolledBackProviderExceptionReturnsAllInputsWithoutWaitingForPhantomOutputs() throws Exception {
         fixture.set("submitFailure", new IllegalStateException("provider rejected before accepting"));
         var cpu = fixture.cpu();

@@ -3,6 +3,9 @@ package cn.dancingsnow.neoecoae.api.me;
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.networking.crafting.ICraftingProvider;
 import appeng.api.stacks.KeyCounter;
+import appeng.api.stacks.GenericStack;
+import appeng.api.networking.energy.IEnergyService;
+import appeng.crafting.inv.ListCraftingInventory;
 import cn.dancingsnow.neoecoae.api.me.provider.ECOFastPathDispatchProvider;
 import cn.dancingsnow.neoecoae.api.me.provider.ECOParallelCraftingProvider;
 import java.math.BigInteger;
@@ -14,6 +17,22 @@ import net.minecraft.world.level.Level;
 public final class ECOFastPathFacade {
     public interface EnergyAccount { Reservation reserve(double amount); }
     public interface Reservation { void commit(); void refund(); }
+
+    public static PreparedBatch prepare(ICraftingProvider provider, IPatternDetails pattern,
+            KeyCounter[] inputs, KeyCounter outputs, KeyCounter remainders, ListCraftingInventory inventory,
+            long copies, double power, IEnergyService energy, Level level, UUID jobId) {
+        var p = (Provider) provider;
+        p.jobId = jobId;
+        p.preparations++;
+        var raw = inputs[0].iterator().next().getKey();
+        var tool = inputs[1].iterator().next().getKey();
+        if (inventory.list.get(raw) != copies * 4 || inventory.list.get(tool) != 1
+                || remainders.get(tool) != 1) throw new AssertionError("Invalid shared ledger");
+        var batch = new PreparedBatch(p, Math.min(copies, p.capacity));
+        batch.total = List.of(new GenericStack(raw, batch.copies * 4), new GenericStack(tool, 1));
+        batch.returns = List.of(new GenericStack(tool, p.duplicateTool ? batch.copies : 1));
+        return batch;
+    }
 
     public static PreparedBatch prepareAllocated(ICraftingProvider provider, IPatternDetails pattern,
             KeyCounter[] inputs, long copies, Level level, UUID jobId) {
@@ -52,6 +71,9 @@ public final class ECOFastPathFacade {
         private final long copies;
         private boolean submitted;
         public PreparedBatch(Provider p, long copies) { this.provider = p; this.copies = copies; }
+        private List<GenericStack> total, returns;
+        public List<GenericStack> inputTotal() { return total; }
+        public List<GenericStack> remainders() { return returns; }
         public long craftCount() { provider.countReads++; return copies; }
         public boolean submit(EnergyAccount energy) {
             if (submitted) throw new IllegalStateException("Batch already submitted");
@@ -95,6 +117,7 @@ public final class ECOFastPathFacade {
         public long capacity = 8, accepted;
         public Long invalidCount;
         public int preparations, submissions, countReads;
+        public boolean duplicateTool;
         public boolean decline, accept = true;
         public RuntimeException prepareFailure, submitFailure;
         public BigInteger requested, exactCount;
