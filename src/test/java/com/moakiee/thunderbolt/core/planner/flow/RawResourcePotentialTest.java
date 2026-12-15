@@ -1,6 +1,9 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
 
 import static org.junit.jupiter.api.Assertions.*;
+
+import com.moakiee.thunderbolt.core.crafting.planner.CraftInput;
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -75,5 +78,24 @@ class RawResourcePotentialTest {
                     List.of(CraftInput.of("M" + (i + 1), 1)), null)));
         }
         assertTrue(RawResourcePotential.weights(order, patterns).isEmpty());
+    }
+
+    @Test
+    void longFastPathSeamlesslyFallsBackToBigIntegerNearOverflowBoundary() {
+        // Chain of coprime divisors whose LCM exceeds Long.MAX_VALUE (~9.2e18) but fits in 256 bits.
+        long[] primes = {1_000_000_007L, 1_000_000_009L, 1_000_000_021L};
+        var order = List.of("A", "B", "C", "R");
+        var patterns = Map.<String, List<CraftPattern<String>>>of(
+                "C", List.of(new CraftPattern<>("C", primes[0], List.of(CraftInput.of("R", 3)), null)),
+                "B", List.of(new CraftPattern<>("B", primes[1], List.of(CraftInput.of("C", 5)), null)),
+                "A", List.of(new CraftPattern<>("A", primes[2], List.of(CraftInput.of("B", 7)), null)));
+        var weights = RawResourcePotential.weights(order, patterns);
+        BigInteger p0 = BigInteger.valueOf(primes[0]);
+        BigInteger p1 = BigInteger.valueOf(primes[1]);
+        BigInteger p2 = BigInteger.valueOf(primes[2]);
+        assertEquals(p0.multiply(p1).multiply(p2), weights.get("R"));
+        assertEquals(BigInteger.valueOf(3).multiply(p1).multiply(p2), weights.get("C"));
+        assertEquals(BigInteger.valueOf(15).multiply(p2), weights.get("B"));
+        assertEquals(BigInteger.valueOf(105), weights.get("A"));
     }
 }

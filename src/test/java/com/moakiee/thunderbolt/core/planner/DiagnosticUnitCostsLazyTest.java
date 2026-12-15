@@ -3,12 +3,10 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 import org.junit.jupiter.api.Test;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -20,7 +18,75 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DiagnosticUnitCostsLazyTest {
     @Test
-    void fundedPassesAndSingleMissingRoutesDoNotSweepDiagnosticCosts() throws Exception {
+    void sharedRouteSelectionMatchesProjectedShortagesAcrossStockAndBatchBoundaries() {
+        var random = new Random(2026110617L);
+        long[] quantities = {1, 2, 7, 31, Sat.SAT - 1, Sat.SAT, Long.MAX_VALUE};
+        for (int sample = 0; sample < 512; sample++) {
+            var patterns = new ArrayList<CraftPattern<String>>();
+            var stock = new HashMap<String, Long>();
+            var need = new HashMap<String, Long>();
+            var costs = new HashMap<String, Long>();
+            var counts = new HashMap<String, Integer>();
+            for (int key = 0; key < 12; key++) {
+                String item = "raw-" + key;
+                stock.put(item, quantities[random.nextInt(quantities.length)]);
+                need.put(item, quantities[random.nextInt(quantities.length)]);
+                costs.put(item, (long) random.nextInt(5));
+            }
+            for (int route = 0; route < 2 + sample % 7; route++) {
+                var inputs = new ArrayList<CraftInput<String>>();
+                var keys = new HashSet<String>();
+                for (int slot = 0, n = 1 + random.nextInt(24); slot < n; slot++) {
+                    String key = "raw-" + random.nextInt(12);
+                    long amount = quantities[random.nextInt(quantities.length)];
+                    boolean returned = random.nextInt(4) == 0;
+                    inputs.add(returned ? CraftInput.returned(key, amount) : CraftInput.of(key, amount));
+                    if (!returned) keys.add(key);
+                }
+                keys.forEach(key -> counts.merge(key, 1, Integer::sum));
+                patterns.add(new CraftPattern<>("target", quantities[random.nextInt(quantities.length)], inputs, null));
+            }
+            var shared = new HashSet<String>();
+            counts.forEach((key, count) -> { if (count > 1) shared.add(key); });
+            long demand = quantities[random.nextInt(quantities.length)];
+            var expected = patterns.get(0);
+            for (var candidate : patterns) {
+                if (projectedBetter(candidate, expected, demand, stock, need, shared)
+                        || !projectedBetter(expected, candidate, demand, stock, need, shared)
+                        && exactSaturatedCost(candidate, demand, costs) < exactSaturatedCost(expected, demand, costs))
+                    expected = candidate;
+            }
+            var fixture = new Fixture(graph(patterns, stock), new ArrayList<>(stock.keySet()));
+            assertSame(expected, fixture.route(demand, patterns,
+                    () -> costs), "sample " + sample);
+        }
+    }
+
+    private static boolean projectedBetter(CraftPattern<String> a, CraftPattern<String> b, long demand,
+            Map<String, Long> stock, Map<String, Long> need, java.util.Set<String> shared) {
+        boolean strict = false;
+        for (String key : shared) {
+            long available = Math.max(0L, stock.get(key) - need.get(key));
+            long x = inputUnits(a, key, demand), y = inputUnits(b, key, demand);
+            long missingX = Math.max(0L, x - available), missingY = Math.max(0L, y - available);
+            if (missingX > missingY || missingX == missingY && x > y) return false;
+            strict |= missingX < missingY || missingX == missingY && x < y;
+        }
+        return strict;
+    }
+
+    private static long inputUnits(CraftPattern<String> pattern, String key, long demand) {
+        BigInteger limit = BigInteger.valueOf(Sat.SAT);
+        BigInteger times = demand >= Sat.SAT ? limit : BigInteger.valueOf(demand)
+                .add(BigInteger.valueOf(pattern.outputAmount() - 1)).divide(BigInteger.valueOf(pattern.outputAmount()));
+        BigInteger total = BigInteger.ZERO;
+        for (var input : pattern.inputs()) if (!input.returned() && key.equals(input.key()))
+            total = total.add(times.multiply(BigInteger.valueOf(input.amount()))).min(limit);
+        return total.longValueExact();
+    }
+
+    @Test
+    void fundedPassesAndSingleMissingRoutesDoNotSweepDiagnosticCosts() {
         var first = ordinary("target", "raw-a", 2);
         var second = ordinary("target", "raw-b", 1);
         var stocked = graph(List.of(first, second), Map.of("target", 7L));
@@ -42,7 +108,7 @@ class DiagnosticUnitCostsLazyTest {
     }
 
     @Test
-    void twoUnresolvedOutputsShareOneSweepButANewPassBuildsItsOwnCosts() throws Exception {
+    void twoUnresolvedOutputsShareOneSweepButANewPassBuildsItsOwnCosts() {
         var target = new CraftPattern<>("target", 1,
                 List.of(CraftInput.of("x", 1), CraftInput.of("y", 1)), null);
         var expensiveX = ordinary("x", "raw-a", 9);
@@ -63,7 +129,7 @@ class DiagnosticUnitCostsLazyTest {
     }
 
     @Test
-    void anEmptyCostResultIsStillMemoizedOnlyInsideItsHolder() throws Exception {
+    void anEmptyCostResultIsStillMemoizedOnlyInsideItsHolder() {
         var free = new CraftPattern<String>("free", 1, List.of(), null);
         var order = new CountingOrder("free");
         var fixture = new Fixture(graph(List.of(free), Map.of()), order);
@@ -77,7 +143,7 @@ class DiagnosticUnitCostsLazyTest {
     }
 
     @Test
-    void sharedInputDominanceAndSingletonsNeverAskForRawCosts() throws Exception {
+    void sharedInputDominanceAndSingletonsNeverAskForRawCosts() {
         var light = ordinary("target", "shared", 1);
         var heavy = ordinary("target", "shared", 2);
         var fixture = new Fixture(graph(List.of(light, heavy), Map.of()), List.of("target", "shared"));
@@ -90,7 +156,7 @@ class DiagnosticUnitCostsLazyTest {
     }
 
     @Test
-    void lazyCostsPreserveStatefulUnknownOverflowAndStableTieSemantics() throws Exception {
+    void lazyCostsPreserveStatefulUnknownOverflowAndStableTieSemantics() {
         var fixture = new Fixture(CraftGraph.<String>builder().build(), List.of());
         var random = new Random(2026100321L);
         long[] amounts = {1, 2, 7, Sat.SAT - 1, Sat.SAT, Long.MAX_VALUE};
@@ -132,16 +198,12 @@ class DiagnosticUnitCostsLazyTest {
     }
 
     @Test
-    void recursiveMissingRouteKeepsItsExistingOrderWithoutEnablingTheRawTieBreak() throws Exception {
+    void recursiveMissingRouteKeepsItsExistingOrderWithoutEnablingTheRawTieBreak() {
         var expensive = ordinary("target", "raw-a", 9);
         var cheap = ordinary("target", "raw-b", 1);
         var fixture = new Fixture(graph(List.of(expensive, cheap), Map.of()),
                 List.of("target", "raw-a", "raw-b"));
-        var recursiveRoute = CraftPlannerV2.class.getDeclaredMethod(
-                "diagnosticRoute", long.class, List.class, Map.class);
-        recursiveRoute.setAccessible(true);
-        assertSame(expensive, recursiveRoute.invoke(fixture.planner, 1L,
-                List.of(expensive, cheap), Map.of()));
+        assertSame(expensive, CraftPlannerV2.diagnosticRoute(1L, List.of(expensive, cheap)));
         assertSame(cheap, fixture.route(1, List.of(expensive, cheap),
                 () -> Map.of("raw-a", 1L, "raw-b", 1L)));
     }
@@ -192,68 +254,30 @@ class DiagnosticUnitCostsLazyTest {
     private record Observed(Map<CraftPattern<String>, Long> fired, Map<String, Long> missing) {}
 
     private static final class Fixture {
-        private final Object planner;
-        private final Method linearPass;
-        private final Method diagnosticRoute;
+        private final Map<String, List<CraftPattern<String>>> patterns = new HashMap<>();
+        private final LinearPass<String> linearPass;
 
-        private Fixture(CraftGraph<String> graph, List<String> keys) throws Exception {
-            Class<?> plannerClass = CraftPlannerV2.class;
-            Class<?> diagnosticsClass = Class.forName(plannerClass.getName() + "$DiagnosticsCollector");
-            var diagnosticsCtor = diagnosticsClass.getDeclaredConstructor(
-                    int.class, int.class, CraftPlannerV2.PlanningSession.class);
-            diagnosticsCtor.setAccessible(true);
-            var diagnostics = diagnosticsCtor.newInstance(1, 1, new CraftPlannerV2.PlanningSession<String>());
-            var plannerCtor = Arrays.stream(plannerClass.getDeclaredConstructors())
-                    .filter(ctor -> ctor.getParameterTypes()[0] == CraftGraph.class).findFirst().orElseThrow();
-            plannerCtor.setAccessible(true);
-            planner = plannerCtor.newInstance(graph, 1, null, null, diagnostics);
-            var patterns = this.<Map<String, List<CraftPattern<String>>>>field("patternsByOutput");
+        private Fixture(CraftGraph<String> graph, List<String> keys) {
             var capacity = new HashMap<String, Long>();
             for (String key : keys) {
                 patterns.put(key, graph.patternsFor(key));
                 capacity.put(key, graph.stock(key));
             }
-            Field capacityField = plannerClass.getDeclaredField("capacity");
-            capacityField.setAccessible(true);
-            capacityField.set(planner, capacity);
-            linearPass = plannerClass.getDeclaredMethod("linearPassState",
-                    List.class, Object.class, long.class, Map.class);
-            linearPass.setAccessible(true);
-            diagnosticRoute = plannerClass.getDeclaredMethod("diagnosticRoute",
-                    long.class, List.class, Map.class, Supplier.class);
-            diagnosticRoute.setAccessible(true);
+            linearPass = new LinearPass<>(graph, patterns, capacity);
         }
 
-        @SuppressWarnings("unchecked")
-        private Observed pass(List<String> order, String target, long amount) throws Exception {
-            Object state = linearPass.invoke(planner, order, target, amount, Map.of());
-            Method fired = state.getClass().getDeclaredMethod("fired");
-            Method missing = state.getClass().getDeclaredMethod("miss");
-            fired.setAccessible(true);
-            missing.setAccessible(true);
-            return new Observed((Map<CraftPattern<String>, Long>) fired.invoke(state),
-                    (Map<String, Long>) missing.invoke(state));
+        private Observed pass(List<String> order, String target, long amount) {
+            var state = linearPass.sweep(order, target, amount, Map.of());
+            return new Observed(state.fired(), state.miss());
         }
 
-        @SuppressWarnings("unchecked")
-        private CraftPattern<String> route(long demand, List<CraftPattern<String>> patterns,
-                Supplier<Map<String, Long>> costs) throws Exception {
-            return (CraftPattern<String>) diagnosticRoute.invoke(planner, demand, patterns, Map.of(), costs);
+        private CraftPattern<String> route(long demand, List<CraftPattern<String>> routes,
+                Supplier<Map<String, Long>> costs) {
+            return LazyDiagnosticUnitCosts.diagnosticRoute(demand, routes, costs);
         }
 
-        @SuppressWarnings("unchecked")
-        private Supplier<Map<String, Long>> lazyCosts(List<String> order) throws Exception {
-            Class<?> holder = Class.forName(CraftPlannerV2.class.getName() + "$LazyDiagnosticUnitCosts");
-            var constructor = holder.getDeclaredConstructor(CraftPlannerV2.class, List.class);
-            constructor.setAccessible(true);
-            return (Supplier<Map<String, Long>>) constructor.newInstance(planner, order);
-        }
-
-        @SuppressWarnings("unchecked")
-        private <T> T field(String name) throws Exception {
-            Field field = CraftPlannerV2.class.getDeclaredField(name);
-            field.setAccessible(true);
-            return (T) field.get(planner);
+        private Supplier<Map<String, Long>> lazyCosts(List<String> order) {
+            return new LazyDiagnosticUnitCosts<>(order, null, patterns);
         }
     }
 }

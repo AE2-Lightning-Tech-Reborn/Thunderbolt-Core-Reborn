@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.moakiee.thunderbolt.core.crafting.planner.feedback.ConservativeFeedbackAnalysis;
 import com.moakiee.thunderbolt.core.crafting.planner.cpsatbridge.SparseLongMatrix;
 
 import java.math.BigInteger;

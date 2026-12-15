@@ -1,14 +1,16 @@
-package com.moakiee.thunderbolt.core.crafting.planner;
+package com.moakiee.thunderbolt.core.crafting.planner.flow;
+
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
 
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 
 /** Redundant integer resource bounds obtained only by nonnegative combinations of existing rows. */
-final class IntegerResourceCuts {
+public final class IntegerResourceCuts {
     private IntegerResourceCuts() { }
 
-    static BoundedIntegerLinearSolver.Constraint weightedSum(
+    public static BoundedIntegerLinearSolver.Constraint weightedSum(
             List<BoundedIntegerLinearSolver.Constraint> rows, BigInteger[] weights) {
         if (rows.isEmpty() || rows.size() != weights.length) return null;
         int variables = rows.getFirst().coefficients().length;

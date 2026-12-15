@@ -554,6 +554,27 @@ class FastCraftingPlannerIdOnlyCraftableVariantTest {
     }
 
     @Test
+    void containerRemainderDiscoveredAfterItsConsumerFeedsOnlyAcceptedVariants() {
+        var producer = new FakePattern(C, new IPatternDetails.IInput[] {new StrictInput(BASE, 1, MAT_CRAFTABLE)});
+        var consumer = new FakePattern(TARGET,
+                new IPatternDetails.IInput[] {new FakeInput(MAT_DECLARED, 1), new StrictInput(C, 1)});
+        var service = new FakeCraftingService().pattern(TARGET, consumer).pattern(C, producer);
+        var inventory = new ChildCraftingSimulationState(new StockInventory(Map.of(BASE, 1L)));
+        var attempt = FastCraftingPlanner.tryAttempt(service, inventory, null, TARGET, 1, false);
+        assertNotNull(attempt.plan());
+        assertEquals(Map.of(producer, 1L, consumer, 1L), attempt.plan().patternTimes());
+        assertEquals(1L, attempt.plan().usedItems().get(BASE));
+        assertEquals(1, attempt.plan().usedItems().size());
+
+        var strict = new FakePattern(TARGET,
+                new IPatternDetails.IInput[] {new StrictInput(MAT_DECLARED, 1), new StrictInput(C, 1)});
+        var strictService = new FakeCraftingService().pattern(TARGET, strict).pattern(C, producer);
+        var rejected = FastCraftingPlanner.tryAttempt(strictService, inventory, null, TARGET, 1, false);
+        assertNull(rejected.plan());
+        assertEquals(1L, rejected.simulationFallback().missingItems().get(MAT_DECLARED));
+    }
+
+    @Test
     void twoFuzzySlotsCannotSpendTheSameByproductTwice() {
         var producer = new FakeLateMultiOutputPattern(
                 new IPatternDetails.IInput[] {new StrictInput(BASE, 1)},
@@ -647,6 +668,81 @@ class FastCraftingPlannerIdOnlyCraftableVariantTest {
         assertNull(attempt.plan());
         assertNotNull(attempt.simulationFallback());
         assertEquals(1L, attempt.simulationFallback().missingItems().get(TARGET));
+    }
+
+    @Test
+    void oversizedCraftableCatalogExhaustsExportBudgetConservatively() {
+        IPatternDetails consumer = new FakePattern(TARGET, new IPatternDetails.IInput[] {
+                new FakeInput(BASE, 1)
+        });
+        var service = new FakeCraftingService().pattern(TARGET, consumer).craftable(TARGET);
+        for (int i = 0; i < 66_000; i++) {
+            service.craftable(new VariantKey("catalog-item-" + i, null));
+        }
+        var networkInv = new ChildCraftingSimulationState(new StockInventory(Map.of(BASE, 1L)));
+
+        var attempt = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(
+                Duration.ofSeconds(2),
+                () -> FastCraftingPlanner.tryAttempt(service, networkInv, null, TARGET, 1, false));
+
+        assertTrue(attempt.handled());
+        assertNull(attempt.plan());
+        assertNotNull(attempt.simulationFallback());
+        assertEquals(1L, attempt.simulationFallback().missingItems().get(TARGET));
+    }
+
+    @Test
+    void filteredAndEqualDistinctVariantsCoexistWithUnrelatedCatalogAndSharedStock() {
+        var acceptedVariant = new VariantKey("mat", "accepted-nbt");
+        var rejectedVariant = new VariantKey("mat", "rejected-nbt");
+        var equalQueryKey = new VariantKey("mat", "captured-nbt");
+        IPatternDetails producesAccepted = new FakePattern(acceptedVariant, new IPatternDetails.IInput[] {
+                new StrictInput(BASE, 1)
+        });
+        IPatternDetails producesRejected = new FakePattern(rejectedVariant, new IPatternDetails.IInput[] {
+                new StrictInput(C, 1)
+        });
+        IPatternDetails.IInput filteredSlot = new IPatternDetails.IInput() {
+            @Override public appeng.api.stacks.GenericStack[] getPossibleInputs() {
+                return new appeng.api.stacks.GenericStack[] {
+                        new appeng.api.stacks.GenericStack(equalQueryKey, 1)
+                };
+            }
+            @Override public long getMultiplier() { return 1; }
+            @Override public boolean isValid(AEKey candidate, Level level) {
+                return MAT_DECLARED.equals(candidate) || acceptedVariant.equals(candidate);
+            }
+            @Override public AEKey getRemainingKey(AEKey template) { return null; }
+        };
+        IPatternDetails consumer = new FakeOverloadPattern(TARGET, new IPatternDetails.IInput[] {
+                new StrictInput(MAT_DECLARED, 1),
+                filteredSlot
+        }, Set.of(), Set.of());
+
+        var service = new FakeCraftingService()
+                .pattern(TARGET, consumer)
+                .pattern(acceptedVariant, producesAccepted)
+                .pattern(rejectedVariant, producesRejected)
+                .craftable(TARGET)
+                .craftable(rejectedVariant)
+                .craftable(acceptedVariant);
+        for (int i = 0; i < 64; i++) {
+            service.craftable(new VariantKey("unrelated-" + i, null));
+        }
+        var networkInv = new ChildCraftingSimulationState(new StockInventory(Map.of(
+                MAT_DECLARED, 1L, BASE, 1L, C, 10L)));
+
+        var attempt = FastCraftingPlanner.tryAttempt(service, networkInv, null, TARGET, 1, false);
+
+        assertTrue(attempt.handled());
+        assertNotNull(attempt.plan());
+        assertTrue(attempt.plan().missingItems().isEmpty());
+        assertEquals(1L, attempt.plan().usedItems().get(MAT_DECLARED));
+        assertEquals(1L, attempt.plan().usedItems().get(BASE));
+        assertEquals(0L, attempt.plan().usedItems().get(C));
+        assertEquals(1L, attempt.plan().patternTimes().get(producesAccepted));
+        assertNull(attempt.plan().patternTimes().get(producesRejected));
+        assertEquals(1L, attempt.plan().patternTimes().get(consumer));
     }
 
     @ParameterizedTest
@@ -852,7 +948,8 @@ class FastCraftingPlannerIdOnlyCraftableVariantTest {
         @Override public AEKey getRemainingKey(AEKey template) { return null; }
     }
 
-    private record StrictInput(AEKey key, long amount) implements IPatternDetails.IInput {
+    private record StrictInput(AEKey key, long amount, AEKey remainder) implements IPatternDetails.IInput {
+        StrictInput(AEKey key, long amount) { this(key, amount, null); }
         @Override public appeng.api.stacks.GenericStack[] getPossibleInputs() {
             return new appeng.api.stacks.GenericStack[] {
                     new appeng.api.stacks.GenericStack(key, amount) };
@@ -861,7 +958,7 @@ class FastCraftingPlannerIdOnlyCraftableVariantTest {
         @Override public boolean isValid(AEKey candidate, Level level) {
             return key.equals(candidate);
         }
-        @Override public AEKey getRemainingKey(AEKey template) { return null; }
+        @Override public AEKey getRemainingKey(AEKey template) { return remainder; }
     }
 
     private static final class FakeCraftingService implements ICraftingService {

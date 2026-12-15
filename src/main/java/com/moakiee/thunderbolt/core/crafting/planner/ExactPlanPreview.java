@@ -137,6 +137,7 @@ final class ExactPlanPreview {
         var projection = new CraftingPlan(new GenericStack(output, amount), ExactPlanReport.project(bytes),
                 true, multiplePaths, project(used), new KeyCounter(), project(missing), Map.of());
         ExactPlanReports.attach(projection, new ExactPlanReport(bytes, entries, plan.incomplete()));
+        ExactPlanReports.attachFirings(projection, firings);
         return projection;
     }
 

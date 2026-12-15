@@ -35,7 +35,10 @@ class SmallRecoveryBudgetStatusTest {
 
     @Test void naturallyExhaustedQueueDoesNotTurnExactBudgetUseIntoARejection() {
         var graph = CraftGraph.<String>builder().pattern("T", 2, List.of(CraftInput.of("raw", 1))).build();
-        var result = CraftPlannerV2.planDetailed(graph, "T", 1, 256, 1);
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        session.requireFullPreparation = true;
+        var result = OptionalPlanningStages.planDetailed(graph, "T", 1, 256, 1,
+                session.reachableWork(graph, "T"), session);
         assertFalse(result.plan().feasible());
         assertEquals(Map.of("raw", 1L), result.plan().missing());
         assertEquals(1, result.diagnostics().consumedSearchBudget());

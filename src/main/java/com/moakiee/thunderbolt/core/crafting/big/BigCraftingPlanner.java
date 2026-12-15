@@ -31,6 +31,15 @@ public final class BigCraftingPlanner {
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
         if (BigAmounts.nonNegative(amount).signum() == 0)
             throw new IllegalArgumentException("amount");
+        var result = diagnosticResult(graph, target, amount, stock);
+        if (!result.executable() && amount.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+            return BigExecutionRecovery.recover(graph, target, amount, stock).orElse(result);
+        }
+        return result;
+    }
+
+    private static <K> Result<K> diagnosticResult(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
         var candidate =
                 CraftPlannerV2.planExactDiagnostic(
                         graph, target, amount, new CraftPlannerV2.PlanningSession<>(), Set.of());

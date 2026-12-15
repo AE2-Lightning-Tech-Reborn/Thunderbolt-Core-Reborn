@@ -12,6 +12,34 @@ class ClosedLoopBootstrapReproTest {
     private static final ReusableStockSource SOURCE = new ReusableStockSource("tianshu", "loop");
 
     @Test
+    void aNetworkSeedIsNotFinishedOutputEvenForSmallOrders() {
+        var loop = new CraftPattern<>("crystal", 2, List.of(
+                CraftInput.returnedFrom("crystal", 1, SOURCE), CraftInput.of("fuel", 1)), "loop");
+        var graph = CraftGraph.<String>builder().pattern(loop)
+                .pattern("crystal", 3, List.of(CraftInput.of("crystal", 1), CraftInput.of("fuel", 1)))
+                .selfSeedStock("crystal", 1).stock("fuel", 4).build();
+        for (long amount : new long[] {1, 2, 3, 8}) {
+            var plan = CraftPlannerV2.planDetailed(graph, "crystal", amount);
+            assertTrue(plan.plan().feasible(), plan::toString);
+            assertEquals((amount + 1) / 2, plan.plan().firings().getOrDefault(loop, 0L), plan::toString);
+            assertEquals(1L, plan.plan().usedStock().get("crystal"));
+        }
+    }
+
+    @Test
+    void repeatedSeedSnapshotsCannotSubstituteForMissingFuel() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("crystal", 2, List.of(
+                        CraftInput.returnedFrom("crystal", 4, SOURCE), CraftInput.of("fuel", 1)))
+                .selfSeedStock("crystal", 2).selfSeedStock("crystal", 4).selfSeedStock("crystal", 3)
+                .build();
+        assertEquals(4L, graph.stock("crystal"));
+        var plan = CraftPlannerV2.plan(graph, "crystal", 1);
+        assertFalse(plan.feasible());
+        assertEquals(1L, plan.missing().get("fuel"));
+    }
+
+    @Test
     void rawMembersCannotBootstrapThemselvesWhenMacroSeedIsMissing() {
         var plan = CraftPlannerV2.plan(graph(0, 0), "crystal", 640_000);
 

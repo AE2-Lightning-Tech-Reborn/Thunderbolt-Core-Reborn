@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproductSafety;
+
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.HashMap;
@@ -62,7 +64,8 @@ final class MaterialDagReplay {
             edge(edges, indegree, node, new ItemNode<>(pattern.output()));
             for (var input : pattern.inputs()) {
                 if ((++slotIndex & 255) == 0) PlanningCancellation.check();
-                if (input.returned() || input.remainder() != null || input.reusableStockSource() != null)
+                if (input.returned() || input.reusableStockSource() != null
+                        || (!proveEveryOrder && input.remainder() != null))
                     return null;
                 add(demand, input.key(), input.exactAmount().multiply(times));
                 edge(edges, indegree, new ItemNode<>(input.key()), node);
@@ -103,7 +106,7 @@ final class MaterialDagReplay {
             PlanningCancellation.check();
             K key = entry.getKey();
             BigInteger needed = entry.getValue().subtract(produced.getOrDefault(key, BigInteger.ZERO));
-            BigInteger stock = BigInteger.valueOf(graph.stock(key));
+            BigInteger stock = BigInteger.valueOf(graph.ordinaryStock(key));
             if (needed.compareTo(stock) > 0) {
                 BigInteger deficit = needed.subtract(stock);
                 if (!allowLeafMissing || key.equals(target) || !graph.patternsFor(key).isEmpty()
@@ -115,7 +118,7 @@ final class MaterialDagReplay {
             // A cyclic vector may need startup stock even when its net balance is zero. Draw only
             // available stock, bounded by the selected recipes' gross consumption. No missing or
             // invented stock is permitted, and all-order execution below must certify this draw.
-            if (proveEveryOrder) needed = entry.getValue().min(BigInteger.valueOf(graph.stock(key)));
+            if (proveEveryOrder) needed = entry.getValue().min(BigInteger.valueOf(graph.ordinaryStock(key)));
             if (needed.signum() > 0) used.put(key, needed.longValueExact());
             gross.put(key, entry.getValue().min(BigInteger.valueOf(Sat.SAT)).longValueExact());
         }
