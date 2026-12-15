@@ -34,6 +34,10 @@ server.
 
 ## Configuration
 
+V2 improves feasible plans by preferring fewer recipe executions and may use different
+available inventory to shorten a route. At equal execution counts, it only accepts
+material savings without increasing another material's draw. The planning budget bounds the optimization work.
+
 Common options are written to `config/thunderbolt-common.toml`:
 
 - `planning.enableCpSatPlanner`: enables the experimental OR-Tools CP-SAT
@@ -56,7 +60,17 @@ properties:
 - `-Dthunderbolt.planningStopGraceMs=<ms>`: total post-deadline grace before
   isolation (default: `5000`)
 - `-Dthunderbolt.maxCraftSearchWork=<count>`: planner search-work budget
+  (default: 4 × `thunderbolt.maxReachablePlanningWork`, i.e. `262144`)
 - `-Dthunderbolt.maxCraftDepth=<count>`: planner depth limit
+- `-Dthunderbolt.feasibleOptimizationStallMs=<ms>`: stop optional plan
+  optimization once this long passes without cutting executions by 1%
+  (default: `500`; `0` runs to the 2.8 s cap)
+
+## Acknowledgements
+
+Thanks to **AdUhTkJm**, author of [AW](https://github.com/AdUhTkJm/AW), for the
+optimization research and comparison cases that informed our work on reducing recipe
+executions. Thunderbolt's bounded proposals retain its own inventory and execution checks.
 
 ## Development
 
@@ -73,7 +87,7 @@ Publish it to the local Maven repository:
 ```
 
 - Version: `2.0.0-beta.2`
-- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt:2.0.0-beta.2`
+- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt-reborn:2.0.0-beta.2`
 - Distributable JAR: `build/libs/thunderbolt-2.0.0-beta.2.jar`
 
 Issues: [GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·

@@ -9,7 +9,6 @@ import appeng.api.stacks.*;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.level.Level;
 import net.neoforged.fml.loading.LoadingModList;
 import org.junit.jupiter.api.Test;
 

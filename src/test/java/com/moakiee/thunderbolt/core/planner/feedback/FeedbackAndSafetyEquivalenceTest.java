@@ -3,7 +3,6 @@ package com.moakiee.thunderbolt.core.crafting.planner.feedback;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.moakiee.thunderbolt.core.crafting.planner.CraftGraph;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftInput;
@@ -15,7 +14,6 @@ import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
