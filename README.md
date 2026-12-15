@@ -13,9 +13,9 @@ Forge, see the
 ## Requirements
 
 - Minecraft `26.3`
-- NeoForge `26.3.0.118` (development baseline)
+- NeoForge `26.3.0.119`
 - Java `25`
-- Applied Energistics 2 `26.3.2-alpha` · GuideME `26.3.7-alpha`
+- Applied Energistics 2 `26.3.3-alpha` · GuideME `26.3.7-alpha`
 
 Install Thunderbolt Core Reborn and AE2 in the `mods` directory on both the client and
 server.
@@ -38,8 +38,7 @@ server.
 
 V2 improves feasible plans by preferring fewer recipe executions and may use different
 available inventory to shorten a route. At equal execution counts, it only accepts
-material savings without increasing another material's draw. This optimization is bounded
-by the planning budget; it does not guarantee a globally optimal plan.
+material savings without increasing another material's draw. The planning budget bounds the optimization work.
 
 Common options are written to `config/thunderbolt-common.toml`:
 
@@ -89,9 +88,9 @@ Publish it to the local Maven repository:
 .\gradlew.bat publishToMavenLocal
 ```
 
-- Version: `2.0.3+26.3`
-- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt:2.0.3+26.3`
-- Distributable JAR: `build/libs/thunderbolt-2.0.3+26.3.jar`
+- Version: `2.0.5-beta+26.3`
+- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt-reborn:2.0.5-beta+26.3`
+- Distributable JAR: `build/libs/thunderbolt-2.0.5-beta+26.3.jar`
 
 Issues: [GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 License: [GNU LGPL 3.0](LICENSE)

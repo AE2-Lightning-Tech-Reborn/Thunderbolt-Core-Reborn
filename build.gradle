@@ -148,9 +148,9 @@ dependencies {
     // AE2 — publicly available on CurseForge maven. compileOnly: this layer patches AE2 via
     // mixins; AE2 is provided by the modpack at runtime. The pure planner core under
     // `crafting.core` has NO AE2 dependency and is unit-tested standalone.
-    compileOnly "org.appliedenergistics:appliedenergistics2:26.3.2-alpha"
+    compileOnly "org.appliedenergistics:appliedenergistics2:26.3.3-alpha"
     if (enableAe2DevRuntime) {
-        runtimeOnly "org.appliedenergistics:appliedenergistics2:26.3.2-alpha"
+        runtimeOnly "org.appliedenergistics:appliedenergistics2:26.3.3-alpha"
         runtimeOnly "org.appliedenergistics:guideme:26.3.7-alpha"
     }
 
@@ -177,7 +177,7 @@ dependencies {
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
     // AE2 API types exercised directly by unit tests (e.g. ByteTracker's AEKeyType);
     // compileOnly deps are absent from the test runtime classpath otherwise.
-    testRuntimeOnly "org.appliedenergistics:appliedenergistics2:26.3.2-alpha"
+    testRuntimeOnly "org.appliedenergistics:appliedenergistics2:26.3.3-alpha"
 }
 
 tasks.named('processResources') {

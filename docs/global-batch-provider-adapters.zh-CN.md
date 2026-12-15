@@ -14,7 +14,7 @@ LT 时间轮 CPU 已改用不带适配器的完整调度重载。AE2 和 Advance
 
 ```java
 BatchProviderAdapters.register(
-        ResourceLocation.fromNamespaceAndPath("my_mod", "machine"),
+        Identifier.fromNamespaceAndPath("my_mod", "machine"),
         0,
         (provider, pattern, job) -> {
             // 不匹配返回 null；匹配时返回实现 IBatchCraftingProvider 的端点。
@@ -72,5 +72,3 @@ Java 25 / NeoForge：普通 `test build publishToMavenLocal` 通过（806 项）
 对应 LT 的 `scripts/alpha-sync-test.init.gradle` 还验证了真实 BatchExecutor/Mixin 全局适配分派及材料回流。
 
 NeoECO 使用反射隔离新版 allocated API：当前版本缺少公开 API 时不注册适配器，保留普通执行。
-已验证缺失 API 回退及提交异常归属；没有宣称验证这些 Minecraft 版本上尚不可用的 NeoECO/Useless/EAEP 实机组合。
-上文 LT 的 1.21.1 专用运行任务不直接适用于移植分支；本版本使用 LT 的 alpha-sync 原生测试入口。

@@ -9,9 +9,9 @@
 ## 环境要求
 
 - Minecraft `26.3`
-- NeoForge `26.3.0.118`（开发基线）
+- NeoForge `26.3.0.119`
 - Java `25`
-- Applied Energistics 2 `26.3.2-alpha` · GuideME `26.3.7-alpha`
+- Applied Energistics 2 `26.3.3-alpha` · GuideME `26.3.7-alpha`
 
 客户端和服务端均需将 雷电核心：重生 与 AE2 放入 `mods` 目录。
 
@@ -28,7 +28,7 @@
 ## 配置
 
 V2 会在预算内继续优化可行方案，优先减少配方执行次数，并允许为此使用其他已有库存。
-执行次数相同时，只接受不增加其他材料用量的节省方案。这是有预算限制的优化，不保证全局最优。
+执行次数相同时，只接受不增加其他材料用量的节省方案。优化工作受规划预算约束。
 
 通用配置位于 `config/thunderbolt-common.toml`：
 
@@ -64,9 +64,9 @@ V2 会在预算内继续优化可行方案，优先减少配方执行次数，�
 .\gradlew.bat publishToMavenLocal
 ```
 
-- 版本：`2.0.3+26.3`
-- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt:2.0.3+26.3`
-- 可分发 JAR：`build/libs/thunderbolt-2.0.3+26.3.jar`
+- 版本：`2.0.5-beta+26.3`
+- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt-reborn:2.0.5-beta+26.3`
+- 可分发 JAR：`build/libs/thunderbolt-2.0.5-beta+26.3.jar`
 
 问题反馈：[GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 许可证：[GNU LGPL 3.0](LICENSE)
