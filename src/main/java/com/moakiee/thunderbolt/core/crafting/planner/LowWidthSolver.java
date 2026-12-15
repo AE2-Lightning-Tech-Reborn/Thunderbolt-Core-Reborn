@@ -151,6 +151,8 @@ final class LowWidthSolver<K> {
             return LowWidthSolve.unsupported();
         }
 
+        List<BoundedIntegerLinearSolver.Constraint> constraints =
+                new ArrayList<>(model.items().size() + 4 * variableCount);
         boolean sparseBalances = pureByproductMaterialComponent && variableCount >= 96;
         int rowCount = model.items().size();
         var coefficients = new LowWidthRows(rowCount, variableCount, sparseBalances);
@@ -211,6 +213,16 @@ final class LowWidthSolver<K> {
                 }
             }
 
+            // Before charging startup reserves, require enough net new material for the order.
+            // The full balance below can also draw on hidden network seeds for startup.
+            for (K key : preparedGraph.graph.seedOnlyKeys()) {
+                Integer row = rowByItem.get(key);
+                if (row == null) continue;
+                long available = Sat.add(preparedGraph.graph.ordinaryStock(key),
+                        model.externalSupply().getOrDefault(key, 0L));
+                constraints.add(coefficients.constraint(row, model.externalDemand().getOrDefault(key, 0L) - available));
+            }
+
             for (SeedGroupModel<K> group : seedGroups.values()) {
                 Integer row = rowByItem.get(group.key.key());
                 if (row != null) {
@@ -225,8 +237,6 @@ final class LowWidthSolver<K> {
             return LowWidthSolve.unsupported();
         }
 
-        List<BoundedIntegerLinearSolver.Constraint> constraints =
-                new ArrayList<>(model.items().size() + 4 * variableCount);
         for (int row = 0; row < model.items().size(); row++) {
             K item = model.items().get(row);
             long external = model.externalDemand().getOrDefault(item, 0L);

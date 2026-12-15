@@ -5753,7 +5753,7 @@ public final class CraftPlannerV2<K> {
     /** Holds a self-output catalyst aside before ordinary demand can consume it as finished output. */
     private void reserveSelfSeed(int id, K key) {
         if (!hasSelfReturnedSeeds) return;
-        long required = 0L;
+        long required = graph.seedOnlyStock(key);
         var patterns = patternsByOutput.getOrDefault(key, List.of());
         boolean isFixed = !fixedFallbackItems.isEmpty() && fixedFallbackItems.contains(key);
         for (int p = 0, pLen = patterns.size(); p < pLen; p++) {

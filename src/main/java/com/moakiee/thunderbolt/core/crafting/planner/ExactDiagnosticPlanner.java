@@ -68,7 +68,8 @@ final class ExactDiagnosticPlanner<K> {
                 }
             }
             if (remaining.signum() > 0) {
-                BigInteger fromStock = emitted.contains(key) ? remaining : remaining.min(graph.exactStock(key));
+                BigInteger usable = graph.exactStock(key).subtract(selfSeedReserve(key)).max(ZERO);
+                BigInteger fromStock = emitted.contains(key) ? remaining : remaining.min(usable);
                 if (fromStock.signum() > 0) {
                     used.put(key, fromStock);
                     remaining = remaining.subtract(fromStock);
@@ -158,16 +159,43 @@ final class ExactDiagnosticPlanner<K> {
             }
         }
         // A normalized cycle/bootstrap may refer to a key outside the acyclic sweep.
-        // Keep that unresolved demand visible instead of silently dropping it.
+        // Keep that unresolved demand visible instead of silently dropping it, funding
+        // startup reserves from any remaining network stock before reporting a shortage.
         for (var entry : need.entrySet()) {
-            BigInteger unresolved = entry.getValue().subtract(get(gross, entry.getKey())).max(ZERO);
+            K key = entry.getKey();
+            BigInteger unresolved = entry.getValue().subtract(get(gross, key)).max(ZERO);
             if (unresolved.signum() > 0) {
-                gross.put(entry.getKey(), entry.getValue());
-                add(missing, entry.getKey(), unresolved);
-                incomplete = true;
+                gross.put(key, entry.getValue());
+                BigInteger remainingStock = graph.exactStock(key).subtract(get(used, key)).max(ZERO);
+                BigInteger fromStock = emitted.contains(key) ? unresolved : unresolved.min(remainingStock);
+                if (fromStock.signum() > 0) {
+                    add(used, key, fromStock);
+                    unresolved = unresolved.subtract(fromStock);
+                }
+                if (unresolved.signum() > 0) {
+                    add(missing, key, unresolved);
+                    incomplete = true;
+                }
             }
         }
         return new ExactCraftPlan<>(fired, used, missing, gross, incomplete);
+    }
+
+    private BigInteger selfSeedReserve(K key) {
+        BigInteger reserve = BigInteger.valueOf(graph.seedOnlyStock(key));
+        List<CraftPattern<K>> keyPatterns = patterns.get(key);
+        if (keyPatterns != null) {
+            for (int i = 0, len = keyPatterns.size(); i < len; i++) {
+                List<CraftInput<K>> inputs = keyPatterns.get(i).inputs();
+                for (int j = 0, inLen = inputs.size(); j < inLen; j++) {
+                    CraftInput<K> input = inputs.get(j);
+                    if (input.returned() && input.uses() == CraftInput.INFINITE_USES && input.key().equals(key)) {
+                        reserve = reserve.max(input.exactAmount());
+                    }
+                }
+            }
+        }
+        return reserve;
     }
 
     private void buildCapacity() {

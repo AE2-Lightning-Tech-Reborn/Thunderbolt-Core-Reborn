@@ -39,6 +39,8 @@ import appeng.crafting.inv.CraftingSimulationState;
 import appeng.crafting.pattern.AECraftingPattern;
 
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
+import com.moakiee.thunderbolt.core.crafting.loop.ClosedLoopPatternDetails;
+import com.moakiee.thunderbolt.core.crafting.loop.ReusableSeedPattern;
 import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
 import com.moakiee.thunderbolt.core.crafting.pattern.FuzzyPatternInputs;
 import com.moakiee.thunderbolt.core.crafting.pattern.IWrappedPatternDetails;
@@ -102,6 +104,65 @@ public final class FastCraftingPlanner {
         private CraftingStockPolicy reservedStock;
         private Thread owner;
         private CompiledGraph compiledGraph;
+        private Map<AEKey, List<IPatternDetails>> extraPatterns = Map.of();
+        private boolean contractLoops;
+
+        static CalculationSession withPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
+            var session = new CalculationSession();
+            session.extraPatterns = Map.copyOf(patterns);
+            return session;
+        }
+
+        static CalculationSession withContractedPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
+            var session = withPatterns(patterns);
+            session.contractLoops = true;
+            return session;
+        }
+
+        CraftGraph<AEKey> graph() {
+            return compiledGraph.graph;
+        }
+
+        /** Reuse the captured inputs but keep the loop contracted when diagnosing shortages. */
+        CalculationSession loopPreview() {
+            if (compiledGraph == null) {
+                return withContractedPatterns(extraPatterns);
+            }
+            var preview = new CalculationSession();
+            preview.compiledGraph = contract(compiledGraph, extraPatterns);
+            return preview;
+        }
+
+        private static CompiledGraph contract(CompiledGraph source, Map<AEKey, List<IPatternDetails>> extraPatterns) {
+            var seedMembers = new HashMap<AEKey, Set<IPatternDetails>>();
+            for (var alternatives : extraPatterns.values()) {
+                for (var pattern : alternatives) {
+                    if (pattern instanceof ClosedLoopPatternDetails loop && pattern instanceof ReusableSeedPattern seeds) {
+                        for (var key : seeds.totalReusableSeedRequirements().keySet()) {
+                            seedMembers.computeIfAbsent(key, ignored -> new HashSet<>()).addAll(loop.memberPatterns());
+                        }
+                    }
+                }
+            }
+            var routes = new HashMap<AEKey, List<CraftPattern<AEKey>>>();
+            for (var key : source.graph.outputKeys()) {
+                PlanningCancellation.check();
+                var patterns = source.graph.patternsFor(key);
+                var loops = extraPatterns.get(key);
+                if (loops != null) {
+                    var contracted = patterns.stream()
+                            .filter(pattern -> loops.contains(pattern.source())).toList();
+                    if (!contracted.isEmpty()) patterns = contracted;
+                } else if (seedMembers.containsKey(key)) {
+                    // Independent recipes can still supply the startup seed.
+                    var members = seedMembers.get(key);
+                    patterns = patterns.stream().filter(route -> !members.contains(route.source())).toList();
+                }
+                if (!patterns.isEmpty()) routes.put(key, patterns);
+            }
+            return new CompiledGraph(source.graph.withPatterns(routes), source.pathFlags,
+                    source.durability, source.patternSources, source.emittable);
+        }
         private final SolverKind solverKind;
         @Nullable
         private final CraftPlannerV2.PlanningSession<AEKey> plannerSession;
@@ -233,7 +294,10 @@ public final class FastCraftingPlanner {
                     new ChildCraftingSimulationState(networkInv),
                     level,
                     output,
-                    reservedStock);
+                    reservedStock, session.extraPatterns);
+            if (session.contractLoops && !session.extraPatterns.isEmpty()) {
+                compiled = CalculationSession.contract(compiled, session.extraPatterns);
+            }
             session.compiledGraph = compiled;
         }
 
@@ -299,7 +363,8 @@ public final class FastCraftingPlanner {
             ChildCraftingSimulationState reusableSeedSnapshot,
             Level level,
             AEKey output,
-            @Nullable CraftingStockPolicy reservedStock) {
+            @Nullable CraftingStockPolicy reservedStock,
+            Map<AEKey, List<IPatternDetails>> extraPatterns) {
         // A durability item can occasionally be used under incompatible semantics in the same
         // reachable graph. Rediscover only those items using conservative whole-item semantics.
         Set<Item> conservativeDurabilityItems = new HashSet<>();
@@ -317,7 +382,7 @@ public final class FastCraftingPlanner {
                         craftingService, snapshot, reusableSeedSnapshot, level, output,
                         graphBuild.builder, graphBuild.pathFlags, graphBuild.durability,
                         graphBuild.patternSources, graphBuild.emittable, conservativeDurabilityItems,
-                        forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock);
+                        forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock, extraPatterns);
                 boolean durabilityChanged = conservativeDurabilityItems.addAll(
                         discovery.durabilityConflicts());
                 boolean requirementChanged = mergeForcedRequirementModes(
@@ -439,7 +504,8 @@ public final class FastCraftingPlanner {
                                       Map<AEKey, RequirementMode> forcedRequirementModes,
                                       PrimaryIdentityCraftables primaryIdentityCraftables,
                                       GraphExportBudget exportBudget,
-                                      @Nullable CraftingStockPolicy reservedStock) {
+                                      @Nullable CraftingStockPolicy reservedStock,
+                                      Map<AEKey, List<IPatternDetails>> extraPatterns) {
         Set<AEKey> seen = new HashSet<>();
         Deque<AEKey> queue = new ArrayDeque<>();
         // Memoized network availability ranks fuzzy substitutes before the bounded route set.
@@ -447,7 +513,6 @@ public final class FastCraftingPlanner {
         Map<AEKey, Boolean> lateBoundOutputs = new HashMap<>();
         IdOnlyInputGroups idOnlyGroups = null;
         RequirementModes requirementModes = new RequirementModes(root, forcedRequirementModes);
-        Map<AEKey, Long> supplementalSelfSeedStock = new HashMap<>();
         // Never count the same physical stock in both units: durability links use remaining uses,
         // other nodes use whole items. linkOwner merges compatible chains; incompatible overlaps
         // require conservative rediscovery.
@@ -487,6 +552,12 @@ public final class FastCraftingPlanner {
             }
 
             Collection<IPatternDetails> patterns = craftingService.getCraftingFor(catalogKey);
+            var extra = extraPatterns.isEmpty() ? null : extraPatterns.get(catalogKey);
+            if (extra != null) {
+                var combined = new ArrayList<>(extra);
+                combined.addAll(patterns);
+                patterns = combined;
+            }
             // Count only the primary-output views we actually register (see restriction below); the raw
             // getCraftingFor count would over-report "multiple paths" for secondary-output aliases.
             int registeredForKey = 0;
@@ -580,11 +651,7 @@ public final class FastCraftingPlanner {
                                 selfSeedRequired,
                                 usableStock(reusableSeedSnapshot, key, reservedStock),
                                 usableStock(snapshot, key, reservedStock));
-                        long previous = supplementalSelfSeedStock.getOrDefault(key, 0L);
-                        if (supplemental > previous) {
-                            builder.stock(key, supplemental - previous);
-                            supplementalSelfSeedStock.put(key, supplemental);
-                        }
+                        builder.selfSeedStock(key, supplemental);
                     }
                 }
 

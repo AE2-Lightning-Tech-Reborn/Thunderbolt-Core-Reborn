@@ -119,7 +119,7 @@ final class MaterialDagReplay {
             PlanningCancellation.check();
             K key = entry.getKey();
             BigInteger needed = entry.getValue().subtract(produced.getOrDefault(key, BigInteger.ZERO));
-            BigInteger stock = BigInteger.valueOf(graph.stock(key));
+            BigInteger stock = BigInteger.valueOf(graph.ordinaryStock(key));
             if (needed.compareTo(stock) > 0) {
                 BigInteger deficit = needed.subtract(stock);
                 if (!allowLeafMissing || key.equals(target) || !graph.patternsFor(key).isEmpty()
@@ -131,7 +131,7 @@ final class MaterialDagReplay {
             // A cyclic vector may need startup stock even when its net balance is zero. Draw only
             // available stock, bounded by the selected recipes' gross consumption. No missing or
             // invented stock is permitted, and all-order execution below must certify this draw.
-            if (cyclic) needed = entry.getValue().min(BigInteger.valueOf(graph.stock(key)));
+            if (cyclic) needed = entry.getValue().min(BigInteger.valueOf(graph.ordinaryStock(key)));
             if (needed.signum() > 0) used.put(key, needed.longValueExact());
             gross.put(key, entry.getValue().min(BigInteger.valueOf(Sat.SAT)).longValueExact());
         }

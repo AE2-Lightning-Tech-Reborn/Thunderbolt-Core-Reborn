@@ -160,7 +160,7 @@ final class LinearPass<K> {
                 d -= fromBp;
             }
             // The material order contains each key once; this sweep never revisits its stock.
-            long fromStock = Math.min(Math.max(0L, d - reservedProduction), graph.stock(x));
+            long fromStock = Math.min(Math.max(0L, d - reservedProduction), graph.ordinaryStock(x));
             if (fromStock > 0) {
                 used.merge(x, fromStock, Sat::add);
                 d -= fromStock;
@@ -404,7 +404,7 @@ final class LinearPass<K> {
                         }
                     }
                 }
-                long fromStock = Math.min(Math.max(0L, d - reservedProduction), graph.stock(x));
+                long fromStock = Math.min(Math.max(0L, d - reservedProduction), graph.ordinaryStock(x));
                 if (fromStock > 0L) {
                     used.merge(x, fromStock, Sat::add);
                     d -= fromStock;
