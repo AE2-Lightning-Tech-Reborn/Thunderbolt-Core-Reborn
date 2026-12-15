@@ -42,7 +42,7 @@ public final class PlanningCancellation {
     }
 
     /** Remaining candidate time, capped for a bounded native solver call. */
-    static long remainingNanos(long capNanos) {
+    public static long remainingNanos(long capNanos) {
         check();
         long boundedCap = Math.max(0L, capNanos);
         Long optional = OPTIONAL_DEADLINE.get();

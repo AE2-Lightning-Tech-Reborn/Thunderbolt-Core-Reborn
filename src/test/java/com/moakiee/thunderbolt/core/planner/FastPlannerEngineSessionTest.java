@@ -11,6 +11,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import appeng.api.crafting.IPatternDetails;
+import appeng.api.stacks.AEItemKey;
+import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.AEKeyType;
 import appeng.api.stacks.KeyCounter;
@@ -59,6 +62,19 @@ class FastPlannerEngineSessionTest {
             assertEquals("finishing", context.lastReport.phase());
         }
         assertEquals(2, context.checkpoints);
+    }
+
+    @Test
+    void probingTheSamePlanWithoutBorrowingClearsItsEarlierMetadata() {
+        var plan = plan(false);
+        var context = new Context();
+        try (var session = new FastPlannerEngineSession((amount, simulate) ->
+                FastCraftingPlanner.FastAttempt.handled(plan, amount == 1 ? Map.of() : Map.of(STOCK, 1L)))) {
+            session.attempt(2, false, context);
+            session.attempt(1, false, context);
+            session.finish(plan, context);
+            assertTrue(PlanningMetadataStore.take(plan).isEmpty());
+        }
     }
 
     @Test
@@ -142,6 +158,26 @@ class FastPlannerEngineSessionTest {
             second.finish(plan, context);
             assertEquals(Map.of(STOCK, 7L), PlanningMetadataStore.take(plan));
         }
+    }
+
+    @Test
+    void onlyThePreviewOwnersRecipesDetermineWhetherASecondSolveIsNeeded() {
+        var first = new LoopRecipe();
+        var second = new LoopRecipe();
+        var graph = CraftGraph.<AEKey>builder().build();
+        var plan = new CraftingPlan(null, 1L, true, false,
+                new KeyCounter(), new KeyCounter(), new KeyCounter(), Map.of(first, 1L));
+        var attempt = FastCraftingPlanner.FastAttempt.infeasible(plan, Map.of());
+        var owner = new V2LoopFallback.Alternative(Map.of(SEED, List.of(first)), ignored -> true);
+        var other = new V2LoopFallback.Alternative(Map.of(SEED, List.of(second)), ignored -> true);
+        assertFalse(FastPlannerEngineSession.needsContractedPreview(attempt, graph, owner));
+        assertTrue(FastPlannerEngineSession.needsContractedPreview(attempt, graph, other));
+    }
+
+    private static final class LoopRecipe implements IPatternDetails {
+        public AEItemKey getDefinition() { return null; }
+        public IInput[] getInputs() { return new IInput[0]; }
+        public List<GenericStack> getOutputs() { return List.of(new GenericStack(SEED, 1)); }
     }
 
     private static CraftingPlan plan(boolean simulation) {

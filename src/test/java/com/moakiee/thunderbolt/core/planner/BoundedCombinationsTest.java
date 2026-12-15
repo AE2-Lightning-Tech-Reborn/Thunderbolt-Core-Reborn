@@ -13,6 +13,62 @@ import org.junit.jupiter.api.Test;
 
 class BoundedCombinationsTest {
 
+    @Test
+    void sparseFrontierPreservesLegacyTieOrder() {
+        var random = new java.util.Random(20261024);
+        for (int trial = 0; trial < 200; trial++) {
+            var slots = new ArrayList<List<Integer>>();
+            for (int j = random.nextInt(7); j > 0; j--) {
+                var options = new ArrayList<Integer>();
+                for (int k = 0, count = 1 + random.nextInt(4); k < count; k++) options.add(k);
+                slots.add(options);
+            }
+            int limit = 1 + random.nextInt(64);
+            assertEquals(legacy(slots, limit), BoundedCombinations.bestFirst(slots, limit));
+        }
+    }
+
+    @Test
+    void veryWideTwoChoicePatternDoesNotCopyDenseFrontierVectors() {
+        var slots = java.util.Collections.nCopies(8192, List.of(0, 1));
+        var result = BoundedCombinations.bestFirst(slots, 16);
+        assertEquals(16, result.size());
+        assertEquals(16, new java.util.HashSet<>(result).size());
+        assertEquals(0, result.getFirst().stream().mapToInt(Integer::intValue).sum());
+        for (int i = 1; i < result.size(); i++)
+            assertEquals(1, result.get(i).stream().mapToInt(Integer::intValue).sum());
+    }
+
+    @Test
+    void cancelledExpansionDoesNotEnumerate() {
+        Thread.currentThread().interrupt();
+        try {
+            org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                    () -> BoundedCombinations.bestFirst(List.of(List.of(0, 1)), 64));
+        } finally { Thread.interrupted(); }
+    }
+
+    private static List<List<Integer>> legacy(List<List<Integer>> slots, int limit) {
+        int n = slots.size();
+        var heap = new java.util.PriorityQueue<int[]>(java.util.Comparator.comparingInt(a -> a[n]));
+        var visited = new java.util.HashSet<String>();
+        var result = new ArrayList<List<Integer>>();
+        heap.add(new int[n + 1]);
+        visited.add(java.util.Arrays.toString(new int[n + 1]));
+        while (!heap.isEmpty() && result.size() < limit) {
+            var current = heap.remove();
+            var values = new ArrayList<Integer>();
+            for (int s = 0; s < n; s++) values.add(slots.get(s).get(current[s]));
+            result.add(values);
+            for (int s = 0; s < n; s++) {
+                if (current[s] + 1 >= slots.get(s).size()) continue;
+                var next = current.clone(); next[s]++; next[n]++;
+                if (visited.add(java.util.Arrays.toString(next))) heap.add(next);
+            }
+        }
+        return result;
+    }
+
     private static List<String> slot(String... opts) {
         return List.of(opts);
     }
@@ -89,7 +145,62 @@ class BoundedCombinationsTest {
     @Test
     void nonPositiveLimitYieldsNothing() {
         List<List<String>> slots = List.of(slot("a0"), slot("b0"));
-        assertTrue(BoundedCombinations.bestFirst(slots, 0).isEmpty());
+        List<List<String>> zero = BoundedCombinations.bestFirst(slots, 0);
+        List<List<String>> negative = BoundedCombinations.bestFirst(slots, -1);
+        assertTrue(zero.isEmpty());
+        assertTrue(negative.isEmpty());
+        zero.add(List.of("mutable"));
+        assertEquals(1, zero.size());
         assertFalse(BoundedCombinations.bestFirst(slots, 1).isEmpty());
+    }
+
+    @Test
+    void zeroSlotsAndAllSingleChoiceSlotsReturnMutableSingleCombination() {
+        List<List<String>> emptySlots = BoundedCombinations.bestFirst(List.of(), 1);
+        assertEquals(List.of(List.of()), emptySlots);
+        emptySlots.get(0).add("x");
+        emptySlots.add(List.of("y"));
+        assertEquals(2, emptySlots.size());
+        assertTrue(BoundedCombinations.bestFirst(List.of(), 0).isEmpty());
+
+        var nineSingle = new ArrayList<List<String>>();
+        for (int i = 0; i < 9; i++) nineSingle.add(slot("s" + i));
+        List<List<String>> result = BoundedCombinations.bestFirst(nineSingle, 64);
+        assertEquals(List.of(List.of("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8")), result);
+        result.get(0).add("extra");
+        result.add(List.of("another"));
+        assertEquals(2, result.size());
+
+        List<List<String>> emptyMixed = BoundedCombinations.bestFirst(List.of(slot("a0"), List.of(), slot("c0")), 64);
+        assertTrue(emptyMixed.isEmpty());
+        emptyMixed.add(List.of("mutable"));
+        assertEquals(1, emptyMixed.size());
+    }
+
+    @Test
+    void lastSlotTwoCandidatesAndWideSingleChoiceCancellationWorkAsExpected() {
+        var slots = new ArrayList<List<Integer>>();
+        for (int i = 0; i < 8; i++) slots.add(List.of(i));
+        slots.add(List.of(10, 20));
+        assertEquals(legacy(slots, 64), BoundedCombinations.bestFirst(slots, 64));
+
+        var wideSingle = java.util.Collections.nCopies(8192, List.of(42));
+        var wideResult = BoundedCombinations.bestFirst(wideSingle, 16);
+        assertEquals(1, wideResult.size());
+        assertEquals(8192, wideResult.get(0).size());
+
+        var context = new com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext() {
+            private int checks;
+            @Override public long deadlineNanos() { return Long.MAX_VALUE; }
+            @Override public void report(com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot snapshot) {}
+            @Override public void checkpoint() {
+                if (++checks == 8200) throw new java.util.concurrent.CancellationException("wide single cancel");
+            }
+        };
+        try (var ignored = PlanningCancellation.bind(context)) {
+            org.junit.jupiter.api.Assertions.assertThrows(
+                    java.util.concurrent.CancellationException.class,
+                    () -> BoundedCombinations.bestFirst(wideSingle, 16));
+        }
     }
 }

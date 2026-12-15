@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
@@ -342,6 +343,61 @@ class GenericLowWidthConflictSolverTest {
         assertEquals(1, result.diagnostics().lowWidthSolved());
         assertTrue(result.diagnostics().separatorWidthPeak() <= 12);
     }
+
+    @Test
+    void relaxingSharedRawStockRetainsTheBoundedLocalSolutions() {
+        var fixture = sharedRawByproductBranches(false);
+        var result = CraftPlannerV2.planDetailed(fixture.graph(), "shared-root", 1);
+        assertTrue(result.plan().feasible(), result.plan()::toString);
+        assertEquals(Map.of(), result.plan().missing());
+        assertEquals(128, result.diagnostics().lowWidthAttempts());
+        assertEquals(128, result.diagnostics().lowWidthSolved());
+        assertEquals(130, result.diagnostics().separatorWidthPeak());
+        assertEquals(257, result.plan().firings().size());
+        for (var pattern : fixture.producers()) assertEquals(1L, result.plan().firings().get(pattern));
+    }
+
+    @Test
+    void relaxingRawStockKeepsTheWidthOfAStillCoupledWideComponent() {
+        var fixture = sharedRawByproductBranches(true);
+        var result = CraftPlannerV2.planDetailed(fixture.graph(), "shared-root", 1);
+        assertFalse(result.plan().feasible());
+        assertEquals(0, result.diagnostics().lowWidthAttempts());
+        assertEquals(0, result.diagnostics().lowWidthSolved());
+        var missing = new HashMap<String, Long>();
+        for (int i = 0; i < 128; i++) missing.put("side-" + i, 1L);
+        assertEquals(missing, result.plan().missing());
+        assertEquals(130, result.diagnostics().separatorWidthPeak());
+        assertEquals(129, result.plan().firings().size());
+        for (var pattern : fixture.producers()) assertFalse(result.plan().firings().containsKey(pattern));
+    }
+
+    private static WideByproductFixture sharedRawByproductBranches(boolean craftedRaw) {
+        var builder = CraftGraph.<String>builder().stock("shared-raw", craftedRaw ? 127 : 128);
+        if (craftedRaw) builder.pattern("shared-raw", 1, List.of(CraftInput.of("ore", 1)));
+        var producers = new ArrayList<CraftPattern<String>>();
+        var rootInputs = new ArrayList<CraftInput<String>>();
+        for (int i = 0; i < 128; i++) {
+            String fuel = "fuel-" + i;
+            String seed = "seed-" + i;
+            String side = "side-" + i;
+            String first = "first-" + i;
+            String second = "second-" + i;
+            var producer = new CraftPattern<>(second, 1,
+                    List.of(CraftInput.of("shared-raw", 1), CraftInput.of(fuel, 1)),
+                    List.of(CraftOutput.of(side, 1)), new Object());
+            producers.add(producer);
+            builder.stock(fuel, 3).stock(seed, 1).stock(side, 1).stock(second, 4)
+                    .pattern(producer)
+                    .pattern(first, 2, List.of(CraftInput.of(seed, 1), CraftInput.of(side, 2)),
+                            List.of(CraftOutput.of(second, 1)));
+            rootInputs.add(CraftInput.of(first, 2));
+            rootInputs.add(CraftInput.of(second, 2));
+        }
+        return new WideByproductFixture(builder.pattern("shared-root", 1, rootInputs).build(), producers);
+    }
+
+    private record WideByproductFixture(CraftGraph<String> graph, List<CraftPattern<String>> producers) {}
 
     @Test
     void reusableByproductFeedsContendedSiblingAndSurplusIsDiscarded() {

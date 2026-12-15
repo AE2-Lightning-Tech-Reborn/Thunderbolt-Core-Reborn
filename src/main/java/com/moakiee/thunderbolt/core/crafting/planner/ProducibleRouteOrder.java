@@ -12,76 +12,171 @@ final class ProducibleRouteOrder {
 
     record Ranked<K>(Map<K, Integer> ordinals, Map<K, Set<K>> cycleMembers) {}
 
+    record RankedIndexed(int[] ordinals, int rankedCount) {}
+
+    /** Reusable read-only primary-input graph and SCC ids shared across stock-seeding modes. */
+    static final class StructuralIndex<K> {
+        private final PrimaryInputIndex<K> index;
+        private final int[] cycleComponentIds;
+        private final boolean hasCycles;
+        private Map<K, Set<K>> cycleMembers;
+
+        StructuralIndex(PrimaryInputIndex<K> index, int[] cycleComponentIds) {
+            this.index = index;
+            this.cycleComponentIds = cycleComponentIds;
+            boolean cyclic = false;
+            for (int cid : cycleComponentIds) {
+                if (cid >= 0) {
+                    cyclic = true;
+                    break;
+                }
+            }
+            this.hasCycles = cyclic;
+        }
+
+        PrimaryInputIndex<K> index() { return index; }
+
+        int[] cycleComponentIds() { return cycleComponentIds; }
+
+        boolean hasCycles() { return hasCycles; }
+
+        Map<K, Set<K>> cycleMembers() {
+            Map<K, Set<K>> cached = cycleMembers;
+            if (cached == null) {
+                cached = hasCycles ? index.cyclicMembershipFromIds(cycleComponentIds) : Map.of();
+                cycleMembers = cached;
+            }
+            return cached;
+        }
+    }
+
+    static <K> StructuralIndex<K> buildStructuralIndex(CraftGraph<K> graph, K target, Map<K, Integer> distances) {
+        var index = PrimaryInputIndex.build(graph, target, distances == null ? 0 : distances.size());
+        return buildStructuralIndex(index);
+    }
+
+    static <K> StructuralIndex<K> buildStructuralIndex(PrimaryInputIndex<K> index) {
+        return new StructuralIndex<>(index, index.cyclicComponentIds());
+    }
+
     static <K> Ranked<K> rankWithMembership(CraftGraph<K> graph, K target, Map<K, Integer> distances,
             boolean stockSeeded, BiPredicate<CraftPattern<K>, CraftInput<K>> dependency) {
-        var index = PrimaryInputIndex.build(graph, target);
-        var cycles = index.cyclicMembership();
-        return new Ranked<>(rank(graph, index, distances, stockSeeded, dependency), cycles);
+        return rankWithMembership(graph, buildStructuralIndex(graph, target, distances),
+                distances, stockSeeded, dependency);
+    }
+
+    static <K> Ranked<K> rankWithMembership(CraftGraph<K> graph, StructuralIndex<K> structural,
+            Map<K, Integer> distances, boolean stockSeeded,
+            BiPredicate<CraftPattern<K>, CraftInput<K>> dependency) {
+        return new Ranked<>(rank(graph, structural.index(), distances, stockSeeded, dependency),
+                structural.cycleMembers());
+    }
+
+    static <K> RankedIndexed rankIndexed(CraftGraph<K> graph, StructuralIndex<K> structural,
+            Map<K, Integer> distances, boolean stockSeeded,
+            BiPredicate<CraftPattern<K>, CraftInput<K>> dependency) {
+        return rankIndexed(graph, structural.index(), distances, stockSeeded, dependency);
     }
 
     static <K> Map<K, Integer> rank(CraftGraph<K> graph, K target, Map<K, Integer> distances,
             boolean stockSeeded, BiPredicate<CraftPattern<K>, CraftInput<K>> dependency) {
-        return rank(graph, PrimaryInputIndex.build(graph, target), distances, stockSeeded, dependency);
+        return rank(graph, PrimaryInputIndex.build(graph, target, distances == null ? 0 : distances.size()),
+                distances, stockSeeded, dependency);
     }
 
     private static <K> Map<K, Integer> rank(CraftGraph<K> graph, PrimaryInputIndex<K> index,
             Map<K, Integer> distances, boolean stockSeeded,
             BiPredicate<CraftPattern<K>, CraftInput<K>> dependency) {
+        RankedIndexed indexed = rankIndexed(graph, index, distances, stockSeeded, dependency);
+        int[] ordinals = indexed.ordinals();
         var keys = index.keys;
-        var patterns = index.patterns;
-        int n = keys.size(), m = patterns.size();
-        int[] output = index.output, pending = new int[m], starts = new int[m + 1];
-        int[] heads = new int[n + 1], stamps = new int[n], distance = new int[n];
-        var inputs = new IntBuffer();
-        for (int p = 0; p < m; p++) {
-            if ((p & 1023) == 0) PlanningCancellation.check();
-            var pattern = patterns.get(p);
-            starts[p] = inputs.size;
-            int slot = index.inputStarts[p];
-            var patternInputs = pattern.inputs();
-            for (int inputIndex = 0; inputIndex < patternInputs.size(); inputIndex++) {
-                var input = patternInputs.get(inputIndex);
-                int key = index.inputKeys[slot++];
-                if (!dependency.test(pattern, input)) continue;
-                // Multiple slots for the same material wait for one readiness event.
-                if (stamps[key] == p + 1) continue;
-                stamps[key] = p + 1;
-                inputs.add(key);
-                heads[key + 1]++;
-                pending[p]++;
+        var result = HashMap.<K, Integer>newHashMap(indexed.rankedCount());
+        for (int k = 0, n = ordinals.length; k < n; k++) {
+            int ord = ordinals[k];
+            if (ord >= 0) result.put(keys.get(k), ord);
+        }
+        return result;
+    }
+
+    private static <K> RankedIndexed rankIndexed(CraftGraph<K> graph, PrimaryInputIndex<K> index,
+            Map<K, Integer> distances, boolean stockSeeded,
+            BiPredicate<CraftPattern<K>, CraftInput<K>> dependency) {
+        var keys = index.keys;
+        int n = keys.size(), m = index.patternCount;
+        int[] output = index.output(), pending = new int[m], starts = new int[m + 1];
+        int[] heads = new int[n + 1], stamps = new int[n];
+        int[] inputData = new int[index.inputCount];
+        int inputSize = 0;
+        int p = 0;
+        for (int k = 0; k < n; k++) {
+            var routes = graph.patternsFor(keys.get(k));
+            for (int r = 0, rLen = routes.size(); r < rLen; r++, p++) {
+                if ((p & 1023) == 0) PlanningCancellation.check();
+                var pattern = routes.get(r);
+                starts[p] = inputSize;
+                int slot = index.inputStarts[p];
+                var patternInputs = pattern.inputs();
+                int mark = p + 1;
+                int depCount = 0;
+                for (int inputIndex = 0, iLen = patternInputs.size(); inputIndex < iLen; inputIndex++) {
+                    var input = patternInputs.get(inputIndex);
+                    int key = index.inputKeys[slot++];
+                    if (!dependency.test(pattern, input)) continue;
+                    // Multiple slots for the same material wait for one readiness event.
+                    if (stamps[key] == mark) continue;
+                    stamps[key] = mark;
+                    inputData[inputSize++] = key;
+                    heads[key + 1]++;
+                    depCount++;
+                }
+                pending[p] = depCount;
             }
         }
-        starts[m] = inputs.size;
-        for (int k = 0; k < n; k++) {
-            heads[k + 1] += heads[k];
-            distance[k] = distances.getOrDefault(keys.get(k), 0);
+        starts[m] = inputSize;
+        boolean hasDistances = distances != null && !distances.isEmpty();
+        int[] distance;
+        if (!hasDistances) {
+            distance = new int[n];
+            for (int k = 0; k < n; k++) heads[k + 1] += heads[k];
+        } else if (distances == index.distancesMapIfCreated()) {
+            distance = index.distances;
+            for (int k = 0; k < n; k++) heads[k + 1] += heads[k];
+        } else {
+            distance = new int[n];
+            for (int k = 0; k < n; k++) {
+                heads[k + 1] += heads[k];
+                Integer d = distances.get(keys.get(k));
+                if (d != null) distance[k] = d.intValue();
+            }
         }
-        int[] consumers = new int[inputs.size], fill = Arrays.copyOf(heads, n);
-        for (int p = 0; p < m; p++) {
-            if ((p & 4095) == 0) PlanningCancellation.check();
-            for (int at = starts[p]; at < starts[p + 1]; at++) consumers[fill[inputs.data[at]]++] = p;
+        int[] consumers = new int[inputSize], fill = Arrays.copyOf(heads, n);
+        for (int pat = 0; pat < m; pat++) {
+            if ((pat & 4095) == 0) PlanningCancellation.check();
+            for (int at = starts[pat], end = starts[pat + 1]; at < end; at++) consumers[fill[inputData[at]]++] = pat;
         }
-        var queue = new ReadyQueue(distance);
+        var queue = new ReadyQueue(n, distance);
         for (int k = 0; k < n; k++) {
             K key = keys.get(k);
             if (index.patternStarts[k] == index.patternStarts[k + 1])
                 queue.offer(k, stockSeeded && graph.stock(key) > 0 ? 0 : 2, 0);
             else if (stockSeeded && graph.stock(key) > 0) queue.offer(k, 1, 0);
         }
-        for (int p = 0; p < m; p++) if (pending[p] == 0) queue.offer(output[p], 0, 1);
-        var result = new HashMap<K, Integer>();
+        for (int pat = 0; pat < m; pat++) if (pending[pat] == 0) queue.offer(output[pat], 0, 1);
+        int[] ordinals = new int[n];
+        Arrays.fill(ordinals, -1);
+        int ordinal = 0;
         while (queue.size > 0) {
             PlanningCancellation.check();
             int key = queue.remove();
-            result.put(keys.get(key), result.size());
-            for (int at = heads[key]; at < heads[key + 1]; at++) {
-                int p = consumers[at];
-                if (queue.settled(output[p])) continue;
+            ordinals[key] = ordinal++;
+            for (int at = heads[key], end = heads[key + 1]; at < end; at++) {
+                int pat = consumers[at];
+                if (queue.settled(output[pat])) continue;
                 // Queue pops are monotone in (tier, level), so this is the latest dependency.
-                if (--pending[p] == 0) queue.offer(output[p], queue.tier[key], queue.level[key] + 1);
+                if (--pending[pat] == 0) queue.offer(output[pat], queue.tier[key], queue.level[key] + 1);
             }
         }
-        return result;
+        return new RankedIndexed(ordinals, ordinal);
     }
 
     /** Decreasing a pending key's label repairs its one heap position in place. */
@@ -89,8 +184,7 @@ final class ProducibleRouteOrder {
         final int[] heap, position, tier, level, distance;
         int size;
 
-        ReadyQueue(int[] distance) {
-            int n = distance.length;
+        ReadyQueue(int n, int[] distance) {
             this.distance = distance;
             heap = new int[n]; position = new int[n]; tier = new int[n]; level = new int[n];
             Arrays.fill(position, -1);
@@ -141,15 +235,6 @@ final class ProducibleRouteOrder {
             if (level[left] != level[right]) return level[left] < level[right];
             if (distance[left] != distance[right]) return distance[left] > distance[right];
             return left < right;
-        }
-    }
-
-    private static final class IntBuffer {
-        int[] data = new int[64];
-        int size;
-        void add(int value) {
-            if (size == data.length) data = Arrays.copyOf(data, Math.multiplyExact(size, 2));
-            data[size++] = value;
         }
     }
 }

@@ -17,6 +17,18 @@ public final class ThunderboltV2PlanningEngine implements CraftingPlanningEngine
             ThunderboltCore.MODID, "v2");
     public static final ThunderboltV2PlanningEngine INSTANCE = new ThunderboltV2PlanningEngine();
 
+    private static volatile V2LoopFallback.Factory loopFactory;
+
+    public static void registerLoopFallback(V2LoopFallback.Factory factory) {
+        loopFactory = java.util.Objects.requireNonNull(factory);
+    }
+
+    @Override
+    public @Nullable Object capture(IGrid grid, PlanningRequest request) {
+        var factory = loopFactory;
+        return factory == null ? null : factory.capture(grid, request);
+    }
+
     private ThunderboltV2PlanningEngine() {
     }
 
@@ -43,6 +55,7 @@ public final class ThunderboltV2PlanningEngine implements CraftingPlanningEngine
             PlanningRequest request,
             @Nullable Object capturedInput,
             PlanningAttemptContext context) {
-        return new FastPlannerEngineSession(request, new FastCraftingPlanner.CalculationSession());
+        return new FastPlannerEngineSession(request, new FastCraftingPlanner.CalculationSession(),
+                capturedInput instanceof V2LoopFallback fallback ? fallback : null);
     }
 }
