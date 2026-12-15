@@ -50,6 +50,10 @@ public final class CraftConfirmRequestGameTests {
             menu.replan();
             helper.assertTrue(fixture.amounts.equals(List.of(amount.longValueExact(), amount.longValueExact(), 7L, 7L)),
                     "native request inherited the previous extended amount");
+            helper.assertTrue(fixture.strategies.equals(List.of(
+                    CalculationStrategy.REPORT_MISSING_ITEMS, CalculationStrategy.REPORT_MISSING_ITEMS,
+                    CalculationStrategy.CRAFT_LESS, CalculationStrategy.CRAFT_LESS)),
+                    "replan changed the request strategy or retained the previous one");
             helper.assertTrue(!fixture.requests.thunderbolt$isExactRequest(), "long request selected an exact CPU");
         } finally {
             menu.removed(menu.getPlayer());
@@ -80,6 +84,7 @@ public final class CraftConfirmRequestGameTests {
     }
 
     private static final class Fixture {
+        final List<CalculationStrategy> strategies = new ArrayList<>();
         final List<Long> amounts = new ArrayList<>();
         final List<CompletableFuture<ICraftingPlan>> jobs = new ArrayList<>();
         final CraftConfirmMenu menu;
@@ -89,6 +94,7 @@ public final class CraftConfirmRequestGameTests {
             var service = proxy(ICraftingService.class, (p, method, args) -> {
                 if (method.getName().equals("beginCraftingCalculation")) {
                     amounts.add((long) args[3]);
+                    strategies.add((CalculationStrategy) args[4]);
                     CraftingAlgorithmCalculationStatus.select((ICraftingSimulationRequester) args[1],
                             CraftingPlanningEngines.VANILLA_ID);
                     var job = new CompletableFuture<ICraftingPlan>();
