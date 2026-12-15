@@ -1,3 +1,8 @@
+buildscript {
+    repositories { mavenCentral() }
+    dependencies { classpath 'org.ow2.asm:asm:9.9' }
+}
+
 plugins {
     id 'java-library'
     id 'maven-publish'
@@ -91,6 +96,7 @@ repositories {
 configurations {
     cpSatEmbedded
     eaepTestApi
+    nativeCompatTestApi
 }
 
 def prepareEaepTestApi = tasks.register('prepareEaepTestApi', Sync) {
@@ -99,6 +105,29 @@ def prepareEaepTestApi = tasks.register('prepareEaepTestApi', Sync) {
     into layout.buildDirectory.dir('test-api/extendedaeplus')
 }
 sourceSets.test.resources.srcDir prepareEaepTestApi
+
+def prepareNativeCompatTestApi = tasks.register('prepareNativeCompatTestApi', Sync) {
+    from({ configurations.nativeCompatTestApi.collect { zipTree(it) } })
+    include 'cn/dancingsnow/neoecoae/**/*.class', 'com/lowdragmc/**/*.class'
+    into layout.buildDirectory.dir('test-api/native-compat')
+    doLast {
+        fileTree(destinationDir).matching { include '**/*.class' }.files.each { classFile ->
+            def reader = new org.objectweb.asm.ClassReader(classFile.bytes)
+            def writer = new org.objectweb.asm.ClassWriter(reader, 0)
+            def visitor = new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9, writer) {
+                @Override
+                org.objectweb.asm.AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
+                    if (descriptor == 'Lnet/neoforged/fml/common/Mod;'
+                            || descriptor == 'Lnet/neoforged/fml/common/EventBusSubscriber;') return null
+                    return super.visitAnnotation(descriptor, visible)
+                }
+            }
+            reader.accept(visitor, 0)
+            classFile.bytes = writer.toByteArray()
+        }
+    }
+}
+sourceSets.test.resources.srcDir prepareNativeCompatTestApi
 
 def enableAe2DevRuntime = providers.gradleProperty('thunderboltEnableAe2DevRuntime')
         .getOrElse('false')
@@ -133,9 +162,12 @@ dependencies {
     compileOnly "maven.modrinth:glodium:t0p0CUPy"
     compileOnly "curse.maven:applied-flux-965012:8512902"
     compileOnly "maven.modrinth:neoecoae:sIcQtm3W"
-    testRuntimeOnly "maven.modrinth:neoecoae:sIcQtm3W"
-    testRuntimeOnly("com.lowdragmc.ldlib2:ldlib2-neoforge-26.1:26.1.2.51") {
-        transitive = false
+    if (minecraft_version == '26.3') {
+        nativeCompatTestApi("maven.modrinth:neoecoae:sIcQtm3W") { transitive = false }
+        nativeCompatTestApi("com.lowdragmc.ldlib2:ldlib2-neoforge-26.1:26.1.2.51") { transitive = false }
+    } else {
+        testRuntimeOnly "maven.modrinth:neoecoae:sIcQtm3W"
+        testRuntimeOnly("com.lowdragmc.ldlib2:ldlib2-neoforge-26.1:26.1.2.51") { transitive = false }
     }
     eaepTestApi("maven.modrinth:extendedae-plus:W9WXH7F7") { transitive = false }
 

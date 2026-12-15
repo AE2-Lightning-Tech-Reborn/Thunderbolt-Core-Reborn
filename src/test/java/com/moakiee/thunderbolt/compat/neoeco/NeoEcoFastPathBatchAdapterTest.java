@@ -30,9 +30,9 @@ class NeoEcoFastPathBatchAdapterTest extends com.moakiee.thunderbolt.test.Minecr
 
     @Test
     void sharedCatalystIsChargedAndReturnedOnceEvenWhenOnlyAPrefixFits() {
-        var base = AEItemKey.of(Items.WHITE_DYE);
+        var base = AEItemKey.of(Items.IRON_INGOT);
         var tool = AEItemKey.of(Items.STICK);
-        var dye = AEItemKey.of(Items.PINK_DYE);
+        var dye = AEItemKey.of(Items.GOLD_INGOT);
         record Input(AEKey key, long getMultiplier, boolean reusable) implements IPatternDetails.IInput {
             @Override public GenericStack[] getPossibleInputs() {
                 return new GenericStack[] { new GenericStack(key, 1) };

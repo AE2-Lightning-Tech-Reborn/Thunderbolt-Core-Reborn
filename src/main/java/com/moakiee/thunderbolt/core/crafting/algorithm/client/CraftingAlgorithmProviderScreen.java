@@ -104,7 +104,7 @@ public final class CraftingAlgorithmProviderScreen
 
     @Override
     public boolean keyPressed(net.minecraft.client.input.KeyEvent event) {
-        if (confirming && event.key() == org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE) {
+        if (confirming && event.isEscape()) {
             confirmLoop(false);
             return true;
         }
@@ -129,10 +129,15 @@ public final class CraftingAlgorithmProviderScreen
         seedLimit = widgets.addTextField("seedLimit");
         seedLimit.setBordered(false);
         seedLimit.setMaxLength(5);
-        seedLimit.setFilter(text -> text.isEmpty() || (text.matches("[1-9][0-9]{0,4}")
-                && Integer.parseInt(text) <= AutoLoopSettings.MAX));
         seedLimit.setResponder(text -> {
-            if (!syncing && !text.isEmpty()) menu.setSeedLimit(Integer.parseInt(text));
+            if (syncing || text.isEmpty()) return;
+            if (!text.matches("[1-9][0-9]{0,4}") || Integer.parseInt(text) > AutoLoopSettings.MAX) {
+                syncing = true;
+                seedLimit.setValue(Integer.toString(menu.seedLimit()));
+                syncing = false;
+                return;
+            }
+            menu.setSeedLimit(Integer.parseInt(text));
         });
         seedLimit.setTooltipMessage(List.of(loopText("limit_hint")));
         updateLoopControls();
