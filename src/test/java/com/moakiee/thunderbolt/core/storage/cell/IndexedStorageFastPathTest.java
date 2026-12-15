@@ -169,7 +169,7 @@ class IndexedStorageFastPathTest {
         assertEquals(8 + 32 / b.getType().getAmountPerByte(), inv.usedBytes());
         var updated = stack.get(DataComponents.CUSTOM_DATA).copyTag();
         assertEquals(1, updated.getIntOr("ae2lt:types", 0));
-        assertEquals(inv.usedBytes(), updated.getLong("ae2lt:bytes").orElseThrow());
+        assertEquals(inv.usedBytes(), updated.getLongOr("ae2lt:bytes", 0L));
         assertEquals(3, callbacks[0]);
     }
 
@@ -282,7 +282,7 @@ class IndexedStorageFastPathTest {
             if (accepted > 0) {
                 var summary = item.get(DataComponents.CUSTOM_DATA).copyTag();
                 assertEquals(totals.size(), summary.getIntOr("ae2lt:types", 0));
-                assertEquals(bytes.longValueExact(), summary.getLong("ae2lt:bytes").orElseThrow());
+                assertEquals(bytes.longValueExact(), summary.getLongOr("ae2lt:bytes", 0L));
             }
         }
         inv.insertBig(keys[0], BigInteger.ONE.shiftLeft(512), Actionable.MODULATE, SOURCE);

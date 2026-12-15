@@ -543,6 +543,9 @@ public final class IndexedStorage {
     // ══════════════════════════════════════════════════════════════════════
 
     public CompoundTag persist(@Nullable CompoundTag lastRoot, HolderLookup.Provider registries) {
+        // Amount-only saves encode no keys; only build the serialization context when a new
+        // key actually has to be encoded. The serializer instance is reused so an amount-only
+        // save allocates nothing.
         defaultSerializer.reset();
         return persist(lastRoot, defaultSerializer, registries);
     }
@@ -749,6 +752,8 @@ public final class IndexedStorage {
         CompoundTag toTag(AEKey key, HolderLookup.Provider registries);
     }
 
+
+
     // ══════════════════════════════════════════════════════════════════════
     //  Load
     // ══════════════════════════════════════════════════════════════════════
@@ -811,6 +816,7 @@ public final class IndexedStorage {
             lo[id] = id < pLo.length ? pLo[id] : 0L;
             hi[id] = id < pHi.length ? pHi[id] : 0L;
             serializedKey[id] = keyTag;
+            // The loaded list entry is the same immutable wrapper shape; reuse it verbatim.
             keyEntries[id] = entry;
             totalTypes++;
 

@@ -10,9 +10,10 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.saveddata.SavedData;
 import net.minecraft.world.level.saveddata.SavedDataType;
+import org.jetbrains.annotations.Nullable;
 
 import com.moakiee.thunderbolt.core.LegacySavedDataReader;
-import org.jetbrains.annotations.Nullable;
+import com.moakiee.thunderbolt.core.storage.cell.IndexedStorage;
 
 /** Internal world persistence behind the public indexed-cell registry. */
 public final class IndexedCellStorageSavedData extends SavedData {
@@ -25,7 +26,10 @@ public final class IndexedCellStorageSavedData extends SavedData {
 
     record StorageKey(Identifier type, UUID id) {}
 
+    // Transfers resolve the world payload on every modification; cache the per-server instance
+    // so the hot path does not walk the overworld DataStorage and its string-keyed map each time.
     private record Cached(MinecraftServer server, IndexedCellStorageSavedData data) {}
+
     private static volatile @Nullable Cached cached;
 
     private final Map<StorageKey, CompoundTag> cells = new HashMap<>();
@@ -42,9 +46,7 @@ public final class IndexedCellStorageSavedData extends SavedData {
         var type = new SavedDataType<>(
                 Identifier.fromNamespaceAndPath("thunderbolt", "indexed_cells"),
                 IndexedCellStorageSavedData::new,
-                CompoundTag.CODEC.xmap(
-                        tag -> load(tag, registries),
-                        data -> data.snapshotForWrite(registries)));
+                codec(registries));
         var data = storage.get(type);
         if (data == null) {
             var old = LegacySavedDataReader.read(server, DATA_NAME);
@@ -54,6 +56,10 @@ public final class IndexedCellStorageSavedData extends SavedData {
         data.migrateLegacyIfNeeded(server);
         cached = new Cached(server, data);
         return data;
+    }
+
+    static com.mojang.serialization.Codec<IndexedCellStorageSavedData> codec(HolderLookup.Provider registries) {
+        return CompoundTag.CODEC.xmap(tag -> load(tag, registries), data -> data.snapshotForWrite(registries));
     }
 
     public static @Nullable IndexedCellStorageSavedData getOrNull() {

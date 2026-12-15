@@ -36,6 +36,7 @@
     "ae2.storage.DriveBigStorageMixin"
   ],
   "client": [
+    "ae2.client.WidgetContainerAccessor",
     "ae2.client.CraftConfirmScreenMixin",
     "ae2.client.ExactCraftConfirmTableMixin",
     "ae2.client.CPUSelectionListStorageMixin",

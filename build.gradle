@@ -81,11 +81,24 @@ repositories {
             includeGroup "curse.maven"
         }
     }
+    maven {
+        name = 'LDLib2'
+        url = 'https://maven.firstdarkdev.xyz/snapshots'
+        content { includeGroup 'com.lowdragmc.ldlib2' }
+    }
 }
 
 configurations {
     cpSatEmbedded
+    eaepTestApi
 }
+
+def prepareEaepTestApi = tasks.register('prepareEaepTestApi', Sync) {
+    from({ configurations.eaepTestApi.collect { zipTree(it) } })
+    include 'com/extendedae_plus/api/crafting/ScaledMolecularAssemblerPattern*.class'
+    into layout.buildDirectory.dir('test-api/extendedaeplus')
+}
+sourceSets.test.resources.srcDir prepareEaepTestApi
 
 def enableAe2DevRuntime = providers.gradleProperty('thunderboltEnableAe2DevRuntime')
         .getOrElse('false')
@@ -119,6 +132,12 @@ dependencies {
     compileOnly "maven.modrinth:extended-ae:KpNzac5y"
     compileOnly "maven.modrinth:glodium:t0p0CUPy"
     compileOnly "curse.maven:applied-flux-965012:8512902"
+    compileOnly "maven.modrinth:neoecoae:sIcQtm3W"
+    testRuntimeOnly "maven.modrinth:neoecoae:sIcQtm3W"
+    testRuntimeOnly("com.lowdragmc.ldlib2:ldlib2-neoforge-26.1:26.1.2.51") {
+        transitive = false
+    }
+    eaepTestApi("maven.modrinth:extendedae-plus:W9WXH7F7") { transitive = false }
 
     // Unit tests for the pure planner core (no Minecraft/AE2 needed).
     testImplementation platform("org.junit:junit-bom:5.10.2")
@@ -142,12 +161,13 @@ sourceSets.test.runtimeClasspath += sourceSets.main.runtimeClasspath
 test {
     useJUnitPlatform()
     def fmlClasses = [
-            'IndexedCellConservationStressTest', 'IndexedStorageFastPathTest', 'SmallExactTransferTest',
             'AEFluidKeyComponentPatchTest', 'AEItemKeyComponentPatchTest',
             'AppliedEModuleBatchSupportTest', 'BigIndexedStorageTest',
             'EjectCapabilityRegistryContractTest', 'ExtendedAePlusSuperMatrixBatchBridgeTest',
             'FastCraftingPlannerDurabilityEligibilityTest', 'PlannedInputDispatchTest',
-            'UselessBatchAdapterTest', 'UselessScaledBatchAdapterTest', 'NeoEcoFastPathCompatTest'
+            'UselessBatchAdapterTest', 'UselessScaledBatchAdapterTest', 'UselessHybridBatchAdapterTest',
+            'ControllerChannelSupplyTest', 'NeoEcoFastPathBatchAdapterTest', 'NeoEcoFastPathCompatTest',
+            'IndexedCellConservationStressTest', 'IndexedStorageFastPathTest', 'SmallExactTransferTest'
     ]
     if (providers.gradleProperty('thunderboltFmlTests').map { it.toBoolean() }.getOrElse(false)) {
         fmlClasses.each { include "**/${it}*.class" }
@@ -198,7 +218,7 @@ publishing {
     publications {
         register('mavenJava', MavenPublication) {
             from components.java
-            artifactId = mod_id
+            artifactId = maven_artifact_id
         }
     }
     repositories {

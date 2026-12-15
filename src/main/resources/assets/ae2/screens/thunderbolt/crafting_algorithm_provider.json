@@ -1,9 +1,11 @@
 {
   "$schema": "../schema.json",
-  "includes": ["../common/common.json"],
+  "includes": [
+    "../common/common.json"
+  ],
   "generatedBackground": {
-    "width": 200,
-    "height": 106
+    "width": 218,
+    "height": 149
   },
   "text": {
     "dialog_title": {
@@ -12,62 +14,82 @@
         "top": 6
       }
     },
-    "algorithm_label": {
-      "text": {
-        "translate": "gui.thunderbolt.algorithm_provider.algorithm"
-      },
-      "color": "MUTED_TEXT_COLOR",
-      "position": {
-        "left": 8,
-        "top": 23
-      }
-    },
     "availability": {
       "color": "MUTED_TEXT_COLOR",
-      "align": "CENTER",
+      "align": "LEFT",
       "position": {
-        "left": 100,
-        "top": 63
+        "left": 10,
+        "top": 49
       }
     },
     "algorithm_priority": {
-      "align": "CENTER",
+      "align": "LEFT",
       "position": {
-        "left": 100,
-        "top": 75
+        "left": 10,
+        "top": 62
       }
     },
     "player_priority": {
-      "align": "CENTER",
+      "align": "LEFT",
       "position": {
-        "left": 100,
-        "top": 87
+        "left": 10,
+        "top": 75
       }
     }
   },
   "widgets": {
     "previousAlgorithm": {
-      "left": 8,
-      "top": 35,
+      "left": 9,
+      "top": 22,
       "width": 20,
       "height": 20
     },
     "nextAlgorithm": {
-      "left": 172,
-      "top": 35,
+      "left": 189,
+      "top": 22,
       "width": 20,
       "height": 20
     },
     "back": {
-      "left": 176,
+      "left": 194,
       "top": -5,
       "width": 20,
       "height": 20
     },
     "openPriority": {
-      "left": 154,
+      "left": 172,
       "top": -5,
       "width": 20,
+      "height": 20
+    },
+    "autoLoop": {
+      "left": 190,
+      "top": 95,
+      "width": 18,
+      "height": 18
+    },
+    "seedMode": {
+      "left": 146,
+      "top": 119,
+      "width": 62,
+      "height": 18
+    },
+    "seedLimit": {
+      "left": 96,
+      "top": 122,
+      "width": 46,
+      "height": 12
+    },
+    "confirmAutoLoop": {
+      "left": 10,
+      "top": 118,
+      "width": 114,
+      "height": 20
+    },
+    "cancelAutoLoop": {
+      "left": 128,
+      "top": 118,
+      "width": 80,
       "height": 20
     }
   }

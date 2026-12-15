@@ -28,9 +28,6 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.level.material.Fluids;
-import net.minecraft.util.datafix.DataFixers;
-import net.minecraft.world.level.saveddata.SavedDataType;
-import net.minecraft.world.level.storage.SavedDataStorage;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -39,7 +36,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Conservation oracle independent of the cell's projections, indices, and persistence format.
- * These are deterministic stress tests, not timing assertions or an in-game integration test.
+ * Fixed seeds cover transfers, reloads, and snapshots queued through the native save pipeline.
  */
 class IndexedCellConservationStressTest {
     private static final BigInteger ZERO = BigInteger.ZERO;
@@ -197,25 +194,25 @@ class IndexedCellConservationStressTest {
             expected.put(key, amount);
         }
         var savedLedgers = new java.util.ArrayList<Map<AEKey, BigInteger>>();
-        var lookup = registries();
-        var codec = CompoundTag.CODEC.xmap(tag -> new IndexedCellStorageSavedData(),
-                value -> value.snapshotForWrite(lookup));
-        var latest = new SavedDataType<>(Identifier.parse("test:latest"), IndexedCellStorageSavedData::new, codec);
-        // Queue native SavedData writes without awaiting them between generations.
-        var pending = new java.util.ArrayList<java.util.concurrent.CompletableFuture<?>>();
-        try (var files = new SavedDataStorage(null, directory, DataFixers.getDataFixer(), lookup)) {
+        var releaseWorker = new java.util.concurrent.CompletableFuture<Void>();
+        var writers = new java.util.ArrayList<net.minecraft.world.level.storage.SavedDataStorage>();
+        var pendingWrites = new java.util.ArrayList<java.util.concurrent.CompletableFuture<?>>();
+        var latest = queuedWriter(directory, releaseWorker);
+        writers.add(latest);
+        var latestType = nativeType("latest");
+        latest.set(latestType, data);
+        // Force every save to overlap subsequent mutations, rather than hoping compression is slow.
+        try {
             for (int generation = 0; generation < generations; generation++) {
                 data.markStorageDirty(type, id, store);
-                var current = new SavedDataType<>(Identifier.parse("test:generation-" + generation),
-                        IndexedCellStorageSavedData::new, codec);
-                var generationFiles = new SavedDataStorage(null, directory, DataFixers.getDataFixer(), lookup);
-                generationFiles.set(current, data);
-                pending.add(generationFiles.scheduleSave());
+                var writer = queuedWriter(directory, releaseWorker);
+                writers.add(writer);
+                writer.set(nativeType("generation-" + generation), data);
+                pendingWrites.add(writer.scheduleSave());
                 savedLedgers.add(Map.copyOf(expected));
                 // Queue the same target repeatedly as well: final file must be the final generation.
                 data.setDirty();
-                files.set(latest, data);
-                files.scheduleSave();
+                pendingWrites.add(latest.scheduleSave());
                 assertFalse(data.isDirty());
                 if (generation == 2) {
                     // Delete more than two thirds to force deferred compaction.
@@ -238,14 +235,34 @@ class IndexedCellConservationStressTest {
                     }
                 }
             }
+        } finally {
+            releaseWorker.complete(null);
+            java.util.concurrent.CompletableFuture.allOf(
+                    pendingWrites.toArray(java.util.concurrent.CompletableFuture[]::new)).join();
+            for (var writer : writers) writer.close();
         }
-        java.util.concurrent.CompletableFuture.allOf(pending.toArray(java.util.concurrent.CompletableFuture[]::new)).join();
         for (int generation = 0; generation < generations; generation++) {
-            assertFileLedger(directory.resolve("test/generation-" + generation + ".dat"), type, id, savedLedgers.get(generation));
+            assertFileLedger(directory.resolve("thunderbolt_test/generation-" + generation + ".dat"), type, id, savedLedgers.get(generation));
         }
-        assertFileLedger(directory.resolve("test/latest.dat"), type, id, savedLedgers.getLast());
+        assertFileLedger(directory.resolve("thunderbolt_test/latest.dat"), type, id, savedLedgers.getLast());
         System.out.printf("CELL_FILE_STRESS keys=%d generations=%d orderedWrites=%d%n",
                 keyCount, generations, generations * 2);
+    }
+
+    private static net.minecraft.world.level.saveddata.SavedDataType<IndexedCellStorageSavedData> nativeType(String name) {
+        return new net.minecraft.world.level.saveddata.SavedDataType<>(
+                net.minecraft.resources.Identifier.fromNamespaceAndPath("thunderbolt_test", name),
+                IndexedCellStorageSavedData::new, IndexedCellStorageSavedData.codec(registries()));
+    }
+
+    private static net.minecraft.world.level.storage.SavedDataStorage queuedWriter(
+            Path directory, java.util.concurrent.CompletableFuture<Void> release) throws Exception {
+        var writer = new net.minecraft.world.level.storage.SavedDataStorage(
+                null, directory, net.minecraft.util.datafix.DataFixers.getDataFixer(), registries());
+        var pending = net.minecraft.world.level.storage.SavedDataStorage.class.getDeclaredField("pendingWriteFuture");
+        pending.setAccessible(true);
+        pending.set(writer, release);
+        return writer;
     }
 
     private static void assertFileLedger(Path path, Identifier type, UUID id,

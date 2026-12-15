@@ -25,8 +25,7 @@ class ExtendedAePlusSuperMatrixBatchBridgeTest extends com.moakiee.thunderbolt.t
 
     @Test
     void realScaledPatternPreservesNestedCopiesAndPropagatesSubmissionFailure() throws Exception {
-        org.junit.jupiter.api.Assumptions.assumeTrue(ExtendedAePlusSuperMatrixBatchBridge.isAvailable(),
-                "Optional EAEP artifact not supplied");
+        org.junit.jupiter.api.Assertions.assertTrue(ExtendedAePlusSuperMatrixBatchBridge.isAvailable());
         var pattern = (appeng.blockentity.crafting.IMolecularAssemblerSupportedPattern) java.lang.reflect.Proxy.newProxyInstance(
                 getClass().getClassLoader(), new Class<?>[] { appeng.blockentity.crafting.IMolecularAssemblerSupportedPattern.class },
                 (p, method, args) -> switch (method.getName()) {

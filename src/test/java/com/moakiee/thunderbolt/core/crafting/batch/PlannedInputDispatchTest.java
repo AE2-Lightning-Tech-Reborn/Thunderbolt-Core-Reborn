@@ -339,29 +339,38 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
     }
 
     @Test
-    void persistedMixedAllocationStillProtectsItsSiblingAfterReload() {
-        // This is an FML test: round-trip registered keys instead of replacing AE2's global registry.
-        var first = appeng.api.stacks.AEItemKey.of(net.minecraft.world.item.Items.IRON_INGOT);
-        var second = appeng.api.stacks.AEItemKey.of(net.minecraft.world.item.Items.GOLD_INGOT);
+    void persistedMixedAllocationStillProtectsItsSiblingAfterReload() throws Exception {
+        var a = persistedVariant("a");
+        var b = persistedVariant("b");
         var lookups = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
                 net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
-        var source = pattern(input(3, second, first));
-        var planned = new PlannedInputPattern(source, List.of(Map.of(first, 1L, second, 2L)));
+        var source = pattern(input(3, b, a));
+        var planned = new PlannedInputPattern(source, List.of(Map.of(a, 1L, b, 2L)));
         var tag = new CompoundTag();
         planned.writeToTag(tag, lookups);
         var restored = (PlannedInputPattern) PlannedInputPattern.readFromTag(source, tag, lookups);
         assertEquals(planned.allocations(), restored.allocations());
         var inventory = new ListCraftingInventory(key -> {});
-        inventory.insert(first, 4, Actionable.MODULATE);
-        inventory.insert(second, 10, Actionable.MODULATE);
+        inventory.insert(a, 4, Actionable.MODULATE);
+        inventory.insert(b, 10, Actionable.MODULATE);
         var result = ParallelBatchCpuHelper.bulkExtract(restored, inventory, 4, false, Map.of(), null);
         assertNotNull(result);
-        assertEquals(4, result.scaledInputs[0].get(first));
-        assertEquals(8, result.scaledInputs[0].get(second));
-        assertEquals(2, held(inventory, second));
+        assertEquals(4, result.scaledInputs[0].get(a));
+        assertEquals(8, result.scaledInputs[0].get(b));
+        assertEquals(2, held(inventory, b));
         var invalid = tag.copy();
         invalid.putString(PlannedInputPattern.NBT_INPUTS, "invalid");
-        assertThrows(IllegalArgumentException.class, () -> PlannedInputPattern.readFromTag(source, invalid, lookups));
+        assertThrows(IllegalArgumentException.class,
+                () -> PlannedInputPattern.readFromTag(source, invalid, lookups));
+    }
+
+    private static AEItemKey persistedVariant(String variant) {
+        var stack = new ItemStack(net.minecraft.world.item.Items.STONE);
+        var data = new CompoundTag();
+        data.putString("variant", variant);
+        stack.set(net.minecraft.core.component.DataComponents.CUSTOM_DATA,
+                net.minecraft.world.item.component.CustomData.of(data));
+        return AEItemKey.of(stack);
     }
 
     private static ListCraftingInventory inventory(long a, long b) {
