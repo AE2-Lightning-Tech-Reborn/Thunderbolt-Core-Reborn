@@ -37,6 +37,47 @@ class NeoEcoFastPathBatchAdapterTest {
     }
 
     @Test
+    void sharedCatalystIsChargedAndReturnedOnceEvenWhenOnlyAPrefixFits() {
+        var base = AEItemKey.of(Items.WHITE_DYE);
+        var tool = AEItemKey.of(Items.STICK);
+        var dye = AEItemKey.of(Items.PINK_DYE);
+        record Input(AEKey key, long getMultiplier, boolean reusable) implements IPatternDetails.IInput {
+            @Override public GenericStack[] getPossibleInputs() {
+                return new GenericStack[] { new GenericStack(key, 1) };
+            }
+            @Override public boolean isValid(AEKey candidate, Level level) { return key.equals(candidate); }
+            @Override public AEKey getRemainingKey(AEKey candidate) { return reusable ? key : null; }
+        }
+        var pattern = new IPatternDetails() {
+            @Override public AEItemKey getDefinition() { return null; }
+            @Override public IInput[] getInputs() {
+                return new IInput[] { new Input(base, 4, false), new Input(tool, 1, true) };
+            }
+            @Override public List<GenericStack> getOutputs() { return List.of(new GenericStack(dye, 4)); }
+        };
+        var inventory = new ListCraftingInventory(key -> {});
+        inventory.list.add(base, 40);
+        inventory.list.add(tool, 1);
+        var endpoint = new NeoEcoFastPathBatchAdapter().resolve(new NativeProvider());
+        assertTrue(endpoint.supportsSharedBatchInputs());
+        var result = ParallelBatchCpuHelper.bulkExtract(pattern, inventory, 10, true, Map.of(), null);
+        assertEquals(10, result.actualCopies);
+        var allocation = NeoEcoFastPathBatchAdapter.SharedAllocation.from(
+                pattern, ParallelBatchCpuHelper.cloneSingleCopy(result));
+        assertEquals(40, allocation.inputs(10).get(base));
+        assertEquals(1, allocation.inputs(10).get(tool));
+        var singleTool = new GenericStack(tool, 1);
+        var prefix = List.of(singleTool, new GenericStack(base, 12));
+        assertTrue(allocation.matches(3, prefix, List.of(singleTool)));
+        assertFalse(allocation.matches(3, prefix, List.of(new GenericStack(tool, 3))));
+        assertFalse(allocation.matches(3, List.of(new GenericStack(base, 12)), List.of(singleTool)));
+        ParallelBatchCpuHelper.markDispatched(result, 3);
+        ParallelBatchCpuHelper.reinject(result, 7, inventory);
+        assertEquals(28, inventory.list.get(base));
+        assertEquals(0, inventory.list.get(tool));
+    }
+
+    @Test
     void persistentEndpointResetsOnlyItsTickLocalFallback() {
         var resolver = new NeoEcoFastPathBatchAdapter();
         assertTrue(resolver.cacheResolutionAcrossTicks());
