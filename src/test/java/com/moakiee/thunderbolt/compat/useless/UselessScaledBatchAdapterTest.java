@@ -15,7 +15,7 @@ import org.junit.jupiter.api.Test;
 
 class UselessScaledBatchAdapterTest extends com.moakiee.thunderbolt.test.MinecraftComponentsTestBase {
     static {
-        LoadingModList.of(java.util.List.of(), java.util.List.of(), java.util.List.of(), java.util.List.of(), java.util.List.of(), java.util.Map.of());
+        LoadingModList.of(List.of(), List.of(), List.of(), List.of(), List.of(), Map.of());
         SharedConstants.tryDetectVersion(); Bootstrap.bootStrap();
     }
     @Test void nestedMultiplierPartialAcceptanceAndBorrowedInputs() throws Exception {

@@ -165,7 +165,7 @@ test {
             'AppliedEModuleBatchSupportTest', 'BigIndexedStorageTest',
             'EjectCapabilityRegistryContractTest', 'ExtendedAePlusSuperMatrixBatchBridgeTest',
             'FastCraftingPlannerDurabilityEligibilityTest', 'PlannedInputDispatchTest',
-            'UselessBatchAdapterTest', 'UselessScaledBatchAdapterTest',
+            'UselessBatchAdapterTest', 'UselessScaledBatchAdapterTest', 'UselessHybridBatchAdapterTest',
             'ControllerChannelSupplyTest', 'NeoEcoFastPathBatchAdapterTest', 'NeoEcoFastPathCompatTest',
             'IndexedCellConservationStressTest', 'IndexedStorageFastPathTest', 'SmallExactTransferTest'
     ]
