@@ -8,6 +8,7 @@ import java.util.*;
 final class BigExecutionRecovery {
     private static final BigInteger ZERO = BigInteger.ZERO;
     private static final BigInteger ONE = BigInteger.ONE;
+    private static final int[] MIXED_BATCHES = {2, 3, 4, 6, 8, 12, 16, 24, 32};
     private static final int MAX_SEED_ROUTE_KEYS = 256;
     private static final int MAX_TEMPLATE_STEPS = 200_000;
 
@@ -39,7 +40,31 @@ final class BigExecutionRecovery {
             var unitQuota = recoverScaledBatch(graph, target, amount, stock, 1L, false);
             if (unitQuota.isPresent()) return unitQuota;
         }
+        // Output LCM misses stock ratios (e.g. two one-output recipes must alternate).
+        // Bound retries by graph size as well as elapsed time, independently of order magnitude.
+        if (hasSmallChoice(graph)) {
+            for (int batch : MIXED_BATCHES) {
+                if (batch == inferredBatch) continue;
+                if (System.nanoTime() - started >= 2_000_000_000L
+                        || PlanningCancellation.remainingNanos(100_000_000L) < 100_000_000L) break;
+                var mixed = recoverScaledBatch(graph, target, amount, stock, batch, false);
+                if (mixed.isPresent()) return mixed;
+            }
+        }
         return Optional.empty();
+    }
+
+    private static <K> boolean hasSmallChoice(CraftGraph<K> graph) {
+        if (graph.outputKeys().size() > 256) return false;
+        int patterns = 0;
+        boolean choice = false;
+        for (var key : graph.outputKeys()) {
+            int count = graph.patternsFor(key).size();
+            if (count > 512 - patterns) return false;
+            patterns += count;
+            choice |= count > 1;
+        }
+        return choice;
     }
 
     static <K> Optional<BigCraftingPlanner.Result<K>> fromTemplate(

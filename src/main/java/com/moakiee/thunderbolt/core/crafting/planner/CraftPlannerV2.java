@@ -1,7 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static com.moakiee.thunderbolt.core.crafting.planner.LazyDiagnosticUnitCosts.diagnosticRouteWithShared;
-import static com.moakiee.thunderbolt.core.crafting.planner.PlannerGraphHelpers.compareGraded;
+import static com.moakiee.thunderbolt.core.crafting.planner.PlanSelection.betterPlan;
 import static com.moakiee.thunderbolt.core.crafting.planner.PlannerGraphHelpers.shortestInputDistances;
 import static com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.lookupId;
 
@@ -764,12 +764,7 @@ public final class CraftPlannerV2<K> {
         var result = OptionalPlanningStages.planDetailed(graph, target, amount, visitCap,
                 searchWorkBudget, reachableWork, session);
         if (result.plan().feasible()) session.releaseUnusedEntryIndex();
-        // Repriced policies can discard useful partial stock. Preserve the established search's
-        // incumbent and compare the independent ordinary witness only after its optimization ends.
-        var fallback = session.primaryFallback;
-        if (fallback != null && FeasibleConsumptionOptimizer.improves(result.plan(), fallback))
-            return new PlanningResult<>(fallback, result.diagnostics());
-        return result;
+        return PlanSelection.finish(result, session.primaryFallback);
     }
 
     static <K> PlanningResult<K> planCore(
@@ -1026,21 +1021,13 @@ public final class CraftPlannerV2<K> {
         // additional DAG family, but must not replace directions the old traversal could execute.
         for (boolean explicitCuts : new boolean[] {false, true}) {
             if (cycleAnalysis == null) break;
-            Deque<List<K>> frontier = new ArrayDeque<>();
-            Set<List<K>> seenOrientations = new HashSet<>();
-            seenOrientations.add(firstOrientation);
-            orientationCutoff |= enqueueOrientations(
-                    frontier, seenOrientations, firstOrientation,
-                    firstPlanner.orientationRoots(first, cycleAnalysis, target, explicitCuts), cycleAnalysis,
-                    explicitCuts);
-            if (!explicitCuts) {
-                List<K> combined = firstPlanner.combinedOrientationRoots(first, cycleAnalysis, target);
-                if (!combined.isEmpty() && seenOrientations.add(combined)) frontier.addFirst(combined);
-            }
-
+            var frontier = new CycleOrientationFrontier<>(graph, target, objectiveDistances,
+                    cycleAnalysis, explicitCuts);
+            orientationCutoff |= frontier.expand(firstOrientation, first,
+                    firstPlanner.preparedGraph, firstPlanner.cutOutputs);
             diagnostics.recordFrontierSize(frontier.size());
 
-            while (!frontier.isEmpty()) {
+            while (frontier.size() > 0) {
                 if (orientationAttempts >= MAX_CONVERSION_ORIENTATION_RETRIES) {
                     diagnostics.recordSearchCutoff();
                     return finish(firstPlanner.guaranteeReplenishment(
@@ -1092,10 +1079,8 @@ public final class CraftPlannerV2<K> {
                 bestIncomplete = betterPlan(bestIncomplete, candidate, objectiveDistances);
                 // Keep this attempt's other component choices while repairing its remaining shortfall.
                 // Every combination is replayed from the original stock; plans are never spliced.
-                orientationCutoff |= enqueueOrientations(
-                        frontier, seenOrientations, orientation,
-                        planner.orientationRoots(candidate, cycleAnalysis, target, explicitCuts), cycleAnalysis,
-                        explicitCuts);
+                orientationCutoff |= frontier.expand(orientation, candidate,
+                        planner.preparedGraph, planner.cutOutputs);
                 diagnostics.recordFrontierSize(frontier.size());
             }
         }
@@ -1373,168 +1358,6 @@ public final class CraftPlannerV2<K> {
                 1, charge, probeSession).plan();
     }
 
-    /** One hint per affected conversion SCC, replayed together against the original stock. */
-    private List<K> combinedOrientationRoots(CraftPlan<K> plan, CycleAnalysis<K> cycles, K target) {
-        var selected = new ArrayList<K>();
-        var covered = new HashSet<K>();
-        for (K root : orientationRoots(plan, cycles, target, false, Integer.MAX_VALUE)) {
-            if (covered.contains(root) || !cycles.mayReorient(root)) continue;
-            selected.add(root);
-            covered.addAll(cycles.membersOf(root));
-        }
-        // Tiny combinations already fit the existing search. A single additional candidate avoids
-        // spending one whole-plan retry per independent component on larger graphs.
-        return selected.size() >= 3 ? List.copyOf(selected) : List.of();
-    }
-
-    /** At most one more than the retry limit, so omitted directions remain an explicit cutoff. */
-    private List<K> orientationRoots(CraftPlan<K> plan, CycleAnalysis<K> cycleAnalysis, K target,
-                                     boolean explicitCuts) {
-        return orientationRoots(plan, cycleAnalysis, target, explicitCuts, MAX_CONVERSION_ORIENTATION_RETRIES);
-    }
-
-    private List<K> orientationRoots(CraftPlan<K> plan, CycleAnalysis<K> cycleAnalysis, K target,
-                                     boolean explicitCuts, int rootLimit) {
-        // The DFS cut position inside a cycle depends on sibling arrival order, so a bad cut can
-        // surface its shortfall on ANOTHER member of the same cycle instead of on the recorded
-        // cut output. Attribute missing at member granularity and try the most-starved
-        // orientation first, so the bounded retries go to the cuts that actually hurt.
-        List<Map.Entry<K, Long>> reorientCandidates = new ArrayList<>();
-        Map<K, Long> causalMissing = new HashMap<>(plan.missing());
-        // A cut may force an otherwise unnecessary raw route. Its deficit then lives outside the
-        // SCC (D -> E), so retain the selected route's causal chain back to the cut output E.
-        for (int i = preparedGraph.order.size() - 1; i >= 0; i--) {
-            K output = preparedGraph.order.get(i);
-            long shortfall = causalMissing.getOrDefault(output, 0L);
-            var routes = patternsByOutput.getOrDefault(output, List.of());
-            for (int p = 0; p < routes.size(); p++) {
-                var pattern = routes.get(p);
-                if (plan.firings().getOrDefault(pattern, 0L) <= 0L) continue;
-                var inputs = pattern.inputs();
-                for (int slot = 0; slot < inputs.size(); slot++) {
-                    var input = inputs.get(slot);
-                    shortfall = Sat.add(shortfall, causalMissing.getOrDefault(input.key(), 0L));
-                }
-            }
-            if (shortfall > 0L) causalMissing.put(output, shortfall);
-        }
-        Map<K, Long> missingByCycleMember = new HashMap<>();
-        for (K cutOutput : cutOutputs) {
-            Long attributedMissing = missingByCycleMember.get(cutOutput);
-            if (attributedMissing == null) {
-                Set<K> members = cycleAnalysis.membersOf(cutOutput);
-                attributedMissing = causalMissing.getOrDefault(cutOutput, 0L);
-                for (K member : members) {
-                    if (!member.equals(cutOutput)) {
-                        attributedMissing = Sat.add(
-                                attributedMissing, causalMissing.getOrDefault(member, 0L));
-                    }
-                }
-                // Many cut recipes can share one complex SCC. Attribute its deficit once,
-                // instead of rescanning every member for each cut (quadratic in SCC size).
-                for (K member : members) missingByCycleMember.put(member, attributedMissing);
-                missingByCycleMember.put(cutOutput, attributedMissing);
-            }
-            if (attributedMissing > 0) {
-                reorientCandidates.add(Map.entry(cutOutput, attributedMissing));
-            }
-        }
-        // A cut can force a competing acyclic recipe and move the entire deficit outside its SCC.
-        // No selected-input attribution then reaches the cut, although repairing it frees that raw
-        // route. Probe the structural cuts when this happens, under the same shared retry budget.
-        if (reorientCandidates.isEmpty()) {
-            for (K output : preparedGraph.order) {
-                if (cutOutputs.contains(output)) reorientCandidates.add(Map.entry(output, 0L));
-            }
-        }
-        reorientCandidates.sort((left, right) -> Long.compare(right.getValue(), left.getValue()));
-        Set<K> orientationRoots = new LinkedHashSet<>();
-        Set<K> affectedCycleMembers = new HashSet<>();
-        for (Map.Entry<K, Long> candidate : reorientCandidates) {
-            K cutOutput = candidate.getKey();
-            if (!affectedCycleMembers.contains(cutOutput)) {
-                affectedCycleMembers.addAll(cycleAnalysis.membersOf(cutOutput));
-            }
-        }
-
-        if (!explicitCuts) {
-            for (Map.Entry<K, Long> candidate : reorientCandidates) {
-                if (orientationRoots.size() > rootLimit) break;
-                if (cycleAnalysis.mayReorient(candidate.getKey())) orientationRoots.add(candidate.getKey());
-            }
-        }
-        // A legacy DFS root cuts its descendants; an explicit cut removes incoming producers at
-        // the root itself. Retain the former's input hints and the latter's stocked-boundary hints.
-        List<K> stockedOrder = new ArrayList<>(preparedGraph.order);
-        if (explicitCuts) stockedOrder.sort(java.util.Comparator.comparingInt(
-                (K key) -> -objectiveDistances.getOrDefault(key, 0)));
-        for (K stocked : stockedOrder) {
-            if (orientationRoots.size() > rootLimit) break;
-            if (!affectedCycleMembers.contains(stocked) || graph.stock(stocked) <= 0L) continue;
-            if (explicitCuts) orientationRoots.add(stocked);
-            else for (CraftPattern<K> pattern : graph.patternsFor(stocked)) {
-                for (CraftInput<K> input : pattern.inputs()) {
-                    if (orientationRoots.size() > rootLimit) break;
-                    if (!input.returned() && input.remainder() == null
-                            && cycleAnalysis.membersOf(stocked).contains(input.key())
-                            && !input.key().equals(target)) orientationRoots.add(input.key());
-                }
-            }
-        }
-        if (explicitCuts) {
-            for (Map.Entry<K, Long> candidate : reorientCandidates) {
-                if (orientationRoots.size() > rootLimit) break;
-                if (affectedCycleMembers.contains(candidate.getKey())) orientationRoots.add(candidate.getKey());
-            }
-        }
-        // The useful cut need not already have stock: an acyclic external producer can supply it.
-        for (K member : preparedGraph.order) {
-            if (orientationRoots.size() > rootLimit) break;
-            if (affectedCycleMembers.contains(member)) orientationRoots.add(member);
-        }
-        return List.copyOf(orientationRoots);
-    }
-
-    /**
-     * Depth-first extensions preserve progress in other SCCs instead of restarting every cut alone.
-     * Replacing a root in the same SCC is necessary: the first DFS root already fixes its direction.
-     * The new root runs first because another component's DFS may also reach this upstream SCC.
-     * Only direction hints are combined; shared raw stock, seeds and byproducts are validated anew.
-     */
-    private static <K> boolean enqueueOrientations(
-            Deque<List<K>> frontier,
-            Set<List<K>> seen,
-            List<K> previous,
-            List<K> roots,
-            CycleAnalysis<K> cycleAnalysis,
-            boolean explicitCuts) {
-        int count = Math.min(roots.size(), MAX_CONVERSION_ORIENTATION_RETRIES);
-        // DFS directions combine repaired components first. Explicit cut sets grow breadth-first,
-        // so one bad singleton cannot spend every retry on its supersets before another is tested.
-        for (int position = 0; position < count; position++) {
-            PlanningCancellation.check();
-            int i = explicitCuts ? position : count - 1 - position;
-            K root = roots.get(i);
-            if (explicitCuts && previous.contains(root)) continue;
-            Set<K> members = cycleAnalysis.membersOf(root);
-            List<K> combined = new ArrayList<>(previous.size() + 1);
-            combined.add(root);
-            for (K retained : previous) {
-                if (!root.equals(retained) && (explicitCuts || !members.contains(retained))) {
-                    combined.add(retained);
-                }
-            }
-            List<K> orientation = explicitCuts ? cycleAnalysis.canonicalCuts(combined) : List.copyOf(combined);
-            if (seen.add(orientation)) {
-                if (explicitCuts) frontier.addLast(orientation);
-                else frontier.addFirst(orientation);
-            }
-        }
-        // The initial run plus at most 16 retries each enqueue at most 16 states. No full product
-        // is materialized, even when many components or many roots in one component are eligible.
-        return roots.size() > count;
-    }
-
     private static <K> PlanningResult<K> finish(
             CraftPlan<K> plan,
             DiagnosticsCollector diagnostics,
@@ -1639,57 +1462,6 @@ public final class CraftPlannerV2<K> {
             }
         }
         return Math.max(1, (int) work);
-    }
-
-    /**
-     * Exact planner preference: missing first, then stock use, then recipe executions. Missing and
-     * stock are compared as vectors indexed by shortest dependency distance from the requested
-     * root. Missing is minimized near-to-far, while stock use is minimized far-to-near: the latter
-     * prefers consuming an already-made near-root item over consuming deeper ingredients to remake
-     * it, without rewarding a recipe merely for consuming more units. This avoids overflow-prone
-     * scalar weights and makes the priority independent of request magnitude.
-     */
-    private static <K> CraftPlan<K> betterPlan(
-            CraftPlan<K> current,
-            CraftPlan<K> candidate,
-            Map<K, Integer> distances) {
-        int comparison = compareGraded(
-                gradedAmounts(candidate.missing(), Map.of(), distances),
-                gradedAmounts(current.missing(), Map.of(), distances),
-                false);
-        if (comparison < 0) return candidate;
-        if (comparison > 0) return current;
-
-        comparison = compareGraded(
-                gradedAmounts(candidate.usedStock(), candidate.usedReusableStock(), distances),
-                gradedAmounts(current.usedStock(), current.usedReusableStock(), distances),
-                true);
-        if (comparison < 0) return candidate;
-        if (comparison > 0) return current;
-
-        BigInteger candidateExecutions = executionTotal(candidate);
-        BigInteger currentExecutions = executionTotal(current);
-        return candidateExecutions.compareTo(currentExecutions) < 0 ? candidate : current;
-    }
-
-    private static <K> java.util.NavigableMap<Integer, Long> gradedAmounts(
-            Map<K, Long> ordinary,
-            Map<ReusableStockUsageKey<K>, Long> reusable,
-            Map<K, Integer> distances) {
-        java.util.NavigableMap<Integer, Long> tiers = new java.util.TreeMap<>();
-        for (Map.Entry<K, Long> entry : ordinary.entrySet()) {
-            int distance = distances.getOrDefault(entry.getKey(), Integer.MAX_VALUE);
-            tiers.merge(distance, entry.getValue(), Sat::add);
-        }
-        for (Map.Entry<ReusableStockUsageKey<K>, Long> entry : reusable.entrySet()) {
-            int distance = distances.getOrDefault(entry.getKey().key(), Integer.MAX_VALUE);
-            tiers.merge(distance, entry.getValue(), Sat::add);
-        }
-        return tiers;
-    }
-
-    private static BigInteger executionTotal(CraftPlan<?> plan) {
-        return plan.executionCount();
     }
 
     static <K> CraftPlan<K> markBudgetExhausted(CraftPlan<K> plan) {

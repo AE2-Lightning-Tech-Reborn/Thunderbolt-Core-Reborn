@@ -15,7 +15,6 @@ import appeng.api.networking.crafting.ICraftingProvider;
 import appeng.api.networking.energy.IEnergyService;
 import appeng.api.stacks.AEKey;
 import appeng.api.stacks.KeyCounter;
-import appeng.crafting.execution.CraftingCpuHelper;
 import appeng.crafting.inv.ListCraftingInventory;
 import appeng.me.service.CraftingService;
 
@@ -197,6 +196,8 @@ public final class BatchExecutor {
                                               BatchProviderAdapter providerAdapter) {
         if (job == null) return BatchRunResult.EMPTY;
 
+        var hooks = dispatchSchedule == null ? null : dispatchSchedule.scope;
+        if (hooks != null && hooks.job != job) hooks = null;
         var taskIter = job.taskIterator();
         if (!taskIter.hasNext()) return BatchRunResult.EMPTY;
 
@@ -238,6 +239,7 @@ public final class BatchExecutor {
                     ? dispatchSchedule.candidates(cs, providerPattern, providerPattern)
                     : cs.getProviders(providerPattern);
             for (var provider : providerCandidates) {
+                if (hooks != null && !hooks.available.test(provider)) continue;
                 IBatchCraftingProvider batch = batchProviders.resolve(
                         provider, executionDetails, job, providerAdapter);
                 if (batch == null) continue;
@@ -359,26 +361,30 @@ public final class BatchExecutor {
             }
 
             long realCraft = result.actualCopies;
-            double powerForReal = CraftingCpuHelper.calculatePatternPower(result.scaledInputs);
-            double powerOne = realCraft > 0 ? powerForReal / realCraft : 0.0D;
-            double availablePower = es.extractAEPower(powerForReal, Actionable.SIMULATE, PowerMultiplier.CONFIG);
-            if (availablePower < powerForReal - 0.01D) {
-                long affordable = powerOne > 0.0D ? floorToLong(availablePower / powerOne) : 0L;
-                if (affordable <= 0) {
-                    ParallelBatchCpuHelper.reinject(result, realCraft, inv);
+            var power = BatchPower.of(result);
+            long affordable;
+            try {
+                double availablePower = es.extractAEPower(
+                        power.cost(realCraft), Actionable.SIMULATE, PowerMultiplier.CONFIG);
+                affordable = power.affordable(realCraft, availablePower);
+            } catch (RuntimeException failure) {
+                ParallelBatchCpuHelper.reinject(result, realCraft, inv);
+                job.failDispatch("BATCH_POWER_SIMULATION_FAILURE", failure);
+                return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
+            }
+            if (affordable < realCraft) {
+                ParallelBatchCpuHelper.reinject(result, realCraft - affordable, inv);
+                if (affordable == 0) {
                     if (dirty) markDirty.run();
                     return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
                 }
-                long scaleDown = realCraft - affordable;
-                if (scaleDown > 0) {
-                    ParallelBatchCpuHelper.reinject(result, scaleDown, inv);
-                    realCraft = affordable;
-                }
+                realCraft = affordable;
             }
 
             long initialRealCraft = realCraft;
             long leftover = realCraft;
             KeyCounter[] oneCopy = ParallelBatchCpuHelper.cloneSingleCopy(result);
+            boolean reportingFailure = false;
 
             try {
                 for (int i = 0; i < eligible.size() && leftover > 0; i++) {
@@ -413,12 +419,14 @@ public final class BatchExecutor {
                         // are returned by finally; never replay this ambiguous submission.
                         leftover -= slice;
                         ParallelBatchCpuHelper.markDispatched(result, slice);
+                        reportingFailure = true;
                         job.failDispatch("AMBIGUOUS_BATCH_PROVIDER_OWNERSHIP", t);
                         return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
                     }
                     if (subLeftover < 0 || subLeftover > slice) {
                         leftover -= slice;
                         ParallelBatchCpuHelper.markDispatched(result, slice);
+                        reportingFailure = true;
                         job.failDispatch("INVALID_BATCH_PROVIDER_RESULT",
                                 new IllegalStateException("leftover=" + subLeftover + ", slice=" + slice));
                         return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
@@ -437,7 +445,15 @@ public final class BatchExecutor {
                         dispatchSchedule.recordSuccess(providerPattern, eligibleProvider.identity());
                     }
 
-                    es.extractAEPower(powerOne * dispatched, Actionable.MODULATE, PowerMultiplier.CONFIG);
+                    if (hooks != null) hooks.accepted.accept(eligibleProvider.identity(), dispatched);
+                    // A debit failure cannot undo a confirmed delivery. Complete the receipt
+                    // before stopping the job, without charging or offering the slice twice.
+                    RuntimeException debitFailure = null;
+                    try {
+                        es.extractAEPower(power.cost(dispatched), Actionable.MODULATE, PowerMultiplier.CONFIG);
+                    } catch (RuntimeException failure) {
+                        debitFailure = failure;
+                    }
                     ParallelBatchCpuHelper.registerExpectedOutputs(job, details, result, dispatched);
                     dirty = true;
 
@@ -460,19 +476,12 @@ public final class BatchExecutor {
                         perTaskBatched.put(eligibleProvider.identity(), Boolean.TRUE);
                     }
 
-                    if (newValue <= 0) {
-                        taskIter.remove();
-                        if (leftover > 0) {
-                            ParallelBatchCpuHelper.reinject(result, leftover, inv);
-                            leftover = 0;
-                        }
-                        if (opsBudget <= 0 || copiesBudget <= 0) {
-                            if (dirty) markDirty.run();
-                            return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
-                        }
-                        break;
+                    if (newValue <= 0) taskIter.remove();
+                    if (debitFailure != null) {
+                        reportingFailure = true;
+                        job.failDispatch("AMBIGUOUS_BATCH_ENERGY_DEBIT", debitFailure);
+                        return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
                     }
-
                     if (opsBudget <= 0 || copiesBudget <= 0) {
                         if (leftover > 0) {
                             ParallelBatchCpuHelper.reinject(result, leftover, inv);
@@ -481,9 +490,12 @@ public final class BatchExecutor {
                         if (dirty) markDirty.run();
                         return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
                     }
+                    if (newValue <= 0) break;
                 }
 
             } catch (RuntimeException failure) {
+                // A job may use the default throwing handler. Never invoke it twice for one slice.
+                if (reportingFailure) throw failure;
                 job.failDispatch("BATCH_DISPATCH_ACCOUNTING_FAILURE", failure);
                 return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
             } finally {
@@ -564,11 +576,6 @@ public final class BatchExecutor {
                     executionDetails.getClass().getName(),
                     providerTypes);
         }
-    }
-
-    private static long floorToLong(double value) {
-        if (!Double.isFinite(value) || value >= Long.MAX_VALUE) return Long.MAX_VALUE;
-        return value <= 0.0D ? 0L : (long) Math.floor(value);
     }
 
     static boolean usesBatchPath(long capacity) {

@@ -38,7 +38,7 @@ class PlannedInputDispatchTest {
 
     @Test
     void ambiguousBatchDoesNotReplayAndReturnsOnlyUntouchedCopies() throws Exception {
-        for (String mode : List.of("throw", "invalid", "accounting")) {
+        for (String mode : List.of("throw", "invalid", "accounting", "simulate", "debit")) {
             var source = pattern(input(1, A));
             var planned = new PlannedInputPattern(source, List.of(Map.of(A, 1L)));
             var stock = inventory(10, 0);
@@ -87,13 +87,24 @@ class PlannedInputDispatchTest {
             var energyType = appeng.api.networking.energy.IEnergyService.class;
             var energy = (appeng.api.networking.energy.IEnergyService)
                     java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {energyType},
-                            (proxy, method, args) -> method.getName().equals("extractAEPower") ? args[0] : null);
-            BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH, null, energy,
+                            (proxy, method, args) -> {
+                                if (!method.getName().equals("extractAEPower")) return null;
+                                if (mode.equals("simulate") && args[1] == Actionable.SIMULATE
+                                        || mode.equals("debit") && args[1] == Actionable.MODULATE)
+                                    throw new IllegalStateException("energy failure");
+                                return args[0];
+                            });
+            var result = BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH, null, energy,
                     job, stock, new java.util.HashMap<>(), () -> {}, Map.of(), 10, 10, false, schedule);
             assertNotNull(error[0], mode);
-            assertEquals(1, calls[0], mode);
-            assertEquals(5, held(stock, A), mode);
-            assertEquals(10, progress[0], mode);
+            assertEquals(mode.equals("simulate") ? 0 : 1, calls[0], mode);
+            assertEquals(mode.equals("simulate") ? 10 : 5, held(stock, A), mode);
+            assertEquals(mode.equals("debit") ? 5 : 10, progress[0], mode);
+            if (mode.equals("debit")) {
+                assertEquals("AMBIGUOUS_BATCH_ENERGY_DEBIT", error[0]);
+                assertEquals(5L, result.dispatchedCopies());
+                assertEquals(1, result.consumedCpuOps());
+            }
         }
     }
 
@@ -155,15 +166,49 @@ class PlannedInputDispatchTest {
             var energy = (appeng.api.networking.energy.IEnergyService) java.lang.reflect.Proxy.newProxyInstance(
                     getClass().getClassLoader(), new Class<?>[]{energyType},
                     (proxy, method, args) -> method.getName().equals("extractAEPower") ? args[0] : null);
-            var result = BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH,
+            var notifications = new java.util.ArrayList<String>();
+            var policies = new java.util.ArrayList<String>();
+            try (var scope = new BatchDispatchScope(schedule, job,
+                    provider -> policies.add(((Provider) provider).name),
+                    (provider, count) -> notifications.add(((Provider) provider).name + ":" + count))) {
+                try (var deny = new BatchDispatchScope(schedule, job, provider -> false,
+                        (provider, count) -> fail("Rejected provider was dispatched"))) {
+                    assertEquals(0, BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH,
+                            null, energy, job, stock, new java.util.HashMap<>(), () -> {}, Map.of(), 10, 7,
+                            false, schedule).dispatchedCopies());
+                    assertTrue(calls.isEmpty());
+                }
+                var result = BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH,
                     null, energy, job, stock, new java.util.HashMap<>(), () -> {}, Map.of(), 10, 7, false, schedule);
-            assertEquals(shared ? 5 : 7, result.dispatchedCopies());
+                assertEquals(shared ? 5 : 7, result.dispatchedCopies());
+                assertEquals(calls, notifications);
+                assertEquals(providers.size(), policies.size());
+            }
+            assertNull(schedule.scope);
             assertEquals(shared ? List.of("unbounded-large:5") : List.of("unbounded-small:3", "unbounded-large:4"), calls);
             assertEquals(shared ? 15 : 13, remaining[0]);
             assertEquals(shared ? 0 : 13, held(stock, A));
             assertEquals(shared ? 15 : 13, held(stock, B));
             assertEquals(shared ? 1 : 0, held(waiting, A));
         }
+    }
+
+    @Test
+    void fixedInputsArePaidOnceEvenIfOnlyOneCopyIsAccepted() {
+        var fixed = new KeyCounter();
+        var variable = new KeyCounter();
+        fixed.add(A, 1);
+        variable.add(B, 5);
+        var inputs = new ParallelBatchCpuHelper.BulkResult(new KeyCounter[]{fixed, variable}, 5,
+                new AEKey[]{A, B}, new long[]{1, 1}, new boolean[]{true, false});
+        var cost = BatchPower.of(inputs);
+        assertEquals(6.0, cost.cost(5));
+        assertEquals(2.0, cost.cost(1));
+        assertEquals(0.0, cost.cost(0));
+        assertEquals(0, cost.affordable(5, 1.5));
+        assertEquals(2, cost.affordable(5, 3));
+        assertEquals(5, new BatchPower(1, 0).affordable(5, 1));
+        assertEquals(0, new BatchPower(1, 0).affordable(5, 0));
     }
 
     @Test
@@ -339,54 +384,31 @@ class PlannedInputDispatchTest {
     }
 
     @Test
-    void persistedMixedAllocationStillProtectsItsSiblingAfterReload() throws Exception {
+    void persistedMixedAllocationStillProtectsItsSiblingAfterReload() {
         if (net.neoforged.fml.loading.LoadingModList.get() == null) {
             net.neoforged.fml.loading.LoadingModList.of(List.of(), List.of(), List.of(), List.of(), Map.of());
         }
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
-        var registryField = appeng.api.stacks.AEKeyTypesInternal.class.getDeclaredField("registry");
-        registryField.setAccessible(true);
-        var previous = registryField.get(null);
-        // Resolve through the current registry even if AE2 memoizes this codec after this test.
-        var typeCodec = ResourceLocation.CODEC.xmap(
-                id -> appeng.api.stacks.AEKeyTypesInternal.getRegistry().get(id), AEKeyType::getId);
-        var registry = java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[] {net.minecraft.core.Registry.class}, (proxy, method, args) -> switch (method.getName()) {
-                    case "byNameCodec" -> typeCodec;
-                    case "get" -> TestKey.TYPE;
-                    default -> throw new UnsupportedOperationException(method.getName());
-                });
-        registryField.set(null, registry);
-        try {
-            net.minecraft.core.HolderLookup.Provider lookups = new net.minecraft.core.HolderLookup.Provider() {
-                @Override public java.util.stream.Stream<net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<?>>> listRegistries() {
-                    return java.util.stream.Stream.empty();
-                }
-                @Override public <T> java.util.Optional<net.minecraft.core.HolderLookup.RegistryLookup<T>> lookup(
-                        net.minecraft.resources.ResourceKey<? extends net.minecraft.core.Registry<? extends T>> key) {
-                    return java.util.Optional.empty();
-                }
-            };
-            var source = pattern(input(3, B, A));
-            var planned = new PlannedInputPattern(source, List.of(Map.of(A, 1L, B, 2L)));
-            var tag = new CompoundTag();
-            planned.writeToTag(tag, lookups);
-            var restored = (PlannedInputPattern) PlannedInputPattern.readFromTag(source, tag, lookups);
-            assertEquals(planned.allocations(), restored.allocations());
-            var inventory = inventory(4, 10);
-            var result = ParallelBatchCpuHelper.bulkExtract(restored, inventory, 4, false, Map.of(), null);
-            assertNotNull(result);
-            assertEquals(4, result.scaledInputs[0].get(A));
-            assertEquals(8, result.scaledInputs[0].get(B));
-            assertEquals(2, held(inventory, B));
-            var invalid = tag.copy();
-            invalid.putString(PlannedInputPattern.NBT_INPUTS, "invalid");
-            assertThrows(IllegalArgumentException.class,
-                    () -> PlannedInputPattern.readFromTag(source, invalid, lookups));
-        } finally {
-            registryField.set(null, previous);
-        }
+        com.moakiee.thunderbolt.ae2.TestKeyRegistry.ensureInitialized(TestKey.TYPE);
+        var lookups = net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(
+                net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
+        var source = pattern(input(3, B, A));
+        var planned = new PlannedInputPattern(source, List.of(Map.of(A, 1L, B, 2L)));
+        var tag = new CompoundTag();
+        planned.writeToTag(tag, lookups);
+        var restored = (PlannedInputPattern) PlannedInputPattern.readFromTag(source, tag, lookups);
+        assertEquals(planned.allocations(), restored.allocations());
+        var inventory = inventory(4, 10);
+        var result = ParallelBatchCpuHelper.bulkExtract(restored, inventory, 4, false, Map.of(), null);
+        assertNotNull(result);
+        assertEquals(4, result.scaledInputs[0].get(A));
+        assertEquals(8, result.scaledInputs[0].get(B));
+        assertEquals(2, held(inventory, B));
+        var invalid = tag.copy();
+        invalid.putString(PlannedInputPattern.NBT_INPUTS, "invalid");
+        assertThrows(IllegalArgumentException.class,
+                () -> PlannedInputPattern.readFromTag(source, invalid, lookups));
     }
 
     private static ListCraftingInventory inventory(long a, long b) {

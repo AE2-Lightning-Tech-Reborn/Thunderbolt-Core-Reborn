@@ -11,6 +11,25 @@ class BigExecutionRecoveryTest {
     private static final BigInteger AMOUNT = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.TWO);
 
     @Test
+    void stockRatioMayRequireMixingTwoUnitOutputPatterns() {
+        for (var n : List.of(BigInteger.ONE.shiftLeft(62), BigInteger.TEN.pow(19))) {
+            var a = n.multiply(BigInteger.valueOf(3));
+            for (boolean reverse : List.of(false, true)) {
+                var graph = CraftGraph.<String>builder().stockExact("A", a).stockExact("B", n);
+                var single = List.of(CraftInput.of("A", 2));
+                var pair = List.of(CraftInput.of("A", 1), CraftInput.of("B", 1));
+                graph.pattern("X", 1, reverse ? pair : single);
+                graph.pattern("X", 1, reverse ? single : pair);
+                var stock = Map.of("A", a, "B", n);
+                var result = BigCraftingPlanner.plan(graph.build(), "X", n.shiftLeft(1), stock);
+                assertTrue(result.executable());
+                assertEquals(stock, result.program().required());
+                assertEquals(n.shiftLeft(1), result.program().delta().get("X"));
+            }
+        }
+    }
+
+    @Test
     void repeatedTemplateClosesSeedCycleAndPreservesPhysicalFirings() {
         var fixture = fixture(AMOUNT, true);
         var original = new LinkedHashMap<>(fixture.stock());
@@ -91,8 +110,20 @@ class BigExecutionRecoveryTest {
         assertTrue(result.program().delta().get("target").compareTo(amount) >= 0);
         assertTrue(result.program().required().get("block").compareTo(blocksNeeded) <= 0);
 
-        // One block short must fail closed.
-        var shortStock = Map.of("block", blocksNeeded.subtract(BigInteger.ONE));
+        // Two ingots is a rounded unit quota. Pooling the spare nuggets across batches
+        // can still satisfy this order after removing one block from that estimate.
+        var pooled = Map.of("block", blocksNeeded.subtract(BigInteger.ONE));
+        var pooledBuilder = CraftGraph.<String>builder();
+        for (var p : List.of(b2i, i2b, i2n, n2i, make)) pooledBuilder.pattern(p);
+        pooled.forEach(pooledBuilder::stockExact);
+        var mixed = BigCraftingPlanner.plan(pooledBuilder.build(), "target", amount, pooled);
+        assertTrue(mixed.executable());
+        assertTrue(mixed.program().required().get("block").compareTo(pooled.get("block")) <= 0);
+
+        // The true conservation bound is 17 nuggets per target, 81 nuggets per block.
+        var minimum = amount.multiply(BigInteger.valueOf(17)).add(BigInteger.valueOf(80))
+                .divide(BigInteger.valueOf(81));
+        var shortStock = Map.of("block", minimum.subtract(BigInteger.ONE));
         var shortBuilder = CraftGraph.<String>builder();
         for (var p : List.of(b2i, i2b, i2n, n2i, make)) shortBuilder.pattern(p);
         shortStock.forEach(shortBuilder::stockExact);
