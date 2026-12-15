@@ -1,12 +1,19 @@
 package com.moakiee.thunderbolt.core.crafting.algorithm.client;
 
+import java.util.List;
+
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.Button;
+import appeng.client.gui.widgets.AETextField;
+import appeng.client.gui.widgets.ToggleButton;
+import com.moakiee.thunderbolt.core.crafting.algorithm.menu.AutoLoopSettings;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Inventory;
 
 import appeng.client.gui.AEBaseScreen;
 import appeng.client.gui.Icon;
 import appeng.client.gui.implementations.AESubScreen;
+import appeng.client.gui.style.BackgroundGenerator;
 import appeng.client.gui.style.Blitter;
 import appeng.client.gui.style.PaletteColor;
 import appeng.client.gui.style.ScreenStyle;
@@ -32,12 +39,30 @@ public final class CraftingAlgorithmProviderScreen
 
     // Selector row layout in dialog-local coordinates, kept in sync with the style JSON.
     private static final int FIELD_LEFT = 34;
-    private static final int FIELD_RIGHT = 166;
-    private static final int FIELD_TOP = 39;
+    private static final int FIELD_RIGHT = 184;
+    private static final int FIELD_TOP = 26;
     private static final int FIELD_PADDING = 4;
     /** Never shrink the algorithm name below this factor; longer names are ellipsized instead. */
     private static final float MIN_NAME_SCALE = 0.6f;
     private static final String ELLIPSIS = "…";
+
+    static final class LoopLayout {
+        static final int COMPACT_HEIGHT = 94;
+        static final int WARNING_TOP = 64;
+
+        static float warningScale(int lines, int spacing) {
+            // Reserve three pixels above the confirmation buttons.
+            return Math.min(1f, (115f - WARNING_TOP) / Math.max(1, lines * spacing));
+        }
+    }
+
+    private boolean confirming;
+    private Button accept;
+    private Button cancel;
+    private ToggleButton autoLoop;
+    private Button seedMode;
+    private AETextField seedLimit;
+    private boolean syncing;
 
     public CraftingAlgorithmProviderScreen(
             CraftingAlgorithmProviderMenu menu, Inventory inventory, Component title, ScreenStyle style) {
@@ -62,6 +87,73 @@ public final class CraftingAlgorithmProviderScreen
                 Component.translatable("gui.thunderbolt.algorithm_provider.selection_priority"),
                 ignored -> NetworkHandler.instance().sendToServer(
                         SwitchGuisPacket.openSubMenu(PriorityMenu.TYPE))));
+        if (menu.getHost() instanceof AutoLoopSettings.Host) addLoopControls();
+    }
+
+    private Component loopText(String key, Object... args) {
+        var host = (AutoLoopSettings.Host) menu.getHost();
+        return Component.translatable(host.autoLoopTranslationPrefix() + key, args);
+    }
+
+    private void confirmLoop(boolean show) {
+        confirming = show;
+        setFocused(null);
+        updateLoopControls();
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (confirming && keyCode == org.lwjgl.glfw.GLFW.GLFW_KEY_ESCAPE) {
+            confirmLoop(false);
+            return true;
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
+    }
+
+    private void addLoopControls() {
+        autoLoop = new ToggleButton(Icon.REDSTONE_HIGH, Icon.REDSTONE_LOW, enabled -> {
+            if (enabled) confirmLoop(true);
+            else menu.setAutoLoop(false);
+        });
+        autoLoop.setTooltipOn(List.of(loopText("toggle"), loopText("hint")));
+        autoLoop.setTooltipOff(List.of(loopText("toggle"), loopText("hint")));
+        widgets.add("autoLoop", autoLoop);
+        accept = widgets.addButton("confirmAutoLoop", loopText("accept"), () -> {
+            if (confirming && menu.showAutoLoop()) menu.setAutoLoop(true);
+            confirmLoop(false);
+        });
+        cancel = widgets.addButton("cancelAutoLoop", Component.translatable("gui.cancel"), () -> confirmLoop(false));
+        seedMode = widgets.addButton("seedMode", Component.empty(), () -> menu.setSmartSeeds(!menu.smartSeeds()));
+        seedMode.setTooltip(net.minecraft.client.gui.components.Tooltip.create(loopText("mode_hint")));
+        seedLimit = widgets.addTextField("seedLimit");
+        seedLimit.setBordered(false);
+        seedLimit.setMaxLength(5);
+        seedLimit.setFilter(text -> text.isEmpty() || (text.matches("[1-9][0-9]{0,4}")
+                && Integer.parseInt(text) <= AutoLoopSettings.MAX));
+        seedLimit.setResponder(text -> {
+            if (!syncing && !text.isEmpty()) menu.setSeedLimit(Integer.parseInt(text));
+        });
+        seedLimit.setTooltipMessage(List.of(loopText("limit_hint")));
+        updateLoopControls();
+    }
+
+    private void updateLoopControls() {
+        if (autoLoop == null) return;
+        if (!menu.showAutoLoop() || menu.autoLoopEnabled()) confirming = false;
+        accept.visible = cancel.visible = confirming;
+        boolean visible = menu.showAutoLoop() && !confirming;
+        autoLoop.visible = seedMode.visible = visible;
+        seedLimit.visible = visible && !menu.smartSeeds();
+        if (!seedLimit.visible && seedLimit.isFocused()) setFocused(null);
+        if (!visible) return;
+        seedMode.setMessage(loopText(menu.smartSeeds() ? "smart" : "manual"));
+        autoLoop.setState(menu.autoLoopEnabled());
+        String value = Integer.toString(menu.seedLimit());
+        if (!seedLimit.isFocused() && !value.equals(seedLimit.getValue())) {
+            syncing = true;
+            seedLimit.setValue(value);
+            syncing = false;
+        }
     }
 
     private void sendButton(int id) {
@@ -73,7 +165,11 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     public void drawBG(GuiGraphics guiGraphics, int offsetX, int offsetY, int mouseX, int mouseY,
             float partialTicks) {
-        super.drawBG(guiGraphics, offsetX, offsetY, mouseX, mouseY, partialTicks);
+        if (!menu.showAutoLoop() && style.getGeneratedBackground() != null) {
+            BackgroundGenerator.draw(imageWidth, imageHeight, guiGraphics, offsetX, offsetY);
+        } else {
+            super.drawBG(guiGraphics, offsetX, offsetY, mouseX, mouseY, partialTicks);
+        }
 
         // Recessed display field behind the algorithm name, tiled from AE2's text-field sprite.
         // The sprite band is only 128px wide, so the (uniform) inner column is stretched to fill
@@ -91,6 +187,29 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     public void drawFG(GuiGraphics guiGraphics, int offsetX, int offsetY, int mouseX, int mouseY) {
         // Note: the pose is already translated by (leftPos, topPos) here, so draw in dialog-local coordinates
+        int ink = style.getColor(PaletteColor.DEFAULT_TEXT_COLOR).toARGB();
+        if (confirming) {
+            guiGraphics.drawString(font, loopText("confirm"), 10, 52, 0xFF873100, false);
+            var lines = font.split(loopText("warning"), 198);
+            int spacing = font.lineHeight + 1;
+            float scale = LoopLayout.warningScale(lines.size(), spacing);
+            var pose = guiGraphics.pose();
+            pose.pushPose();
+            pose.translate(10, LoopLayout.WARNING_TOP, 0);
+            pose.scale(scale, scale, 1);
+            for (int i = 0; i < lines.size(); i++) {
+                guiGraphics.drawString(font, lines.get(i), 0, i * spacing, ink, false);
+            }
+            pose.popPose();
+        } else if (menu.showAutoLoop()) {
+            guiGraphics.hLine(10, 207, 89, 0x550F143B);
+            guiGraphics.hLine(10, 207, 90, 0x88FFFFFF);
+            guiGraphics.drawString(font, loopText("toggle"), 10, 100, ink, false);
+            var state = Component.translatable(menu.autoLoopEnabled() ? "options.on" : "options.off");
+            guiGraphics.drawString(font, state, 184 - font.width(state), 100,
+                    menu.autoLoopEnabled() ? 0xFF175C38 : ink, false);
+            guiGraphics.drawString(font, loopText("limit"), 10, 124, ink, false);
+        }
         var name = menu.selectedAlgorithmName().getString();
         int maxWidth = FIELD_RIGHT - FIELD_LEFT - 2 * FIELD_PADDING;
         int color = style.getColor(PaletteColor.TEXTFIELD_TEXT).toARGB();
@@ -118,6 +237,17 @@ public final class CraftingAlgorithmProviderScreen
     @Override
     protected void updateBeforeRender() {
         super.updateBeforeRender();
+        // Keep the selector row stationary when switching algorithms.
+        if (style.getGeneratedBackground() != null) {
+            imageHeight = menu.showAutoLoop() ? style.getGeneratedBackground().getHeight() : LoopLayout.COMPACT_HEIGHT;
+        }
+        updateLoopControls();
+        if (confirming) {
+            setTextContent("availability", Component.empty());
+            setTextContent("algorithm_priority", Component.empty());
+            setTextContent("player_priority", Component.empty());
+            return;
+        }
 
         setTextContent("availability", Component.translatable(menu.selectedAlgorithmIsPublic()
                 ? "gui.thunderbolt.algorithm_provider.public"

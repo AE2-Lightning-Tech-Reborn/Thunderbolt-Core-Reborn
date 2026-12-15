@@ -17,6 +17,7 @@ import appeng.menu.ISubMenu;
 import appeng.menu.implementations.MenuTypeBuilder;
 
 import com.moakiee.thunderbolt.ThunderboltCore;
+import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltV2PlanningEngine;
 import com.moakiee.thunderbolt.core.crafting.algorithm.ForgeMenuTypeBuilderExtension;
 import com.moakiee.thunderbolt.api.crafting.CraftingAlgorithmSelection;
 import com.moakiee.thunderbolt.api.crafting.CraftingPlanningEngines;
@@ -40,6 +41,8 @@ public final class CraftingAlgorithmProviderMenu extends AEBaseMenu implements I
     private final CraftingAlgorithmProviderMenuHost host;
     private int selectedIndex;
     private int priority;
+    private int signedMultiplier;
+    private boolean manualSeeds;
 
     public CraftingAlgorithmProviderMenu(
             int id, Inventory inventory, CraftingAlgorithmProviderMenuHost host) {
@@ -50,6 +53,35 @@ public final class CraftingAlgorithmProviderMenu extends AEBaseMenu implements I
         this.selectedIndex = selectedIndex(algorithms, current.algorithmId(),
                 host.getProvidedAlgorithm());
         this.priority = current.priority();
+        if (host instanceof AutoLoopSettings.Host loops) {
+            addDataSlot(new DataSlot() {
+                @Override
+                public int get() {
+                    if (!isServerSide()) return signedMultiplier;
+                    var settings = loops.autoLoopSettings();
+                    return settings.enabled() ? settings.multiplier() : -settings.multiplier();
+                }
+
+                @Override
+                public void set(int value) {
+                    signedMultiplier = value;
+                }
+            });
+            addDataSlot(new DataSlot() {
+                @Override
+                public int get() {
+                    return (isServerSide() ? loops.autoLoopSettings().smart() : !manualSeeds) ? 0 : 1;
+                }
+
+                @Override
+                public void set(int value) {
+                    manualSeeds = value != 0;
+                }
+            });
+            registerClientAction("smartSeeds", Boolean.class, this::setSmartSeeds);
+            registerClientAction("autoLoop", Boolean.class, this::setAutoLoop);
+            registerClientAction("seedLimit", Integer.class, this::setSeedLimit);
+        }
         addDataSlot(new DataSlot() {
             @Override
             public int get() {
@@ -130,6 +162,57 @@ public final class CraftingAlgorithmProviderMenu extends AEBaseMenu implements I
         host.setSelection(new CraftingAlgorithmSelection(selectedAlgorithm(), priority));
         broadcastChanges();
         return true;
+    }
+
+    public boolean showAutoLoop() {
+        return host instanceof AutoLoopSettings.Host
+                && ThunderboltV2PlanningEngine.ID.equals(selectedAlgorithm());
+    }
+
+    public boolean autoLoopEnabled() {
+        return signedMultiplier > 0;
+    }
+
+    public int seedLimit() {
+        return signedMultiplier == 0 ? AutoLoopSettings.DEFAULT.multiplier() : Math.abs(signedMultiplier);
+    }
+
+    public boolean smartSeeds() {
+        return !manualSeeds;
+    }
+
+    public void setSmartSeeds(Boolean smart) {
+        if (smart == null || !showAutoLoop()) return;
+        if (!isServerSide()) {
+            sendClientAction("smartSeeds", smart);
+        } else if (stillValid(getPlayer()) && host instanceof AutoLoopSettings.Host loops) {
+            var current = loops.autoLoopSettings();
+            loops.setAutoLoopSettings(new AutoLoopSettings(current.enabled(), current.multiplier(), smart));
+            broadcastChanges();
+        }
+    }
+
+    public void setAutoLoop(Boolean enabled) {
+        if (enabled == null || !showAutoLoop()) return;
+        if (!isServerSide()) {
+            sendClientAction("autoLoop", enabled);
+        } else if (stillValid(getPlayer()) && host instanceof AutoLoopSettings.Host loops) {
+            var current = loops.autoLoopSettings();
+            loops.setAutoLoopSettings(new AutoLoopSettings(enabled, current.multiplier(), current.smart()));
+            broadcastChanges();
+        }
+    }
+
+    public void setSeedLimit(Integer limit) {
+        if (limit == null || limit < 1 || limit > AutoLoopSettings.MAX || !showAutoLoop()) return;
+        if (!isServerSide()) {
+            sendClientAction("seedLimit", limit);
+        } else if (stillValid(getPlayer()) && host instanceof AutoLoopSettings.Host loops) {
+            var current = loops.autoLoopSettings();
+            if (current.smart()) return;
+            loops.setAutoLoopSettings(new AutoLoopSettings(current.enabled(), limit, false));
+            broadcastChanges();
+        }
     }
 
     public ResourceLocation selectedAlgorithm() {
