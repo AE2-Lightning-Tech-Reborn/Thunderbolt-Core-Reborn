@@ -12,7 +12,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(value = NetworkCraftingProviders.class, remap = false)
 public abstract class NetworkCraftingProvidersRevisionMixin implements CraftingProviderRevision {
     @Unique
-    private long thunderbolt$providerRevision;
+    private volatile long thunderbolt$providerRevision;
 
     @Inject(method = "setLastModifiedOnTick", at = @At("RETURN"))
     private void thunderbolt$changed(CallbackInfo ci) {
