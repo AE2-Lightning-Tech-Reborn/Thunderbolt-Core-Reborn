@@ -258,16 +258,16 @@ class ExactDiagnosticPlannerTest {
                 .stock("b", 10)
                 .stock("c", 2)
                 .build();
+        // At the stock limit, r1 wins the tie and exhausts shared before r2 can use it.
+        var stocked = solve(graph, "T", BigInteger.valueOf(5));
+        assertEquals(Map.of(r1, BigInteger.valueOf(3), r3, BigInteger.TWO), stocked.firings());
+        assertTrue(stocked.missing().isEmpty());
+
+        // For two more outputs, r3 needs only 2 missing c while r1 would need 4 missing shared.
         var plan = solve(graph, "T", BigInteger.valueOf(7));
-        // Order: r1 (score 3), r2 (score 3, tie keeps r1 first), r3 (score 2).
-        // r1 fires 3 -> consumes shared=6, a=3. remaining=4.
-        // r2 recomputed with shared=0 -> supported=0 (must NOT reuse stale score 3!).
-        // r3 recomputed with c=2 -> fires 2, remaining=2.
-        // fallback fires r1 for remaining 2 -> total r1=5, missing shared=4.
-        assertEquals(BigInteger.valueOf(5), plan.firings().get(r1));
-        assertNull(plan.firings().get(r2));
-        assertEquals(BigInteger.valueOf(2), plan.firings().get(r3));
-        assertEquals(Map.of("shared", BigInteger.valueOf(4)), plan.missing());
+        assertEquals(Map.of(r1, BigInteger.valueOf(3), r3, BigInteger.valueOf(4)), plan.firings());
+        assertEquals(BigInteger.valueOf(6), plan.usedStock().get("shared"));
+        assertEquals(Map.of("c", BigInteger.TWO), plan.missing());
 
         // 2. Duplicate normal input slots in both short (<= 8) and wide (> 8) patterns.
         CraftPattern<String> dupShort = new CraftPattern<>("D", 1,
