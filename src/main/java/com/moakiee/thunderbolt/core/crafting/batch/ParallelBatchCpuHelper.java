@@ -13,6 +13,7 @@ import net.minecraft.world.level.Level;
 import appeng.api.config.Actionable;
 import appeng.api.crafting.IPatternDetails;
 import appeng.api.stacks.AEKey;
+import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
 import appeng.crafting.execution.CraftingCpuHelper;
 import appeng.crafting.inv.ICraftingInventory;
@@ -495,6 +496,21 @@ public final class ParallelBatchCpuHelper {
             }
             this.remainders = null;
             this.remainingCopies = actualCopies;
+        }
+
+        /** Internal bridge for a CPU that already selected and extracted concrete keys.
+         * Ownership of all three arrays passes to this result. Remainder counts are per copy
+         * except for the fixed list, which is registered once for the accepted batch.
+         */
+        public static BulkResult fromAllocation(KeyCounter[] scaled, long copies,
+                KeyCounter[] perCopy, KeyCounter[] shared, List<GenericStack> variableReturns,
+                List<GenericStack> fixedReturns) {
+            if (copies <= 0 || scaled.length != perCopy.length || scaled.length != shared.length)
+                throw new IllegalArgumentException("Inconsistent batch allocation");
+            var returns = new ArrayList<RemainderSpec>(variableReturns.size() + fixedReturns.size());
+            for (var item : variableReturns) returns.add(new RemainderSpec(item.what(), item.amount(), false));
+            for (var item : fixedReturns) returns.add(new RemainderSpec(item.what(), item.amount(), true));
+            return new BulkResult(scaled, copies, perCopy, shared, List.copyOf(returns));
         }
 
         private BulkResult(KeyCounter[] scaledInputs, long actualCopies,
