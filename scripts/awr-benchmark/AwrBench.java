@@ -287,9 +287,7 @@ public final class AwrBench {
                 row.put("v3_path", solved.path().name());
                 row.put("v3_status", solved.status().name());
                 row.put("v3_work", solved.searchWork());
-                row.put("v2_incumbent_feasible", solved.initialPlan().feasible());
-                if (solved.initialPlan().feasible() && solved.initialPlan() != result.plan())
-                    throw new IllegalStateException("V3 displaced an executable incumbent");
+                row.put("v3_attempts", solved.attempts());
             }
             if (allocationStart >= 0 && allocationEnd >= allocationStart)
                 row.put("allocated_bytes", allocationEnd - allocationStart);

@@ -202,7 +202,8 @@ public final class TestAwrBench {
         stock.forEach(builder::stock);
         var row = AwrBench.run(input, builder.build(), stock,
                 new AwrBench.Query(target, "fixture", amount), "additional", 10_000_000_000L, useV3);
-        check(row.containsKey("v3_path") == useV3 && row.containsKey("v3_status") == useV3,
+        check(row.containsKey("v3_path") == useV3 && row.containsKey("v3_status") == useV3
+                        && row.containsKey("v3_attempts") == useV3 && !row.containsKey("v2_incumbent_feasible"),
                 "planner path and status: " + row);
         check(row.get("status").equals("ok") && Boolean.TRUE.equals(row.get("balance_ok"))
                 && row.get("replay").equals("pass") && Boolean.TRUE.equals(row.get("cost_consistent")),

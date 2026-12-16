@@ -42,10 +42,15 @@ final class V3MaterialSearch<K> {
         if (!graph.seedOnlyKeys().isEmpty()) return null;
         var scan = PrimaryInputIndex.scanReachable(graph, target, MAX_GRAPH_WORK);
         if (scan.work() > MAX_GRAPH_WORK) return null;
-        var index = scan.index() != null ? scan.index() : PrimaryInputIndex.build(graph, target);
+        return compileAdmitted(graph, target, scan.index());
+    }
+
+    @SuppressWarnings("deprecation")
+    static <K> V3MaterialSearch<K> compileAdmitted(CraftGraph<K> graph, K target, PrimaryInputIndex<K> entry) {
+        if (!graph.seedOnlyKeys().isEmpty() || graph.hasHostFeedbackSeeds()) return null;
+        var index = entry != null ? entry : PrimaryInputIndex.build(graph, target);
         if (index.hasStatefulInputs) return null;
         int n = index.keys.size();
-        int[] incoming = new int[n], order = new int[n];
         long[] stock = new long[n];
         var patterns = new ArrayList<CraftPattern<K>>(index.patternCount);
         int decisions = 0;
@@ -70,10 +75,18 @@ final class V3MaterialSearch<K> {
             }
         }
         if (decisions > MAX_DECISION_DEPTH) return null;
+        int[] order = topologicalOrder(index);
+        return order == null ? null : new V3MaterialSearch<>(graph, target, index, patterns, order, stock);
+    }
+
+    static int[] topologicalOrder(PrimaryInputIndex<?> index) {
+        int n = index.keys.size();
+        int[] incoming = new int[n], order = new int[n];
         for (int s = 0; s < index.inputCount; s++) incoming[index.inputKeys[s]]++;
         int tail = 0;
         for (int i = 0; i < n; i++) if (incoming[i] == 0) order[tail++] = i;
         for (int head = 0; head < tail; head++) {
+            if ((head & 255) == 0) PlanningCancellation.check();
             int key = order[head];
             for (int s = index.inputStarts[index.patternStarts[key]];
                     s < index.inputStarts[index.patternStarts[key + 1]]; s++) {
@@ -81,12 +94,11 @@ final class V3MaterialSearch<K> {
                 if (--incoming[input] == 0) order[tail++] = input;
             }
         }
-        if (tail != n) return null;
-        return new V3MaterialSearch<>(graph, target, index, patterns, order, stock);
+        return tail == n ? order : null;
     }
 
     Outcome<K> solve(long amount, Budget budget) {
-        if (amount <= 0 || amount >= Sat.SAT) return new Outcome<>(null, Path.V2, Status.UNRESOLVED);
+        if (amount <= 0 || amount >= Sat.SAT) return new Outcome<>(null, Path.SKIPPED, Status.UNRESOLVED);
         PlanningCancellation.check();
         // Bound the full uncut closure, not a particular route or the missing-items preview.
         if (InfeasibilityCertificate.isDirectTargetPureRawInfeasible(graph, target, amount, index, null)
@@ -98,6 +110,17 @@ final class V3MaterialSearch<K> {
         if (run.found != null) return new Outcome<>(run.found, run.path, Status.FEASIBLE);
         if (run.incomplete || budget.refused) return new Outcome<>(null, Path.CUTOFF, Status.UNRESOLVED);
         return new Outcome<>(null, Path.INTEGER_SEARCH, Status.PROVEN_INFEASIBLE);
+    }
+
+    /** Reuse the rollback search with an execution ceiling. A cutoff keeps the last replayed mix. */
+    CraftPlan<K> reduceCost(long amount, CraftPlan<K> initial, Budget budget) {
+        if (patterns.size() > 16 || initial.executionCount().bitLength() > 31) return initial;
+        var run = new Run(budget, amount);
+        run.triedBalance = true;
+        run.ceiling = initial.executionCount().longValueExact();
+        run.balance[0] -= amount;
+        run.advance(0);
+        return run.found == null ? initial : run.found;
     }
 
     /** All mutable inventory, counts and undo information belong to one amount probe. */
@@ -113,6 +136,9 @@ final class V3MaterialSearch<K> {
         // One oversized vector prevents a negative proof, but other mixes may still fit.
         private boolean incomplete;
         private boolean triedBalance;
+        // Only the optional minimization pass has a nonnegative ceiling.
+        private long ceiling = -1;
+        private long cost;
 
         Run(Budget budget, long amount) {
             this.budget = budget;
@@ -155,6 +181,19 @@ final class V3MaterialSearch<K> {
                 return;
             }
             if (p == end || budget.refused) return;
+            if (ceiling >= 0) {
+                // Even unlimited stock cannot beat the cheapest remaining cost per output.
+                // Optimistic rounding only prunes the optional improvement search.
+                boolean cheaper = false;
+                for (int i = p; i < end; i++) {
+                    var route = patterns.get(i);
+                    if (Sat.mul(need, route.executionCost()) < Sat.mul(ceiling - cost, route.outputAmount())) {
+                        cheaper = true;
+                        break;
+                    }
+                }
+                if (!cheaper) return;
+            }
             long out = patterns.get(p).outputAmount();
             long upper = capacity(p, need);
             long rest = 0;
@@ -162,7 +201,7 @@ final class V3MaterialSearch<K> {
                 rest = Sat.add(rest, Sat.mul(capacity(i, need), patterns.get(i).outputAmount()));
             long lower = rest >= need ? 0 : Sat.ceilDiv(need - rest, out);
             int mark = top;
-            for (long times = upper; times >= lower && !budget.refused && found == null; times--) {
+            for (long times = upper; times >= lower && !budget.refused && (ceiling >= 0 || found == null); times--) {
                 if (!budget.spend()) break;
                 if (times == 0 || apply(p, times)) mix(next, p + 1, end, need - times * out);
                 undo(mark);
@@ -187,6 +226,7 @@ final class V3MaterialSearch<K> {
         boolean apply(int p, long times) {
             if (!budget.spend()) return false;
             var route = patterns.get(p);
+            if (ceiling >= 0 && Sat.mul(route.executionCost(), times) >= ceiling - cost) return false;
             if (Sat.mul(route.outputAmount(), times) >= Sat.SAT) { incomplete = true; return false; }
             int start = index.inputStarts[p];
             var inputs = route.inputs();
@@ -204,6 +244,7 @@ final class V3MaterialSearch<K> {
             }
             trail[top++] = p;
             counts[p] = times;
+            if (ceiling >= 0) cost += times * route.executionCost();
             return true;
         }
 
@@ -213,6 +254,7 @@ final class V3MaterialSearch<K> {
                 var inputs = patterns.get(p).inputs();
                 for (int i = 0; i < inputs.size(); i++)
                     balance[index.inputKeys[start + i]] += counts[p] * inputs.get(i).amount();
+                if (ceiling >= 0) cost -= counts[p] * patterns.get(p).executionCost();
                 counts[p] = 0;
             }
         }
@@ -222,7 +264,11 @@ final class V3MaterialSearch<K> {
             for (int p = 0; p < vector.length; p++) {
                 if (vector[p] > 0 && fired.merge(patterns.get(p), vector[p], Sat::add) >= Sat.SAT) return;
             }
-            found = CraftPlannerV3.replay(graph, fired, target, amount);
+            var candidate = CraftPlannerV3.replay(graph, fired, target, amount);
+            if (candidate != null) {
+                found = candidate;
+                if (ceiling >= 0) ceiling = candidate.executionCount().longValueExact();
+            }
         }
 
         void tryBalance(int position) {

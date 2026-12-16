@@ -7,7 +7,9 @@ import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproductSafety;
 
 import java.math.BigInteger;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 
@@ -19,16 +21,16 @@ class CraftPlannerV3Test {
     }
 
     @Test
-    void incumbentAndPrivateToolUsageArePreservedByIdentity() {
+    void privateToolsUseOnlyTheOrderedAllocator() {
         var source = new ReusableStockSource("machine", "tool");
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("ore", 1), CraftInput.returnedFrom("tool", 1, source)))
                 .stock("ore", 4).reusableStock("machine", "tool", 1).build();
         var result = CraftPlannerV3.solve(graph, "X", 4);
-        assertEquals(CraftPlannerV3.Path.V2, result.path());
-        assertSame(result.initialPlan(), result.planning().plan());
-        assertTrue(result.initialPlan().feasible());
-        assertFalse(result.initialPlan().usedReusableStock().isEmpty());
+        assertEquals(CraftPlannerV3.Path.FIXED, result.path());
+        assertEquals(Set.of(CraftPlannerV3.Path.FIXED), result.attempts());
+        assertTrue(result.planning().plan().feasible());
+        assertFalse(result.planning().plan().usedReusableStock().isEmpty());
         assertNull(V3MaterialSearch.compile(graph, "X"));
         assertNull(recover(graph, 4));
     }
@@ -41,7 +43,10 @@ class CraftPlannerV3Test {
                 .pattern("X", 1, List.of(of("B", 1))).stock("A", 1).build();
         var above = CraftPlannerV3.solve(graph, "X", 2, session);
         assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, above.status());
-        assertSame(above.initialPlan(), above.planning().plan());
+        assertFalse(above.planning().plan().feasible());
+        assertFalse(above.planning().plan().missing().isEmpty());
+        var supplied = graph.withAdditionalStock(above.planning().plan().missing());
+        assertTrue(CraftPlannerV3.plan(supplied, "X", 2).feasible());
         assertTrue(CraftPlannerV3.solve(graph, "X", 1, session).planning().plan().feasible());
         assertThrows(IllegalArgumentException.class, () -> CraftPlannerV3.solve(graph, "A", 1, session));
         var more = graph.withAdditionalStock(Map.of("B", 1L));
@@ -55,6 +60,83 @@ class CraftPlannerV3Test {
     }
 
     @Test
+    void oneCalculationSharesTheWorkCeilingAcrossQuantities() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 2, List.of(of("A", 1))).pattern("X", 3, List.of(of("B", 1)))
+                .stock("A", 2).stock("B", 2).build();
+        var session = new CraftPlannerV3.Session<String>(8);
+        int total = 0;
+        for (int goal : new int[]{8, 9, 10, 11}) {
+            var result = CraftPlannerV3.solve(graph, "X", goal, session);
+            total += result.searchWork();
+            assertEquals(result.searchWork(), result.planning().diagnostics().consumedSearchBudget());
+            assertTrue(total <= 8);
+            if (goal <= 10) assertNotEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, result.status());
+        }
+        assertTrue(total > 0);
+    }
+
+    @Test
+    void mixesTwoWholeBatchesWithoutAllocatingAnOrientation() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 2, List.of(of("A", 1))).pattern("X", 3, List.of(of("B", 1)))
+                .stock("A", 1).stock("B", 1).build();
+        var result = CraftPlannerV3.solve(graph, "X", 5);
+        assertEquals(Map.of("A", 1L, "B", 1L), result.planning().plan().usedStock());
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.INTEGER_SEARCH));
+        assertFalse(result.attempts().contains(CraftPlannerV3.Path.FIXED));
+    }
+
+    @Test
+    void directCostSearchRetainsACompleteWitnessOnCutoffAndReducesWholeBatches() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("ore", 1)))
+                .pattern("X", 4, List.of(of("ore", 2)))
+                .stock("ore", 4).build();
+        var search = V3MaterialSearch.compile(graph, "X");
+        assertNotNull(search);
+        var initial = CraftPlannerV3.replay(graph, Map.of(graph.patternsFor("X").getFirst(), 4L), "X", 4);
+        assertNotNull(initial);
+        assertSame(initial, search.reduceCost(4, initial, new CraftPlannerV3.Budget(0)));
+        var improved = search.reduceCost(4, initial, new CraftPlannerV3.Budget(100));
+        assertEquals(BigInteger.ONE, improved.executionCount());
+        assertEquals(Map.of("ore", 2L), improved.usedStock());
+        assertEquals(Map.of("ore", 4L), initial.usedStock());
+    }
+
+    @Test
+    void singleRouteAndCompressionUseDifferentComponents() {
+        var chain = CraftGraph.<String>builder().pattern("X", 1, List.of(of("A", 2))).stock("A", 2).build();
+        var simple = CraftPlannerV3.solve(chain, "X", 1);
+        assertEquals(Set.of(CraftPlannerV3.Path.DAG), simple.attempts());
+        var conversion = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 10)))
+                .pattern("A", 9, List.of(of("block", 1)))
+                .pattern("block", 1, List.of(of("A", 9)))
+                .stock("A", 1).stock("block", 1).build();
+        var result = CraftPlannerV3.solve(conversion, "X", 1);
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.PRICED));
+        assertEquals(Map.of("A", 1L, "block", 1L), result.planning().plan().usedStock());
+        assertEquals(BigInteger.TWO, result.planning().plan().executionCount());
+    }
+
+    @Test
+    void admissionRejectionIsNotAProofOrASearch() {
+        int limit = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK;
+        org.junit.jupiter.api.Assumptions.assumeTrue(limit <= 1_000_000);
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, Collections.nCopies(limit, of("A", 1)))
+                .stock("A", limit).build();
+        var result = CraftPlannerV3.solve(graph, "X", 1);
+        assertEquals(CraftPlannerV3.Status.UNRESOLVED, result.status());
+        assertEquals(CraftPlannerV3.Path.CUTOFF, result.path());
+        assertTrue(result.attempts().isEmpty());
+        assertEquals(0, result.planning().diagnostics().planRuns());
+        assertEquals(0, result.searchWork());
+        assertTrue(result.planning().plan().budgetExhausted());
+    }
+
+    @Test
     void jointOutputsCoverEitherSlotOrderEvenWithCompetingStandaloneRecipe() {
         var joint = new CraftPattern<>("A", 1, List.of(of("R", 1)), List.of(CraftOutput.of("B", 1)), "joint");
         for (boolean standalone : List.of(false, true)) {
@@ -65,6 +147,9 @@ class CraftPlannerV3Test {
                 if (standalone) builder.pattern("B", 1, List.of(of("R", 1)));
                 var graph = builder.build();
                 assertNull(V3MaterialSearch.compile(graph, "X"));
+                var composed = CraftPlannerV3.solve(graph, "X", 1);
+                assertTrue(composed.planning().plan().feasible());
+                assertFalse(composed.attempts().contains(CraftPlannerV3.Path.FIXED));
                 var plan = recover(graph, 1);
                 assertNotNull(plan);
                 assertEquals(Map.of(joint, 1L, graph.patternsFor("X").getFirst(), 1L), plan.firings());

@@ -1,6 +1,6 @@
 # V2 and experimental V3 comparison
 
-See the [experiment report](../../docs/planner-v3-experiment.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
+See the [experiment report](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
 
 Run from the Thunderbolt checkout with JDK 21 and a local FastUtil 8.5.12 jar. These fixtures use the ordinary Java planner with fresh sessions. They measure offline planning, excluding graph construction, oracle work, validation, AE2 and the game.
 
@@ -31,3 +31,23 @@ Every planted mixture has a known positive firing count for each recipe. Their a
 Each pair runs V2 and V3 against the same immutable graph. The order alternates by case, and `bench.reverse` swaps the first engine in each pair. The last `min(500, n)` cases warm up both paths before measurement by default. Times are nearest-rank percentiles over individual calls in microseconds. Allocations are bytes on the calling thread from the JVM's `ThreadMXBean`. Repeat in fresh JVMs and check both orders for timing variability.
 
 Any invalid feasible result or false proof raises an error. Validation checks original pattern identities, positive counts, actual stock, gross demand, primary batch support and exact material balances. These suffice on the generated acyclic graphs without secondary outputs. V2's NO_PLAN describes a failed attempt. V3 reports its own proof or uncertainty. A miss means no plan on a known feasible request. Execution costs compare only requests solved by both engines. The JUnit `V3OracleTest` separately enumerates reachable inventories and executes returned plans one firing at a time.
+
+## Component screen and independence check
+
+Use a completed ordinary V3 output directory from the [stress runner](../planner-stress/README.md) and its original cached classes and normalized data. For example, with the expanded full profile in `build/v3-bench/chosen-b` run the following from this checkout.
+
+```sh
+run=build/v3-bench/chosen-b
+cpref=$(cat "$run/classpath.txt")
+classes=$(mktemp -d)
+javac --release 21 -proc:none -cp "$cpref" -d "$classes" scripts/planner-v3/ComponentProbe.java
+java -Xmx5g -Xss16m -XX:ActiveProcessorCount=2 -Dthunderbolt.maxReachablePlanningWork=8000000 \
+  -cp "$classes:$cpref" com.moakiee.thunderbolt.core.crafting.planner.ComponentProbe \
+  "$run"/*/config.json >"$classes/components.csv"
+python3 -B scripts/planner-v3/screen.py "$classes/components.csv"
+python3 -B scripts/planner-v3/verify_independence.py "$run"
+```
+
+Each method starts with the same original graph and inventory. Each optional attempt has a cooperative 500 ms cap and up to one million search units. A successful result must replay against the physical recipes. The optional JVM argument `-Dbench.methods='PRICED|JOINT'` limits the screen to matching components. The summed hit counts overlap. A unique hit is one executable answer where every other measured method failed to produce one. The cheapest column includes ties. The screen measures candidate coverage. Methods build different indexes, and cold starts and time cutoffs affect the timings.
+
+The independence check recompiles just the V2 class into a temporary directory with assertions at all eight whole-order overloads. It places that directory first on the classpath, preserves the run's graph and search limits, and replays the ordinary configs once with one worker. Run this against the source revision that produced the cached classes. The shared exact big-order engine is outside this check.

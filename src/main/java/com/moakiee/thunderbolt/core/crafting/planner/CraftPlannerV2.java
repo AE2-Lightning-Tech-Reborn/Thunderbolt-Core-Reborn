@@ -96,7 +96,7 @@ public final class CraftPlannerV2<K> {
      * but even linear normalization becomes disruptive on a deliberately enormous reachable graph.
      * Exceeding this bound reports the requested key as missing (Policy A), never feasible.
      */
-    private static final int MAX_REACHABLE_PLANNING_WORK = Math.min(
+    static final int MAX_REACHABLE_PLANNING_WORK = Math.min(
             Integer.MAX_VALUE - 1,
             Math.max(4_096,
                     Integer.getInteger("thunderbolt.maxReachablePlanningWork", 65_536)));
@@ -219,6 +219,11 @@ public final class CraftPlannerV2<K> {
             this.structuralIndex = source.structuralIndex;
         }
 
+        int scannedItems() { return inputDistances == null ? 0 : inputDistances.size(); }
+        int scannedPatterns() { return scannedPatternCount; }
+        int scannedInputs() { return scannedInputCount; }
+        PrimaryInputIndex.DeterministicOrdinaryDag<K> ordinaryDag() { return deterministicOrdinaryDag; }
+
         public PlanningSession() {
         }
 
@@ -253,7 +258,7 @@ public final class CraftPlannerV2<K> {
             return reachableWorkEstimate;
         }
 
-        private FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex() {
+        FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex() {
             FeasibleConsumptionOptimizer.IndexCache<K> index = primaryIndex;
             if (index == null) {
                 index = new FeasibleConsumptionOptimizer.IndexCache<>(true);
@@ -289,7 +294,7 @@ public final class CraftPlannerV2<K> {
                     && index.distancesMapIfCreated() == inputDistances ? index : null;
         }
 
-        private PrimaryInputIndex<K> ensurePrimaryInputIndex() {
+        PrimaryInputIndex<K> ensurePrimaryInputIndex() {
             if (primaryInputIndex == null) {
                 primaryInputIndex = PrimaryInputIndex.build(
                         graph, target, inputDistances == null ? 0 : inputDistances.size());
@@ -320,7 +325,7 @@ public final class CraftPlannerV2<K> {
             return inputDistances;
         }
 
-        private void bind(
+        void bind(
                 CraftGraph<K> candidateGraph,
                 K candidateTarget,
                 int searchLimit,
@@ -768,6 +773,50 @@ public final class CraftPlannerV2<K> {
         return PlanSelection.finish(result, session.primaryFallback);
     }
 
+    enum AllocationOrder { DEFAULT, STOCK_FIRST }
+
+    /** Shared fixed-order allocator. This factory neither picks retries nor invokes a planner entry point. */
+    private static <K> CraftPlannerV2<K> allocator(PlanningSession<K> session, Orientation<K> key, int visitCap,
+            SearchBudget budget, DiagnosticsCollector diagnostics) {
+        var prepared = session.preparedByOrientation.get(key);
+        var planner = prepared == null
+                ? new CraftPlannerV2<>(session.graph, visitCap, budget, session.lowWidthWorkBudget, diagnostics)
+                : new CraftPlannerV2<>(prepared, visitCap, budget, session.lowWidthWorkBudget, diagnostics);
+        planner.objectiveDistances = session.inputDistances();
+        if (key.producibilityMode() != 0) {
+            planner.producibilityRanked = true;
+            planner.producibilityStockSeeded = key.producibilityMode() == 1;
+            planner.producibilityStructuralIndex = session.structuralIndex();
+            return planner;
+        }
+        planner.planningSession = session;
+        planner.replenishment = session.replenishment;
+        planner.replenishmentCompiled = session.replenishmentCompiled;
+        planner.cutPolicies = session.cutPolicies;
+        return planner;
+    }
+
+    /** One orientation only. Never refine a preview by recursively planning a supplemented order. */
+    static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
+            AllocationOrder order) {
+        if (session.refineMissing) throw new IllegalStateException("fixed allocator cannot replan previews");
+        long started = System.nanoTime();
+        var diagnostics = new DiagnosticsCollector(session.reachableWorkEstimate, session.searchWorkBudget.initial, session);
+        var budget = new SearchBudget(limit, session.searchWorkBudget, diagnostics);
+        var key = new Orientation<K>(List.of(), false, order == AllocationOrder.STOCK_FIRST ? 1 : 0);
+        var planner = allocator(session, key, DEFAULT_VISIT_CAP, budget, diagnostics);
+        var raw = planner.run(session.target, amount, List.of(), session.admittedDagIndex());
+        var plan = UnorderedByproductSafety.protect(session.graph, raw, session.target, amount);
+        session.preparedByOrientation.put(key, planner.preparedGraph);
+        if (!plan.feasible() && order == AllocationOrder.DEFAULT) {
+            plan = planner.guaranteeReplenishment(plan, session.target, amount);
+            session.replenishment = planner.replenishment;
+            session.replenishmentCompiled = planner.replenishmentCompiled;
+            session.cutPolicies = planner.cutPolicies;
+        }
+        return new PlanningResult<>(plan, diagnostics.finish(started, budget));
+    }
+
     static <K> PlanningResult<K> planCore(
             CraftGraph<K> graph, K target, long amount, int visitCap, int searchWorkBudget,
             int reachableWork, PlanningSession<K> session) {
@@ -893,27 +942,9 @@ public final class CraftPlannerV2<K> {
         PrimaryInputIndex<K> dagIndex = session.admittedDagIndex();
         Map<Orientation<K>, PreparedGraph<K>> preparedByOrientation = session.preparedByOrientation;
         List<K> firstOrientation = List.of();
-        PreparedGraph<K> firstPrepared =
-                preparedByOrientation.get(new Orientation<>(firstOrientation, false));
-        CraftPlannerV2<K> firstPlanner = firstPrepared == null
-                ? new CraftPlannerV2<>(
-                        graph,
-                        visitCap,
-                        budget,
-                        lowWidthWorkBudget,
-                        diagnostics)
-                : new CraftPlannerV2<>(
-                        firstPrepared,
-                        visitCap,
-                        budget,
-                        lowWidthWorkBudget,
-                        diagnostics);
-        firstPlanner.objectiveDistances = objectiveDistances;
-        firstPlanner.planningSession = session;
+        CraftPlannerV2<K> firstPlanner = allocator(session, new Orientation<>(firstOrientation, false),
+                visitCap, budget, diagnostics);
         firstPlanner.certifiedGlobalInfeasible = directGlobalInfeasible;
-        firstPlanner.replenishment = session.replenishment;
-        firstPlanner.replenishmentCompiled = session.replenishmentCompiled;
-        firstPlanner.cutPolicies = session.cutPolicies;
         CraftPlan<K> rawFirst = firstPlanner.run(target, amount, firstOrientation, dagIndex);
         CraftPlan<K> first = UnorderedByproductSafety.protect(graph, rawFirst, target, amount);
         preparedByOrientation.put(new Orientation<>(firstOrientation, false), firstPlanner.preparedGraph);
@@ -1398,7 +1429,7 @@ public final class CraftPlannerV2<K> {
                 Math.max(MIN_SEARCH_WORK_BUDGET, scaled));
     }
 
-    private static int fallbackWorkBudget(int reachableWork) {
+    static int fallbackWorkBudget(int reachableWork) {
         long scaled = (long) Math.max(1, reachableWork) * FALLBACK_WORK_PER_REACHABLE_UNIT;
         return (int) Math.min(MAX_FALLBACK_WORK_BUDGET, Math.max(64L, scaled));
     }
@@ -5978,11 +6009,13 @@ public final class CraftPlannerV2<K> {
     /** Monotonic counter shared by every quantity probe in one planning session. */
     static final class SharedCounterBudget {
         private static final int CANCEL_CHECK_STRIDE = 64;
+        final int initial;
         int remaining;
         private int nextCheck;
 
         SharedCounterBudget(int work) {
-            remaining = Math.max(1, work);
+            initial = Math.max(1, work);
+            remaining = initial;
             nextCheck = remaining;
         }
 

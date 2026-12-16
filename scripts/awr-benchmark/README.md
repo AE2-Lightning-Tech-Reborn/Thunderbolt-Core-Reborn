@@ -4,7 +4,7 @@ For the combined vanilla/small/NAST/ATM regression run, generated structural wor
 
 This portable entry point runs the current Thunderbolt checkout against `.awr` v1–v3 data and saved benchmark manifests. It imports the selected trusted `awrlib.py` and calls `Graph(path).prepare()`. No Minecraft process or native CP-SAT runtime starts.
 
-`--planner v2` (default) calls `CraftPlannerV2.planDetailed`. The experimental `--planner v3` calls `CraftPlannerV3.solve` under the same deadline and writes `<dataset>.tb-v3.jsonl`. Each completed V3 query records `v3_path`, `v3_status`, additional search work (`v3_work`), and whether its own V2 phase had a plan (`v2_incumbent_feasible`). This last field distinguishes recovery from variation between JVMs. Both engines report `gross_demand` before stock extraction. The AWR format version is independent of the planner.
+`--planner v2` (default) calls `CraftPlannerV2.planDetailed`. The experimental `--planner v3` calls `CraftPlannerV3.solve` under the same deadline and writes `<dataset>.tb-v3.jsonl`. Each completed V3 query records the selected path (`v3_path`), outcome (`v3_status`), work charged to the shared counter (`v3_work`), and set of top-level components considered (`v3_attempts`). The [component screen and independence check](../planner-v3/README.md) exercise the underlying primitives directly and can block every V2 whole-order entry point. Both engines report `gross_demand` before stock extraction. The AWR format version is independent of the planner.
 
 ## Run
 
