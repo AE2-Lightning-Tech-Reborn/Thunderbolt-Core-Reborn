@@ -49,6 +49,7 @@ import com.moakiee.thunderbolt.api.crafting.cpu.ExtendedCraftingCpuCluster;
 import com.moakiee.thunderbolt.api.crafting.cpu.ExtendedCraftingCpuClusterProvider;
 import com.moakiee.thunderbolt.core.crafting.cpu.CraftingCpuSelectionOrder;
 import com.moakiee.thunderbolt.core.crafting.cpu.DynamicCraftingCpuClusterIndex;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningMetadataStore;
 
 @Mixin(value = CraftingService.class, remap = false)
 public abstract class ExtendedCraftingCpuServiceMixin {
@@ -227,11 +228,13 @@ public abstract class ExtendedCraftingCpuServiceMixin {
             }
         }
 
-        if (!(job instanceof CraftingPlan)) {
-            if (target != null) {
-                cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE);
-                return;
-            }
+        // An explicit third-party target may still be claimed by its own submit hook.
+        // Check the actual native destination below, after those hooks have run.
+        if (target != null) {
+            if (!(job instanceof CraftingPlan)) cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE);
+            return;
+        }
+        if (!(job instanceof CraftingPlan) || PlanningMetadataStore.blocksNative(job)) {
             var cluster = thunderbolt$findSuitableExtendedCpuCluster(
                     job, prioritizePower, src, new MutableObject<>());
             cir.setReturnValue(cluster != null
@@ -290,6 +293,26 @@ public abstract class ExtendedCraftingCpuServiceMixin {
                 cpuCluster.getAvailableStorage(),
                 prioritizePower) < 0) {
             cir.setReturnValue(extendedCluster.submitJob(this.grid, job, src, requestingMachine));
+        }
+    }
+
+    // AE2 also auto-selects a native CPU for an unclaimed non-cluster target.
+    // Let add-ons claim it first, then stop an unsafe withdrawal at the actual call.
+    @Inject(
+            method = "submitJob",
+            at = @At(value = "INVOKE",
+                    target = "Lappeng/me/cluster/implementations/CraftingCPUCluster;submitJob"
+                            + "(Lappeng/api/networking/IGrid;Lappeng/api/networking/crafting/ICraftingPlan;"
+                            + "Lappeng/api/networking/security/IActionSource;"
+                            + "Lappeng/api/networking/crafting/ICraftingRequester;)"
+                            + "Lappeng/api/networking/crafting/ICraftingSubmitResult;"),
+            cancellable = true,
+            order = 1500)
+    private void thunderbolt$guardNativeSubmission(ICraftingPlan job, ICraftingRequester requester,
+            ICraftingCPU target, boolean prioritizePower, IActionSource source,
+            CallbackInfoReturnable<ICraftingSubmitResult> cir, @Local CraftingCPUCluster selected) {
+        if (target != null && selected.getClass() == CraftingCPUCluster.class && PlanningMetadataStore.blocksNative(job)) {
+            cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE);
         }
     }
 

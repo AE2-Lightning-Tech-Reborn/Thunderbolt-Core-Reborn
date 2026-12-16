@@ -1,6 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import appeng.api.networking.IGrid;
+import appeng.me.cluster.implementations.CraftingCPUCluster;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import org.jetbrains.annotations.Nullable;
@@ -23,10 +24,20 @@ public final class ThunderboltV2PlanningEngine implements CraftingPlanningEngine
         loopFactory = java.util.Objects.requireNonNull(factory);
     }
 
+    private record NativeCapture(@Nullable V2LoopFallback fallback) {}
+
     @Override
     public @Nullable Object capture(IGrid grid, PlanningRequest request) {
         var factory = loopFactory;
-        return factory == null ? null : factory.capture(grid, request);
+        var fallback = factory == null ? null : factory.capture(grid, request);
+        if (!CraftPlannerV3.enabled()) return fallback;
+        // The grid belongs to the submitting thread. Retain only the capability decision,
+        // never CPU instances. A busy or low-priority extended pool in a mixed grid
+        // does not guarantee that it will receive the job.
+        for (var cpu : request.craftingService().getCpus()) {
+            if (cpu.getClass() == CraftingCPUCluster.class) return new NativeCapture(fallback);
+        }
+        return fallback;
     }
 
     private ThunderboltV2PlanningEngine() {
@@ -55,7 +66,10 @@ public final class ThunderboltV2PlanningEngine implements CraftingPlanningEngine
             PlanningRequest request,
             @Nullable Object capturedInput,
             PlanningAttemptContext context) {
-        return new FastPlannerEngineSession(request, new FastCraftingPlanner.CalculationSession(),
-                capturedInput instanceof V2LoopFallback fallback ? fallback : null);
+        boolean requireNative = capturedInput instanceof NativeCapture;
+        var solver = CraftPlannerV3.enabled()
+                ? FastCraftingPlanner.CalculationSession.v3(requireNative) : new FastCraftingPlanner.CalculationSession();
+        var loops = capturedInput instanceof NativeCapture captured ? captured.fallback() : capturedInput;
+        return new FastPlannerEngineSession(request, solver, loops instanceof V2LoopFallback fallback ? fallback : null);
     }
 }

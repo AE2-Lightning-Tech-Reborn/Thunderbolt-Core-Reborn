@@ -132,7 +132,7 @@ final class MissingRefinement {
         }
     }
 
-    private static <K> CraftPlan<K> suppliedPlan(CraftGraph<K> graph, CraftPlan<K> best,
+    static <K> CraftPlan<K> suppliedPlan(CraftGraph<K> graph, CraftPlan<K> best,
             Map<K, Long> supplied, CraftPlan<K> ready) {
         if (!ready.supported() || !ready.feasible() || !ready.missing().isEmpty()) return best;
 

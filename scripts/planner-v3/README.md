@@ -1,6 +1,6 @@
 # V2 and experimental V3 comparison
 
-See the [current results](../../docs/planner-v3-tuning.zh-CN.md) and [component screen](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
+See the [December 16 checkpoint and assembly quantity oracle](../../docs/planner-v3-checkpoint.zh-CN.md) for the latest scope and outstanding failures. See the [earlier results](../../docs/planner-v3-tuning.zh-CN.md) and [component screen](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
 
 Run from the Thunderbolt checkout with JDK 21 and a local FastUtil 8.5.12 jar. These fixtures use the ordinary Java planner with fresh sessions. They measure offline planning, excluding graph construction, oracle work, validation, AE2 and the game.
 
@@ -74,5 +74,17 @@ PY
 ```
 
 Each output row contains the request ID, supply choice, original physical replay result and fresh V3 status. A direct supply adds the missing quantity to existing inventory. For a tag the probe chooses the first or last real member in normalized recipe order, excluding the goal, adds that member and includes its conversion in the original vector. Choices can coincide. A missing suggestion that would supply the goal itself or has no physical member is marked `unavailable`.
+
+For exhaustive member choices on a single dataset, use the same variables and compiled classes. The following example takes the default graph limits. Add the dataset’s original JVM overrides if applicable.
+
+```sh
+java -Xmx2g -Xss16m -XX:ActiveProcessorCount=1 \
+    -Dreplenishment.allMembers=true -Dreplenishment.maxCombinations=4096 \
+    -cp "$classes:$cpref" com.moakiee.thunderbolt.core.crafting.planner.ReplenishmentProbe \
+    "$run/recipes-small/config.json" > "$classes/members.csv"
+awk -F, '{n[$3 "," $4]++} END {for (k in n) print k, n[k]}' "$classes/members.csv"
+```
+
+This mode chooses one real member per missing tag and tests their Cartesian product. `members-0` uses every first eligible member. The lowest tag handle varies fastest in normalized recipe order. Each tag’s quantity stays together. Splits across members are outside this check. The per-order limit defaults to 4,096 combinations. A larger product stops the run before testing that order and prints its ID. Discard any partial output when the command fails. Setting a higher positive limit increases the number of fresh planner runs. The default first and last mode is unchanged.
 
 The original replay uses all available inventory. A greedy replay that gets stuck is inconclusive. The fresh V3 run receives the replenished inventory and the original request, without access to any previous plan. Each new success must pass the ordinary adapter's independent physical replay using its own reported withdrawals. A row with `pass,missing` has a concrete feasible schedule that the new search missed.

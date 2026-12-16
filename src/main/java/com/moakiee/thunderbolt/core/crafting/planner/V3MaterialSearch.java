@@ -5,9 +5,11 @@ import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Statu
 
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Budget;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * One acyclic material closure in consumer-before-producer order. Demand from every sibling,
@@ -52,16 +54,21 @@ final class V3MaterialSearch<K> {
         var index = entry != null ? entry : PrimaryInputIndex.build(graph, target);
         if (index.hasStatefulInputs) return null;
         int n = index.keys.size();
+        // Count alternatives before allocating a search model or traversing individual slots.
+        if (index.patternCount - n > MAX_DECISION_DEPTH) return null;
+        int decisions = 0;
+        for (int i = 0; i < n; i++) {
+            int count = index.patternStarts[i + 1] - index.patternStarts[i];
+            if (count > 1 && (decisions += count) > MAX_DECISION_DEPTH) return null;
+        }
         long[] stock = new long[n];
         var patterns = new ArrayList<CraftPattern<K>>(index.patternCount);
-        int decisions = 0;
         for (int key = 0; key < n; key++) {
             PlanningCancellation.check();
             K item = index.keys.get(key);
             stock[key] = graph.ordinaryStock(item);
             if (stock[key] >= Sat.SAT) return null;
             var routes = graph.patternsFor(item);
-            if (routes.size() > 1) decisions += routes.size();
             for (var route : routes) {
                 if (!route.executionSlots().isEmpty() || route.outputAmount() >= Sat.SAT) return null;
                 for (var input : route.inputs()) {
@@ -75,9 +82,21 @@ final class V3MaterialSearch<K> {
                 patterns.add(route);
             }
         }
-        if (decisions > MAX_DECISION_DEPTH) return null;
+
         int[] order = topologicalOrder(index);
         return order == null ? null : new V3MaterialSearch<>(graph, target, index, patterns, order, stock);
+    }
+
+    /** The graph differs only in its positive ordinary stock overlay. */
+    V3MaterialSearch<K> withSupply(CraftGraph<K> supplied, Map<K, Long> extra) {
+        long[] stock = availability.clone();
+        for (var key : extra.keySet()) {
+            int id = index.keyId(key);
+            if (id < 0) continue;
+            stock[id] = supplied.ordinaryStock(key);
+            if (stock[id] >= Sat.SAT) return null;
+        }
+        return new V3MaterialSearch<>(supplied, target, index, patterns, order, stock);
     }
 
     static int[] topologicalOrder(PrimaryInputIndex<?> index) {
@@ -98,9 +117,21 @@ final class V3MaterialSearch<K> {
         return tail == n ? order : null;
     }
 
+    Outcome<K> bulk(long amount, Budget budget) {
+        var minimum = V3BulkMix.solve(index, patterns, availability, amount, budget);
+        if (minimum != null) {
+            var replayed = replay(minimum.counts(), amount);
+            if (replayed != null && replayed.executionCount().equals(BigInteger.valueOf(minimum.cost())))
+                return new Outcome<>(replayed, minimum.optimal() ? Path.BULK : Path.BULK_CANDIDATE, Status.FEASIBLE);
+        }
+        return null;
+    }
+
     Outcome<K> solve(long amount, Budget budget) {
         if (amount <= 0 || amount >= Sat.SAT) return new Outcome<>(null, Path.SKIPPED, Status.UNRESOLVED);
         PlanningCancellation.check();
+        var bulk = bulk(amount, budget);
+        if (bulk != null) return bulk;
         // Bound the full uncut closure, not a particular route or the missing-items preview.
         if (InfeasibilityCertificate.isDirectTargetPureRawInfeasible(graph, target, amount, index, null)
                 || InfeasibilityCertificate.proveFarkasPotentialInfeasible(graph, target, amount, null, index, null))
@@ -153,6 +184,14 @@ final class V3MaterialSearch<K> {
         return (double) route.executionCost() / route.outputAmount();
     }
 
+    private CraftPlan<K> replay(long[] vector, long amount) {
+        var fired = new IdentityHashMap<CraftPattern<K>, Long>();
+        for (int p = 0; p < vector.length; p++) {
+            if (vector[p] > 0 && fired.merge(patterns.get(p), vector[p], Sat::add) >= Sat.SAT) return null;
+        }
+        return CraftPlannerV3.replay(graph, fired, target, amount);
+    }
+
     /** All mutable inventory, counts and undo information belong to one amount probe. */
     private final class Run {
         private final Budget budget;
@@ -170,6 +209,7 @@ final class V3MaterialSearch<K> {
         private int[] costOrder;
         private long ceiling = -1;
         private long cost;
+        private long[] leafAmounts;
 
         Run(Budget budget, long amount) {
             this.budget = budget;
@@ -187,12 +227,14 @@ final class V3MaterialSearch<K> {
                 int first = index.patternStarts[key], end = index.patternStarts[key + 1];
                 if (first == end) { undo(mark); return; }
                 if (end != first + 1) {
+                    long[] reserved = null;
                     if (!triedBalance) {
                         triedBalance = true;
                         tryBalance(position - 1);
                         if (found != null) return;
+                        if (position > 1) reserved = forcedLeafDemand(position);
                     }
-                    mix(position, first, end, required);
+                    mix(position, first, end, required, reserved);
                     undo(mark);
                     return;
                 }
@@ -205,7 +247,32 @@ final class V3MaterialSearch<K> {
             undo(mark);
         }
 
-        void mix(int next, int p, int end, long need) {
+        // At the first choice only, reserve raw materials owed by unfinished siblings.
+        // No admitted side output can cover them. Stop propagation at alternatives
+        // and share intermediate stock before rounding the combined deficit to batches.
+        // The reservation expires when advance() starts processing the siblings.
+        private long[] forcedLeafDemand(int next) {
+            long[] forced = null;
+            for (int i = next; i < order.length; i++) {
+                int key = order[i], p = index.patternStarts[key];
+                if (index.patternStarts[key + 1] != p + 1) continue;
+                long need = (forced == null ? 0 : forced[key]) - balance[key];
+                if (need <= 0) continue;
+                if (forced == null) forced = new long[balance.length];
+                var pattern = patterns.get(p);
+                // A saturated lower bound plus an existing deficit fits in long,
+                // but may exceed SAT. Divide the bound before clamping products.
+                long times = Math.ceilDiv(need, pattern.outputAmount());
+                int start = index.inputStarts[p];
+                for (int j = 0; j < pattern.inputs().size(); j++) {
+                    int input = index.inputKeys[start + j];
+                    forced[input] = Sat.add(forced[input], Sat.mul(times, pattern.inputs().get(j).amount()));
+                }
+            }
+            return forced;
+        }
+
+        void mix(int next, int p, int end, long need, long[] reserved) {
             if (need <= 0) {
                 advance(next);
                 return;
@@ -228,30 +295,72 @@ final class V3MaterialSearch<K> {
             }
             int id = costOrder == null ? p : costOrder[p];
             long out = patterns.get(id).outputAmount();
-            long upper = capacity(id, need);
+            long upper = capacity(id, need, reserved);
             long rest = 0;
             for (int i = p + 1; i < end && rest < need; i++) {
                 int other = costOrder == null ? i : costOrder[i];
-                rest = Sat.add(rest, Sat.mul(capacity(other, need), patterns.get(other).outputAmount()));
+                rest = Sat.add(rest, Sat.mul(capacity(other, need, reserved), patterns.get(other).outputAmount()));
             }
             long lower = rest >= need ? 0 : Sat.ceilDiv(need - rest, out);
             int mark = top;
             for (long times = upper; times >= lower && !budget.refused && (ceiling >= 0 || found == null); times--) {
                 if (!budget.spend()) break;
-                if (times == 0 || apply(id, times)) mix(next, p + 1, end, need - times * out);
+                if (times == 0 || apply(id, times)) mix(next, p + 1, end, need - times * out, reserved);
                 undo(mark);
             }
         }
 
-        long capacity(int p, long need) {
+        private long available(int key, long[] reserved) {
+            return Math.max(0, balance[key] - (reserved == null ? 0 : reserved[key]));
+        }
+
+        long capacity(int p, long need, long[] reserved) {
             var pattern = patterns.get(p);
             long cap = Sat.ceilDiv(need, pattern.outputAmount());
-            int start = index.inputStarts[p];
-            for (int i = 0; i < pattern.inputs().size(); i++) {
-                int key = index.inputKeys[start + i];
-                if (leaf(key)) cap = Math.min(cap, Math.max(0, balance[key]) / pattern.inputs().get(i).amount());
+            int start = index.inputStarts[p], end = index.inputStarts[p + 1];
+            if (leafAmounts == null) {
+                // Keep ordinary rows allocation-free. A bit collision only triggers exact grouping.
+                long seen = 0;
+                for (int i = start; i < end; i++) {
+                    int key = index.inputKeys[i];
+                    if (!leaf(key)) continue;
+                    long bit = 1L << key;
+                    if ((seen & bit) != 0) {
+                        leafAmounts = groupLeafAmounts();
+                        break;
+                    }
+                    seen |= bit;
+                    cap = Math.min(cap, available(key, reserved) / pattern.inputs().get(i - start).amount());
+                    if (cap == 0) return 0;
+                }
+                if (leafAmounts == null) return cap;
+            }
+            for (int i = start; i < end; i++) {
+                if (leafAmounts[i] > 0)
+                    cap = Math.min(cap, available(index.inputKeys[i], reserved) / leafAmounts[i]);
             }
             return cap;
+        }
+
+        // Each leaf's first slot stores its total batch cost. Admitted stock is below SAT,
+        // so a saturated sum cannot afford a single batch. Always use the live branch balance.
+        private long[] groupLeafAmounts() {
+            long[] amounts = new long[index.inputCount];
+            long[] totals = new long[balance.length];
+            for (int p = 0; p < patterns.size(); p++) {
+                int start = index.inputStarts[p], end = index.inputStarts[p + 1];
+                var inputs = patterns.get(p).inputs();
+                for (int i = start; i < end; i++) {
+                    int key = index.inputKeys[i];
+                    if (leaf(key)) totals[key] = Sat.add(totals[key], inputs.get(i - start).amount());
+                }
+                for (int i = start; i < end; i++) {
+                    int key = index.inputKeys[i];
+                    amounts[i] = totals[key];
+                    totals[key] = 0;
+                }
+            }
+            return amounts;
         }
 
         boolean leaf(int key) {
@@ -295,11 +404,7 @@ final class V3MaterialSearch<K> {
         }
 
         boolean certify(long[] vector) {
-            var fired = new IdentityHashMap<CraftPattern<K>, Long>();
-            for (int p = 0; p < vector.length; p++) {
-                if (vector[p] > 0 && fired.merge(patterns.get(p), vector[p], Sat::add) >= Sat.SAT) return false;
-            }
-            var candidate = CraftPlannerV3.replay(graph, fired, target, amount);
+            var candidate = replay(vector, amount);
             if (candidate != null) {
                 found = candidate;
                 if (ceiling >= 0) ceiling = candidate.executionCount().longValueExact();
@@ -308,7 +413,7 @@ final class V3MaterialSearch<K> {
         }
 
         void tryBalance(int position) {
-            var vector = V3TightBalance.solve(index, patterns, order, position, balance);
+            var vector = V3TightBalance.solve(index, patterns, order, position, balance, budget);
             if (vector == null) return;
             for (int i = 0; i < top; i++) vector[trail[i]] = counts[trail[i]];
             certify(vector);

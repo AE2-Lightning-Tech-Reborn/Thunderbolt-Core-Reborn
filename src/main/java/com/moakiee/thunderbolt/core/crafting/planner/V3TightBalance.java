@@ -14,13 +14,23 @@ final class V3TightBalance {
     private V3TightBalance() {}
 
     static <K> long[] solve(PrimaryInputIndex<K> index, List<CraftPattern<K>> patterns,
-            int[] order, int position, long[] balance) {
-        int variables = 0;
+            int[] order, int position, long[] balance, CraftPlannerV3.Budget budget) {
+        int equations = order.length - position;
+        if (equations > 128 || budget.remaining() <= 0) return null;
+        int variables = 0, slots = 0;
         for (int i = position; i < order.length; i++) {
             int k = order[i];
-            variables += index.patternStarts[k + 1] - index.patternStarts[k];
+            int first = index.patternStarts[k], end = index.patternStarts[k + 1];
+            variables += end - first;
+            slots += index.inputStarts[end] - index.inputStarts[first];
         }
-        if (variables < 2 || variables > 24 || order.length - position > 128) return null;
+        if (variables < 2 || variables > 24 || variables > equations) return null;
+        // Charge the setup and elimination in the same 16-cell blocks as the integer
+        // dictionary. Skip an unaffordable shortcut without denying cheaper branches.
+        int cells = equations * (variables + 1) + slots;
+        for (int c = 0; c < variables; c++) cells += (equations - c - 1) * (variables - c);
+        int work = Math.ceilDiv(cells, 16);
+        if (work > budget.remaining() || !budget.spend(work)) return null;
         var rows = new BigInteger[order.length][];
         int[] columns = new int[variables];
         for (int i = position; i < order.length; i++) {
@@ -59,7 +69,6 @@ final class V3TightBalance {
 
     // Fraction-free Gaussian elimination with row pivoting (Bareiss).
     private static long[] eliminate(BigInteger[][] a, int n) {
-        if (a.length < n) return null;
         BigInteger divisor = BigInteger.ONE;
         for (int c = 0; c < n; c++) {
             PlanningCancellation.check();

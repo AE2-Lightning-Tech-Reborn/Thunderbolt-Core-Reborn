@@ -1,6 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -41,6 +42,31 @@ final class FixedPatternAllocation<K> {
     }
 
     /**
+     * Graph traversal counts every registration. A firing quota belongs to the pattern object
+     * and may be claimed only once, even when several registrations point to it. Expansions
+     * with the same source but different identities remain independent.
+     */
+    static <K> List<CraftPattern<K>> distinctRoutes(List<CraftPattern<K>> routes) {
+        int n = routes.size();
+        if (n < 2) return routes;
+        if (n == 2) return routes.getFirst() == routes.getLast() ? List.of(routes.getFirst()) : routes;
+        var seen = n > 8 ? new IdentityHashMap<CraftPattern<K>, Boolean>(n) : null;
+        List<CraftPattern<K>> distinct = null;
+        for (int i = 0; i < n; i++) {
+            if ((i & 255) == 255) PlanningCancellation.check();
+            var route = routes.get(i);
+            boolean duplicate = seen != null && seen.put(route, Boolean.TRUE) != null;
+            if (seen == null) {
+                for (int j = 0; j < i; j++) duplicate |= routes.get(j) == route;
+            }
+            if (duplicate) {
+                if (distinct == null) distinct = new ArrayList<>(routes.subList(0, i));
+            } else if (distinct != null) distinct.add(route);
+        }
+        return distinct == null ? routes : distinct;
+    }
+
+    /**
      * Assigns primary demand to an exact firing vector. Every active route receives enough demand to
      * justify its final firing; any remaining batch surplus is still available to the shared pool.
      */
@@ -48,6 +74,7 @@ final class FixedPatternAllocation<K> {
             long demand,
             List<CraftPattern<K>> patterns,
             Map<CraftPattern<K>, Long> quotas) {
+        patterns = distinctRoutes(patterns);
         List<FixedPatternAllocation<K>> selected = new ArrayList<>();
         long minimumAllocated = 0L;
         long totalProduced = 0L;
@@ -79,6 +106,7 @@ final class FixedPatternAllocation<K> {
 
     static <K> long minimumDemand(
             List<CraftPattern<K>> patterns, Map<CraftPattern<K>, Long> quotas) {
+        patterns = distinctRoutes(patterns);
         long required = 0L;
         for (int i = 0, n = patterns.size(); i < n; i++) {
             CraftPattern<K> pattern = patterns.get(i);

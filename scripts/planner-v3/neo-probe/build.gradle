@@ -1,0 +1,51 @@
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.140'
+}
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+group = 'local.tbprobe'
+version = '1.0'
+neoForge {
+    version = '21.1.219'
+    runs {
+        probe {
+            data()
+            gameDirectory = project.file('run')
+            systemProperty 'user.home', project.file('../home').absolutePath
+            systemProperty 'java.io.tmpdir', project.file('run/tmp').absolutePath
+            systemProperty 'java.awt.headless', 'true'
+            systemProperty 'java.net.useSystemProxies', 'false'
+            systemProperty 'http.proxyHost', '127.0.0.1'
+            systemProperty 'https.proxyHost', '127.0.0.1'
+            systemProperty 'http.proxyPort', '1'
+            systemProperty 'https.proxyPort', '1'
+            systemProperty 'mixin.debug.export', 'true'
+            systemProperty 'mixin.debug.export.filter', 'appeng.crafting.CraftingCalculation'
+            systemProperty 'mixin.debug.verbose', 'true'
+            systemProperty 'thunderbolt.experimentalPlannerV3', project.findProperty('probeV3') ?: 'false'
+            systemProperty 'tbprobe.gates', project.findProperty('probeGates') ?: 'false'
+            systemProperty 'tbprobe.shared', project.findProperty('probeShared') ?: 'false'
+            systemProperty 'tbprobe.mixed', project.findProperty('probeMixed') ?: 'false'
+            systemProperty 'tbprobe.slots', project.findProperty('probeSlots') ?: 'false'
+            systemProperty 'tbprobe.wide', project.findProperty('probeWide') ?: 'false'
+            jvmArgument '-XX:ActiveProcessorCount=2'
+            jvmArgument '-Xmx1250m'
+            programArgument '--mod'
+            programArgument 'tbprobe'
+            programArgument '--server'
+            programArgument '--output'
+            programArgument project.file('run/generated').absolutePath
+            logLevel = org.slf4j.event.Level.INFO
+        }
+    }
+    mods {
+        tbprobe { sourceSet(sourceSets.main) }
+    }
+}
+repositories { mavenCentral() }
+dependencies {
+    implementation files(fileTree('../artifacts') { include '*.jar' })
+}
+// Use the matching userdev jar's bundled run metadata and pre-cached assets, offline.
+tasks.named('prepareProbeRun') { runTypeTemplatesSource.setFrom(files('neoforge-21.1.219-moddev-config.json')) }
+tasks.named('downloadAssets') { enabled = false }

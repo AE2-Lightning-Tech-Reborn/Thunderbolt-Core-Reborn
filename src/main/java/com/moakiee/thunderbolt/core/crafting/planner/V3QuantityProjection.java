@@ -1,0 +1,202 @@
+package com.moakiee.thunderbolt.core.crafting.planner;
+
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Reduce long chains and wide assemblies to the actual quantity decisions. Only a
+ * replay of the expanded original patterns certifies the amount. A declined or
+ * exhausted projection says nothing about feasibility.
+ */
+final class V3QuantityProjection {
+    private V3QuantityProjection() {}
+
+    // The full closure exceeded the scan limit. Try to grow the first successful
+    // smaller order across a gap caused by whole co-product batches. Only retain
+    // the routes. Counts and withdrawals are recomputed and replayed on the original.
+    static <K> V3QuantitySearch.Batch<K> extend(CraftGraph<K> graph, K target, long limit,
+            CraftPlan<K> witness, CraftPlannerV3.Budget budget) {
+        boolean joint = false;
+        for (var route : witness.firings().keySet()) {
+            long width = 1L + route.inputs().size() + route.byproducts().size();
+            if (width > budget.remaining() / 4 || !budget.spend((int) (4 * width))) return null;
+            for (var side : route.byproducts()) {
+                if (witness.grossDemand().containsKey(side.key())) joint = true;
+            }
+        }
+        if (!joint) return null;
+        var selected = new HashMap<K, List<CraftPattern<K>>>();
+        for (var route : witness.firings().keySet())
+            selected.computeIfAbsent(route.output(), ignored -> new ArrayList<>()).add(route);
+        var reduced = graph.withPatterns(selected);
+        var index = PrimaryInputIndex.build(reduced, target);
+        var result = V3BatchCeiling.largest(reduced, target, limit, index, budget);
+        if (result == null) return null;
+        var checked = CraftPlannerV3.replay(graph, result.plan().firings(), target, result.amount());
+        return checked == null ? null : new V3QuantitySearch.Batch<>(result.amount(), checked);
+    }
+
+    static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget) {
+        if (index == null || index.hasStatefulInputs || !graph.hasByproducts()
+                || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
+                || amount <= 0 || amount >= Sat.SAT || !target.equals(index.keys.getFirst())) return null;
+        int size = index.keys.size();
+        long work = (long) size + index.patternCount + index.inputCount;
+        // Pay for both passes, the reduced index and the original replay before
+        // the integer search. Keep the remaining CRAFT_LESS probes independent.
+        if (4 * work + 4_096 > budget.remaining() || !budget.spend((int) (4 * work))) return null;
+        var order = V3MaterialSearch.topologicalOrder(index);
+        if (order == null) return null;
+        var keep = new BitSet(size);
+        keep.set(0);
+        boolean relevant = false;
+        for (K key : index.keys) {
+            PlanningCancellation.check();
+            for (var route : graph.patternsFor(key)) {
+                if (!route.executionSlots().isEmpty() || route.outputAmount() >= Sat.SAT) return null;
+                int sides = route.byproducts().size();
+                if (sides > budget.remaining() / 4 || sides > 0 && !budget.spend(4 * sides)) return null;
+                for (var side : route.byproducts()) {
+                    int id = index.keyId(side.key());
+                    if (id >= 0) {
+                        keep.set(id);
+                        relevant = true;
+                    }
+                }
+            }
+        }
+        if (!relevant) return null;
+
+        // Process consumers first. A key can be substituted only if it belongs
+        // to one row, has no incoming side output and cannot be drawn from stock.
+        var owners = new HashMap<K, Row<K>>();
+        var rows = new ArrayList<Row<K>>();
+        for (int id : order) {
+            PlanningCancellation.check();
+            K key = index.keys.get(id);
+            var routes = FixedPatternAllocation.distinctRoutes(graph.patternsFor(key));
+            if (routes.isEmpty()) continue;
+            var parent = owners.get(key);
+            if (!keep.get(id) && parent != null && routes.size() == 1 && graph.ordinaryStock(key) == 0) {
+                var producer = routes.getFirst();
+                long need = parent.inputs.get(key);
+                // With no rounding, exactly need / yield batches accompany every
+                // parent firing. A remainder would couple different parent firings.
+                if (parent.recipe.executionCost() > 0 && producer.executionCost() > 0
+                        && producer.byproducts().isEmpty() && need % producer.outputAmount() == 0) {
+                    parent.inputs.remove(key);
+                    if (!parent.add(producer, need / producer.outputAmount(), owners, keep, index)) return null;
+                    continue;
+                }
+            }
+            for (var recipe : routes) {
+                var row = new Row<>(recipe);
+                rows.add(row);
+                if (!row.add(recipe, 1, owners, keep, index)) return null;
+            }
+        }
+
+        var selected = new HashMap<K, List<CraftPattern<K>>>();
+        boolean unchanged = rows.size() == index.patternCount;
+        for (var row : rows) {
+            PlanningCancellation.check();
+            row.reduce(graph, index, keep);
+            unchanged &= row.reduced == row.recipe;
+            selected.computeIfAbsent(row.recipe.output(), ignored -> new ArrayList<>()).add(row.reduced);
+        }
+        // Preserve the original graph and its bound when no row was reduced.
+        if (unchanged && !V3BulkMix.admitsJoint(index))
+            return choose(graph, target, amount, index, budget);
+        var reduced = graph.withPatterns(selected);
+        var smaller = PrimaryInputIndex.build(reduced, target);
+        var mix = V3BulkMix.admitsJoint(smaller)
+                ? V3BulkMix.largest(reduced, target, amount, smaller, budget) : null;
+        var solution = mix != null && mix.plan() != null
+                ? new V3QuantitySearch.Batch<>(mix.amount(), mix.plan())
+                : choose(reduced, target, amount, smaller, budget);
+        if (solution == null) return null;
+        var expanded = new IdentityHashMap<CraftPattern<K>, Long>();
+        for (var row : rows) {
+            long count = solution.plan().firings().getOrDefault(row.reduced, 0L);
+            if (count == 0) continue;
+            for (var part : row.parts.entrySet()) {
+                PlanningCancellation.check();
+                long times = Sat.mul(count, part.getValue());
+                if (times >= Sat.SAT || expanded.put(part.getKey(), times) != null) return null;
+            }
+        }
+        var plan = CraftPlannerV3.replay(graph, expanded, target, solution.amount());
+        return plan == null ? null : new V3QuantitySearch.Batch<>(solution.amount(), plan);
+    }
+
+    private static <K> V3QuantitySearch.Batch<K> choose(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget) {
+        var fixed = V3BatchCeiling.largest(graph, target, amount, index, budget);
+        return fixed != null ? fixed : V3JointComponents.largest(graph, target, amount, index, budget);
+    }
+
+    private static final class Row<K> {
+        final CraftPattern<K> recipe;
+        final Map<CraftPattern<K>, Long> parts = new IdentityHashMap<>();
+        final Map<K, Long> inputs = new LinkedHashMap<>();
+        CraftPattern<K> reduced;
+
+        Row(CraftPattern<K> recipe) {
+            this.recipe = recipe;
+        }
+
+        boolean add(CraftPattern<K> pattern, long times, Map<K, Row<K>> owners,
+                BitSet keep, PrimaryInputIndex<K> index) {
+            if (parts.put(pattern, times) != null) return false;
+            int slots = 0;
+            for (var input : pattern.inputs()) {
+                if ((++slots & 255) == 0) PlanningCancellation.check();
+                K key = input.key();
+                if (!CraftPlannerV3.bounded(input.exactAmount(), input.amount())
+                        || inputs.merge(key, Sat.mul(input.amount(), times), Sat::add) >= Sat.SAT) return false;
+                var other = owners.putIfAbsent(key, this);
+                if (other != null && other != this) keep.set(index.keyId(key));
+            }
+            return true;
+        }
+
+        void reduce(CraftGraph<K> graph, PrimaryInputIndex<K> index, BitSet keep) {
+            if (recipe.executionCost() == 0) {
+                reduced = recipe;
+                return;
+            }
+            // A raw input exclusive to this row is a scalar bound on its firing
+            // count. Only the tightest such bound matters. Preserve shared keys.
+            var slots = new ArrayList<CraftInput<K>>();
+            long limit = Long.MAX_VALUE;
+            CraftInput<K> tightest = null;
+            for (var entry : inputs.entrySet()) {
+                PlanningCancellation.check();
+                K key = entry.getKey();
+                long units = entry.getValue();
+                if (keep.get(index.keyId(key)) || !graph.patternsFor(key).isEmpty()) {
+                    slots.add(CraftInput.of(key, units));
+                } else {
+                    long bound = graph.ordinaryStock(key) / units;
+                    if (bound < limit) {
+                        limit = bound;
+                        tightest = CraftInput.of(key, units);
+                    }
+                }
+            }
+            if (tightest != null) slots.add(tightest);
+            if (parts.size() == 1 && slots.size() == recipe.inputs().size()) {
+                reduced = recipe;
+                return;
+            }
+            // This model optimizes only quantity. Charges come from the expanded vector.
+            reduced = new CraftPattern<>(recipe.output(), recipe.outputAmount(), slots, recipe.byproducts(), recipe);
+        }
+    }
+}

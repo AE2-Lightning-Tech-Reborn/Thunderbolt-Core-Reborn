@@ -1,0 +1,205 @@
+"""Independently certify ordinary AWR shortages by reachability or exact conservation inequalities."""
+import argparse
+from collections import Counter, defaultdict, deque
+from fractions import Fraction
+import hashlib
+import json
+from math import gcd, lcm
+from pathlib import Path
+import struct
+
+
+def read_recipes(path):
+    """Normalized schema 2. Indices in the binary file are zero-based."""
+    recipes = defaultdict(list)
+    data = path.read_bytes()
+    offset = 0
+
+    def take(fmt):
+        nonlocal offset
+        row = struct.unpack_from(fmt, data, offset)
+        offset += struct.calcsize(fmt)
+        return row
+
+    magic, version, real, items, count = take(">iiiii")
+    if (magic, version) != (-0x415752, 2) or not 0 < real <= items or count < 0:
+        raise ValueError("expected AWR normalized schema 2")
+    for _ in range(count):
+        output, amount, cost, sides = take(">iqii")
+        if not 0 <= sides < items or cost < 0:
+            raise ValueError("invalid recipe")
+        outputs = [(output, amount)] + [take(">iq") for _ in range(sides)]
+        slots, = take(">i")
+        if not 0 <= slots <= items:
+            raise ValueError("invalid slot count")
+        inputs = [take(">iq") for _ in range(slots)]
+        if any(k < 0 or k >= items or n <= 0 for k, n in inputs + outputs):
+            raise ValueError("invalid material")
+        # AwrBench can anchor an order on any output of a physical recipe.
+        # Keep the whole column so each anchor credits every output.
+        route = (inputs, outputs)
+        for key in dict.fromkeys(k for k, _ in outputs):
+            recipes[key].append(route)
+    if offset != len(data):
+        raise ValueError("trailing bytes")
+    return recipes, hashlib.sha256(data).hexdigest()
+
+
+def read_stock(path):
+    stock = Counter()
+    for line in path.read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            key, amount = map(int, line.split("\t")[:2])
+            if key < 1 or amount < 0:
+                raise ValueError("invalid stock entry")
+            stock[key - 1] += amount
+    return stock
+
+
+def reachable(recipes, stock, target):
+    """All potentially fireable patterns in the uncut input ancestry.
+
+    Treat a positive supply as infinite. Include all side outputs when enabling consumers.
+    Any actually executable order is a subset of this optimistic closure.
+    """
+    seen = {target}
+    selected = set()
+    pending = [target]
+    routes = []
+    while pending:
+        key = pending.pop()
+        for route in recipes.get(key, ()):
+            if id(route) in selected:
+                continue
+            selected.add(id(route))
+            routes.append(route)
+            for ingredient, _ in route[0]:
+                if ingredient not in seen:
+                    seen.add(ingredient)
+                    pending.append(ingredient)
+    materials = {k for k, n in stock.items() if n > 0}
+    waiting = defaultdict(list)
+    unmet = []
+    ready = deque()
+    for i, (inputs, _) in enumerate(routes):
+        required = {k for k, n in inputs if k not in materials}
+        unmet.append(len(required))
+        for key in required:
+            waiting[key].append(i)
+        if not required:
+            ready.append(i)
+    enabled = []
+    while ready:
+        route = routes[ready.popleft()]
+        enabled.append(route)
+        for key, _ in route[1]:
+            if key in materials:
+                continue
+            materials.add(key)
+            for i in waiting.pop(key, ()):
+                unmet[i] -= 1
+                if not unmet[i]:
+                    ready.append(i)
+    return enabled
+
+
+def value(pairs, weights):
+    return sum(weights.get(k, 0) * n for k, n in pairs)
+
+
+def valid(routes, stock, target, amount, weights):
+    """No batch creates positive potential, even after crediting every byproduct."""
+    return (all(type(w) is int and w >= 0 for w in weights.values())
+            and value(stock.items(), weights) < amount * weights.get(target, 0)
+            and all(value(outputs, weights) <= value(inputs, weights) for inputs, outputs in routes))
+
+
+def find_weights(routes, stock, target, amount):
+    # Z3 only proposes a rational witness. Verification below is plain integer arithmetic.
+    import z3
+
+    keys = {target}
+    for inputs, outputs in routes:
+        keys.update(k for k, _ in inputs + outputs)
+    variables = {k: z3.Real(f"w{k}") for k in sorted(keys)}
+    solver = z3.SolverFor("QF_LRA")
+    solver.set(timeout=30_000)
+    solver.add([w >= 0 for w in variables.values()])
+    solver.add([value(outputs, variables) <= value(inputs, variables) for inputs, outputs in routes])
+    solver.add(value(stock.items(), variables) < amount * variables[target])
+    if solver.check() != z3.sat:
+        return {}
+    model = solver.model()
+    solution = {k: Fraction(str(model.eval(w, model_completion=True))) for k, w in variables.items()}
+    scale = lcm(*(v.denominator for v in solution.values()))
+    scaled = {k: int(v * scale) for k, v in solution.items() if v}
+    divisor = gcd(*scaled.values())
+    return {k: v // divisor for k, v in scaled.items()}
+
+
+def check(run, proofs, generate):
+    summary = Counter()
+    by_request = {}
+    for path in sorted(run.glob("*/config.json")):
+        config = json.loads(path.read_text())
+        rows = [row for line in Path(config["output_path"]).read_text().splitlines()
+                if (row := json.loads(line)).get("type") == "query" and not row.get("warmup")
+                and row["status"] == "missing"]
+        if not rows:
+            continue
+        recipes, digest = read_recipes(Path(config["input_path"]))
+        stocks = {name: read_stock(Path(p)) for name, p in config["stock_paths"].items()}
+        for row in rows:
+            stock = stocks[row["stock"]]
+            target = row["target"] - 1
+            amount = row["amount"]
+            policy = config["target_stock_policy"]
+            if policy == "additional":
+                amount += stock[target]
+            elif policy != "available":
+                raise ValueError("unknown stock policy")
+            if amount != row["effective_amount"]:
+                raise ValueError("request amount does not match inventory")
+            key = "/".join(str(row[k]) for k in ("dataset", "stock", "target", "amount"))
+            routes = reachable(recipes, stock, target)
+            if stock[target] < amount and all(k != target for _, outs in routes for k, _ in outs):
+                label = "unreachable"
+            else:
+                if generate:
+                    weights = find_weights(routes, stock, target, amount)
+                    if weights:
+                        proofs[key] = dict(graph=digest, weights={str(k + 1): w for k, w in weights.items()})
+                entry = proofs.get(key, {})
+                weights = {int(k) - 1: w for k, w in entry.get("weights", {}).items()}
+                if entry and (entry.get("graph") != digest or not valid(routes, stock, target, amount, weights)):
+                    raise ValueError(f"invalid certificate for {key}")
+                label = "conservation" if entry else "unresolved"
+            by_request[key] = label
+    summary.update(by_request.values())
+    print(f"distinct ordinary shortages={len(by_request)} {dict(summary)}")
+    if not by_request:
+        raise ValueError("no ordinary shortages found")
+    return by_request
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path, help="completed AWR full run")
+    parser.add_argument("certificates", type=Path, help="JSON map of integer weights by request")
+    parser.add_argument("--generate", action="store_true", help="find weights with z3-solver and write a new file")
+    parser.add_argument("--report", type=Path, help="write per-request classifications")
+    args = parser.parse_args()
+    proofs = {} if args.generate else json.loads(args.certificates.read_text())
+    result = check(args.run, proofs, args.generate)
+    if args.generate:
+        with args.certificates.open("x") as output:
+            json.dump(proofs, output, sort_keys=True, indent=2)
+            output.write("\n")
+    if args.report:
+        args.report.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n")
+    if "unresolved" in result.values():
+        raise SystemExit("at least one shortage has no proof")
+
+
+if __name__ == "__main__":
+    main()

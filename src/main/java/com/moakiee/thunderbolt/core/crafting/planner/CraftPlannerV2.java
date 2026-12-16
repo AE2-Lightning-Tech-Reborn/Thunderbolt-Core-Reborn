@@ -219,6 +219,21 @@ public final class CraftPlannerV2<K> {
             this.structuralIndex = source.structuralIndex;
         }
 
+        boolean canRebindSupply() {
+            var prepared = preparedByOrientation.get(new Orientation<K>(List.of(), false));
+            return prepared != null && prepared.canRebindStock();
+        }
+
+        /** Only a stock overlay of the original graph may reuse its default orientation. */
+        void prepareSupplyProbe(PlanningSession<K> source, CraftGraph<K> overlay, Map<K, Long> supplied) {
+            shareTopologyFrom(source, overlay, source.target);
+            refinementProbe = new RefinementProbeState<>(source.replenishment, null, supplied);
+            var key = new Orientation<K>(List.of(), false);
+            var prepared = source.preparedByOrientation.get(key);
+            if (prepared != null && prepared.canRebindStock())
+                preparedByOrientation.put(key, prepared.rebindStock(overlay, supplied));
+        }
+
         int scannedItems() { return inputDistances == null ? 0 : inputDistances.size(); }
         int scannedPatterns() { return scannedPatternCount; }
         int scannedInputs() { return scannedInputCount; }
@@ -715,10 +730,14 @@ public final class CraftPlannerV2<K> {
                 graph, target, remainderAmount, residualStock, MAX_REACHABLE_PLANNING_WORK);
     }
 
+    static int bigTemplateSearchBudget() {
+        return Math.min(20_000_000, Math.max(MIN_SEARCH_WORK_BUDGET,
+                Integer.getInteger("thunderbolt.maxBigTemplateSearchWork", 20_000_000)));
+    }
+
     static <K> Optional<CraftPlan<K>> planBoundedExactTemplate(
             CraftGraph<K> graph, K target, long templateAmount, Map<K, Long> limits) {
-        int budget = Math.min(20_000_000, Math.max(MIN_SEARCH_WORK_BUDGET,
-                Integer.getInteger("thunderbolt.maxBigTemplateSearchWork", 20_000_000)));
+        int budget = bigTemplateSearchBudget();
         var templateGraph = graph.withStockLimits(limits);
         var session = new PlanningSession<K>();
         session.optimizeFeasible = false;
@@ -799,6 +818,13 @@ public final class CraftPlannerV2<K> {
     /** One orientation only. Never refine a preview by recursively planning a supplemented order. */
     static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
             AllocationOrder order) {
+        return allocateFixed(session, amount, limit, order, null);
+    }
+
+    // Expose both failed candidates only to the calling allocation. Never retain an amount-specific
+    // plan on the session or alter the preview selected by the existing replenishment rules.
+    static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
+            AllocationOrder order, java.util.function.BiConsumer<CraftPlan<K>, ConservativeReplenishment<K>> onBaseline) {
         if (session.refineMissing) throw new IllegalStateException("fixed allocator cannot replan previews");
         long started = System.nanoTime();
         var diagnostics = new DiagnosticsCollector(session.reachableWorkEstimate, session.searchWorkBudget.initial, session);
@@ -808,8 +834,17 @@ public final class CraftPlannerV2<K> {
         var raw = planner.run(session.target, amount, List.of(), session.admittedDagIndex());
         var plan = UnorderedByproductSafety.protect(session.graph, raw, session.target, amount);
         session.preparedByOrientation.put(key, planner.preparedGraph);
-        if (!plan.feasible() && order == AllocationOrder.DEFAULT) {
+        if (!plan.feasible() && order == AllocationOrder.DEFAULT && session.isFeasibilityProbeOnly()) {
+            // The caller only needs a witness. Do not compile a new missing-items preview.
+            var probe = session.refinementProbe;
+            if (probe.sharedReplenishment != null) {
+                var ready = probe.sharedReplenishment.plan(session.target, amount, probe.materialDagAdditionalStock);
+                if (ready != null && ready.feasible()) plan = ready;
+            }
+        } else if (!plan.feasible() && order == AllocationOrder.DEFAULT) {
             plan = planner.guaranteeReplenishment(plan, session.target, amount);
+            if (onBaseline != null && !plan.feasible())
+                onBaseline.accept(planner.replenishmentBaseline, planner.replenishment);
             session.replenishment = planner.replenishment;
             session.replenishmentCompiled = planner.replenishmentCompiled;
             session.cutPolicies = planner.cutPolicies;
@@ -1603,7 +1638,7 @@ public final class CraftPlannerV2<K> {
         } else {
             order = preparedGraph.order;
             items = preparedGraph.items;
-            diagnostics.recordCompilationReuse();
+            diagnostics.recordCompilationReuse(preparedGraph);
         }
 
         // Build the same conservative producer-before-consumer schedule for every normalized DAG.
@@ -3597,7 +3632,7 @@ public final class CraftPlannerV2<K> {
         long remaining = demand;
         long inputUnmet = 0L;
         List<CraftPattern<K>> fixedOrder = new ArrayList<>(
-                patternsByOutput.getOrDefault(output, List.of()));
+                FixedPatternAllocation.distinctRoutes(patternsByOutput.getOrDefault(output, List.of())));
         // A self-output gain macro must acquire its seed before an alternative producer's output can
         // be counted as finished target demand. Stable sorting changes only that startup boundary;
         // ordinary patterns retain graph/preference order.
@@ -5755,13 +5790,19 @@ public final class CraftPlannerV2<K> {
 
         private void recordCompilation(PreparedGraph<?> prepared, long nanos) {
             compiledOrientations = increment(compiledOrientations);
+            graphCompileNanos = addNanos(graphCompileNanos, nanos);
+            recordShape(prepared);
+        }
+
+        // Reusing the orientation preserves its alternatives and cuts. A later quantity
+        // probe must see the same topology, while compile work is charged only once.
+        private void recordShape(PreparedGraph<?> prepared) {
             reachableItems = Math.max(reachableItems, prepared.items.size());
             reachablePatterns = Math.max(reachablePatterns, prepared.patternCount);
             inputEdges = Math.max(inputEdges, prepared.inputCount);
             contendedOutputs = Math.max(contendedOutputs, prepared.contendedOutputCount);
             cycleCuts = Math.max(cycleCuts, prepared.cutOutputs.size());
             seedOrdered |= prepared.seedOrdered;
-            graphCompileNanos = addNanos(graphCompileNanos, nanos);
         }
 
         private void recordPrimaryCompilation(FeasibleConsumptionOptimizer.PrimaryResult<?> primary) {
@@ -5789,8 +5830,9 @@ public final class CraftPlannerV2<K> {
             fallbackCutoff |= regional.fallbackCutoff();
         }
 
-        private void recordCompilationReuse() {
+        private void recordCompilationReuse(PreparedGraph<?> prepared) {
             reusedCompilations = increment(reusedCompilations);
+            recordShape(prepared);
         }
 
         private void recordDeterministicOrdinaryDag(

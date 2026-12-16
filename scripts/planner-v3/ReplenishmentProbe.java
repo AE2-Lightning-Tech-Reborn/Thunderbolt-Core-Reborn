@@ -6,12 +6,16 @@ import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
 /** Replan each missing ordinary request with physical supplies, never with virtual tag stock. */
 public final class ReplenishmentProbe {
     public static void main(String[] configs) throws Exception {
+        boolean all = Boolean.getBoolean("replenishment.allMembers");
+        long limit = all ? Long.parseLong(System.getProperty("replenishment.maxCombinations", "4096")) : 2;
+        if (limit < 1) throw new IllegalArgumentException("expected a positive replenishment.maxCombinations");
         for (String file : configs) {
             var config = AwrBench.JSON.fromJson(Files.readString(Path.of(file)), JsonObject.class);
             if (!config.get("config").getAsString().equals("tb-v3"))
@@ -32,15 +36,24 @@ public final class ReplenishmentProbe {
                     long amount = row.get("amount").getAsLong();
                     var query = new AwrBench.Query(target, row.get("name").getAsString(), amount);
                     var missing = row.getAsJsonObject("missing");
-                    boolean tags = missing.keySet().stream().anyMatch(k -> Integer.parseInt(k) > input.nReal());
+                    var options = new TreeMap<Integer, List<AwrBench.PhysicalRecipe>>();
+                    for (String handle : missing.keySet()) {
+                        int key = Integer.parseInt(handle) - 1;
+                        if (key < input.nReal()) continue;
+                        options.put(key, recipes.patternsFor(key).stream()
+                                .filter(p -> p.inputs().getFirst().key() != target)
+                                .map(p -> (AwrBench.PhysicalRecipe) p.source()).toList());
+                    }
                     String id = config.get("dataset").getAsString() + "/" + stockName + "/" + (target + 1) + "/" + amount;
-                    for (int pass = 0; pass < (tags ? 2 : 1); pass++) {
-                        var firings = new TreeMap<Integer, BigInteger>();
-                        for (var pair : row.getAsJsonArray("firings")) {
-                            var firing = pair.getAsJsonArray();
-                            firings.merge(firing.get(0).getAsInt(), firing.get(1).getAsBigInteger(), BigInteger::add);
-                        }
-                        var filled = replenish(input, recipes, stock, missing, target, pass == 1, firings);
+                    var base = new TreeMap<Integer, BigInteger>();
+                    for (var pair : row.getAsJsonArray("firings")) {
+                        var firing = pair.getAsJsonArray();
+                        base.merge(firing.get(0).getAsInt(), firing.get(1).getAsBigInteger(), BigInteger::add);
+                    }
+                    long samples = all ? combinations(id, options, limit) : options.isEmpty() ? 1 : 2;
+                    for (long pass = 0; pass < samples; pass++) {
+                        var firings = new TreeMap<>(base);
+                        var filled = replenish(stock, missing, target, !all && pass == 1 ? -1 : pass, options, firings);
                         String witness = "unavailable";
                         String status = "unavailable";
                         if (filled != null) {
@@ -53,7 +66,7 @@ public final class ReplenishmentProbe {
                             if (status.equals("invalid") || status.equals("ok") && !"pass".equals(result.get("replay")))
                                 throw new AssertionError(id + " " + result);
                         }
-                        String mode = !tags ? "direct" : pass == 0 ? "first" : "last";
+                        String mode = options.isEmpty() ? "direct" : all ? "members-" + pass : pass == 0 ? "first" : "last";
                         System.out.println(id + "," + mode + "," + witness + "," + status);
                     }
                 }
@@ -61,28 +74,37 @@ public final class ReplenishmentProbe {
         }
     }
 
-    private static Map<Integer, Long> replenish(AwrBench.InputGraph input, CraftGraph<Integer> recipes,
-            Map<Integer, Long> stock, JsonObject missing, int target, boolean last, Map<Integer, BigInteger> firings) {
+    private static long combinations(String id, Map<Integer, List<AwrBench.PhysicalRecipe>> options, long limit) {
+        if (options.values().stream().anyMatch(List::isEmpty)) return 1; // one unavailable row
+        long product = 1;
+        for (var members : options.values()) {
+            if (product > limit / members.size())
+                throw new IllegalArgumentException(id + " exceeds replenishment.maxCombinations=" + limit);
+            product *= members.size();
+        }
+        return product;
+    }
+
+    private static Map<Integer, Long> replenish(Map<Integer, Long> stock, JsonObject missing, int target, long choice,
+            Map<Integer, List<AwrBench.PhysicalRecipe>> options, Map<Integer, BigInteger> firings) {
         if (missing.isEmpty()) return null;
         var filled = new HashMap<>(stock);
         for (var entry : missing.entrySet()) {
             int key = Integer.parseInt(entry.getKey()) - 1;
             long quantity = entry.getValue().getAsLong();
-            if (key >= input.nReal()) {
-                // AwrBench checks each tag conversion is exactly one real item for one tag.
-                AwrBench.PhysicalRecipe selected = null;
-                for (var edge : recipes.patternsFor(key)) {
-                    int item = edge.inputs().getFirst().key();
-                    if (item == target) continue;
-                    selected = (AwrBench.PhysicalRecipe) edge.source();
-                    if (!last) break;
-                }
-                if (selected == null) return null;
-                key = selected.inputs().getFirst().key();
-                firings.merge(selected.id(), BigInteger.valueOf(quantity), BigInteger::add);
-            }
             if (key < 0 || key == target || quantity <= 0) return null;
-            filled.merge(key, quantity, Math::addExact);
+            if (!options.containsKey(key)) filled.merge(key, quantity, Math::addExact);
+        }
+        // AwrBench checks each conversion consumes one real item for one tag. The smallest
+        // tag handle varies fastest. A negative choice picks the last member for every tag.
+        for (var entry : options.entrySet()) {
+            var members = entry.getValue();
+            if (members.isEmpty()) return null;
+            var selected = choice < 0 ? members.getLast() : members.get((int) (choice % members.size()));
+            if (choice >= 0) choice /= members.size();
+            long quantity = missing.get(Integer.toString(entry.getKey() + 1)).getAsLong();
+            filled.merge(selected.inputs().getFirst().key(), quantity, Math::addExact);
+            firings.merge(selected.id(), BigInteger.valueOf(quantity), BigInteger::add);
         }
         return filled;
     }

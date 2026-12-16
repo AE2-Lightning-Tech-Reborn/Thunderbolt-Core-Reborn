@@ -1,0 +1,13 @@
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "All rights reserved"
+[[mods]]
+modId = "tbprobe"
+version = "1"
+displayName = "Thunderbolt isolated data probe"
+[[dependencies.tbprobe]]
+modId = "thunderbolt"
+type = "required"
+versionRange = "[2,)"
+ordering = "AFTER"
+side = "BOTH"

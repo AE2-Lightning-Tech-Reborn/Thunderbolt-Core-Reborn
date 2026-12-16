@@ -21,15 +21,14 @@ final class InfeasibilityCertificate {
     private static final int MAX_SINGLE_LEAF_PROBES = 3;
     private static final int MAX_FIXPOINT_PATTERNS = 8_192;
     private static final int MIN_BOUND_ITEMS = 16;
+    private static final int WIDE_INPUTS = 16;
 
     private InfeasibilityCertificate() {}
 
     /**
-     * O(|patternsFor(target)|) fast path checked before {@code primaryPlan} and graph compilation.
-     * On feasible requests this returns {@code false} in a handful of map lookups with zero heap
-     * allocation. Only when every primary route to {@code target} violates a single pure-raw stock
-     * ceiling does it scan the reachable closure to verify that neither {@code target} nor that raw
-     * input can be produced as a byproduct or input remainder.
+     * Check the target inputs before {@code primaryPlan} and graph compilation.
+     * Small first recipes keep the allocation-free path. Only if the same raw material
+     * is short on every primary route do we check the closure for side outputs.
      */
     static <K> boolean isDirectTargetPureRawInfeasible(
             CraftGraph<K> graph,
@@ -50,6 +49,8 @@ final class InfeasibilityCertificate {
         }
         long needTarget = amount - targetStock;
         List<CraftInput<K>> firstInputs = first.inputs();
+        if (firstInputs.size() > WIDE_INPUTS)
+            return wideTargetShortage(graph, target, needTarget, rootRoutes, index, distances);
         for (int s = 0, sLen = firstInputs.size(); s < sLen; s++) {
             CraftInput<K> in = firstInputs.get(s);
             if (in.returned() || in.remainder() != null || in.reusableStockSource() != null) {
@@ -64,6 +65,7 @@ final class InfeasibilityCertificate {
 
             boolean allViolate = true;
             for (int r = 1; r < rLen; r++) {
+                if ((r & 511) == 0) PlanningCancellation.check();
                 CraftPattern<K> alt = rootRoutes.get(r);
                 long altOut = alt.outputAmount();
                 if (altOut <= 0L || altOut >= Sat.SAT || alt.exactOutputAmount().bitLength() > 62) {
@@ -77,11 +79,99 @@ final class InfeasibilityCertificate {
                 }
             }
             if (!allViolate) continue;
-            if (!isSideProducedInClosure(graph, target, raw, index, distances)) {
+            if (!blockedBySideOutputs(graph, target, raw, null, index, distances)) {
                 return true;
             }
         }
         return false;
+    }
+
+    // Intersect the deficient raw keys across routes. Each slot contributes once
+    // per recipe, including duplicates. A returned or saturated slot invalidates
+    // its key, just as in sumOrdinaryConsumption.
+    private static <K> boolean wideTargetShortage(CraftGraph<K> graph, K target, long need,
+            List<CraftPattern<K>> routes, PrimaryInputIndex<K> index, Map<K, Integer> distances) {
+        Map<K, Long> candidates = null;
+        int visits = 0;
+        for (var route : routes) {
+            long out = route.outputAmount();
+            if (out >= Sat.SAT) return false;
+            var totals = new HashMap<K, Long>();
+            for (var input : route.inputs()) {
+                if ((visits++ & 511) == 0) PlanningCancellation.check();
+                K raw = input.key();
+                if (candidates != null && !candidates.containsKey(raw)) continue;
+                long amount = input.returned() || input.remainder() != null || input.reusableStockSource() != null
+                        || input.amount() >= Sat.SAT ? Sat.SAT : input.amount();
+                totals.merge(raw, amount, Sat::add);
+            }
+            for (var entries = totals.entrySet().iterator(); entries.hasNext();) {
+                if ((visits++ & 511) == 0) PlanningCancellation.check();
+                var entry = entries.next();
+                K raw = entry.getKey();
+                long stock = graph.stock(raw);
+                if (raw.equals(target) || !graph.patternsFor(raw).isEmpty() || stock >= Sat.SAT
+                        || entry.getValue() >= Sat.SAT || !productStrictlyLess(stock, out, need, entry.getValue()))
+                    entries.remove();
+            }
+            if (totals.isEmpty()) return false;
+            candidates = totals;
+        }
+        return !blockedBySideOutputs(graph, target, null, candidates, index, distances);
+    }
+
+    record AssemblyBound<K>(K raw, long minimum) {}
+
+    /**
+     * Before the required assembly fires, no reachable route may increase the
+     * combined stock of this part and its raw material. Check every side output
+     * for one candidate part. The bound applies when replenishing that raw alone.
+     */
+    @SuppressWarnings("deprecation")
+    static <K> AssemblyBound<K> assemblySupplyBound(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index) {
+        var roots = graph.patternsFor(target);
+        if (roots.size() != 1 || graph.stock(target) > 0 || amount <= 0 || amount >= Sat.SAT
+                || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
+                || index.hasStatefulInputs || !index.keys.getFirst().equals(target))
+            return null;
+        var root = roots.getFirst();
+        if (root.inputs().size() < 2 || !root.byproducts().isEmpty() || root.outputAmount() >= Sat.SAT) return null;
+        long batches = Sat.ceilDiv(amount, root.outputAmount());
+        for (var part : root.inputs()) {
+            PlanningCancellation.check();
+            long need = Sat.mul(batches, part.amount());
+            if (target.equals(part.key()) || need >= Sat.SAT || need <= graph.stock(part.key())
+                    || !part.exactAmount().equals(BigInteger.valueOf(part.amount()))) continue;
+            var suppliers = graph.patternsFor(part.key());
+            if (suppliers.isEmpty() || suppliers.getFirst().inputs().size() != 1) continue;
+            K raw = suppliers.getFirst().inputs().getFirst().key();
+            if (!graph.patternsFor(raw).isEmpty() || graph.stock(raw) >= need - graph.stock(part.key())) continue;
+            int visits = 0;
+            for (K key : index.keys) {
+                for (var route : graph.patternsFor(key)) {
+                    if ((visits++ & 255) == 0) PlanningCancellation.check();
+                    if (route.executionCost() == 0 || !route.executionSlots().isEmpty()) return null;
+                    long made = part.key().equals(key) ? route.outputAmount() : 0;
+                    for (var side : route.byproducts()) {
+                        if ((visits++ & 255) == 0) PlanningCancellation.check();
+                        if (target.equals(side.key()) || raw.equals(side.key())) return null;
+                        if (part.key().equals(side.key())) {
+                            if (side.amount() >= Sat.SAT
+                                    || !side.exactAmount().equals(BigInteger.valueOf(side.amount()))) return null;
+                            made = Sat.add(made, side.amount());
+                        }
+                    }
+                    if (made == 0) continue;
+                    if (made >= Sat.SAT || route.inputs().size() != 1) return null;
+                    var slot = route.inputs().getFirst();
+                    if (!raw.equals(slot.key()) || slot.amount() < made
+                            || !slot.exactAmount().equals(BigInteger.valueOf(slot.amount()))) return null;
+                }
+            }
+            return new AssemblyBound<>(raw, need - graph.stock(part.key()) - graph.stock(raw));
+        }
+        return null;
     }
 
     /**
@@ -99,11 +189,25 @@ final class InfeasibilityCertificate {
             long amount,
             PrimaryInputIndex<K> index,
             Map<K, Integer> distances) {
+        return proveHornSatInfeasible(graph, target, amount, index, distances, MAX_FIXPOINT_PATTERNS);
+    }
+
+    /** The caller has already admitted and charged the entire uncut input closure. Use only
+     * the linear reachability pass above the size limit for repeated potential relaxations. */
+    static <K> boolean proveIndexedShortage(CraftGraph<K> graph, K target, long amount,
+            CraftPlan<K> diagnosis, PrimaryInputIndex<K> index) {
+        if (index.patternCount <= MAX_FIXPOINT_PATTERNS)
+            return proveFarkasPotentialInfeasible(graph, target, amount, diagnosis, index, null);
+        return proveHornSatInfeasible(graph, target, amount, index, null, index.patternCount);
+    }
+
+    private static <K> boolean proveHornSatInfeasible(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, Map<K, Integer> distances, int patternLimit) {
         if (amount <= 0L || amount >= Sat.SAT || graph.hasHostFeedbackSeeds()) return false;
         if (graph.stock(target) >= amount) return false;
         if (hasImmediatelyFireableTargetRoute(graph, target)) return false;
 
-        UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances, 1);
+        UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances, 1, patternLimit);
         if (closure == null) return false;
 
         int n = closure.n;
@@ -139,6 +243,7 @@ final class InfeasibilityCertificate {
             CraftPattern<K> pat = closure.patterns[pid];
             List<CraftOutput<K>> bps = pat.byproducts();
             for (int b = 0, bLen = bps.size(); b < bLen; b++) {
+                if ((b & 511) == 511) PlanningCancellation.check();
                 K bpKey = bps.get(b).key();
                 if (bpKey.equals(target)) return false;
                 int bpId = lookupId(closure.keyIds, closure.primitiveIds, bpKey);
@@ -150,6 +255,7 @@ final class InfeasibilityCertificate {
             if (pat.hasStatefulInputs()) {
                 List<CraftInput<K>> ins = pat.inputs();
                 for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+                    if ((s & 511) == 511) PlanningCancellation.check();
                     K rem = ins.get(s).remainder();
                     if (rem != null) {
                         if (rem.equals(target)) return false;
@@ -186,7 +292,7 @@ final class InfeasibilityCertificate {
         if (amount <= 0L || amount >= Sat.SAT || graph.hasHostFeedbackSeeds()) return false;
         if (graph.stock(target) >= amount) return false;
 
-        UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances, 1);
+        UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances, 1, MAX_FIXPOINT_PATTERNS);
         if (closure == null) return false;
 
         int n = closure.n;
@@ -225,6 +331,7 @@ final class InfeasibilityCertificate {
             CraftPattern<K> pat = closure.patterns[pid];
             List<CraftOutput<K>> bps = pat.byproducts();
             for (int b = 0, bLen = bps.size(); b < bLen; b++) {
+                if ((b & 511) == 511) PlanningCancellation.check();
                 K bpKey = bps.get(b).key();
                 if (bpKey.equals(target)) targetProduced = true;
                 int bpId = lookupId(closure.keyIds, closure.primitiveIds, bpKey);
@@ -236,6 +343,7 @@ final class InfeasibilityCertificate {
             if (pat.hasStatefulInputs()) {
                 List<CraftInput<K>> ins = pat.inputs();
                 for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+                    if ((s & 511) == 511) PlanningCancellation.check();
                     K rem = ins.get(s).remainder();
                     if (rem != null) {
                         if (rem.equals(target)) targetProduced = true;
@@ -259,12 +367,14 @@ final class InfeasibilityCertificate {
             CraftPattern<K> pat = closure.patterns[pid];
             List<CraftOutput<K>> bps = pat.byproducts();
             for (int b = 0, bLen = bps.size(); b < bLen; b++) {
+                if ((b & 511) == 511) PlanningCancellation.check();
                 int bpId = lookupId(closure.keyIds, closure.primitiveIds, bps.get(b).key());
                 if (bpId >= 0) sideProduced[bpId] = true;
             }
             if (pat.hasStatefulInputs()) {
                 List<CraftInput<K>> ins = pat.inputs();
                 for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+                    if ((s & 511) == 511) PlanningCancellation.check();
                     K rem = ins.get(s).remainder();
                     if (rem != null) {
                         int remId = lookupId(closure.keyIds, closure.primitiveIds, rem);
@@ -332,6 +442,7 @@ final class InfeasibilityCertificate {
             List<CraftInput<K>> ins = routes.get(r).inputs();
             boolean ready = true;
             for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+                if ((s & 511) == 511) PlanningCancellation.check();
                 CraftInput<K> in = ins.get(s);
                 if (in.reusableStockSource() != null) continue;
                 if (graph.stock(in.key()) <= 0L) {
@@ -397,6 +508,7 @@ final class InfeasibilityCertificate {
             int end = closure.inputStarts[pid + 1];
             int miss = 0;
             for (int e = start; e < end; e++) {
+                if ((e & 511) == 511) PlanningCancellation.check();
                 if (stateful && ins.get(e - start).reusableStockSource() != null) {
                     continue;
                 }
@@ -424,6 +536,7 @@ final class InfeasibilityCertificate {
             int start = closure.inputStarts[pid];
             int end = closure.inputStarts[pid + 1];
             for (int e = start; e < end; e++) {
+                if ((e & 511) == 511) PlanningCancellation.check();
                 if (stateful && ins.get(e - start).reusableStockSource() != null) {
                     continue;
                 }
@@ -448,6 +561,7 @@ final class InfeasibilityCertificate {
         int start = consumerStarts[id];
         int end = consumerStarts[id + 1];
         for (int c = start; c < end; c++) {
+            if ((c & 511) == 511) PlanningCancellation.check();
             int pid = consumerPids[c];
             if (!fireable[pid] && --missingInputs[pid] == 0) {
                 fireable[pid] = true;
@@ -461,6 +575,7 @@ final class InfeasibilityCertificate {
         long sum = 0L;
         List<CraftInput<K>> ins = pattern.inputs();
         for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+            if ((s & 511) == 511) PlanningCancellation.check();
             CraftInput<K> in = ins.get(s);
             if (!in.key().equals(key)) continue;
             if (in.returned() || in.remainder() != null || in.reusableStockSource() != null) {
@@ -482,10 +597,13 @@ final class InfeasibilityCertificate {
         return Long.compareUnsigned(a * b, c * d) < 0;
     }
 
-    private static <K> boolean isSideProducedInClosure(
+    // The caller passes either one raw key or a mutable set of deficient keys.
+    // A side-produced target rules out the proof. Otherwise only the affected
+    // keys lose their status as pure raw materials.
+    private static <K> boolean blockedBySideOutputs(
             CraftGraph<K> graph,
             K target,
-            K raw,
+            K raw, Map<K, Long> candidates,
             PrimaryInputIndex<K> index,
             Map<K, Integer> distances) {
         if (!graph.hasByproducts() && index != null && !index.hasStatefulInputs) {
@@ -498,22 +616,31 @@ final class InfeasibilityCertificate {
             if ((++checked & 511) == 0) PlanningCancellation.check();
             List<CraftPattern<K>> routes = graph.patternsFor(k);
             for (int r = 0, rLen = routes.size(); r < rLen; r++) {
+                if ((++checked & 511) == 0) PlanningCancellation.check();
                 CraftPattern<K> p = routes.get(r);
                 List<CraftOutput<K>> bps = p.byproducts();
                 for (int b = 0, bLen = bps.size(); b < bLen; b++) {
+                    if ((b & 511) == 511) PlanningCancellation.check();
                     K bk = bps.get(b).key();
-                    if (bk.equals(target) || bk.equals(raw)) return true;
+                    if (bk.equals(target) || invalidatesRaw(bk, raw, candidates)) return true;
                 }
                 if (p.hasStatefulInputs()) {
                     List<CraftInput<K>> ins = p.inputs();
                     for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+                        if ((s & 511) == 511) PlanningCancellation.check();
                         K rem = ins.get(s).remainder();
-                        if (rem != null && (rem.equals(target) || rem.equals(raw))) return true;
+                        if (rem != null && (rem.equals(target) || invalidatesRaw(rem, raw, candidates))) return true;
                     }
                 }
             }
         }
         return false;
+    }
+
+    private static <K> boolean invalidatesRaw(K produced, K raw, Map<K, Long> candidates) {
+        if (candidates == null) return produced.equals(raw);
+        candidates.remove(produced);
+        return candidates.isEmpty();
     }
 
     private static <K> int lookupId(Map<K, Integer> keyIds, boolean primitive, K key) {
@@ -558,7 +685,7 @@ final class InfeasibilityCertificate {
                 K target,
                 PrimaryInputIndex<K> index,
                 Map<K, Integer> distances,
-                int minItems) {
+                int minItems, int patternLimit) {
             List<K> keys;
             Map<K, Integer> keyIds;
             boolean primitiveIds;
@@ -575,7 +702,7 @@ final class InfeasibilityCertificate {
                 primitiveIds = index.primitiveKeyIds;
                 n = keys.size();
                 m = index.patternCount;
-                if (n < minItems || m == 0 || m > MAX_FIXPOINT_PATTERNS) return null;
+                if (n < minItems || m == 0 || m > patternLimit) return null;
                 patternStarts = index.patternStarts;
                 inputStarts = index.inputStarts;
                 inputKeys = index.inputKeys;
@@ -614,7 +741,7 @@ final class InfeasibilityCertificate {
                 }
                 patternStarts[n] = totalPats;
                 m = totalPats;
-                if (m == 0 || m > MAX_FIXPOINT_PATTERNS) return null;
+                if (m == 0 || m > patternLimit) return null;
                 patterns = (CraftPattern<K>[]) new CraftPattern<?>[m];
                 inputStarts = new int[m + 1];
                 inputKeys = new int[totalIns];
@@ -628,6 +755,7 @@ final class InfeasibilityCertificate {
                         inputStarts[pCur] = iCur;
                         List<CraftInput<K>> ins = pat.inputs();
                         for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+                            if ((s & 511) == 511) PlanningCancellation.check();
                             Integer id = keyIds.get(ins.get(s).key());
                             if (id == null) return null;
                             inputKeys[iCur++] = id.intValue();
@@ -701,7 +829,8 @@ final class InfeasibilityCertificate {
         static <K> MinimumSupplyBound<K> build(
                 CraftGraph<K> graph, K target, long amount,
                 PrimaryInputIndex<K> index, Map<K, Integer> distances) {
-            UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances, MIN_BOUND_ITEMS);
+            UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances,
+                    MIN_BOUND_ITEMS, MAX_FIXPOINT_PATTERNS);
             if (closure == null) return null;
 
             int n = closure.n;
@@ -720,6 +849,7 @@ final class InfeasibilityCertificate {
                 CraftPattern<K> pat = closure.patterns[pid];
                 List<CraftOutput<K>> bps = pat.byproducts();
                 for (int b = 0, bLen = bps.size(); b < bLen; b++) {
+                    if ((b & 511) == 511) PlanningCancellation.check();
                     int bpId = lookupId(closure.keyIds, closure.primitiveIds, bps.get(b).key());
                     if (bpId >= 0) sideProduced[bpId] = true;
                 }
@@ -728,6 +858,7 @@ final class InfeasibilityCertificate {
                 int start = closure.inputStarts[pid];
                 int end = closure.inputStarts[pid + 1];
                 for (int e = start; e < end; e++) {
+                    if ((e & 511) == 511) PlanningCancellation.check();
                     if (stateful) {
                         CraftInput<K> in = ins.get(e - start);
                         K rem = in.remainder();
@@ -759,6 +890,7 @@ final class InfeasibilityCertificate {
                 int start = closure.inputStarts[pid];
                 int end = closure.inputStarts[pid + 1];
                 for (int e = start; e < end; e++) {
+                    if ((e & 511) == 511) PlanningCancellation.check();
                     if (stateful) {
                         CraftInput<K> in = ins.get(e - start);
                         if (in.returned() || in.reusableStockSource() != null) continue;
@@ -918,6 +1050,7 @@ final class InfeasibilityCertificate {
             int start = inputStarts[pid];
             long rhs = 0L;
             for (int s = 0, sLen = ins.size(); s < sLen; s++) {
+                if ((s & 511) == 511) PlanningCancellation.check();
                 CraftInput<K> in = ins.get(s);
                 if (in.returned() || in.reusableStockSource() != null) continue;
                 long wi = w[inputKeys[start + s]];
@@ -940,6 +1073,20 @@ final class InfeasibilityCertificate {
         return true;
     }
 
+    // A pattern with n inputs occurs on n consumer edges. Retain the potential
+    // of its known prefix so the first finite weight of each input advances the
+    // scan once. A later decrease can only reduce an already included term.
+    private static final class WideRow {
+        int next;
+        long potential;
+        final Map<Integer, Long> units = new HashMap<>();
+
+        void decrease(int key, long delta) {
+            // The old term, including every duplicate slot, fit MAX_SAFE_POTENTIAL.
+            potential -= units.getOrDefault(key, 0L) * delta;
+        }
+    }
+
     private static <K> int relaxQueue(
             int n,
             int[] consumerStarts,
@@ -958,6 +1105,7 @@ final class InfeasibilityCertificate {
             int qSize,
             int maxRelaxOps,
             int ops) {
+        WideRow[] rows = null;
         while (qSize > 0) {
             if ((ops & 511) == 0) PlanningCancellation.check();
             int u = queue[qHead++];
@@ -969,6 +1117,7 @@ final class InfeasibilityCertificate {
             int cEnd = consumerStarts[u + 1];
             for (int c = cStart; c < cEnd; c++) {
                 if (++ops > maxRelaxOps) return -1;
+                if ((ops & 511) == 0) PlanningCancellation.check();
                 int pid = consumerPids[c];
                 if (!fireable[pid]) continue;
                 int outId = outIds[pid];
@@ -980,16 +1129,20 @@ final class InfeasibilityCertificate {
                 if (outAmt <= 0L || outAmt >= Sat.SAT) return -1;
                 List<CraftInput<K>> ins = pat.inputs();
                 int start = inputStarts[pid];
-                long inPot = 0L;
-                boolean finite = true;
-                for (int s = 0, len = ins.size(); s < len; s++) {
+                WideRow row = null;
+                if (ins.size() > WIDE_INPUTS) {
+                    if (rows == null) rows = new WideRow[patterns.length];
+                    if (rows[pid] == null) rows[pid] = new WideRow();
+                    row = rows[pid];
+                }
+                long inPot = row == null ? 0L : row.potential;
+                int s = row == null ? 0 : row.next;
+                for (; s < ins.size(); s++) {
+                    if ((s & 511) == 511) PlanningCancellation.check();
                     CraftInput<K> in = ins.get(s);
                     if (in.returned() || in.reusableStockSource() != null) continue;
                     long wi = w[inputKeys[start + s]];
-                    if (wi == Long.MAX_VALUE) {
-                        finite = false;
-                        break;
-                    }
+                    if (wi == Long.MAX_VALUE) break;
                     if (wi == 0L) continue;
                     long inAmt = in.amount();
                     if (inAmt <= 0L || inAmt >= Sat.SAT) return -1;
@@ -997,12 +1150,27 @@ final class InfeasibilityCertificate {
                     long term = inAmt * wi;
                     if (term < 0L || term > MAX_SAFE_POTENTIAL - inPot) return -1;
                     inPot += term;
+                    if (row != null) row.units.merge(inputKeys[start + s], inAmt, Long::sum);
                 }
-                if (!finite) continue;
+                if (row != null) {
+                    row.next = s;
+                    row.potential = inPot;
+                }
+                if (s < ins.size()) continue;
                 long cand = inPot / outAmt;
                 if (cand < curOut) {
                     if (++relaxCounts[outId] >= 16) cand = 0L;
                     w[outId] = cand;
+                    if (rows != null && curOut != Long.MAX_VALUE) {
+                        int first = consumerStarts[outId];
+                        for (int e = first; e < consumerStarts[outId + 1]; e++) {
+                            if ((e & 511) == 511) PlanningCancellation.check();
+                            int id = consumerPids[e];
+                            // The inverted list groups duplicate slots by pattern.
+                            if (rows[id] != null && (e == first || consumerPids[e - 1] != id))
+                                rows[id].decrease(outId, curOut - cand);
+                        }
+                    }
                     if (!inQueue[outId]) {
                         queue[qTail++] = outId;
                         if (qTail == n) qTail = 0;
@@ -1048,6 +1216,7 @@ final class InfeasibilityCertificate {
             int start = inputStarts[pid];
             boolean allInf = true;
             for (int s = 0, len = ins.size(); s < len; s++) {
+                if ((s & 511) == 511) PlanningCancellation.check();
                 CraftInput<K> in = ins.get(s);
                 if (in.returned() || in.reusableStockSource() != null) continue;
                 if (w[inputKeys[start + s]] != Long.MAX_VALUE) {

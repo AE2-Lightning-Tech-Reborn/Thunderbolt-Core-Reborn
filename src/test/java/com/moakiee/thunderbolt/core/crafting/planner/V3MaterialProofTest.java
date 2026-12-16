@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,6 +19,94 @@ import org.junit.jupiter.api.Test;
 
 /** Exercise the material solver directly, including cases already solved by V2. */
 class V3MaterialProofTest {
+    @Test
+    void duplicateLeafCapacityFindsTheOnlySplitAfterRestocking() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1), of("J", 1), of("A", 1)))
+                .pattern("X", 1, List.of(of("B", 1), of("J", 1), of("B", 1)))
+                .stock("A", 40_959).stock("B", 40_959).stock("J", 100_000).build();
+        var search = V3MaterialSearch.compile(graph, "X");
+        // Each route can run 20,479 times. The spare unit in each pool cannot be combined.
+        assertEquals(PROVEN_INFEASIBLE, search.solve(40_960, new CraftPlannerV3.Budget(512)).status());
+        var extra = Map.of("B", 3L);
+        var supplied = search.withSupply(graph.withAdditionalStock(extra), extra);
+        var result = supplied.solve(40_960, new CraftPlannerV3.Budget(512));
+        assertEquals(FEASIBLE, result.status());
+        assertEquals(CraftPlannerV3.Path.INTEGER_SEARCH, result.path());
+        var routes = graph.patternsFor("X");
+        assertEquals(Map.of(routes.get(0), 20_479L, routes.get(1), 20_481L), result.plan().firings());
+        assertEquals(Map.of("A", 40_958L, "B", 40_962L, "J", 40_960L), result.plan().usedStock());
+        assertEquals(PROVEN_INFEASIBLE, search.solve(40_960, new CraftPlannerV3.Budget(512)).status());
+    }
+
+    @Test
+    void leafCapacityKeepsDistinctKeysAndAllowsCraftableRepeatedInputs() {
+        var builder = CraftGraph.<String>builder();
+        var inputs = new ArrayList<CraftInput<String>>();
+        for (int i = 1; i <= 65; i++) {
+            inputs.add(of("R" + i, 1));
+            builder.stock("R" + i, 1);
+        }
+        inputs.add(of("P", 1));
+        inputs.add(of("P", 1));
+        var graph = builder.pattern("X", 1, inputs).pattern("X", 1, List.of(of("absent", 1)))
+                .pattern("P", 1, List.of(of("T", 1))).stock("T", 2).build();
+        var result = V3MaterialSearch.compile(graph, "X").solve(1, new CraftPlannerV3.Budget(8));
+        assertEquals(FEASIBLE, result.status());
+        assertEquals(CraftPlannerV3.Path.INTEGER_SEARCH, result.path());
+        assertEquals(1L, result.plan().usedStock().get("R1"));
+        assertEquals(1L, result.plan().usedStock().get("R65"));
+        assertEquals(2L, result.plan().usedStock().get("T"));
+    }
+
+    @Test
+    void repeatedLeafAmountBeyondLongRangeCannotUseTheAlternativeBudget() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, Collections.nCopies(9, of("A", Sat.SAT - 1)))
+                .pattern("X", 1, List.of(of("B", 1))).stock("A", Sat.SAT - 1).stock("B", 1).build();
+        var result = V3MaterialSearch.compile(graph, "X").solve(1, new CraftPlannerV3.Budget(5));
+        assertEquals(FEASIBLE, result.status());
+        assertEquals(Map.of("B", 1L), result.plan().usedStock());
+    }
+
+    @Test
+    void firstChoiceSharesIntermediateStockAndRoundsSiblingDemandOnce() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1), of("B", 1), of("C", 1)))
+                .pattern("A", 1, List.of(of("R", 1), of("J", 1)))
+                .pattern("A", 1, List.of(of("S", 1), of("J", 1)))
+                .pattern("B", 1, List.of(of("D", 1)))
+                .pattern("C", 1, List.of(of("D", 1)))
+                .pattern("D", 3, List.of(of("R", 1)))
+                .stock("D", 4).stock("J", 100_000).stock("R", 47_784).stock("S", 20_481).build();
+        var search = V3MaterialSearch.compile(graph, "X");
+        // Four D require 27,306 R for B and C. A would be one short.
+        assertEquals(PROVEN_INFEASIBLE, search.solve(40_960, new CraftPlannerV3.Budget(512)).status());
+        var extra = Map.of("D", 1L);
+        var supplied = search.withSupply(graph.withAdditionalStock(extra), extra);
+        assertEquals(UNRESOLVED, supplied.solve(40_960, new CraftPlannerV3.Budget(1)).status());
+        var result = supplied.solve(40_960, new CraftPlannerV3.Budget(512));
+        assertEquals(FEASIBLE, result.status());
+        assertEquals(CraftPlannerV3.Path.INTEGER_SEARCH, result.path());
+        var fired = result.plan().firings();
+        assertEquals(27_305L, fired.get(graph.patternsFor("D").getFirst()));
+        assertEquals(20_479L, fired.get(graph.patternsFor("A").getFirst()));
+        assertEquals(20_481L, fired.get(graph.patternsFor("A").getLast()));
+    }
+
+    @Test
+    void saturatedIntermediateDemandCannotTurnAnOversizedMixIntoAFalseShortage() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1), of("B", 1), of("U", 1)))
+                .pattern("A", 1, List.of(of("R", 1)))
+                .pattern("A", 1, List.of(of("S", 1)))
+                .pattern("B", 1, Collections.nCopies(2, of("U", Sat.SAT - 1)))
+                .pattern("U", Sat.SAT - 2, List.of(of("R", 1))).stock("R", 10).build();
+        var result = V3MaterialSearch.compile(graph, "X").solve(1, new CraftPlannerV3.Budget(512));
+        assertEquals(UNRESOLVED, result.status());
+        assertNull(result.plan());
+    }
+
     @Test
     void simultaneousEquationsCountEachRepeatedSlot() {
         var graph = CraftGraph.<String>builder()
@@ -31,6 +121,29 @@ class V3MaterialProofTest {
         var routes = graph.patternsFor("X");
         assertEquals(Map.of(routes.get(0), 3L, routes.get(1), 1L), result.plan().firings());
         assertEquals(Map.of("A", 7L, "B", 5L), result.plan().usedStock());
+    }
+
+    @Test
+    void tightBalanceHonorsTheProbeBudgetAndLeavesRoomForCheaperBranches() {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < 24; i++)
+            builder.pattern("X", 1, List.of(of("A" + i, 1))).stock("A" + i, 1);
+        var search = V3MaterialSearch.compile(builder.build(), "X");
+        var empty = new CraftPlannerV3.Budget(0);
+        assertEquals(UNRESOLVED, search.solve(24, empty).status());
+        assertEquals(0, empty.used);
+
+        var small = new CraftPlannerV3.Budget(2);
+        var direct = search.solve(1, small);
+        assertEquals(FEASIBLE, direct.status());
+        assertEquals(CraftPlannerV3.Path.INTEGER_SEARCH, direct.path());
+        assertEquals(2, small.used);
+
+        var enough = new CraftPlannerV3.Budget(512);
+        var full = search.solve(24, enough);
+        assertEquals(FEASIBLE, full.status());
+        assertEquals(CraftPlannerV3.Path.MATERIAL_BALANCE, full.path());
+        assertTrue(enough.used > small.used && enough.used <= 512);
     }
 
     @Test

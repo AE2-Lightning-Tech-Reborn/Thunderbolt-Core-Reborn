@@ -26,7 +26,8 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
         for (var input : product.inputs()) {
             if (!budget.spend()) return null;
             K seed = input.key();
-            if (input.amount() != 1 || seed.equals(side.key()) || seed.equals(product.output())) continue;
+            if (input.amount() != 1 || seed.equals(product.output())) continue;
+            if (seed.equals(side.key())) return new V3TokenLoop<>(product, count, seed, List.of());
             if (graph.patternsFor(seed).size() > MAX_SEED_ROUTES) continue;
             var chain = path(graph, side.key(), seed, budget);
             if (chain != null) return new V3TokenLoop<>(product, count, seed, chain);
@@ -66,12 +67,17 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
 
     static <K> CraftPlan<K> replay(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts, K target, long amount,
             Map<CraftPattern<K>, V3TokenLoop<K>> loops) {
-        if (loops.isEmpty()) return CraftPlannerV3.replay(graph, counts, target, amount);
+        return replay(graph, counts, target, amount, loops, false);
+    }
+
+    static <K> CraftPlan<K> replay(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts, K target, long amount,
+            Map<CraftPattern<K>, V3TokenLoop<K>> loops, boolean allowLeafMissing) {
+        if (loops.isEmpty()) return CraftPlannerV3.replay(graph, counts, target, amount, allowLeafMissing);
         var contracted = new IdentityHashMap<CraftPattern<K>, V3TokenLoop<K>>();
         for (var shape : loops.values()) {
             PlanningCancellation.check();
             long times = counts.get(shape.product);
-            if (times < 2) continue;
+            if (times < 2 && !shape.returns.isEmpty()) continue;
             var loop = new V3TokenLoop<>(shape.product, times, shape.seed, shape.returns);
             var batch = loop.contract();
             if (batch == null) return null;
@@ -79,7 +85,7 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
             counts.remove(shape.product);
             counts.put(batch, 1L);
         }
-        return expand(CraftPlannerV3.replay(graph, counts, target, amount), contracted);
+        return expand(CraftPlannerV3.replay(graph, counts, target, amount, allowLeafMissing), contracted);
     }
 
     private CraftPattern<K> contract() {
@@ -122,7 +128,7 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
             }
         }
         if (!CraftPlannerV3.boundedOutputs(counts)) return null;
-        return new CraftPlan<>(true, true, Map.copyOf(counts), plan.usedStock(), Map.of(), Map.of(),
+        return new CraftPlan<>(true, plan.feasible(), Map.copyOf(counts), plan.usedStock(), Map.of(), plan.missing(),
                 Map.copyOf(gross), gross.size(), false);
     }
 }

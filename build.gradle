@@ -123,6 +123,8 @@ dependencies {
     testImplementation platform("org.junit:junit-bom:5.10.2")
     testImplementation "org.junit.jupiter:junit-jupiter"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+    // CraftingCalculationProbe loads the unwoven mixin with its original method signatures.
+    testRuntimeOnly "io.github.llamalad7:mixinextras-neoforge:0.5.0"
     // AE2 API types exercised directly by unit tests (e.g. ByteTracker's AEKeyType);
     // compileOnly deps are absent from the test runtime classpath otherwise.
     testRuntimeOnly "curse.maven:applied-energistics-2-223794:7027323"
