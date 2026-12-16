@@ -11,6 +11,38 @@ class BigExecutionRecoveryTest {
     private static final BigInteger AMOUNT = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.TWO);
 
     @Test
+    void mixedOrderSkipsRetriesOnlyBelowTheExactRawStockBound() {
+        var n = BigInteger.TEN.pow(19);
+        var amount = n.shiftLeft(1);
+        var a = n.multiply(BigInteger.valueOf(3));
+        var shortStock = Map.of("A", a.subtract(BigInteger.ONE), "B", n, "unrelated", amount);
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("A", 1)))
+                .pattern("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)))
+                .stockExact("A", a).stockExact("B", n).build();
+        assertTrue(BigExecutionRecovery.insufficientRawStock(graph, "X", amount, shortStock));
+        assertFalse(BigCraftingPlanner.plan(graph, "X", amount, shortStock).executable());
+        assertFalse(BigExecutionRecovery.insufficientRawStock(graph, "X", amount, Map.of("A", a, "B", n)));
+    }
+
+    @Test
+    void rawBoundAllowsMixedBatchSizesAndReplenishedInputs() {
+        var batches = CraftGraph.<String>builder()
+                .pattern("X", 2, List.of(CraftInput.of("A", 2), CraftInput.returned("tool", 1)))
+                .pattern("X", 3, List.of(CraftInput.of("B", 3), CraftInput.returned("tool", 1))).build();
+        assertFalse(BigExecutionRecovery.insufficientRawStock(batches, "X", BigInteger.valueOf(5),
+                Map.of("A", BigInteger.TWO, "B", BigInteger.valueOf(3), "tool", BigInteger.ONE)));
+        var intermediate = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(CraftInput.of("A", 1)))
+                .pattern("A", 2, List.of(CraftInput.of("ore", 1))).build();
+        assertFalse(BigExecutionRecovery.insufficientRawStock(intermediate, "X", AMOUNT, Map.of("ore", AMOUNT)));
+        var side = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(CraftInput.of("A", 1)))
+                .pattern("Y", 1, List.of(CraftInput.consumedReturning("filled", 1, "A"))).build();
+        assertFalse(BigExecutionRecovery.insufficientRawStock(side, "X", AMOUNT, Map.of("filled", AMOUNT)));
+    }
+
+    @Test
     void stockRatioMayRequireMixingTwoUnitOutputPatterns() {
         for (var n : List.of(BigInteger.ONE.shiftLeft(62), BigInteger.TEN.pow(19))) {
             var a = n.multiply(BigInteger.valueOf(3));
