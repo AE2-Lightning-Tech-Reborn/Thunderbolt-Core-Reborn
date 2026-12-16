@@ -141,6 +141,35 @@ class ProfileChecks(unittest.TestCase):
             self.assertTrue(compared[full_key]["timing_comparable"])
             self.assertIn("replay_ms", compared[full_key]["metrics"])
 
+            v3 = {**ordinary, "config": "tb-v3", "profile": "tb-v3", "v3_path": "DELEGATED",
+                  "v3_status": "FEASIBLE", "dataset": "s3", "target_name": "x"}
+            path = root / "s3.tb-v3.jsonl"
+            def summarize_v3(row):
+                path.write_text("\n".join(json.dumps(r) for r in [
+                    {**v3, "type": "warmup", "repeat": -1, "v3_path": "WARMUP"}, row,
+                    {**row, "repeat": 1}, {**row, "repeat": 2}]), encoding="utf-8")
+                return run.summarize(root, [case], summary["configuration"], planner="v3")
+            candidate = summarize_v3(v3)
+            self.assertEqual(candidate["v3_paths"], {"DELEGATED": 3})
+            self.assertEqual(candidate["v3_statuses"], {"FEASIBLE": 3})
+            self.assertEqual(candidate["big_queries"], summary["big_queries"])
+            compared = run.compare(summary, candidate)
+            self.assertTrue(compared[full_key]["control"])
+            self.assertEqual(run.evaluate_acceptance(compared)["tiers"]["P1"]["time_before_ms"], 1.0)
+            changed = summarize_v3({**v3, "used_stock": {"2": 3}})
+            self.assertIn("behavior-change", run.compare(summary, changed)["s3/frontier/1/1"]["review_reasons"])
+            with self.assertRaisesRegex(ValueError, "missing V3"):
+                summarize_v3({**v3, "v3_status": None})
+            with self.assertRaisesRegex(ValueError, "expected tb-v3"):
+                summarize_v3(ordinary)
+
+    def test_v3_status_must_agree_with_plan_and_witness(self):
+        row = {"feasible": False, "status": "missing", "v3_status": "PROVEN_INFEASIBLE"}
+        self.assertEqual(run.classify(row, "feasible"), "invalid")
+        self.assertEqual(run.classify(row, "infeasible"), "certified-shortage")
+        self.assertEqual(run.classify({**row, "v3_status": "FEASIBLE"}, "unknown"), "invalid")
+        self.assertEqual(run.classify({**row, "v3_status": "UNRESOLVED"}, "feasible"), "missed-known-feasible")
+
     def test_sparse_selection_preserves_order_and_rejects_changed_inputs(self):
         entry = {"dataset": "toy", "awr_sha256": "sha", "queries": [
             {"key": "rich/2/1000000", "name": "second"}, {"key": "empty/1/1", "name": "first"}]}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run TB v2 against AW's own prepared AWR graph and saved query manifests."""
+"""Run TB v2 or the experimental v3 against AW's prepared AWR graph and saved query manifests."""
 from __future__ import annotations
 
 import argparse
@@ -310,6 +310,7 @@ def build_cached_classpath(out, cache_dir, javac, java_version, env, extra_sourc
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--planner", choices=("v2", "v3"), default="v2", help="ordinary planner (default: v2)")
     parser.add_argument("--aw-root", type=Path, help="optional AW checkout for reader/data/manifest defaults and revision metadata")
     parser.add_argument("--awrlib", type=Path, help="explicit trusted awrlib.py; overrides AW_ROOT/bench/awrlib.py")
     parser.add_argument("--datasets", default="recipes-vanilla", help="comma-separated manifest/data basenames")
@@ -322,6 +323,7 @@ def main():
     parser.add_argument("--time-limit", type=float, default=40, help="cooperative planning deadline in seconds per query")
     parser.add_argument("--target-stock", choices=("additional", "available"), default="additional")
     args = parser.parse_args()
+    engine = f"tb-{args.planner}"
     if args.warmup < 0 or args.repeats < 1 or not math.isfinite(args.time_limit) or not 0 < args.time_limit <= 3600:
         parser.error("warmup must be >=0, repeats >=1, and time-limit in (0, 3600]")
     datasets = args.datasets.split(",")
@@ -354,13 +356,13 @@ def main():
         manifest = {"awr": source(awr), "meta": source(meta), "targets": source(targets),
                     "stocks": {name: source(path) for name, path in stocks.items()},
                     "normalized": source(normalized)}
-        config = {"type": "config", "dataset": dataset, "profile": "tb-v2", "config": "tb-v2",
+        config = {"type": "config", "dataset": dataset, "profile": engine, "config": engine,
                   "target_stock_policy": args.target_stock, "warmup_passes": args.warmup,
                   "repeats": args.repeats, "time_limit_seconds": args.time_limit,
                   "counts": counts, "normalize_ms": normalize_ms, "versions": versions,
                   "sources": sources, "manifest": manifest, "input_path": str(normalized),
                   "targets_path": str(targets), "stock_paths": {name: str(p) for name, p in stocks.items()},
-                  "output_path": str(out / (dataset + ".tb-v2.jsonl")),
+                  "output_path": str(out / f"{dataset}.{engine}.jsonl"),
                   "item_id_base": 1, "recipe_id_base": 0,
                   "recipe_ids": "AW Graph.prepare() order", "tag_policy": "explicit nReal, pure 1:1, cost=0",
                   "normalized_schema": NORMALIZED_VERSION,

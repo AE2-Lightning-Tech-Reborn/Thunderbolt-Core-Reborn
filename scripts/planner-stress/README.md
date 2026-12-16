@@ -1,6 +1,22 @@
 # Planner stress & player-scenario workloads
 
-This suite validates and benchmarks **Thunderbolt v2 (TB v2)** against player-realistic crafting scenarios (`player_scenarios.py`), four real modpack corpora (`vanilla`, `small`, `nast`, `atm`), six structural stress families (`generate.py`), and the S1–S4 industrial modpack simulation (`modpack.py`), plus unified core/game micro-benchmarks (`run_micro.py`).
+This suite validates and benchmarks Thunderbolt against player-realistic crafting scenarios (`player_scenarios.py`), four real modpack corpora (`vanilla`, `small`, `nast`, `atm`), six structural stress families (`generate.py`), and the S1–S4 industrial modpack simulation (`modpack.py`), plus unified core/game micro-benchmarks (`run_micro.py`).
+
+## Comparing ordinary planners
+
+After preparing [the frozen inputs](../../docs/planner-complex-workloads.zh-CN.md), run the same profile twice with separate output directories. This example uses Bash and JDK 21 via `JAVA_HOME`.
+
+```sh
+args=(--suite build/planner-player-scenarios build/planner-stress-suite build/planner-modpack-universal build/planner-modpack-s4-inputs
+      --awrlib build/planner-stress-reader/awrlib.py --corpus-dir recipes
+      --baseline-plans build/planner-stress-baseline-plans --profile optimization)
+python3 scripts/planner-stress/run.py "${args[@]}" --planner v2 --output build/check-v2
+python3 scripts/planner-stress/run.py "${args[@]}" --planner v3 --output build/check-v3 --compare build/check-v2/summary.json
+```
+
+`--planner` defaults to `v2`. The V3 summary reports `v3_paths` and `v3_statuses` over measured ordinary samples only. `NO_RESULT` indicates a timeout or error before a path was returned. Raw ordinary rows are in `*.tb-v2.jsonl` or `*.tb-v3.jsonl`. Big orders still use `BigCraftingPlanner` and `*.tb-v2-big.jsonl`. Cross-planner acceptance checks big-order correctness separately and excludes their timings from the performance gates.
+
+Inspect `comparison.json` for `behavior-change` even when feasibility and cost match. The ordinary result fingerprints cover stock draws, missing materials, gross demand, physical firings, budgets and replay. All input, runner and setting checks still apply. Frozen sparse selections require the matching AWR hashes. Use `--profile full` with matching manifests to evaluate another AWR corpus.
 
 ## Profiles (v2 tiered manifests)
 

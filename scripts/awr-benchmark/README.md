@@ -1,8 +1,10 @@
-# AWR → Thunderbolt v2 benchmark
+# AWR → Thunderbolt benchmark
 
-For the combined vanilla/small/NAST/ATM regression run, generated complex structural workloads, industrial modpack corpora, and the `smoke` / `optimization` (12-request core) / `extended` (52-request) / `full` (556-request) profiles, see [planner stress workloads and optimization benchmarks](../../docs/planner-complex-workloads.zh-CN.md). That entry point adds witnessed feasible inventories, certified shortages, and exact batch-cost comparisons using this adapter.
+For the combined vanilla/small/NAST/ATM regression run, generated structural workloads, industrial modpack corpora, and comparisons across planners, see [planner stress workloads and optimization benchmarks](../planner-stress/README.md). That entry point adds witnessed feasible inventories, certified shortages, and exact batch-cost comparisons using this adapter.
 
-This portable entry point runs the current Thunderbolt checkout against `.awr` v1–v3 data and saved benchmark manifests. It imports the selected trusted `awrlib.py` and calls `Graph(path).prepare()`; it does not duplicate AW's parser or normalization. No Minecraft process or native CP-SAT runtime starts. The default and only engine in this runner is `tb-v2`.
+This portable entry point runs the current Thunderbolt checkout against `.awr` v1–v3 data and saved benchmark manifests. It imports the selected trusted `awrlib.py` and calls `Graph(path).prepare()`. No Minecraft process or native CP-SAT runtime starts.
+
+`--planner v2` (default) calls `CraftPlannerV2.planDetailed`. The experimental `--planner v3` calls `CraftPlannerV3.solve` under the same deadline and writes `<dataset>.tb-v3.jsonl`. Each completed V3 query records `v3_path`, `v3_status`, additional search work (`v3_work`), and whether its own V2 phase had a plan (`v2_incumbent_feasible`). This last field distinguishes recovery from variation between JVMs. Both engines report `gross_demand` before stock extraction. The AWR format version is independent of the planner.
 
 ## Run
 
@@ -52,7 +54,7 @@ Balance checks and replay require `effectiveAmount`; rows report both the origin
 
 ## Output and interpretation
 
-`<dataset>.tb-v2.jsonl` starts with a configuration header containing the TB/AW commits and working-tree status, SHA-256 hashes of the AWR file, metadata, target/stock manifests, normalized graph, AW normalizer, runner sources, and the TB Java/build source tree, plus counts, stock convention, JVM version, timing configuration, and planner property overrides. The normalized input and configuration are saved under `<out-dir>/<dataset>/`; the original manifests are identified by path and hash.
+The ordinary result file (`<dataset>.tb-v2.jsonl` or `<dataset>.tb-v3.jsonl`) starts with a configuration header containing the TB/AW commits and working-tree status, SHA-256 hashes of the AWR file, metadata, target/stock manifests, normalized graph, AW normalizer, runner sources, and the TB Java/build source tree, plus counts, stock convention, JVM version, timing configuration, and planner property overrides. The normalized input and configuration are saved under `<out-dir>/<dataset>/`; the original manifests are identified by path and hash.
 
 Each query includes planning time, feasibility, missing material, used stock, planner diagnostics, all `[recipe_id, count]` firings, and an independent balance check. `cost` is the exact weighted sum of physical execution counts times each prepared recipe's cost, measured in **underlying Minecraft recipe executions**. `recipe_exec` counts physical prepared-recipe executions without weights and without tag transfers. This matches the older AW harness's unweighted `cost` definition; compare that old field with `recipe_exec`, not TB's weighted `cost`, when v3 costs exceed 1. `tag_exec` counts the separate zero-cost transfers. `cost_consistent` checks the independently reconstructed weighted value against `plan.executionCount()`.
 

@@ -53,6 +53,12 @@ public final class AwrBench {
 
     static void runConfig(Path configPath) throws Exception {
         JsonObject config = JSON.fromJson(Files.readString(configPath), JsonObject.class);
+        String engine = config.has("config") ? config.get("config").getAsString() : "tb-v2";
+        if (!engine.equals("tb-v2") && !engine.equals("tb-v3"))
+            throw new IllegalArgumentException("unknown planner: " + engine);
+        if (config.has("profile") && !config.get("profile").getAsString().equals(engine))
+            throw new IllegalArgumentException("planner profile/config mismatch");
+        boolean useV3 = engine.equals("tb-v3");
         Path output = Path.of(config.get("output_path").getAsString());
         String policy = config.get("target_stock_policy").getAsString();
         if (!policy.equals("additional") && !policy.equals("available"))
@@ -92,7 +98,7 @@ public final class AwrBench {
         config.addProperty("projected_pattern_count", input.recipes.size());
         Files.createDirectories(output.getParent());
         Function<Request, Map<String, Object>> plan = r ->
-                run(input, graphs.get(r.stock), stocks.get(r.stock), r.query, policy, limitNanos);
+                run(input, graphs.get(r.stock), stocks.get(r.stock), r.query, policy, limitNanos, useV3);
         try (var pool = workers > 1 ? Executors.newFixedThreadPool(workers) : null;
              var out = new PrintWriter(Files.newBufferedWriter(output, StandardCharsets.UTF_8))) {
             out.println(JSON.toJson(config));
@@ -115,7 +121,7 @@ public final class AwrBench {
                     }
                     row.put("type", pass < 0 ? "warmup" : "query");
                     row.put("dataset", config.get("dataset").getAsString());
-                    row.put("profile", "tb-v2"); row.put("config", "tb-v2");
+                    row.put("profile", engine); row.put("config", engine);
                     row.put("stage", "-");
                     row.put("stock", request.stock); row.put("target", query.target + 1);
                     row.put("name", query.name); row.put("target_name", query.name); row.put("amount", query.amount);
@@ -247,7 +253,7 @@ public final class AwrBench {
     }
 
     static Map<String, Object> run(InputGraph input, CraftGraph<Integer> graph, Map<Integer, Long> stock,
-            Query query, String policy, long limitNanos) {
+            Query query, String policy, long limitNanos, boolean useV3) {
         var row = new LinkedHashMap<String, Object>();
         row.put("timeout", false);
         long targetStock = stock.getOrDefault(query.target, 0L);
@@ -265,12 +271,26 @@ public final class AwrBench {
             long effectiveAmount = policy.equals("additional") ? Math.addExact(query.amount, targetStock) : query.amount;
             row.put("effective_amount", effectiveAmount);
             PlanningResult<Integer> result;
+            CraftPlannerV3.Result<Integer> solved = null;
             long allocationStart = allocatedBytes();
             try (var ignored = PlanningCancellation.bind(context)) {
-                result = CraftPlannerV2.planDetailed(graph, query.target, effectiveAmount);
+                if (useV3) {
+                    solved = CraftPlannerV3.solve(graph, query.target, effectiveAmount);
+                    result = solved.planning();
+                } else {
+                    result = CraftPlannerV2.planDetailed(graph, query.target, effectiveAmount);
+                }
             }
             long allocationEnd = allocatedBytes();
             row.put("plan_ms", millis(begin));
+            if (solved != null) {
+                row.put("v3_path", solved.path().name());
+                row.put("v3_status", solved.status().name());
+                row.put("v3_work", solved.searchWork());
+                row.put("v2_incumbent_feasible", solved.initialPlan().feasible());
+                if (solved.initialPlan().feasible() && solved.initialPlan() != result.plan())
+                    throw new IllegalStateException("V3 displaced an executable incumbent");
+            }
             if (allocationStart >= 0 && allocationEnd >= allocationStart)
                 row.put("allocated_bytes", allocationEnd - allocationStart);
             var plan = result.plan();
@@ -279,6 +299,7 @@ public final class AwrBench {
             row.put("feasible", plan.feasible()); row.put("supported", plan.supported());
             row.put("budget_exhausted", plan.budgetExhausted());
             row.put("missing", handles(plan.missing())); row.put("used_stock", handles(plan.usedStock()));
+            row.put("gross_demand", handles(plan.grossDemand()));
             row.put("diagnostics", result.diagnostics());
             row.put("items_processed", plan.itemsProcessed());
             boolean inventoryValid = plan.usedReusableStock().isEmpty()
@@ -368,7 +389,12 @@ public final class AwrBench {
         usedStock.forEach((key, amount) -> pool.put(key, BigInteger.valueOf(amount)));
         var pending = new TreeMap<>(firings);
         long visits = 0;
+        int passes = 0;
+        ReplayBlock block = null;
         while (!pending.isEmpty()) {
+            // Keep ordinary replay for short plans. A long-running token cycle can have
+            // millions of identical executable prefixes even with very few active recipes.
+            if (++passes > 32 && pending.size() <= 256 && block == null) block = new ReplayBlock();
             boolean progress = false;
             for (var it = pending.entrySet().iterator(); it.hasNext();) {
                 if (++visits > 10_000_000L) return "replay_budget";
@@ -377,17 +403,63 @@ public final class AwrBench {
                 for (var ingredient : original.inputs) enabled = enabled.min(
                         pool.getOrDefault(ingredient.key(), BigInteger.ZERO).divide(ingredient.exactAmount()));
                 if (enabled.signum() <= 0) continue;
-                for (var ingredient : original.inputs)
-                    pool.merge(ingredient.key(), ingredient.exactAmount().multiply(enabled).negate(), BigInteger::add);
-                for (var output : original.outputs)
-                    pool.merge(output.key(), output.exactAmount().multiply(enabled), BigInteger::add);
+                if (block != null) block.counts.merge(entry.getKey(), enabled, BigInteger::add);
+                for (var ingredient : original.inputs) {
+                    var delta = ingredient.exactAmount().multiply(enabled).negate();
+                    var left = pool.merge(ingredient.key(), delta, BigInteger::add);
+                    if (block != null) {
+                        block.minLeft.merge(ingredient.key(), left, BigInteger::min);
+                        block.net.merge(ingredient.key(), delta, BigInteger::add);
+                    }
+                }
+                for (var output : original.outputs) {
+                    var delta = output.exactAmount().multiply(enabled);
+                    pool.merge(output.key(), delta, BigInteger::add);
+                    if (block != null) block.net.merge(output.key(), delta, BigInteger::add);
+                }
                 if (enabled.equals(entry.getValue())) it.remove(); else entry.setValue(entry.getValue().subtract(enabled));
                 progress = true;
             }
             if (!progress) return "stuck_inconclusive";
+            if (block != null && ++block.passes == 12) {
+                block.repeat(pool, pending);
+                block = null;
+            }
         }
         return pool.getOrDefault(target, BigInteger.ZERO).compareTo(BigInteger.valueOf(effectiveAmount)) >= 0
                 ? "pass" : "wrong_final_balance";
+    }
+
+    /** Independently replay the same ordered physical steps, with no access to planner structure.
+     *  After k more copies each post-consumption inventory is its observed value plus k * net.
+     *  Check the worst prefix before crediting any output, including for self-returning inputs. */
+    private static final class ReplayBlock {
+        final Map<Integer, BigInteger> counts = new HashMap<>();
+        final Map<Integer, BigInteger> minLeft = new HashMap<>();
+        final Map<Integer, BigInteger> net = new HashMap<>();
+        int passes;
+
+        void repeat(Map<Integer, BigInteger> pool, Map<Integer, BigInteger> pending) {
+            BigInteger copies = null;
+            for (var entry : counts.entrySet()) {
+                var remaining = pending.get(entry.getKey());
+                if (remaining == null) return;
+                var bound = remaining.divide(entry.getValue());
+                copies = copies == null ? bound : copies.min(bound);
+            }
+            if (copies == null) return;
+            for (var entry : minLeft.entrySet()) {
+                var loss = net.get(entry.getKey()).negate();
+                if (loss.signum() > 0) copies = copies.min(entry.getValue().divide(loss));
+            }
+            if (copies.signum() <= 0) return;
+            for (var entry : counts.entrySet()) {
+                var left = pending.get(entry.getKey()).subtract(entry.getValue().multiply(copies));
+                if (left.signum() == 0) pending.remove(entry.getKey());
+                else pending.put(entry.getKey(), left);
+            }
+            for (var entry : net.entrySet()) pool.merge(entry.getKey(), entry.getValue().multiply(copies), BigInteger::add);
+        }
     }
 
     static double millis(long begin) { return (System.nanoTime() - begin) / 1_000_000.0; }

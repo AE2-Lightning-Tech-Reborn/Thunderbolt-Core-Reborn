@@ -43,11 +43,25 @@ public final class TestAwrBench {
                 "returned/growing seed replay includes all outputs");
         check(AwrBench.replay(seed, Map.of(0, BigInteger.TWO), Map.of(), 2, 2).equals("stuck_inconclusive"),
                 "a balance-positive cycle cannot start without its seed");
+        var loop = read(false,
+                new Recipe(1, 1, 1, new long[][]{{2, 1}}, new long[][]{{0, 1}, {3, 1}}),
+                new Recipe(3, 1, 1, new long[0][], new long[][]{{2, 1}}));
+        var many = BigInteger.valueOf(100_000_000L);
+        var counts = Map.of(0, many, 1, many.subtract(BigInteger.ONE));
+        check(AwrBench.replay(loop, counts, Map.of(0, many.longValue(), 3, 1L), 1, many.longValue()).equals("pass"),
+                "long serial token return with one seed");
+        check(AwrBench.replay(loop, counts, Map.of(0, many.longValue() - 1, 3, 1L), 1, many.longValue())
+                .equals("stuck_inconclusive"), "repeated block cannot spend one extra feed");
+        var loss = read(false, new Recipe(1, 1, 1, new long[][]{{0, 1}}, new long[][]{{0, 2}, {2, 1}}),
+                new Recipe(2, 1, 1, new long[0][], new long[][]{{1, 1}}));
+        check(AwrBench.replay(loss, counts, Map.of(0, many.longValue(), 2, 1L), 1, 1)
+                .equals("stuck_inconclusive"), "nonnegative final balance cannot fund last two-unit prefix");
         var freeInput = read(false, new Recipe(1, 2, 3, new long[][]{{2, 1}}, new long[0][]));
         check(AwrBench.replay(freeInput, Map.of(0, BigInteger.ONE), Map.of(), 2, 1).equals("pass"),
                 "zero-input multi-output recipe");
         var legacy = read(true, new Recipe(1, 1, 1, new long[0][], new long[][]{{0, 1}}),
                 new Recipe(4, 1, 0, new long[0][], new long[][]{{0, 1}}));
+        checkRow(legacy, Map.of(0, 1L), 1, 1, 1, 1, 0);
         check(legacy.recipes().get(0).executionCost() == 1 && legacy.recipes().get(1).executionCost() == 0,
                 "legacy binary retains real versus tag cost");
         reject(new Recipe(1, 1, 0, new long[0][], new long[][]{{0, 1}}));
@@ -177,11 +191,19 @@ public final class TestAwrBench {
 
     static void checkRow(AwrBench.InputGraph input, Map<Integer, Long> stock, int target, long amount,
                          long cost, long executions, long tags) {
+        checkRow(input, stock, target, amount, cost, executions, tags, false);
+        checkRow(input, stock, target, amount, cost, executions, tags, true);
+    }
+
+    static void checkRow(AwrBench.InputGraph input, Map<Integer, Long> stock, int target, long amount,
+                         long cost, long executions, long tags, boolean useV3) {
         var builder = CraftGraph.<Integer>builder();
         input.recipes().forEach(builder::pattern);
         stock.forEach(builder::stock);
         var row = AwrBench.run(input, builder.build(), stock,
-                new AwrBench.Query(target, "fixture", amount), "additional", 10_000_000_000L);
+                new AwrBench.Query(target, "fixture", amount), "additional", 10_000_000_000L, useV3);
+        check(row.containsKey("v3_path") == useV3 && row.containsKey("v3_status") == useV3,
+                "planner path and status: " + row);
         check(row.get("status").equals("ok") && Boolean.TRUE.equals(row.get("balance_ok"))
                 && row.get("replay").equals("pass") && Boolean.TRUE.equals(row.get("cost_consistent")),
                 "certified fixture target " + target + ": " + row);

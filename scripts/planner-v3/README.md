@@ -1,0 +1,33 @@
+# V2 and experimental V3 comparison
+
+See the [experiment report](../../docs/planner-v3-experiment.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
+
+Run from the Thunderbolt checkout with JDK 21 and a local FastUtil 8.5.12 jar. These fixtures use the ordinary Java planner with fresh sessions. They measure offline planning, excluding graph construction, oracle work, validation, AE2 and the game.
+
+```sh
+fastutil=$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/it.unimi.dsi/fastutil/8.5.12" -name 'fastutil-8.5.12.jar' | head -1)
+classes=$(mktemp -d)
+javac --release 21 -proc:none -cp "$fastutil" -sourcepath src/main/java -d "$classes" scripts/planner-v3/PlannerComparison.java
+main=com.moakiee.thunderbolt.core.crafting.planner.PlannerComparison
+java -Xms1g -Xmx1g -cp "$classes:$fastutil" "$main"
+java -Xms1g -Xmx1g -Dbench.reverse=true -cp "$classes:$fastutil" "$main"
+```
+
+For a short check, pass `-Dbench.limit=100 -Dbench.warmup=20` before the main class and e.g. `FIVE IMPOSSIBLE` after it. Each suite starts its own `java.util.Random` with `-Dbench.seed=20261215` by default. The reported case IDs start at zero. To replay case 107, select `FIVE` with `-Dbench.limit=108`.
+
+| Suite | Requests | Feasibility witness or control |
+| --- | ---: | --- |
+| MIXED | 5,000 | 2–4 raw materials and 2–4 recipes for X, matching the original random draw order |
+| FIVE | 1,000 | Fixed 5×5, skipping both dimension draws and preserving the random count bound |
+| MAXIMUM | 1,000 | FIVE with the largest achievable X from exhaustive integer enumeration |
+| IMPOSSIBLE | 1,000 | Same graphs, one X above each exact maximum |
+| EIGHT / TWELVE | 500 / 200 | Fixed 8×8 and 12×12 |
+| MILLION | 500 | FIVE with both stock and goal multiplied by one million |
+| SPLIT | 500 | Six shared materials and six recipes split between P and Q, both needed for X |
+| CHAIN | 1,000 | 128 deterministic 1:1 steps with stock exactly covering the request |
+
+Every planted mixture has a known positive firing count for each recipe. Their aggregate costs and outputs define the stock and demand. Other mixtures may produce more. Only MAXIMUM and IMPOSSIBLE compute an exact production ceiling. These deliberately tight inventories do not represent a player request distribution.
+
+Each pair runs V2 and V3 against the same immutable graph. The order alternates by case, and `bench.reverse` swaps the first engine in each pair. The last `min(500, n)` cases warm up both paths before measurement by default. Times are nearest-rank percentiles over individual calls in microseconds. Allocations are bytes on the calling thread from the JVM's `ThreadMXBean`. Repeat in fresh JVMs and check both orders for timing variability.
+
+Any invalid feasible result or false proof raises an error. Validation checks original pattern identities, positive counts, actual stock, gross demand, primary batch support and exact material balances. These suffice on the generated acyclic graphs without secondary outputs. V2's NO_PLAN describes a failed attempt. V3 reports its own proof or uncertainty. A miss means no plan on a known feasible request. Execution costs compare only requests solved by both engines. The JUnit `V3OracleTest` separately enumerates reachable inventories and executes returned plans one firing at a time.

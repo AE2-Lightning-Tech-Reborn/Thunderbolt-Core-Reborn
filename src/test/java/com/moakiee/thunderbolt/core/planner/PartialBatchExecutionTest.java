@@ -35,13 +35,14 @@ class PartialBatchExecutionTest {
         for (boolean reverse : List.of(false, true)) {
             for (boolean plannedInputs : List.of(false, true)) {
                 for (long dispatchCap : new long[] {1, 2, 64}) {
-                    exercise(reverse, plannedInputs, dispatchCap);
+                    exercise(reverse, plannedInputs, dispatchCap, false);
+                    exercise(reverse, plannedInputs, dispatchCap, true);
                 }
             }
         }
     }
 
-    private static void exercise(boolean reverse, boolean plannedInputs, long dispatchCap) {
+    private static void exercise(boolean reverse, boolean plannedInputs, long dispatchCap, boolean recoverLoop) {
         AEKey seed = new TestKey("seed"), token = new TestKey("token"),
                 fuel = new TestKey("fuel"), product = new TestKey("product");
         var forwardInputs = List.of(new GenericStack(seed, 1));
@@ -53,11 +54,16 @@ class PartialBatchExecutionTest {
         var makeProduct = new CraftPattern<AEKey>(product, 1,
                 List.of(CraftInput.of(token, 1), CraftInput.of(fuel, 1)),
                 List.of(CraftOutput.of(seed, 1)), recycle);
-        var graph = CraftGraph.<AEKey>builder().stock(seed, 1).stock(fuel, 2)
+        // Starting with the ready token needs one fewer return. Exercise the V3 recovery
+        // directly so a successful V2 incumbent cannot conceal a broken expansion.
+        var graph = CraftGraph.<AEKey>builder().stock(recoverLoop ? token : seed, 1).stock(fuel, 2)
                 .pattern(makeToken).pattern(makeProduct).build();
-        var plan = CraftPlannerV2.plan(graph, product, 2);
+        var plan = recoverLoop
+                ? V3RoutePolicy.tryPlan(graph, product, 2, new CraftPlannerV3.Budget(1000))
+                : CraftPlannerV2.plan(graph, product, 2);
+        assertNotNull(plan);
         assertTrue(plan.feasible(), plan::toString);
-        assertEquals(2L, plan.firings().get(makeToken));
+        assertEquals(recoverLoop ? 1L : 2L, plan.firings().get(makeToken));
         assertEquals(2L, plan.firings().get(makeProduct));
         assertTrue(UnorderedByproductSafety.allOrdersFinishSmall(plan, product, 2));
         assertFalse(UnorderedByproductSafety.allBatchOrdersFinishSmall(plan, product, 2),

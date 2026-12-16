@@ -98,6 +98,9 @@ def validate_oracle(case, graph):
 def classify(row, expected):
     if row["status"] in ("error", "timeout", "invalid"):
         return row["status"]
+    if "v3_status" in row and ((row["v3_status"] == "FEASIBLE") != row["feasible"]
+                               or row["v3_status"] == "PROVEN_INFEASIBLE" and expected == "feasible"):
+        return "invalid"
     if expected == "infeasible" and row["feasible"]:
         return "false-positive"
     if row["feasible"] and row.get("replay") != "pass":
@@ -126,19 +129,35 @@ def percentile(values, q):
     return ordered[max(0, math.ceil(q * len(ordered)) - 1)] if ordered else None
 
 
-def summarize(out, cases, configuration, selected_meta=None):
+def behavior_digest(row):
+    # Compare physical executions, stock draws, shortage previews and AE2 byte accounting even
+    # when the two planners have the same feasibility and cost. Work counters are diagnostic.
+    fields = ("status", "supported", "planner_feasible", "feasible", "budget_exhausted",
+              "missing", "used_stock", "gross_demand", "firings", "cost", "recipe_exec",
+              "tag_exec", "stock_within_inventory", "cost_consistent", "balance_ok", "replay")
+    return profiles.digest_json({key: row[key] for key in fields if key in row})
+
+
+def summarize(out, cases, configuration, selected_meta=None, planner="v2"):
     ordinary_meta, big_meta = selected_meta or ({}, {})
     samples, big_samples, inputs = {}, {}, {}
+    paths, statuses_v3 = Counter(), Counter()
+    engine = f"tb-{planner}"
     for case in cases:
         dataset = case["dataset"]
         inputs[dataset] = case["input_fingerprint"]
-        rows = [json.loads(line) for line in (out / f"{dataset}.tb-v2.jsonl").read_text(encoding="utf-8").splitlines()]
+        rows = [json.loads(line) for line in (out / f"{dataset}.{engine}.jsonl").read_text(encoding="utf-8").splitlines()]
+        if any(row.get("config", "tb-v2") != engine or row.get("profile", "tb-v2") != engine for row in rows):
+            raise ValueError(f"{dataset}: expected {engine} planner rows")
         measured = [row for row in rows if row.get("type") == "query"]
         expected_count = case["queries"] * configuration["repeats"]
         if len(measured) != expected_count:
             raise ValueError(f"{dataset}: expected {expected_count} rows, got {len(measured)}")
         grouped = defaultdict(list)
         for row in measured:
+            if planner == "v3" and row["status"] not in ("timeout", "error") and not (
+                    row.get("v3_path") and row.get("v3_status")):
+                raise ValueError(f"{dataset}: missing V3 path or status")
             grouped[(row["stock"], row["target"], row["amount"])].append(row)
         if "selected_queries" in case:
             actual = {f"{stock}/{target}/{amount}" for stock, target, amount in grouped}
@@ -176,6 +195,7 @@ def summarize(out, cases, configuration, selected_meta=None):
             entry = {
                 "family": family, "scale": scale, "tier": tier,
                 "expected": expected, "classification": dict(statuses), "samples": len(group),
+                "behavior_sha256": [behavior_digest(r) for r in sorted(group, key=lambda r: r.get("repeat", 0))],
                 "target_name": group[0]["target_name"] if "target_name" in group[0] else str(target),
                 "budget_exhausted": sum(r.get("budget_exhausted", False) for r in group),
                 "cost_min": min(costs) if costs else None, "cost_max": max(costs) if costs else None,
@@ -189,6 +209,11 @@ def summarize(out, cases, configuration, selected_meta=None):
             }
             if meta.get("scenarios"):
                 entry["scenarios"] = meta["scenarios"]
+            if planner == "v3":
+                entry["v3_paths"] = dict(Counter(r.get("v3_path", "NO_RESULT") for r in group))
+                entry["v3_statuses"] = dict(Counter(r.get("v3_status", r["status"]) for r in group))
+                paths.update(entry["v3_paths"])
+                statuses_v3.update(entry["v3_statuses"])
             samples[key] = entry
         selected_big = case.get("selected_big_queries", ())
         if selected_big:
@@ -273,10 +298,17 @@ def summarize(out, cases, configuration, selected_meta=None):
             "sum_query_median_ms": sum(r["metrics"]["plan_ms"]["median"] for r in group),
             "sum_query_median_allocated_bytes": sum(allocs) if allocs else None,
         }
-    summary = {"schema": 2, "configuration": configuration, "inputs": inputs,
+    # The ordinary planner is the variable under test. Keep the full configuration/input
+    # equality checks for --compare, including every adapter and runner fingerprint.
+    summary = {"schema": 2, "planner": planner, "configuration": configuration, "inputs": inputs,
                "tiers": tiers, "families": families, "queries": samples, "big_queries": big_samples}
+    if planner == "v3":
+        summary.update(v3_paths=dict(paths), v3_statuses=dict(statuses_v3))
     (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    lines = ["# Planner workload results", "", "## Summary by tier", "",
+    lines = [f"# Planner workload results ({engine} ordinary, BigCraftingPlanner exact)", ""]
+    if planner == "v3":
+        lines += ["## Measured ordinary samples", "", f"Paths {dict(paths)}", "", f"Statuses {dict(statuses_v3)}", ""]
+    lines += ["## Summary by tier", "",
              "| Tier | Queries | Sum of query medians (ms) | Allocated MiB | Outcomes |",
              "| --- | ---: | ---: | ---: | --- |"]
     for tier, values in tiers.items():
@@ -318,6 +350,7 @@ def compare(baseline, current):
     old_big, new_big = baseline.get("big_queries", {}), current.get("big_queries", {})
     if old_big.keys() != new_big.keys():
         raise ValueError("comparison big query sets differ")
+    before, after = baseline.get("planner", "v2"), current.get("planner", "v2")
     result = {}
     for key, new in current["queries"].items():
         old = baseline["queries"][key]
@@ -335,6 +368,10 @@ def compare(baseline, current):
             reasons.append("incomplete-or-invalid-result")
         if old["classification"] != new["classification"]:
             reasons.append("result-change")
+        if old.get("behavior_sha256") != new.get("behavior_sha256"):
+            reasons.append("behavior-change")
+        if any(len(set(row.get("behavior_sha256", ()))) > 1 for row in (old, new)):
+            reasons.append("unstable-behavior")
         if any(row["cost_min"] != row["cost_max"] for row in (old, new)):
             reasons.append("unstable-cost")
         if (old["cost_min"], old["cost_max"]) != (new["cost_min"], new["cost_max"]):
@@ -344,7 +381,8 @@ def compare(baseline, current):
         if any(0 < row["budget_exhausted"] < row["samples"] for row in (old, new)):
             reasons.append("unstable-budget")
         tier = new.get("tier") or old.get("tier") or profiles.infer_tier(new.get("family"), new.get("scale"))
-        result[key] = {"tier": tier, "classification_before": old["classification"],
+        result[key] = {"tier": tier, "planner_before": before, "planner_after": after,
+                       "classification_before": old["classification"],
                        "classification_after": new["classification"],
                        "timing_comparable": not reasons, "review_reasons": reasons,
                        "cost_before": [old["cost_min"], old["cost_max"]], "cost_after": [new["cost_min"], new["cost_max"]],
@@ -376,7 +414,8 @@ def compare(baseline, current):
         if (old["cost_min"], old["cost_max"]) != (new["cost_min"], new["cost_max"]):
             reasons.append("cost-change")
         tier = new.get("tier") or old.get("tier") or profiles.infer_tier(new.get("family"), new.get("scale"))
-        result[key] = {"kind": "big", "tier": tier, "classification_before": old["classification"],
+        result[key] = {"kind": "big", "control": before != after,
+                       "tier": tier, "classification_before": old["classification"],
                        "classification_after": new["classification"],
                        "timing_comparable": not reasons, "review_reasons": reasons,
                        "cost_before": [old["cost_min"], old["cost_max"]], "cost_after": [new["cost_min"], new["cost_max"]],
@@ -402,7 +441,7 @@ def evaluate_acceptance(comparison, policy=None):
         if not rows:
             continue
         limits = policy[tier]
-        comparable = [(k, r) for k, r in rows if r["timing_comparable"]]
+        comparable = [(k, r) for k, r in rows if r["timing_comparable"] and not r.get("control")]
         time_before = sum(r["metrics"]["plan_ms"]["before"] for _, r in comparable if "plan_ms" in r["metrics"])
         time_after = sum(r["metrics"]["plan_ms"]["after"] for _, r in comparable if "plan_ms" in r["metrics"])
         alloc_before = sum(r["metrics"]["allocated_bytes"]["before"] for _, r in comparable if "allocated_bytes" in r["metrics"])
@@ -427,6 +466,8 @@ def evaluate_acceptance(comparison, policy=None):
             if not row["timing_comparable"]:
                 review_items.append(f"{tier} {key}: {', '.join(row['review_reasons'])}")
                 continue
+            if row.get("control"):
+                continue  # Both runs use BigCraftingPlanner. Only apply correctness gates.
             tm = row["metrics"].get("plan_ms")
             if tm and tm["percent"] is not None:
                 if tm["percent"] > limits["max_item_time_pct"] and tm["delta"] > limits["time_noise_ms"]:
@@ -459,7 +500,7 @@ def evaluate_acceptance(comparison, policy=None):
             if not has_net_gain:
                 tier_status = "NO_GAIN"
                 review_items.append("P0: no measurable gain beyond noise band")
-        elif len(comparable) < len(rows):
+        elif any(not row["timing_comparable"] for _, row in rows):
             tier_status = "REVIEW"
 
         tiers_report[tier] = {
@@ -493,8 +534,12 @@ def evaluate_acceptance(comparison, policy=None):
 
 def comparison_markdown(comparison, acceptance=None):
     acceptance = acceptance or evaluate_acceptance(comparison)
+    ordinary = next((row for row in comparison.values() if "planner_before" in row), None)
+    title = "# Planner optimization comparison"
+    if ordinary:
+        title += f" ({ordinary['planner_before']} → {ordinary['planner_after']})"
     lines = [
-        "# Planner optimization comparison",
+        title,
         "",
         f"**Acceptance verdict**: `{acceptance['verdict']}`",
         "",
@@ -528,6 +573,9 @@ def comparison_markdown(comparison, acceptance=None):
             value = row["metrics"].get(field, {}).get("percent")
             return f"{value:+.2f}" if value is not None else "n/a"
         review = ", ".join(row["review_reasons"]) or "comparable"
+        if row.get("control"):
+            review = "BigCraftingPlanner control, excluded from timing gates" + (
+                ", " + review if row["review_reasons"] else "")
         lines.append(
             f"| {row.get('tier', 'P1')} | {key} | {review} | {row['classification_before']} → {row['classification_after']} | "
             f"{row['cost_before']} → {row['cost_after']} | {row['budget_before']} → {row['budget_after']} | "
@@ -582,6 +630,8 @@ def collect_entries(suite_dirs, corpus_dir, synthetic_only, profile, datasets=()
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--planner", choices=("v2", "v3"), default="v2",
+                        help="ordinary planner (default: v2). Exact big requests always use BigCraftingPlanner")
     parser.add_argument("--suite", type=Path, nargs="+", required=True, help="one or more frozen suite directories")
     parser.add_argument("--profile", choices=("smoke", "player", "optimization", "extended", "full"), default="optimization",
                         help="smoke: 14+1 quick regression; player: 30+5 real-player & corpus focus; optimization: 24+3 tiered core; extended: 78+6 full pressure; full: all cases once")
@@ -603,6 +653,7 @@ def main():
     parser.add_argument("--jvm-arg", action="append", default=[], help="extra JVM argument, e.g. --jvm-arg=-Dthunderbolt.maxCraftSearchWork=2000000")
     parser.add_argument("--compare", type=Path, help="prior summary.json from an identical run configuration")
     args = parser.parse_args()
+    engine = f"tb-{args.planner}"
     args.warmup, args.repeats = profiles.measurement_defaults(args.profile, args.warmup, args.repeats)
     if not args.list and args.output is None:
         parser.error("--output is required unless --list is used")
@@ -780,14 +831,14 @@ def main():
             big_config_path = run_dir / "big-config.json"
             big_config_path.write_text(json.dumps(big_config, indent=2) + "\n", encoding="utf-8")
             big_configs.append(big_config_path)
-        config = {"type": "config", "dataset": dataset, "profile": "tb-v2", "config": "tb-v2",
+        config = {"type": "config", "dataset": dataset, "profile": engine, "config": engine,
                   "target_stock_policy": "additional", "warmup_passes": args.warmup, "repeats": args.repeats,
                   "time_limit_seconds": args.time_limit, "counts": counts, "preparation": preparation,
                   "versions": {"tb": adapter.git_state(REPO)}, "sources": sources, "manifest": manifest,
                   "input_path": str(normalized), "targets_path": str(targets),
                   "stock_paths": {name: str(path) for name, path in stocks.items()},
                   "query_selection": requests[dataset],
-                  "output_path": str(out / f"{dataset}.tb-v2.jsonl"), "jvm_arguments": dataset_args}
+                  "output_path": str(out / f"{dataset}.{engine}.jsonl"), "jvm_arguments": dataset_args}
         if args.jobs > 1:
             config["request_workers"] = 1 if args.profile == "smoke" else min(args.jobs, len(requests[dataset]))
         config_path = run_dir / "config.json"
@@ -835,7 +886,7 @@ def main():
         for big_config in big_configs:
             run_big_dataset(big_config)
     selected_meta = profiles.selection_metadata(selected)
-    summary = summarize(out, cases, configuration, selected_meta=selected_meta)
+    summary = summarize(out, cases, configuration, selected_meta=selected_meta, planner=args.planner)
     if args.compare:
         comparison = compare(json.loads(args.compare.read_text(encoding="utf-8")), summary)
         acceptance = evaluate_acceptance(comparison)
