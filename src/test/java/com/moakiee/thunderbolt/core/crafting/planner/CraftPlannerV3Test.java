@@ -5,12 +5,14 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproductSafety;
+import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSolver;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Set;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 
 import org.junit.jupiter.api.Test;
@@ -97,11 +99,134 @@ class CraftPlannerV3Test {
         assertNotNull(search);
         var initial = CraftPlannerV3.replay(graph, Map.of(graph.patternsFor("X").getFirst(), 4L), "X", 4);
         assertNotNull(initial);
-        assertSame(initial, search.reduceCost(4, initial, new CraftPlannerV3.Budget(0)));
-        var improved = search.reduceCost(4, initial, new CraftPlannerV3.Budget(100));
+        var cutoff = search.reduceCost(4, initial, new CraftPlannerV3.Budget(0));
+        assertSame(initial, cutoff.plan());
+        assertFalse(cutoff.completed());
+        var result = search.reduceCost(4, initial, new CraftPlannerV3.Budget(100));
+        assertTrue(result.completed());
+        var improved = result.plan();
         assertEquals(BigInteger.ONE, improved.executionCount());
         assertEquals(Map.of("ore", 2L), improved.usedStock());
         assertEquals(Map.of("ore", 4L), initial.usedStock());
+    }
+
+    @Test
+    void bulkAssemblyAvoidsMultiplyingDemandAtEachLayer() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("part", 3), of("wire", 2)), List.of(CraftOutput.of("slag", 1)))
+                .pattern("X", 4, List.of(of("part", 1), of("part", 1), of("wire", 2)))
+                .pattern("part", 1, List.of(of("ore", 1)))
+                .pattern("wire", 1, List.of(of("ore", 1)))
+                .stock("ore", 1_000_000).build();
+        var plan = recover(graph, 1_000_000);
+        assertNotNull(plan);
+        assertEquals(250_000L, plan.firings().get(graph.patternsFor("X").getLast()));
+        assertEquals(Map.of("ore", 1_000_000L), plan.usedStock());
+        assertNull(recover(graph, 1_000_001));
+    }
+
+    @Test
+    void wideAssemblyKeepsCheaperIndependentRoutesWhenJointBatchesAreExpensive() {
+        var builder = CraftGraph.<String>builder();
+        var inputs = new ArrayList<CraftInput<String>>();
+        for (int i = 0; i < 16; i++) {
+            String part = "P" + i;
+            inputs.add(of(part, 1));
+            builder.stock(part, 1).pattern(part, 1, List.of(of("ore", 1)));
+            // A large reachable catalogue, with only two productive choices per pair.
+            for (int route = 0; route < 64; route++) {
+                String raw = "absent-" + i + "-" + route;
+                builder.pattern(part, 1, List.of(of(raw, 1), of("ore", 1)));
+            }
+            if (i % 2 == 0) {
+                builder.pattern(CraftPattern.weighted(part, 1, List.of(of("ore", 2)),
+                        List.of(CraftOutput.of("P" + (i + 1), 1)), "pair" + i, 3));
+            }
+        }
+        var base = builder.pattern("X", 1, inputs).build();
+        var graph = base.withAdditionalStock(Map.of("ore", 16L));
+        var result = CraftPlannerV3.solve(graph, "X", 2);
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.JOINT_OUTPUT));
+        assertEquals(CraftPlannerV3.Path.PRICED, result.path());
+        var plan = result.planning().plan();
+        assertTrue(plan.feasible());
+        assertEquals(BigInteger.valueOf(18), plan.executionCount());
+        assertEquals(16L, plan.usedStock().get("ore"));
+        assertFalse(CraftPlannerV3.plan(base.withAdditionalStock(Map.of("ore", 15L)), "X", 2).feasible());
+    }
+
+    @Test
+    void repairingAPreviewReservesDirectDrawsAndReassignsCompetingTags() {
+        var broadA = CraftPattern.tagConversion("A", "broad", "a");
+        var broadB = CraftPattern.tagConversion("B", "broad", "b");
+        var narrow = CraftPattern.tagConversion("A", "narrow", "n");
+        var assembly = new CraftPattern<>("X", 1,
+                List.of(of("A", 1), of("broad", 1), of("narrow", 1)), "x");
+        var graph = CraftGraph.<String>builder().pattern(assembly).pattern(broadA)
+                .pattern(broadB).pattern(narrow).stock("A", 2).stock("B", 1).build();
+        var preview = new CraftPlan<>(true, false, Map.of(assembly, 1L, broadA, 1L), Map.of("A", 2L),
+                Map.of(), Map.of("narrow", 1L), Map.of("X", 1L), 3, false);
+        var flow = BoundedIntegerLinearSolver.WorkBudget.unlimited();
+        assertNull(V3TagRepair.tryPlan(graph, "X", 1, preview, new CraftPlannerV3.Budget(0), flow));
+        var fixed = V3TagRepair.tryPlan(graph, "X", 1, preview, new CraftPlannerV3.Budget(100), flow);
+        assertNotNull(fixed);
+        assertEquals(Map.of(assembly, 1L, broadB, 1L, narrow, 1L), fixed.firings());
+        assertEquals(Map.of("A", 2L, "B", 1L), fixed.usedStock());
+        assertEquals(BigInteger.ONE, fixed.executionCount());
+        assertEquals(Map.of(assembly, 1L, broadA, 1L), preview.firings());
+        var shortGraph = graph.withStockLimits(Map.of("A", 1L, "B", 1L));
+        assertNull(V3TagRepair.tryPlan(shortGraph, "X", 1, preview, new CraftPlannerV3.Budget(100), flow));
+    }
+
+    @Test
+    void tagRepairRejectsAnUnseededByproductCycleEvenWhenFlowBalances() {
+        var conversion = CraftPattern.tagConversion("A", "tag", "conversion");
+        var cycle = new CraftPattern<>("X", 1, List.of(of("tag", 1)), List.of(CraftOutput.of("A", 1)), "x");
+        var graph = CraftGraph.<String>builder().pattern(cycle).pattern(conversion).build();
+        var preview = new CraftPlan<>(true, false, Map.of(cycle, 1L), Map.of(), Map.of(),
+                Map.of("tag", 1L), Map.of("X", 1L), 2, false);
+        assertNull(V3TagRepair.tryPlan(graph, "X", 1, preview, new CraftPlannerV3.Budget(100),
+                BoundedIntegerLinearSolver.WorkBudget.unlimited()));
+    }
+
+    @Test
+    void exactBatchesReassignTagMembersAfterReservingTheDirectDraw() {
+        var a = CraftPattern.tagConversion("A", "metal", "A");
+        var b = CraftPattern.tagConversion("B", "metal", "B");
+        var bulk = new CraftPattern<>("part", 4, List.of(of("metal", 4)), "bulk");
+        var graph = CraftGraph.<String>builder().pattern(a).pattern(b).pattern(bulk)
+                .pattern("part", 1, List.of(of("metal", 1)))
+                .pattern("X", 1, List.of(of("part", 1), of("A", 1)))
+                .stock("A", 8).stock("B", 8).build();
+        var result = CraftPlannerV3.solve(graph, "X", 8);
+        var plan = result.planning().plan();
+        assertEquals(CraftPlannerV3.Path.UNIT_FLOW, result.path());
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.REDUCED));
+        assertEquals(BigInteger.TEN, plan.executionCount());
+        assertEquals(Map.of("A", 8L, "B", 8L), plan.usedStock());
+        assertEquals(2L, plan.firings().get(bulk));
+        assertEquals(8L, plan.firings().get(b));
+        assertFalse(plan.firings().containsKey(a));
+        assertFalse(CraftPlannerV3.plan(graph, "X", 9).feasible());
+    }
+
+    @Test
+    void costOrderKeepsOriginalIdsAndAReplayedMixOnCutoff() {
+        var unit = new CraftPattern<>("X", 1, List.of(of("A", 1)), "unit");
+        var heavy = CraftPattern.weighted("X", 8, List.of(of("C", 1)), List.of(), "heavy", 9);
+        var cheap = new CraftPattern<>("X", 4, List.of(of("B", 1), of("B", 1)), "cheap");
+        var graph = CraftGraph.<String>builder().pattern(unit).pattern(heavy).pattern(cheap)
+                .stock("A", 8).stock("B", 4).stock("C", 1).build();
+        var search = V3MaterialSearch.compile(graph, "X");
+        var initial = CraftPlannerV3.replay(graph, Map.of(unit, 8L), "X", 8);
+        var partial = search.reduceCost(8, initial, new CraftPlannerV3.Budget(2));
+        assertFalse(partial.completed());
+        assertEquals(Map.of(cheap, 2L), partial.plan().firings());
+        assertEquals(Map.of("B", 4L), partial.plan().usedStock());
+        assertEquals(Map.of(unit, 8L), initial.firings());
+        var full = search.reduceCost(8, initial, new CraftPlannerV3.Budget(100));
+        assertTrue(full.completed());
+        assertEquals(partial.plan(), full.plan());
     }
 
     @Test

@@ -1,6 +1,6 @@
 # V2 and experimental V3 comparison
 
-See the [experiment report](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
+See the [current results](../../docs/planner-v3-tuning.zh-CN.md) and [component screen](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
 
 Run from the Thunderbolt checkout with JDK 21 and a local FastUtil 8.5.12 jar. These fixtures use the ordinary Java planner with fresh sessions. They measure offline planning, excluding graph construction, oracle work, validation, AE2 and the game.
 
@@ -51,3 +51,28 @@ python3 -B scripts/planner-v3/verify_independence.py "$run"
 Each method starts with the same original graph and inventory. Each optional attempt has a cooperative 500 ms cap and up to one million search units. A successful result must replay against the physical recipes. The optional JVM argument `-Dbench.methods='PRICED|JOINT'` limits the screen to matching components. The summed hit counts overlap. A unique hit is one executable answer where every other measured method failed to produce one. The cheapest column includes ties. The screen measures candidate coverage. Methods build different indexes, and cold starts and time cutoffs affect the timings.
 
 The independence check recompiles just the V2 class into a temporary directory with assertions at all eight whole-order overloads. It places that directory first on the classpath, preserves the run's graph and search limits, and replays the ordinary configs once with one worker. Run this against the source revision that produced the cached classes. The shared exact big-order engine is outside this check.
+
+## Replenishment check
+
+Run this on the original machine with the ordinary V3 JSONL, normalized inputs and cached classes from a completed single-repeat full run. Keep the original JVM limits for each dataset. The example assumes the expanded settings used in the [tuning report](../../docs/planner-v3-tuning.zh-CN.md).
+
+```sh
+run=build/v3-bench/measured
+cpref=$(cat "$run/classpath.txt")
+classes=$(mktemp -d)
+javac --release 21 -proc:none -cp "$cpref" -d "$classes" scripts/planner-v3/ReplenishmentProbe.java
+python3 - "$run" "$classes:$cpref" > "$classes/replenishment.csv" <<'PY'
+import collections, json, subprocess, sys
+from pathlib import Path
+groups = collections.defaultdict(list)
+for config in sorted(Path(sys.argv[1]).glob("*/config.json")):
+    groups[tuple(json.loads(config.read_text())["jvm_arguments"])].append(config)
+for flags, configs in groups.items():
+    subprocess.run(["java", *flags, "-cp", sys.argv[2],
+                    "com.moakiee.thunderbolt.core.crafting.planner.ReplenishmentProbe", *configs], check=True)
+PY
+```
+
+Each output row contains the request ID, supply choice, original physical replay result and fresh V3 status. A direct supply adds the missing quantity to existing inventory. For a tag the probe chooses the first or last real member in normalized recipe order, excluding the goal, adds that member and includes its conversion in the original vector. Choices can coincide. A missing suggestion that would supply the goal itself or has no physical member is marked `unavailable`.
+
+The original replay uses all available inventory. A greedy replay that gets stuck is inconclusive. The fresh V3 run receives the replenished inventory and the original request, without access to any previous plan. Each new success must pass the ordinary adapter's independent physical replay using its own reported withdrawals. A row with `pass,missing` has a concrete feasible schedule that the new search missed.

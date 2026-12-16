@@ -16,6 +16,7 @@ import java.util.List;
  */
 final class V3MaterialSearch<K> {
     static final int MAX_GRAPH_WORK = 4096;
+    static final int MAX_COST_PATTERNS = 16;
     private static final int MAX_DECISION_DEPTH = 96;
     record Outcome<K>(CraftPlan<K> plan, Path path, Status status) {}
 
@@ -113,14 +114,43 @@ final class V3MaterialSearch<K> {
     }
 
     /** Reuse the rollback search with an execution ceiling. A cutoff keeps the last replayed mix. */
-    CraftPlan<K> reduceCost(long amount, CraftPlan<K> initial, Budget budget) {
-        if (patterns.size() > 16 || initial.executionCount().bitLength() > 31) return initial;
+    record CostResult<K>(CraftPlan<K> plan, boolean completed) {}
+
+    CostResult<K> reduceCost(long amount, CraftPlan<K> initial, Budget budget) {
+        var cost = initial.executionCount();
+        if (patterns.size() > MAX_COST_PATTERNS || cost.bitLength() > 31)
+            return new CostResult<>(initial, false);
         var run = new Run(budget, amount);
         run.triedBalance = true;
-        run.ceiling = initial.executionCount().longValueExact();
+        run.ceiling = cost.longValueExact();
+        run.costOrder = costOrder();
         run.balance[0] -= amount;
         run.advance(0);
-        return run.found == null ? initial : run.found;
+        return new CostResult<>(run.found == null ? initial : run.found, !run.incomplete && !budget.refused);
+    }
+
+    // Only the optimization pass reorders alternatives. The permutation stays within each
+    // output group so counts and all input offsets still refer to the original pattern ids.
+    private int[] costOrder() {
+        int[] ids = new int[patterns.size()];
+        for (int key : order) {
+            int first = index.patternStarts[key], end = index.patternStarts[key + 1];
+            for (int i = first; i < end; i++) {
+                double unit = unitCost(i);
+                int j = i;
+                while (j > first && unitCost(ids[j - 1]) > unit) {
+                    ids[j] = ids[j - 1];
+                    j--;
+                }
+                ids[j] = i;
+            }
+        }
+        return ids;
+    }
+
+    private double unitCost(int id) {
+        var route = patterns.get(id);
+        return (double) route.executionCost() / route.outputAmount();
     }
 
     /** All mutable inventory, counts and undo information belong to one amount probe. */
@@ -137,6 +167,7 @@ final class V3MaterialSearch<K> {
         private boolean incomplete;
         private boolean triedBalance;
         // Only the optional minimization pass has a nonnegative ceiling.
+        private int[] costOrder;
         private long ceiling = -1;
         private long cost;
 
@@ -170,8 +201,7 @@ final class V3MaterialSearch<K> {
                     return;
                 }
             }
-            certify(counts);
-            if (found == null) incomplete = true;
+            if (!certify(counts)) incomplete = true;
             undo(mark);
         }
 
@@ -186,24 +216,29 @@ final class V3MaterialSearch<K> {
                 // Optimistic rounding only prunes the optional improvement search.
                 boolean cheaper = false;
                 for (int i = p; i < end; i++) {
-                    var route = patterns.get(i);
-                    if (Sat.mul(need, route.executionCost()) < Sat.mul(ceiling - cost, route.outputAmount())) {
+                    var route = patterns.get(costOrder[i]);
+                    long allowance = Sat.mul(ceiling - cost, route.outputAmount());
+                    // Saturation can hide a strict inequality. Keep the branch in that case.
+                    if (allowance == Sat.SAT || Sat.mul(need, route.executionCost()) < allowance) {
                         cheaper = true;
                         break;
                     }
                 }
                 if (!cheaper) return;
             }
-            long out = patterns.get(p).outputAmount();
-            long upper = capacity(p, need);
+            int id = costOrder == null ? p : costOrder[p];
+            long out = patterns.get(id).outputAmount();
+            long upper = capacity(id, need);
             long rest = 0;
-            for (int i = p + 1; i < end && rest < need; i++)
-                rest = Sat.add(rest, Sat.mul(capacity(i, need), patterns.get(i).outputAmount()));
+            for (int i = p + 1; i < end && rest < need; i++) {
+                int other = costOrder == null ? i : costOrder[i];
+                rest = Sat.add(rest, Sat.mul(capacity(other, need), patterns.get(other).outputAmount()));
+            }
             long lower = rest >= need ? 0 : Sat.ceilDiv(need - rest, out);
             int mark = top;
             for (long times = upper; times >= lower && !budget.refused && (ceiling >= 0 || found == null); times--) {
                 if (!budget.spend()) break;
-                if (times == 0 || apply(p, times)) mix(next, p + 1, end, need - times * out);
+                if (times == 0 || apply(id, times)) mix(next, p + 1, end, need - times * out);
                 undo(mark);
             }
         }
@@ -259,16 +294,17 @@ final class V3MaterialSearch<K> {
             }
         }
 
-        void certify(long[] vector) {
+        boolean certify(long[] vector) {
             var fired = new IdentityHashMap<CraftPattern<K>, Long>();
             for (int p = 0; p < vector.length; p++) {
-                if (vector[p] > 0 && fired.merge(patterns.get(p), vector[p], Sat::add) >= Sat.SAT) return;
+                if (vector[p] > 0 && fired.merge(patterns.get(p), vector[p], Sat::add) >= Sat.SAT) return false;
             }
             var candidate = CraftPlannerV3.replay(graph, fired, target, amount);
             if (candidate != null) {
                 found = candidate;
                 if (ceiling >= 0) ceiling = candidate.executionCount().longValueExact();
             }
+            return candidate != null;
         }
 
         void tryBalance(int position) {

@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -16,10 +17,15 @@ import java.util.Set;
  * calculation budget. No whole-order planner is used, even for reduced optimization regions.
  */
 final class CraftPlannerV3 {
+    private static final int MAX_COST_AMOUNT = 32_768;
+    private static final int MAX_COST_WORK = 65_536;
+    private static final int MAX_DUAL_ALLOCATION_WORK = 65_536;
+    private static final int WIDE_ASSEMBLY_INPUTS = 16;
+
     enum Status { FEASIBLE, PROVEN_INFEASIBLE, UNRESOLVED }
     enum Path {
         SKIPPED, DAG, UNIT_FLOW, CAPACITY, MATERIAL_BALANCE, INTEGER_SEARCH, RING, COVER,
-        PRICED, REGION, JOINT_OUTPUT, FIXED, RANKED, BATCH, REDUCED, OPTIMIZED, CUTOFF
+        TAG_REPAIR, PRICED, REGION, JOINT_OUTPUT, FIXED, RANKED, BATCH, REDUCED, OPTIMIZED, CUTOFF
     }
 
     record Result<K>(PlanningResult<K> planning, Path path, Status status, int searchWork, Set<Path> attempts) {}
@@ -97,11 +103,13 @@ final class CraftPlannerV3 {
         private final boolean reused;
         private CraftPlan<K> best;
         private CraftPlan<K> preview;
+        private CraftPlan<K> cyclicSeed;
         private Path path = Path.SKIPPED;
         private Status status = Status.UNRESOLVED;
         private PlanningDiagnostics allocation;
         private boolean cutoff;
         private int probes, improvements;
+        private int probeLimit = FeasibleConsumptionOptimizer.MAX_PROBES;
         private long optimizationNanos;
 
         Request(CraftGraph<K> graph, K target, long amount, Session<K> session) {
@@ -144,25 +152,27 @@ final class CraftPlannerV3 {
                 if (best == null && work <= V3MaterialSearch.MAX_GRAPH_WORK) mix();
                 if (best == null && status != Status.PROVEN_INFEASIBLE) {
                     if (graph.hasByproducts()) joint();
-                    else if (session.search == null) {
-                        price();
-                        // Large reversible chains can have no admissible material DAG. Price
-                        // policies may drop a required conversion even with real stock at hand.
-                        if (work > V3MaterialSearch.MAX_GRAPH_WORK && (best == null || !singleBatchTarget()))
-                            stockFirst();
-                    }
+                    else if (session.search == null) ordinaryAlternatives();
                 }
             }
             // Keep private pools, ordered seeds and the replenishment preview on the fixed allocator.
             if (best == null) {
                 if (preview == null) allocate();
-                if (best == null) best = preview;
-                if (status != Status.PROVEN_INFEASIBLE || best.feasible()) path = Path.FIXED;
-                cutoff |= best.budgetExhausted();
+                if (best == null && status != Status.PROVEN_INFEASIBLE && graph.hasTagConversions()
+                        && shared.remaining > 0 && ordinary()) {
+                    attempts.add(Path.TAG_REPAIR);
+                    var budget = new Budget(shared, shared.remaining);
+                    accept(Path.TAG_REPAIR, V3TagRepair.tryPlan(graph, target, amount, preview, budget,
+                            cache.lowWidthWorkBudget));
+                    cutoff |= budget.refused;
+                }
+                if (best == null) {
+                    best = preview;
+                    if (status != Status.PROVEN_INFEASIBLE) path = Path.FIXED;
+                    cutoff |= best.budgetExhausted();
+                }
             }
-            boolean smallJoint = path == Path.JOINT_OUTPUT && work <= V3MaterialSearch.MAX_GRAPH_WORK;
-            if (best.feasible() && ordinary() && path != Path.RING && !smallJoint && shared.remaining > 0
-                    && OptionalPlanningStages.hasActiveAlternativeRoute(graph, best)) improve();
+            if (best.feasible() && ordinary() && shared.remaining > 0 && shouldImprove()) improve();
             return finish();
         }
 
@@ -180,6 +190,34 @@ final class CraftPlannerV3 {
             return false;
         }
 
+        private void ordinaryAlternatives() {
+            boolean multipleBatches = !singleBatchTarget();
+            boolean beyondMix = work > V3MaterialSearch.MAX_GRAPH_WORK;
+            // A fixed allocation keeps mixed batches that single-policy pricing can discard.
+            // Reserve the extra full compilation for moderate graphs. Rank stocked routes
+            // first for larger quantities, where one priced policy can strand partial inputs.
+            if (beyondMix && multipleBatches) {
+                if (work <= MAX_DUAL_ALLOCATION_WORK && preview == null) allocate();
+                if (best == null) stockFirst();
+            }
+            if (best == null) price();
+            if (best == null && beyondMix && !multipleBatches) stockFirst();
+        }
+
+        private boolean shouldImprove() {
+            if (path == Path.RING) return false;
+            // On compact joint networks the joint policy already considers all co-products.
+            // A much wider unit-flow network is split by the optimizer's region cap, separating
+            // consumers that competed for the same stock. Preserve the complete allocation.
+            int patterns = cache.scannedPatterns();
+            if (attempts.contains(Path.JOINT_OUTPUT) && (path == Path.JOINT_OUTPUT || path == Path.PRICED)
+                    && patterns <= FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS)
+                return false;
+            if (attempts.contains(Path.UNIT_FLOW) && patterns > FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS)
+                return false;
+            return OptionalPlanningStages.hasActiveAlternativeRoute(graph, best);
+        }
+
         private void unitFlow() {
             var index = cache.ensurePrimaryInputIndex();
             int[] order = V3MaterialSearch.topologicalOrder(index);
@@ -189,9 +227,44 @@ final class CraftPlannerV3 {
             attempts.add(Path.UNIT_FLOW);
             accept(Path.UNIT_FLOW, UnitBatchDagRecovery.tryPlan(graph, keys, target, amount,
                     shared::tryConsume, cache.lowWidthWorkBudget));
+            boolean unitFeasible = best != null;
+            if (unitFeasible && graph.hasTagConversions() && shared.tryConsume(work)) exactTagBatches(keys);
             // Unit batches preserve shared stock but can waste executions on buffered chains.
             // A fixed order also handles sparse exceptions cheaply before opening the integer tree.
             if (shared.remaining > 0) allocate();
+            // Sparse chains can improve late when both allocations work. Once a unit
+            // allocation fails, a short pass on the fixed witness usually suffices.
+            if (!unitFeasible && best != null) probeLimit = 6;
+            else if (path == Path.UNIT_FLOW && cache.scannedPatterns() > 128) probeLimit = 8;
+        }
+
+        private void exactTagBatches(List<K> keys) {
+            // Try cheaper exact batches before assigning competing tags again. Keep all tag
+            // edges so that changed sibling demand cannot spend a raw item twice.
+            var selected = new HashMap<K, List<CraftPattern<K>>>();
+            boolean changed = false;
+            for (K key : keys) {
+                PlanningCancellation.check();
+                var routes = graph.patternsFor(key);
+                if (routes.isEmpty()) continue;
+                long need = best.grossDemand().getOrDefault(key, 0L) - graph.stock(key);
+                CraftPattern<K> chosen = null;
+                long minimum = Sat.SAT;
+                if (need > 0 && routes.size() > 1 && routes.getFirst().executionCost() > 0) {
+                    for (var route : routes) {
+                        if (route.executionCost() == 0 || need % route.outputAmount() != 0) continue;
+                        long cost = Sat.mul(need / route.outputAmount(), route.executionCost());
+                        if (cost < minimum) {
+                            minimum = cost;
+                            chosen = route;
+                        }
+                    }
+                }
+                changed |= chosen != null && !best.firings().containsKey(chosen);
+                selected.put(key, chosen == null ? routes : List.of(chosen));
+            }
+            if (changed) accept(Path.UNIT_FLOW, UnitBatchDagRecovery.tryPlan(graph.withPatterns(selected),
+                    keys, target, amount, shared::tryConsume, cache.lowWidthWorkBudget));
         }
 
         private void allocate() {
@@ -203,14 +276,19 @@ final class CraftPlannerV3 {
             accept(Path.FIXED, preview);
         }
 
-        private void mix() {
+        private V3MaterialSearch<K> materialSearch() {
             if (!session.inspected) {
                 session.search = V3MaterialSearch.compileAdmitted(graph, target, cache.ensurePrimaryInputIndex());
                 session.inspected = true;
             }
-            if (session.search == null) return;
+            return session.search;
+        }
+
+        private void mix() {
+            var search = materialSearch();
+            if (search == null) return;
             var budget = new Budget(shared, shared.remaining / 2);
-            var outcome = session.search.solve(amount, budget);
+            var outcome = search.solve(amount, budget);
             attempts.add(Path.INTEGER_SEARCH);
             cutoff |= outcome.path() == Path.CUTOFF;
             status = outcome.status();
@@ -237,25 +315,65 @@ final class CraftPlannerV3 {
                 accept(Path.COVER, JointProductExactCoverRecovery.tryPlan(graph, target, amount, shared::tryConsume));
                 if (best != null) return;
             }
-            if (work > V3MaterialSearch.MAX_GRAPH_WORK) price();
-            if (best == null) {
-                attempts.add(Path.JOINT_OUTPUT);
-                var budget = new Budget(shared, shared.remaining);
-                accept(Path.JOINT_OUTPUT, V3RoutePolicy.tryPlan(graph, target, amount, budget));
-                cutoff |= budget.refused;
+            boolean tryJoint = true;
+            if (work > V3MaterialSearch.MAX_GRAPH_WORK) {
+                price();
+                if (partialAssemblyStock()) {
+                    // In a wide assembly a single co-product pass can cover many siblings.
+                    // Compare it with the priced plan, which may use buffered intermediates.
+                    if (graph.patternsFor(target).getFirst().inputs().size() >= WIDE_ASSEMBLY_INPUTS) {
+                        // Repeat only if this smaller slice ran out before it could finish.
+                        tryJoint = jointCandidate(shared.remaining / 4);
+                        if (best != null) return;
+                    }
+                    var ranked = stockFirst();
+                    // A different orientation exposes conversions that withdrawals from a priced
+                    // DAG cannot reach. Keep the cheaper incumbent intact while probing that seed.
+                    if (ranked != null && ranked.plan().feasible() && ranked.diagnostics().cycleCuts() > 0)
+                        cyclicSeed = ranked.plan();
+                }
             }
+            if (best == null && tryJoint) cutoff |= jointCandidate(shared.remaining);
             // On small orders the first full expansion can spend orders of magnitude more
             // than a stocked route. Charge one ranking step per pattern in the shared index.
             if (path == Path.JOINT_OUTPUT && work > V3MaterialSearch.MAX_GRAPH_WORK
                     && singleBatchTarget()) stockFirst();
         }
 
-        private void stockFirst() {
-            if (!shared.tryConsume(cache.scannedPatterns())) return;
+        private boolean jointCandidate(int allowance) {
+            attempts.add(Path.JOINT_OUTPUT);
+            var budget = new Budget(shared, allowance);
+            accept(Path.JOINT_OUTPUT, V3RoutePolicy.tryPlan(graph, target, amount, budget));
+            return budget.refused;
+        }
+
+        // Pricing an entire batch with one policy can miss partial inventory on multiple
+        // direct ingredients. Compare a stock-aware allocation on those assemblies.
+        private boolean partialAssemblyStock() {
+            var routes = graph.patternsFor(target);
+            if (routes.size() != 1) return false;
+            var assembly = routes.getFirst();
+            long deficit = amount - graph.stock(target);
+            if (deficit <= assembly.outputAmount()) return false;
+            long batches = Sat.ceilDiv(deficit, assembly.outputAmount());
+            K partial = null;
+            for (var input : assembly.inputs()) {
+                PlanningCancellation.check();
+                long available = graph.stock(input.key());
+                if (available <= 0 || available >= Sat.mul(input.amount(), batches)) continue;
+                if (partial != null && !partial.equals(input.key())) return true;
+                partial = input.key();
+            }
+            return false;
+        }
+
+        private PlanningResult<K> stockFirst() {
+            if (!shared.tryConsume(cache.scannedPatterns())) return null;
             attempts.add(Path.RANKED);
             var ranked = CraftPlannerV2.allocateFixed(cache, amount, Math.min(65_536, shared.remaining), STOCK_FIRST);
             accept(Path.RANKED, ranked.plan());
             if (best == ranked.plan()) allocation = ranked.diagnostics();
+            return ranked;
         }
 
         private void price() {
@@ -284,7 +402,9 @@ final class CraftPlannerV3 {
                     CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) || !shared.tryConsume(size)) return null;
             if (local.ordinaryDag() != null)
                 return OrdinaryDagPlanner.tryPlan(reduced, target, amount, local.ordinaryDag());
-            if (size <= V3MaterialSearch.MAX_GRAPH_WORK) {
+            // Avoid repeatedly enumerating wide regions of a much larger closure.
+            if (size <= V3MaterialSearch.MAX_GRAPH_WORK && (work <= V3MaterialSearch.MAX_GRAPH_WORK
+                    || local.scannedPatterns() <= V3MaterialSearch.MAX_COST_PATTERNS)) {
                 var search = V3MaterialSearch.compileAdmitted(reduced, target, local.ensurePrimaryInputIndex());
                 if (search != null) {
                     var result = search.solve(amount, new Budget(shared, Math.min(8_192, shared.remaining / 4)));
@@ -296,7 +416,19 @@ final class CraftPlannerV3 {
             local.lowWidthWorkBudget = cache.lowWidthWorkBudget;
             local.resolutionWorkBudget = cache.resolutionWorkBudget;
             local.fallbackWorkBudget = cache.fallbackWorkBudget;
-            return CraftPlannerV2.allocateFixed(local, amount, Math.min(32_768, shared.remaining / 4), DEFAULT).plan();
+            var fixed = CraftPlannerV2.allocateFixed(local, amount, Math.min(32_768, shared.remaining / 4), DEFAULT);
+            // A default cut can remove a usable conversion. Retry only failed cyclic regions,
+            // using their actual inventory and the same request-wide work counter.
+            // Re-ranking a large region with many shortages crowds out other withdrawals.
+            if (!fixed.plan().feasible() && fixed.diagnostics().cycleCuts() > 0
+                    && (path == Path.RANKED || size <= V3MaterialSearch.MAX_GRAPH_WORK
+                            || fixed.plan().missing().size() == 1)
+                    && shared.tryConsume(size)) {
+                var ranked = CraftPlannerV2.allocateFixed(local, amount,
+                        Math.min(32_768, shared.remaining / 4), STOCK_FIRST);
+                if (ranked.plan().feasible()) return ranked.plan();
+            }
+            return fixed.plan();
         }
 
         private void accept(Path source, CraftPlan<K> candidate) {
@@ -311,10 +443,18 @@ final class CraftPlannerV3 {
         private void improve() {
             long allowance = Math.min(FeasibleConsumptionOptimizer.MAX_NANOS - cache.consumptionOptimizationNanos,
                     PlanningCancellation.remainingNanos(Long.MAX_VALUE) / 2);
-            int left = FeasibleConsumptionOptimizer.MAX_PROBES - cache.consumptionOptimizationProbes;
+            int left = Math.min(probeLimit,
+                    FeasibleConsumptionOptimizer.MAX_PROBES - cache.consumptionOptimizationProbes);
             if (allowance <= 0 || left <= 0) return;
             long started = System.nanoTime();
             try (var ignored = PlanningCancellation.limitOptionalWork(allowance)) {
+                // Enumerating quantities is ineffective on large batches. Let a single
+                // fixed allocation compete with the tight-balance witness before local probes.
+                if (amount > MAX_COST_AMOUNT && session.search != null && preview == null
+                        && cache.scannedPatterns() <= V3MaterialSearch.MAX_COST_PATTERNS) {
+                    allocate();
+                    left = Math.min(left, 8);
+                }
                 if (graph.patternsFor(target).size() >= 2) {
                     if (FeasibleConsumptionOptimizer.targetOnlyBound(graph, target, amount, best)) return;
                     attempts.add(Path.BATCH);
@@ -327,15 +467,20 @@ final class CraftPlannerV3 {
                     accept(Path.BATCH, single.plan());
                     if (single.status() == BatchOptimizationResult.Status.COMPLETE && graph.stock(target) == 0) return;
                 }
-                if (session.search != null && amount <= 32_768) {
+                if (amount <= MAX_COST_AMOUNT && work <= V3MaterialSearch.MAX_GRAPH_WORK
+                        && cache.scannedPatterns() <= V3MaterialSearch.MAX_COST_PATTERNS && materialSearch() != null) {
                     attempts.add(Path.REDUCED);
-                    var slice = new Budget(shared, Math.min(12_288, shared.remaining / 4));
-                    accept(Path.REDUCED, session.search.reduceCost(amount, best, slice));
-                    if (!slice.refused && FeasibleConsumptionOptimizer.targetOnlyBound(graph, target, amount, best))
-                        return;
+                    var slice = new Budget(shared, Math.min(MAX_COST_WORK, shared.remaining / 3));
+                    var result = session.search.reduceCost(amount, best, slice);
+                    accept(Path.REDUCED, result.plan());
+                    // Only a completed pass over the full material closure can replace
+                    // general cost probes. A failed replay or cutoff leaves the reserve intact.
+                    if (result.completed()) return;
+                    if (preview == null && shared.remaining > 0) allocate();
                 }
                 attempts.add(Path.OPTIMIZED);
-                var optimized = FeasibleConsumptionOptimizer.optimize(graph, target, amount, best, left,
+                var seed = cyclicSeed != null ? cyclicSeed : best;
+                var optimized = FeasibleConsumptionOptimizer.optimize(graph, target, amount, seed, left,
                         this::region, cache.consumptionIndex, shared::tryConsume);
                 probes = optimized.probes();
                 improvements = optimized.improvements();

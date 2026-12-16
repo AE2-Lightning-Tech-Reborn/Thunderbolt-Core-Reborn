@@ -169,6 +169,7 @@ final class V3RoutePolicy<K> {
             long times = Sat.ceilDiv(need, route.outputAmount());
             int joint = 0;
             double pressure = 0;
+            double inputUnits = 0;
             boolean ready = true;
             if (draws != null) draws.clear();
             for (var by : route.byproducts()) {
@@ -179,6 +180,7 @@ final class V3RoutePolicy<K> {
             for (var input : route.inputs()) {
                 if (!budget.spend()) return null;
                 if (!CraftPlannerV3.bounded(input.exactAmount(), input.amount())) return null;
+                inputUnits += input.amount();
                 long required = Sat.mul(input.amount(), times);
                 long available = available(input.key());
                 if (available < required) ready = false;
@@ -197,10 +199,18 @@ final class V3RoutePolicy<K> {
                 }
                 if (route.executionCost() == 0 && pending.containsKey(input.key())) joint++;
             }
+            // Several intermediate routes have no raw-stock price. Ranking them by waste alone
+            // can multiply demand at every layer. Estimate the immediate fan-in per output;
+            // leave unary conversions unpriced so they cannot crowd out a productive assembly.
+            // This heuristic (including unlike units) affects ordering only, never feasibility.
+            if (!Double.isFinite(pressure) && route.inputs().size() > 1)
+                pressure = inputUnits / route.outputAmount();
             var candidate = new Rank(joint, preferReady && ready, pressure, times * route.outputAmount() - need,
                     route.outputAmount(), route.byproducts().size(), ready, route.executionCost());
             int order = rank == null ? 1 : candidate.compareTo(rank);
-            if (order == 0 && route.executionCost() == 0 && best.executionCost() == 0) {
+            // Keep stable tag order on the first pass. Scanning every member's producers
+            // repeatedly can consume the entire budget before reaching the raw inputs.
+            if (preferReady && order == 0 && route.executionCost() == 0 && best.executionCost() == 0) {
                 var current = supportCost(route, pending);
                 var previous = supportCost(best, pending);
                 if (current == null || previous == null) return null;

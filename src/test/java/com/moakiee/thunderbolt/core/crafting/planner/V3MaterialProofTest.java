@@ -67,6 +67,49 @@ class V3MaterialProofTest {
     }
 
     @Test
+    void completedCostSearchMatchesAllAffordablePairsOfSharedBatches() {
+        var p1 = CraftPattern.weighted("P", 1, List.of(of("A", 1)), List.of(), "p1", 2);
+        var p2 = CraftPattern.weighted("P", 3, List.of(of("B", 1), of("B", 1)), List.of(), "p2", 3);
+        var q1 = CraftPattern.weighted("Q", 1, List.of(of("B", 1)), List.of(), "q1", 3);
+        var q2 = CraftPattern.weighted("Q", 2, List.of(of("A", 1), of("B", 1)), List.of(), "q2", 2);
+        var product = new CraftPattern<>("X", 1, List.of(of("P", 2), of("Q", 1)), "assembly");
+        for (boolean reverse : List.of(false, true)) {
+            var recipes = CraftGraph.<String>builder().pattern(product)
+                    .pattern(reverse ? p2 : p1).pattern(reverse ? p1 : p2)
+                    .pattern(reverse ? q2 : q1).pattern(reverse ? q1 : q2).build();
+            for (int a = 0; a <= 6; a++) {
+                for (int b = 0; b <= 6; b++) {
+                    var stock = Map.of("A", (long) a, "B", (long) b, "P", 1L);
+                    var search = V3MaterialSearch.compile(recipes.withAdditionalStock(stock), "X");
+                    for (int goal = 1; goal <= 4; goal++) {
+                        String context = stock + " X=" + goal + " reversed=" + reverse;
+                        int minimum = Integer.MAX_VALUE;
+                        // For each pair of bulk counts, produce the exact residual with unit recipes.
+                        for (int p = 0; 2 * p <= b; p++) {
+                            for (int q = 0; q <= a; q++) {
+                                int singlesP = Math.max(0, 2 * goal - 1 - 3 * p);
+                                int singlesQ = Math.max(0, goal - 2 * q);
+                                if (singlesP + q > a || singlesQ + q + 2 * p > b) continue;
+                                minimum = Math.min(minimum, goal + 2 * singlesP + 3 * singlesQ + 3 * p + 2 * q);
+                            }
+                        }
+                        var first = search.solve(goal, new CraftPlannerV3.Budget(10_000));
+                        if (minimum == Integer.MAX_VALUE) {
+                            assertEquals(PROVEN_INFEASIBLE, first.status(), context);
+                            continue;
+                        }
+                        assertEquals(FEASIBLE, first.status(), context);
+                        var result = search.reduceCost(goal, first.plan(), new CraftPlannerV3.Budget(10_000));
+                        assertTrue(result.completed(), context);
+                        assertEquals(minimum, result.plan().executionCount().intValueExact(), context);
+                        verify(result.plan(), List.of(p1, p2, q1, q2, product), stock, goal, context);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     void tagBundlesAndCompetingIntermediatesMatchExhaustiveMaximumInEveryRouteOrder() {
         var tagA = CraftPattern.tagConversion("A", 2, "T", null);
         var tagB = CraftPattern.tagConversion("B", "T", null);
