@@ -1,10 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
-
-import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.preexistingStockCapacityStatic;
-import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.producibleViaIndexedStatic;
-
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.DiagnosticsCollector;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.FeedbackSeedBootstrap;
 import com.moakiee.thunderbolt.core.crafting.planner.LowWidthPartition.LowWidthDecisions;
@@ -36,6 +33,7 @@ final class PreparedGraph<K> {
     final boolean itemToIdPrimitive;
     final List<CraftPattern<K>>[] patternsById;
     final long[] capacityById;
+    final RouteCapacity<K> routeCapacity;
     final List<CraftPattern<K>>[] capacityOrderById;
     final Map<CraftPattern<K>, Set<K>> uncutPositiveFeedbackOutputs;
     final Map<CraftPattern<K>, Set<K>> suppressedPositiveFeedbackOutputs;
@@ -90,7 +88,7 @@ final class PreparedGraph<K> {
             Map<K, Integer> itemToId,
             boolean itemToIdPrimitive,
             List<CraftPattern<K>>[] patternsById,
-            long[] capacityById,
+            RouteCapacity<K> routeCapacity,
             List<CraftPattern<K>>[] capacityOrderById,
             Map<CraftPattern<K>, Set<K>> uncutPositiveFeedbackOutputs,
             Map<CraftPattern<K>, Set<K>> suppressedPositiveFeedbackOutputs,
@@ -103,7 +101,6 @@ final class PreparedGraph<K> {
             boolean seedOrdered,
             boolean hasSelfReturnedSeeds,
             Set<K> seedOrderedDependencyCone,
-            Map<K, Long> capacity,
             IdentityHashMap<CraftPattern<K>, Long> capacityScoreByPattern,
             Map<K, List<CraftPattern<K>>> capacityOrderByOutput,
             ByproductSchedule<K> byproductSchedule,
@@ -119,7 +116,8 @@ final class PreparedGraph<K> {
         this.itemToId = itemToId;
         this.itemToIdPrimitive = itemToIdPrimitive;
         this.patternsById = patternsById;
-        this.capacityById = capacityById;
+        this.routeCapacity = routeCapacity;
+        this.capacityById = routeCapacity.values;
         this.capacityOrderById = capacityOrderById;
         this.uncutPositiveFeedbackOutputs = uncutPositiveFeedbackOutputs;
         this.suppressedPositiveFeedbackOutputs = suppressedPositiveFeedbackOutputs;
@@ -132,7 +130,7 @@ final class PreparedGraph<K> {
         this.seedOrdered = seedOrdered;
         this.hasSelfReturnedSeeds = hasSelfReturnedSeeds;
         this.seedOrderedDependencyCone = seedOrderedDependencyCone;
-        this.capacity = capacity;
+        this.capacity = routeCapacity.capacity;
         this.capacityScoreByPattern = capacityScoreByPattern;
         this.capacityOrderByOutput = capacityOrderByOutput;
         this.lazyCapacityOrder = capacityOrderByOutput instanceof LazyCapacityOrderMap<?>
@@ -169,37 +167,19 @@ final class PreparedGraph<K> {
             }
         }
         int n = orderItems.length;
-        long[] capArr = new long[n];
-        if (!feedbackSeedBootstraps.isEmpty()) {
-            Arrays.fill(capArr, -1L);
-        }
-        IndexedLongMap<K> nextCap = new IndexedLongMap<>(orderItems, itemToId, itemToIdPrimitive, capArr);
-        for (int i = n - 1; i >= 0; i--) {
-            if ((i & 511) == 0) PlanningCancellation.check();
-            K x = (K) orderItems[i];
-            long best = 0L;
-            List<CraftPattern<K>> patterns = patternsById[i];
-            for (int pIndex = 0, pLen = patterns.size(); pIndex < pLen; pIndex++) {
-                best = Math.max(best, producibleViaIndexedStatic(
-                        patterns.get(pIndex), nextGraph, capArr, itemToId, itemToIdPrimitive,
-                        nextCap, patternsById, patternsByOutput, feedbackSeedBootstraps, null));
-                if (Sat.isSaturated(best)) break;
-            }
-            capArr[i] = Sat.add(nextGraph.stock(x), best);
-        }
+        var rebound = routeCapacity.rebind(nextGraph, order);
         List<CraftPattern<K>>[] capOrderByIdArr = (List<CraftPattern<K>>[]) new List<?>[n];
         LazyCapacityOrderMap<K> lazyMap = new LazyCapacityOrderMap<>(
-                nextGraph, orderItems, itemToId, itemToIdPrimitive, patternsById,
-                capArr, nextCap, feedbackSeedBootstraps, capOrderByIdArr, contendedOutputCount);
+                rebound, capOrderByIdArr, contendedOutputCount);
         PreparedGraph<K> copy = new PreparedGraph<>(
                 nextGraph, order, items, cutOutputs, patternsByOutput,
                 orderItems, itemToId, itemToIdPrimitive, patternsById,
-                capArr, capOrderByIdArr, uncutPositiveFeedbackOutputs,
+                rebound, capOrderByIdArr, uncutPositiveFeedbackOutputs,
                 suppressedPositiveFeedbackOutputs, linearContainerBootstrapReserves,
                 feedbackSeedBootstraps, feedbackSeedConverters,
                 conservativeFeedbackComponents, canonicalFeedbackFallbackComponents,
                 seedOrdered, hasSelfReturnedSeeds, seedOrderedDependencyCone,
-                nextCap, new IdentityHashMap<>(), lazyMap,
+                new IdentityHashMap<>(), lazyMap,
                 byproductSchedule, patternCount, inputCount, contendedOutputCount);
         PreparedGraph<K> rootTopo = this.topologyOrigin() != null ? this.topologyOrigin() : this;
         PreparedGraph<K> rootFp = rawLeavesOnly
@@ -692,45 +672,27 @@ final class PreparedGraph<K> {
      * preserving exact immutability, keySet membership, and sharing semantics across replays.
      */
     static final class LazyCapacityOrderMap<K> extends AbstractMap<K, List<CraftPattern<K>>> {
-        private final CraftGraph<K> graph;
+        private final RouteCapacity<K> scores;
         private final Object[] orderItems;
         private final Map<K, Integer> itemToId;
         private final boolean itemToIdPrimitive;
         private final List<CraftPattern<K>>[] patternsById;
-        private final long[] capacityById;
-        private final Map<K, Long> capacity;
-        private final Map<CraftPattern<K>, List<FeedbackSeedBootstrap<K>>> bootstrapsByPattern;
         private final List<CraftPattern<K>>[] cacheById;
         private final int multiRouteCount;
         private final ToLongFunction<CraftPattern<K>> unmemoizedScoreFn;
         private final ToLongFunction<CraftPattern<K>> directStockFn;
         private CapacityRouteOrder<K> scratch;
 
-        LazyCapacityOrderMap(
-                CraftGraph<K> graph,
-                Object[] orderItems,
-                Map<K, Integer> itemToId,
-                boolean itemToIdPrimitive,
-                List<CraftPattern<K>>[] patternsById,
-                long[] capacityById,
-                Map<K, Long> capacity,
-                Map<CraftPattern<K>, List<FeedbackSeedBootstrap<K>>> bootstrapsByPattern,
-                List<CraftPattern<K>>[] cacheById,
-                int multiRouteCount) {
-            this.graph = graph;
-            this.orderItems = orderItems;
-            this.itemToId = itemToId;
-            this.itemToIdPrimitive = itemToIdPrimitive;
-            this.patternsById = patternsById;
-            this.capacityById = capacityById;
-            this.capacity = capacity;
-            this.bootstrapsByPattern = bootstrapsByPattern;
+        LazyCapacityOrderMap(RouteCapacity<K> scores, List<CraftPattern<K>>[] cacheById, int multiRouteCount) {
+            this.scores = scores;
+            this.orderItems = scores.items;
+            this.itemToId = scores.ids;
+            this.itemToIdPrimitive = scores.primitive;
+            this.patternsById = scores.byId;
             this.cacheById = cacheById;
             this.multiRouteCount = multiRouteCount;
-            this.unmemoizedScoreFn = pattern -> producibleViaIndexedStatic(
-                    pattern, graph, capacityById, itemToId, itemToIdPrimitive, capacity, patternsById, null,
-                    bootstrapsByPattern, null);
-            this.directStockFn = p -> preexistingStockCapacityStatic(graph, p);
+            this.unmemoizedScoreFn = pattern -> scores.score(pattern, null);
+            this.directStockFn = scores::fromStock;
         }
 
         List<CraftPattern<K>> orderForId(int id) {
@@ -744,9 +706,7 @@ final class PreparedGraph<K> {
             List<CraftPattern<K>> ordered = CapacityRouteOrder.smallOrder(ps, unmemoizedScoreFn);
             if (ordered == null) {
                 Map<CraftPattern<K>, Long> localMemo = new IdentityHashMap<>(ps.size());
-                ToLongFunction<CraftPattern<K>> scoreFn = pattern -> producibleViaIndexedStatic(
-                        pattern, graph, capacityById, itemToId, itemToIdPrimitive, capacity, patternsById, null,
-                        bootstrapsByPattern, localMemo);
+                ToLongFunction<CraftPattern<K>> scoreFn = pattern -> scores.score(pattern, localMemo);
                 if (scratch == null) scratch = new CapacityRouteOrder<>();
                 ordered = scratch.freeze(ps, scoreFn, directStockFn);
             }

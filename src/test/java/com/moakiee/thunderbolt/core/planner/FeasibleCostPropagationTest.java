@@ -287,10 +287,8 @@ class FeasibleCostPropagationTest {
             Method newCache = harness.search.getClass().getDeclaredMethod("newPolicyCache");
             newCache.setAccessible(true);
             Object cache = newCache.invoke(harness.search);
-            Class<?> intBufClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$IntBuf");
-            var intBufCtor = intBufClass.getDeclaredConstructor();
-            intBufCtor.setAccessible(true);
-            Object raised = intBufCtor.newInstance();
+            var intBufClass = ConsumptionIndex.IntBuf.class;
+            var raised = new ConsumptionIndex.IntBuf();
             Method raise = harness.search.getClass().getDeclaredMethod("raise",
                     double[].class, java.util.Set.class, int.class, intBufClass);
             raise.setAccessible(true);

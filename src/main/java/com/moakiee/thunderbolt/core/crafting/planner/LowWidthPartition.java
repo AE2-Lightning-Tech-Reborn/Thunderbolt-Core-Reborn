@@ -1,6 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
-import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.hasSelfReturnedSeed;
+import static com.moakiee.thunderbolt.core.crafting.planner.RouteCapacity.hasSelfReturnedSeed;
 import static com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.lookupId;
 
 import com.google.common.collect.Maps;

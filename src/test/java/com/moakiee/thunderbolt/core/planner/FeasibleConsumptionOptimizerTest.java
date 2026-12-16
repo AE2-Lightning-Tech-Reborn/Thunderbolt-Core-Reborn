@@ -224,7 +224,7 @@ class FeasibleConsumptionOptimizerTest {
                 continue;
             }
             assertNotNull(actual);
-            for (String field : List.of("keys", "ids", "choices", "out", "executionCost", "outAmount",
+            for (String field : List.of("keys", "ids", "choices", "choiceCount", "out", "executionCost", "outAmount",
                     "stateful", "needStart", "needKey", "useStart", "useKey", "useAmount", "selfUseAmount",
                     "zeroExternalUsePatterns", "sideStart", "sideKey", "producerStart", "producer")) {
                 assertTrue(java.util.Objects.deepEquals(indexField(expected, field), indexField(actual, field)),
@@ -468,7 +468,7 @@ class FeasibleConsumptionOptimizerTest {
                 var other = new CraftPattern<>("T", 1,
                         List.of(CraftInput.of("rawB", 1), CraftInput.of("rawA", 2)), null);
                 var graph = CraftGraph.<String>builder().pattern(wide).pattern(wide).pattern(other).build();
-                assertIndexSlots(indexFor(graph, "T"), List.of(wide, other));
+                assertIndexSlots(ConsumptionIndex.build(graph, "T"), List.of(wide, other));
             }
         }
     }
@@ -488,9 +488,8 @@ class FeasibleConsumptionOptimizerTest {
             IndexCancelKey.calls = 0;
             IndexCancelKey.armed = true;
             try {
-                var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                        () -> indexFor(graph, target), "sideOnly=" + sideOnly);
-                assertInstanceOf(CancellationException.class, failure.getCause());
+                assertThrows(CancellationException.class,
+                        () -> ConsumptionIndex.build(graph, target), "sideOnly=" + sideOnly);
                 assertTrue(IndexCancelKey.calls < 1024,
                         "cancellation was delayed across wide slots: " + IndexCancelKey.calls);
             } finally {
@@ -519,13 +518,6 @@ class FeasibleConsumptionOptimizerTest {
         }
     }
 
-    private static Object indexFor(CraftGraph<?> graph, Object target) throws ReflectiveOperationException {
-        var index = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Index");
-        var build = index.getDeclaredMethod("build", CraftGraph.class, Object.class);
-        build.setAccessible(true);
-        return build.invoke(null, graph, target);
-    }
-
     @SuppressWarnings("unchecked")
     private static Map<CraftPattern<String>, Integer> checkedPatternIds(Object index)
             throws ReflectiveOperationException {
@@ -545,11 +537,8 @@ class FeasibleConsumptionOptimizerTest {
         var graph = CraftGraph.<String>builder();
         for (int i = 0; i < 1100; i++) graph.pattern("T", 1, List.of(CraftInput.of("raw", i + 1)));
         var snapshot = graph.build();
-        Object index = indexFor(snapshot, "T");
-        var routes = snapshot.patternsFor("T");
-        var last = routes.get(routes.size() - 1);
-        var lookup = index.getClass().getDeclaredMethod("patternId", CraftPattern.class);
-        lookup.setAccessible(true);
+        var index = ConsumptionIndex.build(snapshot, "T");
+        var last = snapshot.patternsFor("T").get(snapshot.patternsFor("T").size() - 1);
         var context = new com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext() {
             int checks;
             public long deadlineNanos() { return Long.MAX_VALUE; }
@@ -559,11 +548,9 @@ class FeasibleConsumptionOptimizerTest {
             }
         };
         try (var ignored = PlanningCancellation.bind(context)) {
-            var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                    () -> lookup.invoke(index, last));
-            assertInstanceOf(CancellationException.class, failure.getCause());
+            assertThrows(CancellationException.class, () -> index.patternId(last));
         }
-        assertEquals(1099, lookup.invoke(index, last));
+        assertEquals(1099, index.patternId(last));
     }
 
     @Test
@@ -576,12 +563,10 @@ class FeasibleConsumptionOptimizerTest {
             graph.pattern(pattern);
             if (i >= 32) graph.pattern(pattern);
         }
-        Object index = indexFor(graph.build(), "T");
+        var index = ConsumptionIndex.build(graph.build(), "T");
         assertEquals(66, checkedPatternIds(index).size());
-        var lookup = index.getClass().getDeclaredMethod("patternId", CraftPattern.class);
-        lookup.setAccessible(true);
         for (String key : List.of("narrow", "wide", "absent"))
-            assertEquals(-1, lookup.invoke(index, new CraftPattern<>(key, 1, inputs, "same-source")));
+            assertEquals(-1, index.patternId(new CraftPattern<>(key, 1, inputs, "same-source")));
     }
 
     private static Object indexField(Object index, String name) throws ReflectiveOperationException {
@@ -742,17 +727,12 @@ class FeasibleConsumptionOptimizerTest {
                 new CraftPattern<>("T", 1, List.of(CraftInput.consumedReturning("filledA", 2, "T"),
                         CraftInput.consumedReturning("filledB", 3, "T")), null));
         long[] expected = {2, 6, 6};
-        var indexClass = Class.forName(FeasibleConsumptionOptimizer.class.getName() + "$Index");
-        var build = indexClass.getDeclaredMethod("build", CraftGraph.class, Object.class);
-        build.setAccessible(true);
-        var outAmount = indexClass.getDeclaredField("outAmount");
-        outAmount.setAccessible(true);
         for (int i = 0; i < returning.size(); i++) {
             var graph = CraftGraph.<String>builder().pattern(returning.get(i))
                     .pattern("T", 2, List.of(CraftInput.of("raw", 1))).build();
-            var index = build.invoke(null, graph, "T");
+            var index = ConsumptionIndex.build(graph, "T");
             assertNotNull(index);
-            assertArrayEquals(new double[] {expected[i], 2}, (double[]) outAmount.get(index));
+            assertArrayEquals(new double[] {expected[i], 2}, index.outAmount);
         }
     }
 

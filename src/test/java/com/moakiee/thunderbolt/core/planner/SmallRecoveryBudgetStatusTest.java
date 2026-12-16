@@ -61,8 +61,8 @@ class SmallRecoveryBudgetStatusTest {
         var graph = CraftGraph.<String>builder().pattern("T", 2, List.of(CraftInput.of("raw", 1))).build();
         var session = new CraftPlannerV2.PlanningSession<String>();
         session.requireFullPreparation = true;
-        var result = OptionalPlanningStages.planDetailed(graph, "T", 1, 256, 1,
-                session.reachableWork(graph, "T"), session);
+        var result = PlanSelection.finish(OptionalPlanningStages.planDetailed(graph, "T", 1, 256, 1,
+                session.reachableWork(graph, "T"), session), null);
         assertFalse(result.plan().feasible());
         assertEquals(Map.of("raw", 1L), result.plan().missing());
         assertEquals(1, result.diagnostics().consumedSearchBudget());
@@ -81,12 +81,15 @@ class SmallRecoveryBudgetStatusTest {
         assertEquals(1, calls[0]);
     }
 
-    @Test void optionalRecoveryDeadlineKeepsTheExistingMissingStatus() {
+    @Test void optionalRecoveryDeadlinePreservesEarlierIntegerCutoff() {
         var result = optionalRecoveryExpires(terminalMixture(), 48);
         assertFalse(result.plan().feasible());
         assertEquals(Map.of("B", 1L), result.plan().missing());
         assertTrue(result.diagnostics().consumedSearchBudget() < result.diagnostics().configuredSearchBudget());
-        assertFalse(result.plan().budgetExhausted());
+        // The shared budget did not reject any work. The integer solver had already
+        // stopped early before optional recovery began, so the shortage is provisional.
+        assertTrue(result.diagnostics().lowWidthCutoffs() > 0);
+        assertTrue(result.plan().budgetExhausted());
         assertFalse(result.diagnostics().searchCutoff());
     }
 
@@ -121,8 +124,8 @@ class SmallRecoveryBudgetStatusTest {
     private static PlanningResult<String> planWithRecovery(CraftGraph<String> graph, int budget) {
         var session = new CraftPlannerV2.PlanningSession<String>();
         session.optimizeFeasible = false;
-        return OptionalPlanningStages.planDetailed(graph, "T", 23, 256, budget,
-                session.reachableWork(graph, "T"), session);
+        return PlanSelection.finish(OptionalPlanningStages.planDetailed(graph, "T", 23, 256, budget,
+                session.reachableWork(graph, "T"), session), null);
     }
 
     private static void assertSameWitness(CraftPlan<String> expected, CraftPlan<String> actual) {

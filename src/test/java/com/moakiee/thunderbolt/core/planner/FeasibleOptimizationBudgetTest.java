@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 class FeasibleOptimizationBudgetTest {
     @Test
     void indexAndPropagationInheritStallDeadlineAndExpiryKeepsTheOriginal() {
-        for (String stage : new String[] {"Index.build", "Search.propagate"}) {
+        for (String stage : new String[] {"ConsumptionIndex.build", "Search.propagate"}) {
             var graph = graph();
             var initial = initial(graph, 1);
             var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
@@ -32,7 +32,7 @@ class FeasibleOptimizationBudgetTest {
             }
             assertTrue(probe.observed, stage);
             assertEquals(0, calls.get());
-            if (stage.equals("Index.build")) assertFalse(cache.isCompiled());
+            if (stage.equals("ConsumptionIndex.build")) assertFalse(cache.isCompiled());
             assertNull(deadlines().get());
             assertDoesNotThrow(PlanningCancellation::check);
         }
@@ -42,7 +42,7 @@ class FeasibleOptimizationBudgetTest {
     void preprocessingStillPropagatesOuterExit() {
         var graph = graph();
         var exit = new PlanningExitException("cancel during optimization indexing");
-        var probe = new StageExpiry("Index.build", exit);
+        var probe = new StageExpiry("ConsumptionIndex.build", exit);
         try (var bound = PlanningCancellation.bind(probe)) {
             assertSame(exit, assertThrows(PlanningExitException.class, () ->
                     FeasibleConsumptionOptimizer.optimize(graph, "T", 1, initial(graph, 1), 32,

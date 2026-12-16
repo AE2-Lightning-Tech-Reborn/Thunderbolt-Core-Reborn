@@ -29,6 +29,7 @@ import java.util.concurrent.CancellationException;
 public final class BoundedIntegerLinearSolver {
 
     private static final int MIN_SIMPLEX_PIVOT_BUDGET = 64;
+    private static final int SMALL_TABLEAU_PIVOT_BUDGET = 128;
     private static final int MAX_SIMPLEX_PIVOT_BUDGET = 1_024;
 
     public enum Status {
@@ -256,8 +257,11 @@ public final class BoundedIntegerLinearSolver {
         frontier.push(List.of());
         int visited = 0;
         long proposedPivotLimit = 4L * (variableCount + (long) base.size());
+        // The branch nodes share this allowance. Very small shared-input models can need
+        // several cheap relaxations. All tableau, cell-work, node and time bounds still apply.
+        boolean small = variableCount <= 4 && rootRows <= 1_024L / rootColumns;
         int pivotLimit = (int) Math.max(
-                MIN_SIMPLEX_PIVOT_BUDGET,
+                small ? SMALL_TABLEAU_PIVOT_BUDGET : MIN_SIMPLEX_PIVOT_BUDGET,
                 Math.min(MAX_SIMPLEX_PIVOT_BUDGET, proposedPivotLimit));
         PivotBudget pivotBudget = new PivotBudget(pivotLimit);
         try {
