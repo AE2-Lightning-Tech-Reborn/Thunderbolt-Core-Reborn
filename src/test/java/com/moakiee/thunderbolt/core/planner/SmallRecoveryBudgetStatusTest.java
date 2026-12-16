@@ -57,12 +57,15 @@ class SmallRecoveryBudgetStatusTest {
         assertEquals(1, calls[0]);
     }
 
-    @Test void optionalRecoveryDeadlineKeepsTheExistingMissingStatus() {
+    @Test void optionalRecoveryDeadlinePreservesEarlierIntegerCutoff() {
         var result = optionalRecoveryExpires(terminalMixture(), 48);
         assertFalse(result.plan().feasible());
         assertEquals(Map.of("B", 1L), result.plan().missing());
         assertTrue(result.diagnostics().consumedSearchBudget() < result.diagnostics().configuredSearchBudget());
-        assertFalse(result.plan().budgetExhausted());
+        // The shared budget did not reject any work. The integer solver had already
+        // stopped early before optional recovery began, so the shortage is provisional.
+        assertTrue(result.diagnostics().lowWidthCutoffs() > 0);
+        assertTrue(result.plan().budgetExhausted());
         assertFalse(result.diagnostics().searchCutoff());
     }
 

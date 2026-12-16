@@ -263,11 +263,11 @@ class ExactDiagnosticPlannerTest {
         // r1 fires 3 -> consumes shared=6, a=3. remaining=4.
         // r2 recomputed with shared=0 -> supported=0 (must NOT reuse stale score 3!).
         // r3 recomputed with c=2 -> fires 2, remaining=2.
-        // fallback fires r1 for remaining 2 -> total r1=5, missing shared=4.
-        assertEquals(BigInteger.valueOf(5), plan.firings().get(r1));
+        // The final mix moves the remaining two firings to r3, reducing total shortage to 2.
+        assertEquals(BigInteger.valueOf(3), plan.firings().get(r1));
         assertNull(plan.firings().get(r2));
-        assertEquals(BigInteger.valueOf(2), plan.firings().get(r3));
-        assertEquals(Map.of("shared", BigInteger.valueOf(4)), plan.missing());
+        assertEquals(BigInteger.valueOf(4), plan.firings().get(r3));
+        assertEquals(Map.of("c", BigInteger.valueOf(2)), plan.missing());
 
         // 2. Duplicate normal input slots in both short (<= 8) and wide (> 8) patterns.
         CraftPattern<String> dupShort = new CraftPattern<>("D", 1,
