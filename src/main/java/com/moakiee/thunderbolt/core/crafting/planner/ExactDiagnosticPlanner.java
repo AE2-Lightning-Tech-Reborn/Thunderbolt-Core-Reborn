@@ -123,9 +123,8 @@ final class ExactDiagnosticPlanner<K> {
                     }
                 }
                 if (remaining.signum() > 0) {
-                    // As in V2's diagnostic fallback, keep one concrete route and propagate its
-                    // entire shortfall to leaves. Never loop over individual recipe executions.
                     fire(first, ceilDiv(remaining, first.exactOutputAmount()), remaining);
+                    if (key.equals(target)) ExactRecipeMix.reduceShortage(graph, rawCandidates, emitted, fired, need);
                 }
                 continue;
             }
@@ -152,10 +151,9 @@ final class ExactDiagnosticPlanner<K> {
                 }
             }
             if (remaining.signum() > 0) {
-                // As in V2's diagnostic fallback, keep one concrete route and propagate its
-                // entire shortfall to leaves. Never loop over individual recipe executions.
                 CraftPattern<K> route = rawCandidates.get(firstIdx);
                 fire(route, ceilDiv(remaining, route.exactOutputAmount()), remaining);
+                if (key.equals(target)) ExactRecipeMix.reduceShortage(graph, rawCandidates, emitted, fired, need);
             }
         }
         // A normalized cycle/bootstrap may refer to a key outside the acyclic sweep.

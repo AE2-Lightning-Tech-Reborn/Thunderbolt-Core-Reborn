@@ -1,16 +1,22 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import static com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.META_1IN_1OUT;
+import static com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.META_1IN_AMT1;
+import static com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.META_GENERAL;
+import static com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.META_MULTI_1OUT;
+import static com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.META_OUT_MASK;
+import static com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.META_SHIFT;
+import static com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.META_TAG;
+
+import com.moakiee.thunderbolt.core.crafting.planner.ConsumptionIndex.IntBuf;
 import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproductSafety;
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -168,11 +174,8 @@ final class FeasibleConsumptionOptimizer {
         }
         if (state.index == null || best == null && union.values().stream().noneMatch(routes -> routes.size() > 1))
             return null; // A rejected single policy adds no alternative for the regional search.
-        int choices = 0;
-        for (int key = 0; key < state.index.keys.size(); key++)
-            if (state.index.producerStart[key + 1] - state.index.producerStart[key] > 1) choices++;
         return new PrimaryResult<>(best, graph.withPatterns(union), state.index.keys.size(),
-                state.index.patterns.size(), state.index.needKey.length, choices, directStock);
+                state.index.patterns.size(), state.index.needKey.length, state.index.choiceCount, directStock);
     }
 
     private static final class PrimaryWorkLimit extends RuntimeException {
@@ -219,7 +222,7 @@ final class FeasibleConsumptionOptimizer {
         IndexCache(boolean primaryOnly) { this.primaryOnly = primaryOnly; }
         private CraftGraph<K> graph;
         private K target;
-        private Index<K> index;
+        private ConsumptionIndex<K> index;
         private boolean compiled;
         private CraftGraph<K> sizedGraph;
         private K sizedTarget;
@@ -242,15 +245,15 @@ final class FeasibleConsumptionOptimizer {
 
         boolean isCompiled() { return compiled; }
 
-        Index<K> get(CraftGraph<K> candidate, K key) {
+        ConsumptionIndex<K> get(CraftGraph<K> candidate, K key) {
             PlanningCancellation.check();
             if (!compiled || graph != candidate || !java.util.Objects.equals(target, key)) {
                 // Publish only a completed scan, so cancellation cannot leave a partial index.
                 boolean sized = sizedGraph == candidate && java.util.Objects.equals(sizedTarget, key);
-                var prepared = sized ? Index.build(candidate, key,
+                var prepared = sized ? ConsumptionIndex.build(candidate, key,
                         expectedKeys, expectedPatterns, expectedInputs, primaryOnly ? 0 : expectedSides,
                         primaryOnly, entryIndex)
-                        : Index.build(candidate, key, 0, 0, 0, 0, primaryOnly);
+                        : ConsumptionIndex.build(candidate, key, 0, 0, 0, 0, primaryOnly);
                 graph = candidate;
                 target = key;
                 index = prepared;
@@ -273,7 +276,7 @@ final class FeasibleConsumptionOptimizer {
         BigInteger smallestDraw = null;
         for (var pattern : graph.patternsFor(target)) {
             PlanningCancellation.check();
-            if (stateful(pattern) || pattern.executionCost() != 1) return false;
+            if (pattern.hasStatefulInputs() || pattern.executionCost() != 1) return false;
             BigInteger draw = BigInteger.ZERO;
             for (var input : pattern.inputs()) {
                 PlanningCancellation.check();
@@ -286,7 +289,7 @@ final class FeasibleConsumptionOptimizer {
         if (largestOutput.signum() <= 0) return false;
         var needed = BigInteger.valueOf(amount);
         var lowerExecutions = needed.add(largestOutput).subtract(BigInteger.ONE).divide(largestOutput);
-        if (!executions(best).equals(lowerExecutions)) return false;
+        if (!best.executionCount().equals(lowerExecutions)) return false;
         for (var pattern : best.firings().keySet()) if (!pattern.output().equals(target)) return false;
         BigInteger used = BigInteger.ZERO;
         for (long value : best.usedStock().values()) used = used.add(BigInteger.valueOf(value));
@@ -311,7 +314,7 @@ final class FeasibleConsumptionOptimizer {
         private boolean exhausted;
         private boolean targetOptimal;
 
-        private Index<K> index;
+        private ConsumptionIndex<K> index;
         private long[] limits;
         private Map<K, List<CraftPattern<K>>> jointSecondary;
         private long[] jointDemand;
@@ -392,10 +395,7 @@ final class FeasibleConsumptionOptimizer {
         private long bestExecutions;
         private CraftPlan<K> bestStockPlan;
         private long bestStock;
-        private CraftPlan<K> bestSummaryPlan;
-        private BigInteger bestExecutionsBig;
-        private Map<CraftPattern<K>, Long> bestStatefulFirings;
-        private Map<K, BigInteger> bestNetLoss;
+        private PlanImprovement<K> comparison;
         private CraftPlan<K> limitedStockPlan;
         private CraftGraph<K> limitedStockGraph;
         private CraftPlan<K> bestIdsPlan;
@@ -451,7 +451,7 @@ final class FeasibleConsumptionOptimizer {
                     || exhausted || probes >= limit)
                 return;
             for (var pattern : index.patterns)
-                if (stateful(pattern) || !pattern.byproducts().isEmpty()) return;
+                if (pattern.hasStatefulInputs() || !pattern.byproducts().isEmpty()) return;
             IntPredicate charge = this::chargeMixedWork;
             BooleanSupplier reserve = this::reserveMixedProbe;
             while (!exhausted && probes < limit) {
@@ -1123,6 +1123,7 @@ final class FeasibleConsumptionOptimizer {
             var selected = new HashMap<K, List<CraftPattern<K>>>();
             var pending = new ArrayDeque<Integer>();
             pending.add(index.keyId(target));
+            boolean heldInputs = false;
             while (!pending.isEmpty()) {
                 PlanningCancellation.check();
                 int key = pending.removeFirst();
@@ -1134,9 +1135,11 @@ final class FeasibleConsumptionOptimizer {
                     selected.put(item, List.of());
                     continue;
                 }
+                heldInputs |= index.stateful[p];
                 selected.put(item, List.of(index.patterns.get(p)));
                 for (int j = index.needStart[p]; j < index.needStart[p + 1]; j++) pending.add(index.needKey[j]);
             }
+            if (!heldInputs) return selected;
             // Held inputs (catalysts, returned containers) come from stock; the replay checks them.
             for (var routes : List.copyOf(selected.values()))
                 for (var pattern : routes)
@@ -1738,35 +1741,6 @@ final class FeasibleConsumptionOptimizer {
             return (availableStock ? graph : limitedStockGraph()).withPatterns(selected);
         }
 
-        private boolean improvesBest(CraftPlan<K> candidate) {
-            CraftPlan<K> current = best;
-            if (!candidate.supported() || !candidate.feasible() || !candidate.missing().isEmpty()
-                    || !noMore(candidate.usedReusableStock(), current.usedReusableStock())) return false;
-            if (bestSummaryPlan != current) {
-                bestStatefulFirings = statefulFirings(current);
-                bestExecutionsBig = executions(current);
-                bestNetLoss = null;
-                bestSummaryPlan = current;
-            }
-            if (!bestStatefulFirings.equals(statefulFirings(candidate))) return false;
-            int cmp = executions(candidate).compareTo(bestExecutionsBig);
-            if (cmp != 0) return cmp < 0;
-            if (!noMore(candidate.usedStock(), current.usedStock())) return false;
-            var oldLoss = bestNetLoss;
-            if (oldLoss == null) {
-                oldLoss = netLoss(current);
-                bestNetLoss = oldLoss;
-            }
-            var newLoss = netLoss(candidate);
-            for (var entry : newLoss.entrySet())
-                if (entry.getValue().compareTo(oldLoss.getOrDefault(entry.getKey(), BigInteger.ZERO)) > 0) return false;
-            boolean reduced = MissingRefinement.strictlyDominates(candidate.usedStock(), current.usedStock())
-                    || MissingRefinement.strictlyDominates(candidate.usedReusableStock(), current.usedReusableStock());
-            for (var entry : oldLoss.entrySet())
-                reduced |= newLoss.getOrDefault(entry.getKey(), BigInteger.ZERO).compareTo(entry.getValue()) < 0;
-            return reduced;
-        }
-
         private boolean probe(CraftGraph<K> candidateGraph) {
             PlanningCancellation.check();
             if (exhausted || probes >= limit) return false;
@@ -1782,9 +1756,11 @@ final class FeasibleConsumptionOptimizer {
             for (var entry : candidate.usedStock().entrySet())
                 if (entry.getValue() < 0 || entry.getValue() > candidateGraph.stock(entry.getKey())) return false;
             lastCandidate = candidate;
-            if (!improvesBest(candidate)) return false;
-            BigInteger before = bestExecutionsBig;
-            BigInteger gain = before.subtract(executions(candidate));
+            if (comparison == null || comparison.incumbent != best) comparison = new PlanImprovement<>(best);
+            BigInteger cost = comparison.improvedCost(candidate);
+            if (cost == null) return false;
+            BigInteger before = comparison.executionCount();
+            BigInteger gain = before.subtract(cost);
             // Stock-only tie-breaks and sub-percent gains do not restart the stall clock.
             if (gain.signum() > 0 && gain.multiply(BigInteger.valueOf(100))
                     .compareTo(before.multiply(BigInteger.valueOf(MIN_GAIN_PERCENT))) >= 0) {
@@ -1823,25 +1799,11 @@ final class FeasibleConsumptionOptimizer {
             chargePrimary(1);
             var prop = new Prop();
             prop.patterns = patterns;
-            Topology topology = index.fullTopology;
-            int[] head, consumer;
-            if (topology != null && patterns == topology.patterns()) {
-                prop.full = true;
-                head = topology.consumerStart();
-                consumer = topology.consumer();
-                prop.consumerMeta = topology.consumerMeta();
-            } else {
-                head = new int[n + 1];
-                for (int p : patterns)
-                    for (int j = index.needStart[p]; j < index.needStart[p + 1]; j++) head[index.needKey[j] + 1]++;
-                for (int k = 0; k < n; k++) head[k + 1] += head[k];
-                consumer = new int[head[n]];
-                int[] fill = Arrays.copyOf(head, n);
-                for (int li = 0; li < m; li++) {
-                    int p = patterns[li];
-                    for (int j = index.needStart[p]; j < index.needStart[p + 1]; j++) consumer[fill[index.needKey[j]]++] = li;
-                }
-            }
+            var topology = index.topologyFor(patterns);
+            prop.full = index.isFull(topology);
+            int[] head = topology.consumerStart();
+            int[] consumer = topology.consumer();
+            prop.consumerMeta = topology.consumerMeta();
             if (missingScratch == null || missingScratch.length < m) missingScratch = new int[m];
             int[] missing = missingScratch;
             for (int li = 0; li < m; li++)
@@ -3351,20 +3313,6 @@ final class FeasibleConsumptionOptimizer {
         boolean stockBoundComputed;
     }
 
-    /** Read-only consumer adjacency in original pattern order, independent of stock and amount. */
-    private record Topology(int[] patterns, int[] consumerStart, int[] consumer, int[] consumerMeta) {}
-
-    /** 4-bit pattern-shape code in bits 28..31 of {@link Topology#consumerMeta}; output key id in bits 0..27. */
-    private static final int CONSUMER_META_MIN_EDGES = 4_096;
-    private static final int META_OUT_MASK = 0x0FFFFFFF;
-    private static final int META_SHIFT = 28;
-    private static final int META_GENERAL = 0;
-    private static final int META_TAG = 1;
-    private static final int META_1IN_1OUT = 2;
-    private static final int META_1IN_AMT1 = 3;
-    private static final int META_MULTI_1OUT = 4;
-    private static final int META_ORDINARY = 5;
-
     /** Read-only local-region topology cached per (regionVersion, extendRegion) for withdraw() lower-bound checks. */
     private static final class RegionTopology {
         final int[] patterns;
@@ -3420,546 +3368,8 @@ final class FeasibleConsumptionOptimizer {
         }
     }
 
-    /** Integer view of the reachable graph, built once per request. */
-    private static final class Index<K> {
-        private static final int LINEAR_SLOT_LIMIT = 32;
-        final List<K> keys;
-        final Map<K, Integer> ids;
-        final boolean primitiveIds;
-        final ArrayList<CraftPattern<K>> patterns;
-        private Map<K, Map<CraftPattern<K>, Integer>> widePatternIds;
-        boolean choices;
-        int[] out;
-        int[] executionCost;
-        double[] outAmount;
-        boolean[] stateful;
-        /** Inputs that must be present to fire: all but host-owned reusable stock. */
-        int[] needStart, needKey;
-        /** Consumed (non-returned) inputs, merged per key. */
-        int[] useStart, useKey;
-        double[] useAmount;
-        /** Consumed amount of the pattern's own output key (null when no self-consuming patterns exist). */
-        double[] selfUseAmount;
-        /** Patterns with no consumed inputs other than their own output key. */
-        int[] zeroExternalUsePatterns;
-        /** Byproducts other than the output key. */
-        int[] sideStart, sideKey;
-        int[] producerStart, producer;
-        private boolean producersInOrder;
-        final boolean primaryOnly;
-        private Topology fullTopology;
-
-        private Index(int keys, int patterns, PrimaryInputIndex<K> sharedKeys, boolean primaryOnly) {
-            this.primaryOnly = primaryOnly;
-            this.keys = sharedKeys != null ? sharedKeys.keys
-                    : keys == 0 ? new ArrayList<>() : new ArrayList<>(keys);
-            if (sharedKeys != null) {
-                this.ids = sharedKeys.keyIds;
-                this.primitiveIds = sharedKeys.primitiveKeyIds;
-            } else if (keys > PrimitiveMapOps.LARGE_THRESHOLD) {
-                this.ids = PrimitiveMapOps.newKeyIdMap(keys);
-                this.primitiveIds = true;
-            } else {
-                this.ids = keys == 0 ? new HashMap<>() : HashMap.newHashMap(keys);
-                this.primitiveIds = false;
-            }
-            this.patterns = patterns == 0 ? new ArrayList<>() : new ArrayList<>(patterns);
-        }
-
-        Topology fullTopology() {
-            if (fullTopology != null) return fullTopology;
-            PlanningCancellation.check();
-            int n = keys.size(), m = patterns.size();
-            int[] all = producersInOrder ? producer : new int[m];
-            int[] head = new int[n + 1];
-            for (int p = 0; p < m; p++) {
-                if ((p & 4095) == 0) PlanningCancellation.check();
-                if (!producersInOrder) all[p] = p;
-                for (int j = needStart[p]; j < needStart[p + 1]; j++) head[needKey[j] + 1]++;
-            }
-            for (int k = 0; k < n; k++) head[k + 1] += head[k];
-            int[] consumer = new int[head[n]];
-            int[] consumerMeta = !primaryOnly && head[n] >= CONSUMER_META_MIN_EDGES && n <= META_OUT_MASK
-                    ? new int[head[n]] : null;
-            int[] fill = Arrays.copyOf(head, n);
-            double[] selfArr = selfUseAmount;
-            for (int p = 0; p < m; p++) {
-                if ((p & 4095) == 0) PlanningCancellation.check();
-                int ns = needStart[p], ne = needStart[p + 1];
-                int meta = 0;
-                if (consumerMeta != null) {
-                    int o = out[p];
-                    int ec = executionCost[p];
-                    boolean noSelf = selfArr == null || selfArr[p] == 0.0;
-                    int us = useStart[p], ue = useStart[p + 1];
-                    int kind;
-                    if (ec == 0 && ne - ns == 1 && ue - us == 1 && useKey[us] == needKey[ns] && noSelf) {
-                        kind = META_TAG;
-                    } else if (ec == 1 && noSelf) {
-                        if (ne - ns == 1 && ue - us == 1 && useKey[us] == needKey[ns] && useAmount[us] == 1.0) {
-                            kind = outAmount[p] == 1.0 ? META_1IN_1OUT : META_1IN_AMT1;
-                        } else if (!stateful[p] && outAmount[p] == 1.0 && ue > us) {
-                            kind = META_MULTI_1OUT;
-                        } else {
-                            kind = META_ORDINARY;
-                        }
-                    } else {
-                        kind = META_GENERAL;
-                    }
-                    meta = o | (kind << META_SHIFT);
-                }
-                for (int j = ns; j < ne; j++) {
-                    int pos = fill[needKey[j]]++;
-                    consumer[pos] = p;
-                    if (consumerMeta != null) consumerMeta[pos] = meta;
-                }
-            }
-            PlanningCancellation.check();
-            fullTopology = new Topology(all, head, consumer, consumerMeta);
-            return fullTopology;
-        }
-
-        int keyId(K key) {
-            if (primitiveIds) return PrimitiveMapOps.getKeyId(ids, key);
-            Integer id = ids.get(key);
-            return id == null ? -1 : id.intValue();
-        }
-
-        int patternId(CraftPattern<K> pattern) {
-            int key = keyId(pattern.output());
-            if (key < 0) return -1;
-            int start = producerStart[key], end = producerStart[key + 1];
-            if (end - start > LINEAR_SLOT_LIMIT) {
-                // Most producers never occur in a witness. Index only queried wide outputs.
-                if (widePatternIds == null) widePatternIds = new HashMap<>();
-                var ids = widePatternIds.get(pattern.output());
-                if (ids == null) {
-                    ids = PrimitiveMapOps.newPatternIdMap(end - start);
-                    for (int j = start; j < end; j++) {
-                        if ((j & 1023) == 0) PlanningCancellation.check();
-                        int id = producer[j];
-                        PrimitiveMapOps.putPatternId(ids, patterns.get(id), id);
-                    }
-                    widePatternIds.put(pattern.output(), ids);
-                }
-                return PrimitiveMapOps.getPatternId(ids, pattern);
-            }
-            for (int j = start; j < end; j++) {
-                int id = producer[j];
-                if (patterns.get(id) == pattern) return id;
-            }
-            return -1;
-        }
-
-        private int id(K key) {
-            if (primitiveIds) {
-                int id = PrimitiveMapOps.getKeyId(ids, key);
-                if (id < 0) {
-                    id = keys.size();
-                    PrimitiveMapOps.putKeyId(ids, key, id);
-                    keys.add(key);
-                }
-                return id;
-            }
-            Integer id = ids.get(key);
-            if (id == null) {
-                int next = keys.size();
-                ids.put(key, next);
-                keys.add(key);
-                return next;
-            }
-            return id.intValue();
-        }
-
-        static <K> Index<K> build(CraftGraph<K> graph, K target) {
-            return build(graph, target, 0, 0, 0, 0);
-        }
-
-        static <K> Index<K> build(CraftGraph<K> graph, K target,
-                int keysHint, int patternsHint, int inputsHint, int sidesHint) {
-            return build(graph, target, keysHint, patternsHint, inputsHint, sidesHint, false);
-        }
-        static <K> Index<K> build(CraftGraph<K> graph, K target,
-                int keysHint, int patternsHint, int inputsHint, int sidesHint, boolean primary) {
-            return build(graph, target, keysHint, patternsHint, inputsHint, sidesHint, primary, null);
-        }
-
-        static <K> Index<K> build(CraftGraph<K> graph, K target,
-                int keysHint, int patternsHint, int inputsHint, int sidesHint, boolean primary,
-                PrimaryInputIndex<K> entry) {
-            var builder = new IndexBuilder<>(entry, primary, keysHint, patternsHint, inputsHint, sidesHint);
-            return builder.scan(graph, target) ? builder.finish() : null;
-        }
-
-        private void finishProducers() {
-            int n = keys.size();
-            producerStart = new int[n + 1];
-            // Side outputs can number keys ahead of their primary BFS visit. Otherwise the
-            // producer table is also the full propagation order, including after deduplication.
-            producersInOrder = true;
-            int previous = -1;
-            for (int key : out) {
-                producerStart[key + 1]++;
-                if (key < previous) producersInOrder = false;
-                previous = key;
-            }
-            for (int k = 0; k < n; k++) producerStart[k + 1] += producerStart[k];
-            producer = new int[out.length];
-            if (producersInOrder) {
-                for (int p = 0; p < out.length; p++) producer[p] = p;
-                return;
-            }
-            int[] fill = Arrays.copyOf(producerStart, n);
-            for (int p = 0; p < out.length; p++) producer[fill[out[p]]++] = p;
-        }
-
-        private void finishSelfAndZeroUse() {
-            int m = out.length;
-            double[] selfArr = null;
-            var zeroExt = new IntBuf();
-            for (int p = 0; p < m; p++) {
-                int from = useStart[p], end = useStart[p + 1];
-                int o = out[p];
-                double selfAmt = 0.0;
-                for (int j = from; j < end; j++) {
-                    if (useKey[j] == o) {
-                        selfAmt = useAmount[j];
-                        break;
-                    }
-                }
-                if (selfAmt > 0.0) {
-                    if (selfArr == null) selfArr = new double[m];
-                    selfArr[p] = selfAmt;
-                }
-                if ((end - from) - (selfAmt > 0.0 ? 1 : 0) == 0) zeroExt.add(p);
-            }
-            this.selfUseAmount = selfArr;
-            this.zeroExternalUsePatterns = zeroExt.toArray();
-        }
-    }
-
-    private static final class IndexBuilder<K> {
-        private final Index<K> index;
-        private final PrimaryInputIndex<K> entry;
-        private final boolean primary;
-        private final boolean sharedKeys;
-        private final boolean ordinaryInputs;
-        private final IntBuf pending;
-        private final BitSet enqueued;
-        private final int[] entryToIndex;
-        private final IntBuf outs, executionCosts, needStart, needKey, useStart, useKey, sideStart, sideKey;
-        private final DoubleBuf outAmounts;
-        private final BoolBuf states;
-        private final LongBuf useAmount;
-
-        IndexBuilder(PrimaryInputIndex<K> entry, boolean primary, int keys, int patterns, int inputs, int sides) {
-            this.entry = entry;
-            this.primary = primary;
-            // Full pricing indexes each side key before the inputs. Primary-only skips whole
-            // stateful routes. Either can change key numbering relative to the admission BFS.
-            sharedKeys = entry != null && (primary ? !entry.hasStatefulInputs : sides == 0);
-            ordinaryInputs = entry != null && (primary || !entry.hasStatefulInputs);
-            index = new Index<>(keys, patterns, sharedKeys ? entry : null, primary);
-            pending = sharedKeys ? null : new IntBuf(keys);
-            enqueued = sharedKeys || entry != null ? null : new BitSet(keys);
-            entryToIndex = entry != null && !sharedKeys ? new int[entry.keys.size()] : null;
-            outs = new IntBuf(patterns);
-            executionCosts = new IntBuf(patterns);
-            outAmounts = new DoubleBuf(patterns);
-            states = new BoolBuf(patterns);
-            useStart = new IntBuf(patterns + 1);
-            useKey = new IntBuf(inputs);
-            useAmount = new LongBuf(inputs);
-            needStart = ordinaryInputs ? useStart : new IntBuf(patterns + 1);
-            needKey = ordinaryInputs ? useKey : new IntBuf(inputs);
-            sideStart = new IntBuf(patterns + 1);
-            sideKey = new IntBuf(sides);
-            useStart.add(0);
-            if (!ordinaryInputs) needStart.add(0);
-            sideStart.add(0);
-        }
-
-        boolean scan(CraftGraph<K> graph, K target) {
-            Map<Integer, IdentityHashMap<CraftPattern<K>, Boolean>> scratch = null;
-            if (!sharedKeys) {
-                int targetId = index.id(target);
-                if (entry == null) enqueued.set(targetId);
-                else entryToIndex[0] = targetId + 1;
-                pending.add(0);
-            }
-            for (int cursor = 0; cursor < (sharedKeys ? entry.keys.size() : pending.size); cursor++) {
-                PlanningCancellation.check();
-                int position = sharedKeys ? cursor : pending.data[cursor];
-                int keyId = entryToIndex == null ? position : entryToIndex[position] - 1;
-                var routes = graph.patternsFor(index.keys.get(keyId));
-                index.choices |= routes.size() > 1;
-                int firstPosition = entry == null ? 0 : entry.patternStarts[position];
-                int firstId = index.patterns.size();
-                // Each output is visited once. Deduplicate in its contiguous range, using
-                // size-bucketed scratch for wide tags so clearing stays linear in route count.
-                IdentityHashMap<CraftPattern<K>, Boolean> wide = null;
-                if (routes.size() > Index.LINEAR_SLOT_LIMIT) {
-                    if (scratch == null) scratch = new HashMap<>();
-                    wide = scratch.computeIfAbsent(Integer.numberOfLeadingZeros(routes.size()),
-                            ignored -> new IdentityHashMap<>(routes.size()));
-                    wide.clear();
-                }
-                for (int route = 0; route < routes.size(); route++) {
-                    if ((route & 1023) == 1023) PlanningCancellation.check();
-                    var pattern = routes.get(route);
-                    if (primary && pattern.hasStatefulInputs()) continue;
-                    if (wide == null ? registered(pattern, firstId) : wide.put(pattern, Boolean.TRUE) != null) continue;
-                    if (!append(pattern, keyId, firstPosition + route)) return false;
-                }
-            }
-            return true;
-        }
-
-        private boolean registered(CraftPattern<K> pattern, int firstId) {
-            for (int id = firstId; id < index.patterns.size(); id++)
-                if (index.patterns.get(id) == pattern) return true;
-            return false;
-        }
-
-        private boolean append(CraftPattern<K> pattern, int keyId, int routePosition) {
-            long produced = pattern.outputAmount();
-            if (produced >= Sat.SAT) return false;
-            produced = appendSides(pattern, keyId, produced);
-            if (produced < 0 || !appendInputs(pattern, routePosition)) return false;
-            index.patterns.add(pattern);
-            outs.add(keyId);
-            executionCosts.add(pattern.executionCost());
-            outAmounts.add(produced);
-            states.add(pattern.hasStatefulInputs());
-            if (!ordinaryInputs) needStart.add(needKey.size);
-            useStart.add(useKey.size);
-            sideStart.add(sideKey.size);
-            return true;
-        }
-
-        private long appendSides(CraftPattern<K> pattern, int keyId, long produced) {
-            var byproducts = pattern.byproducts();
-            int from = sideKey.size;
-            var wide = !primary && byproducts.size() > Index.LINEAR_SLOT_LIMIT ? new HashSet<Integer>() : null;
-            for (int slot = 0; slot < byproducts.size(); slot++) {
-                if ((slot & 255) == 255) PlanningCancellation.check();
-                var side = byproducts.get(slot);
-                long value = side.amount();
-                if (value >= Sat.SAT) return -1;
-                if (primary) continue; // The surplus is checked for saturation but supplies no key.
-                int sideId = index.id(side.key());
-                if (sideId == keyId) produced = Sat.add(produced, value);
-                else if (wide == null ? sideKey.indexOf(sideId, from) < 0 : wide.add(sideId)) sideKey.add(sideId);
-            }
-            return produced;
-        }
-
-        private boolean appendInputs(CraftPattern<K> pattern, int routePosition) {
-            var inputs = pattern.inputs();
-            int start = entry == null ? 0 : entry.inputStarts[routePosition];
-            int needFrom = needKey.size, useFrom = useKey.size;
-            boolean wide = inputs.size() > Index.LINEAR_SLOT_LIMIT;
-            var wideNeed = wide && !ordinaryInputs ? new HashSet<Integer>() : null;
-            var wideUse = wide ? new HashMap<Integer, Integer>() : null;
-            for (int slot = 0; slot < inputs.size(); slot++) {
-                if ((slot & 255) == 255) PlanningCancellation.check();
-                var input = inputs.get(slot);
-                long value = input.amount();
-                if (value >= Sat.SAT) return false;
-                int inputId = inputId(input, start + slot);
-                if (!ordinaryInputs && input.reusableStockSource() == null
-                        && (wideNeed == null ? needKey.indexOf(inputId, needFrom) < 0 : wideNeed.add(inputId)))
-                    needKey.add(inputId);
-                // CraftPattern includes consumed-container remainders in the side outputs.
-                if (ordinaryInputs || !input.returned()) appendUse(inputId, value, useFrom, wideUse);
-            }
-            return true;
-        }
-
-        private int inputId(CraftInput<K> input, int slot) {
-            if (entry != null) {
-                int rawId = entry.inputKeys[slot];
-                if (sharedKeys) return rawId;
-                int id = entryToIndex[rawId];
-                if (id != 0) return id - 1;
-                id = index.id(entry.keys.get(rawId));
-                entryToIndex[rawId] = id + 1;
-                pending.add(rawId);
-                return id;
-            }
-            int id = index.id(input.key());
-            if (!enqueued.get(id)) {
-                enqueued.set(id);
-                pending.add(id);
-            }
-            return id;
-        }
-
-        private void appendUse(int id, long value, int from, HashMap<Integer, Integer> wide) {
-            int at = wide == null ? useKey.indexOf(id, from) : wide.getOrDefault(id, -1);
-            if (at >= 0) {
-                useAmount.data[at] = Sat.add(useAmount.data[at], value);
-            } else {
-                if (wide != null) wide.put(id, useKey.size);
-                useKey.add(id);
-                useAmount.add(value);
-            }
-        }
-
-        Index<K> finish() {
-            index.out = outs.toArray();
-            index.executionCost = executionCosts.toArray();
-            index.outAmount = outAmounts.toArray();
-            index.stateful = states.toArray();
-            index.useStart = useStart.toArray();
-            index.useKey = useKey.toArray();
-            index.useAmount = useAmount.toDoubles();
-            index.needStart = ordinaryInputs ? index.useStart : needStart.toArray();
-            index.needKey = ordinaryInputs ? index.useKey : needKey.toArray();
-            index.sideStart = sideStart.toArray();
-            index.sideKey = sideKey.toArray();
-            index.finishProducers();
-            index.finishSelfAndZeroUse();
-            return index;
-        }
-    }
-
-    private static final class IntBuf {
-        int[] data;
-        int size;
-
-        IntBuf() { this(16); }
-        IntBuf(int capacity) { data = new int[Math.max(16, capacity)]; }
-
-        void add(int value) {
-            if (size == data.length) data = Arrays.copyOf(data, size * 2);
-            data[size++] = value;
-        }
-
-        int indexOf(int value, int from) {
-            for (int i = from; i < size; i++) if (data[i] == value) return i;
-            return -1;
-        }
-
-        int[] toArray() {
-            return size == data.length ? data : Arrays.copyOf(data, size);
-        }
-    }
-
-    private static final class BoolBuf {
-        boolean[] data;
-        int size;
-
-        BoolBuf(int capacity) { data = new boolean[Math.max(16, capacity)]; }
-
-        void add(boolean value) {
-            if (size == data.length) data = Arrays.copyOf(data, size * 2);
-            data[size++] = value;
-        }
-
-        boolean[] toArray() {
-            return size == data.length ? data : Arrays.copyOf(data, size);
-        }
-    }
-
-    private static final class DoubleBuf {
-        double[] data;
-        int size;
-
-        DoubleBuf(int capacity) { data = new double[Math.max(16, capacity)]; }
-
-        void add(double value) {
-            if (size == data.length) data = Arrays.copyOf(data, size * 2);
-            data[size++] = value;
-        }
-
-        double[] toArray() {
-            return size == data.length ? data : Arrays.copyOf(data, size);
-        }
-    }
-
-    private static final class LongBuf {
-        long[] data;
-        int size;
-
-        LongBuf(int capacity) { data = new long[Math.max(16, capacity)]; }
-
-        void add(long value) {
-            if (size == data.length) data = Arrays.copyOf(data, size * 2);
-            data[size++] = value;
-        }
-
-        /** Cost passes used this same widening conversion at every multiply and divide. */
-        double[] toDoubles() {
-            double[] result = new double[size];
-            for (int i = 0; i < size; i++) result[i] = data[i];
-            return result;
-        }
-    }
-
-    /**
-     * Fewer executions may use different ordinary stock from the same inventory snapshot.
-     * Equal executions require no greater material draws and less stock or net resource loss.
-     * Host-private reusable stock and stateful firings retain the incumbent's constraints.
-     */
     static <K> boolean improves(CraftPlan<K> best, CraftPlan<K> candidate) {
-        if (!candidate.supported() || !candidate.feasible() || !candidate.missing().isEmpty()
-                || !noMore(candidate.usedReusableStock(), best.usedReusableStock())
-                || !statefulFirings(best).equals(statefulFirings(candidate))) return false;
-        // Saving a few items is not worth hundreds of extra machine operations.
-        int executions = executions(candidate).compareTo(executions(best));
-        if (executions != 0) return executions < 0;
-        if (!noMore(candidate.usedStock(), best.usedStock())) return false;
-        var oldLoss = netLoss(best);
-        var newLoss = netLoss(candidate);
-        for (var entry : newLoss.entrySet())
-            if (entry.getValue().compareTo(oldLoss.getOrDefault(entry.getKey(), BigInteger.ZERO)) > 0) return false;
-        boolean reduced = MissingRefinement.strictlyDominates(candidate.usedStock(), best.usedStock())
-                || MissingRefinement.strictlyDominates(candidate.usedReusableStock(), best.usedReusableStock());
-        for (var entry : oldLoss.entrySet())
-            reduced |= newLoss.getOrDefault(entry.getKey(), BigInteger.ZERO).compareTo(entry.getValue()) < 0;
-        return reduced;
-    }
-
-    private static <K> boolean noMore(Map<K, Long> candidate, Map<K, Long> best) {
-        for (var entry : candidate.entrySet())
-            if (entry.getValue() < 0 || entry.getValue() > best.getOrDefault(entry.getKey(), 0L)) return false;
-        return true;
-    }
-
-    private static <K> Map<CraftPattern<K>, Long> statefulFirings(CraftPlan<K> plan) {
-        Map<CraftPattern<K>, Long> result = null;
-        for (var entry : plan.firings().entrySet()) {
-            if (stateful(entry.getKey())) {
-                if (result == null) result = new HashMap<>();
-                result.put(entry.getKey(), entry.getValue());
-            }
-        }
-        return result == null ? Map.of() : result;
-    }
-
-    /** Catalysts, seeds, returned containers and durability carriers. */
-    private static boolean stateful(CraftPattern<?> pattern) {
-        return pattern.hasStatefulInputs();
-    }
-
-    private static <K> Map<K, BigInteger> netLoss(CraftPlan<K> plan) {
-        var loss = new HashMap<K, BigInteger>();
-        plan.firings().forEach((pattern, count) -> {
-            PlanningCancellation.check();
-            var times = BigInteger.valueOf(count);
-            for (var input : pattern.inputs()) if (!input.returned())
-                loss.merge(input.key(), input.exactAmount().multiply(times), BigInteger::add);
-            loss.merge(pattern.output(), pattern.exactOutputAmount().multiply(times).negate(), BigInteger::add);
-            for (var side : pattern.byproducts())
-                loss.merge(side.key(), side.exactAmount().multiply(times).negate(), BigInteger::add);
-        });
-        loss.entrySet().removeIf(e -> e.getValue().signum() <= 0);
-        return loss;
-    }
-
-    private static BigInteger executions(CraftPlan<?> plan) {
-        return plan.executionCount();
+        return new PlanImprovement<>(best).improvedCost(candidate) != null;
     }
 
     private static long executionCount(CraftPlan<?> plan) {
@@ -3976,25 +3386,43 @@ final class FeasibleConsumptionOptimizer {
         return total;
     }
 
-    private static <K> List<K> dagOrder(Map<K, List<CraftPattern<K>>> patterns) {
-        var edges = new LinkedHashMap<K, LinkedHashSet<K>>();
-        var degree = new HashMap<K, Integer>();
-        patterns.forEach((key, routes) -> {
+    /** Revisit the selected slots directly instead of retaining a second copy of every edge. */
+    static <K> List<K> dagOrder(Map<K, List<CraftPattern<K>>> patterns) {
+        var degree = HashMap.<K, Incoming>newHashMap(patterns.size());
+        long pass = 0;
+        for (var routes : patterns.values()) {
             PlanningCancellation.check();
-            var inputs = new LinkedHashSet<K>();
-            for (var pattern : routes) for (var input : pattern.inputs()) inputs.add(input.key());
-            edges.put(key, inputs);
-            for (K input : inputs) degree.merge(input, 1, Integer::sum);
-        });
-        var pending = new ArrayDeque<K>();
-        for (K key : patterns.keySet()) if (degree.getOrDefault(key, 0) == 0) pending.addLast(key);
-        var result = new ArrayList<K>();
-        while (!pending.isEmpty()) {
-            PlanningCancellation.check();
-            K key = pending.removeFirst();
-            result.add(key);
-            for (K input : edges.get(key)) if (degree.merge(input, -1, Integer::sum) == 0) pending.addLast(input);
+            pass++;
+            for (var pattern : routes) for (var input : pattern.inputs()) {
+                var edge = degree.computeIfAbsent(input.key(), ignored -> new Incoming());
+                if (edge.firstVisit(pass)) edge.parents++;
+            }
         }
-        return result.size() == patterns.size() ? result : List.of();
+        // The order doubles as the FIFO. Preserve map iteration and first occurrence within
+        // an output's routes, including non-consecutive duplicate inputs.
+        var order = new ArrayList<K>(patterns.size());
+        for (K key : patterns.keySet()) if (!degree.containsKey(key)) order.add(key);
+        for (int next = 0; next < order.size(); next++) {
+            PlanningCancellation.check();
+            pass++;
+            var routes = patterns.get(order.get(next));
+            if (routes == null) return List.of();
+            for (var pattern : routes) for (var input : pattern.inputs()) {
+                var edge = degree.get(input.key());
+                if (edge.firstVisit(pass) && --edge.parents == 0) order.add(input.key());
+            }
+        }
+        return order.size() == patterns.size() ? order : List.of();
+    }
+
+    private static final class Incoming {
+        int parents;
+        long lastVisit;
+
+        boolean firstVisit(long pass) {
+            if (lastVisit == pass) return false;
+            lastVisit = pass;
+            return true;
+        }
     }
 }

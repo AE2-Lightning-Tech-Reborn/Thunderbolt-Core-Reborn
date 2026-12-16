@@ -11,6 +11,124 @@ class BigExecutionRecoveryTest {
     private static final BigInteger AMOUNT = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.TWO);
 
     @Test
+    void mixedShortageAndCertifiedInputsAgreeBeforeAndAfterRestocking() {
+        var single = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 2)), null);
+        var pair = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)), null);
+        for (var n : List.of(BigInteger.valueOf(100), BigInteger.TEN.pow(19))) {
+            var amount = n.shiftLeft(1);
+            var a = n.multiply(BigInteger.valueOf(3));
+            var stock = Map.of("A", a.subtract(BigInteger.ONE), "B", n);
+            var required = Map.of("A", a, "B", n);
+            for (boolean reverse : List.of(false, true)) {
+                var graph = CraftGraph.<String>builder().stockExact("A", stock.get("A")).stockExact("B", n)
+                        .pattern(reverse ? pair : single).pattern(reverse ? single : pair).build();
+                var plan = BigCraftingPlanner.plan(graph, "X", amount, stock);
+                assertTrue(plan.verified());
+                assertFalse(plan.executable());
+                assertEquals(Map.of("A", BigInteger.ONE), plan.missing());
+                assertEquals(plan.missing(), plan.diagnostic().missing());
+                assertEquals(stock, plan.diagnostic().usedStock());
+                assertEquals(Map.of(single, n, pair, n), plan.diagnostic().firings());
+                assertEquals(Map.of("A", a, "B", n, "X", amount), plan.diagnostic().grossDemand());
+                assertEquals(required, plan.program().required());
+                assertEquals(amount, plan.program().delta().get("X"));
+                var refilled = BigCraftingPlanner.plan(graph.withAdditionalStock(Map.of("A", 1L)),
+                        "X", amount, required);
+                assertTrue(refilled.executable());
+                assertEquals(required, refilled.program().required());
+            }
+        }
+    }
+
+    @Test
+    void exchangesWholeBatchesAcrossThreeRoutes() {
+        var graph = CraftGraph.<String>builder().stock("A", 36).stock("B", 11)
+                .pattern("X", 2, List.of(CraftInput.of("A", 4)))
+                .pattern("X", 3, List.of(CraftInput.of("A", 3), CraftInput.of("B", 3)))
+                .pattern("X", 1, List.of(CraftInput.of("C", 4))).build();
+        var plan = BigCraftingPlanner.plan(graph, "X", BigInteger.valueOf(24),
+                Map.of("A", BigInteger.valueOf(36), "B", BigInteger.valueOf(11)));
+        assertEquals(Map.of("B", BigInteger.ONE), plan.missing());
+        assertEquals(Map.of("A", BigInteger.valueOf(36), "B", BigInteger.valueOf(12)), plan.program().required());
+        assertEquals(BigInteger.valueOf(24), plan.program().delta().get("X"));
+    }
+
+    @Test
+    void twoRawRecipesMatchExhaustiveMinimumShortage() {
+        var random = new Random(72461);
+        for (int trial = 0; trial < 300; trial++) {
+            int amount = 1 + random.nextInt(30);
+            int a = random.nextInt(60), b = random.nextInt(60);
+            int x = 1 + random.nextInt(5), y = 1 + random.nextInt(5);
+            var graph = CraftGraph.<String>builder().stock("A", a).stock("B", b)
+                    .pattern("X", 1, List.of(CraftInput.of("A", x), CraftInput.of("A", 1)))
+                    .pattern("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", y))).build();
+            int minimum = Integer.MAX_VALUE;
+            for (int i = 0; i <= amount; i++) {
+                int missingA = Math.max(0, amount + x * i - a);
+                int missingB = Math.max(0, y * (amount - i) - b);
+                minimum = Math.min(minimum, missingA + missingB);
+            }
+            var plan = BigCraftingPlanner.plan(graph, "X", BigInteger.valueOf(amount),
+                    Map.of("A", BigInteger.valueOf(a), "B", BigInteger.valueOf(b)));
+            assertTrue(plan.verified());
+            assertEquals(minimum, plan.missing().values().stream().mapToInt(BigInteger::intValueExact).sum(),
+                    "trial " + trial);
+        }
+    }
+
+    @Test
+    void mixedOrderSkipsRetriesOnlyBelowTheExactRawStockBound() {
+        var n = BigInteger.TEN.pow(19);
+        var amount = n.shiftLeft(1);
+        var a = n.multiply(BigInteger.valueOf(3));
+        var shortStock = Map.of("A", a.subtract(BigInteger.ONE), "B", n, "unrelated", amount);
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("A", 1)))
+                .pattern("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)))
+                .stockExact("A", a).stockExact("B", n).build();
+        assertTrue(BigExecutionRecovery.insufficientRawStock(graph, "X", amount, shortStock));
+        assertFalse(BigCraftingPlanner.plan(graph, "X", amount, shortStock).executable());
+        assertFalse(BigExecutionRecovery.insufficientRawStock(graph, "X", amount, Map.of("A", a, "B", n)));
+    }
+
+    @Test
+    void rawBoundAllowsMixedBatchSizesAndReplenishedInputs() {
+        var batches = CraftGraph.<String>builder()
+                .pattern("X", 2, List.of(CraftInput.of("A", 2), CraftInput.returned("tool", 1)))
+                .pattern("X", 3, List.of(CraftInput.of("B", 3), CraftInput.returned("tool", 1))).build();
+        assertFalse(BigExecutionRecovery.insufficientRawStock(batches, "X", BigInteger.valueOf(5),
+                Map.of("A", BigInteger.TWO, "B", BigInteger.valueOf(3), "tool", BigInteger.ONE)));
+        var intermediate = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(CraftInput.of("A", 1)))
+                .pattern("A", 2, List.of(CraftInput.of("ore", 1))).build();
+        assertFalse(BigExecutionRecovery.insufficientRawStock(intermediate, "X", AMOUNT, Map.of("ore", AMOUNT)));
+        var side = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(CraftInput.of("A", 1)))
+                .pattern("Y", 1, List.of(CraftInput.consumedReturning("filled", 1, "A"))).build();
+        assertFalse(BigExecutionRecovery.insufficientRawStock(side, "X", AMOUNT, Map.of("filled", AMOUNT)));
+    }
+
+    @Test
+    void stockRatioMayRequireMixingTwoUnitOutputPatterns() {
+        for (var n : List.of(BigInteger.ONE.shiftLeft(62), BigInteger.TEN.pow(19))) {
+            var a = n.multiply(BigInteger.valueOf(3));
+            for (boolean reverse : List.of(false, true)) {
+                var graph = CraftGraph.<String>builder().stockExact("A", a).stockExact("B", n);
+                var single = List.of(CraftInput.of("A", 2));
+                var pair = List.of(CraftInput.of("A", 1), CraftInput.of("B", 1));
+                graph.pattern("X", 1, reverse ? pair : single);
+                graph.pattern("X", 1, reverse ? single : pair);
+                var stock = Map.of("A", a, "B", n);
+                var result = BigCraftingPlanner.plan(graph.build(), "X", n.shiftLeft(1), stock);
+                assertTrue(result.executable());
+                assertEquals(stock, result.program().required());
+                assertEquals(n.shiftLeft(1), result.program().delta().get("X"));
+            }
+        }
+    }
+
+    @Test
     void repeatedTemplateClosesSeedCycleAndPreservesPhysicalFirings() {
         var fixture = fixture(AMOUNT, true);
         var original = new LinkedHashMap<>(fixture.stock());
@@ -91,8 +209,20 @@ class BigExecutionRecoveryTest {
         assertTrue(result.program().delta().get("target").compareTo(amount) >= 0);
         assertTrue(result.program().required().get("block").compareTo(blocksNeeded) <= 0);
 
-        // One block short must fail closed.
-        var shortStock = Map.of("block", blocksNeeded.subtract(BigInteger.ONE));
+        // Two ingots is a rounded unit quota. Pooling the spare nuggets across batches
+        // can still satisfy this order after removing one block from that estimate.
+        var pooled = Map.of("block", blocksNeeded.subtract(BigInteger.ONE));
+        var pooledBuilder = CraftGraph.<String>builder();
+        for (var p : List.of(b2i, i2b, i2n, n2i, make)) pooledBuilder.pattern(p);
+        pooled.forEach(pooledBuilder::stockExact);
+        var mixed = BigCraftingPlanner.plan(pooledBuilder.build(), "target", amount, pooled);
+        assertTrue(mixed.executable());
+        assertTrue(mixed.program().required().get("block").compareTo(pooled.get("block")) <= 0);
+
+        // The true conservation bound is 17 nuggets per target, 81 nuggets per block.
+        var minimum = amount.multiply(BigInteger.valueOf(17)).add(BigInteger.valueOf(80))
+                .divide(BigInteger.valueOf(81));
+        var shortStock = Map.of("block", minimum.subtract(BigInteger.ONE));
         var shortBuilder = CraftGraph.<String>builder();
         for (var p : List.of(b2i, i2b, i2n, n2i, make)) shortBuilder.pattern(p);
         shortStock.forEach(shortBuilder::stockExact);

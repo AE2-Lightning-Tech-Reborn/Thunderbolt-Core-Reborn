@@ -8,6 +8,7 @@ import java.util.*;
 final class BigExecutionRecovery {
     private static final BigInteger ZERO = BigInteger.ZERO;
     private static final BigInteger ONE = BigInteger.ONE;
+    private static final int[] MIXED_BATCHES = {2, 3, 4, 6, 8, 12, 16, 24, 32};
     private static final int MAX_SEED_ROUTE_KEYS = 256;
     private static final int MAX_TEMPLATE_STEPS = 200_000;
 
@@ -16,6 +17,10 @@ final class BigExecutionRecovery {
     static <K> Optional<BigCraftingPlanner.Result<K>> recover(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
         long started = System.nanoTime();
+        // The same stock bound rules out both single-recipe and mixed templates.
+        boolean mixedRoutes = hasSmallChoice(graph);
+        if (mixedRoutes && insufficientRawStock(graph, target, amount, stock)) return Optional.empty();
+
         var direct = CraftPlannerV2.findExactExecutionTemplate(graph, target, amount, stock)
                 .flatMap(template -> fromTemplate(graph, target, amount, stock, template));
         if (direct.isPresent()) return direct;
@@ -39,7 +44,60 @@ final class BigExecutionRecovery {
             var unitQuota = recoverScaledBatch(graph, target, amount, stock, 1L, false);
             if (unitQuota.isPresent()) return unitQuota;
         }
+        // Output LCM misses stock ratios (e.g. two one-output recipes must alternate).
+        // Bound retries by graph size as well as elapsed time, independently of order magnitude.
+        if (mixedRoutes) {
+            for (int batch : MIXED_BATCHES) {
+                if (batch == inferredBatch) continue;
+                if (System.nanoTime() - started >= 2_000_000_000L
+                        || PlanningCancellation.remainingNanos(100_000_000L) < 100_000_000L) break;
+                var mixed = recoverScaledBatch(graph, target, amount, stock, batch, false);
+                if (mixed.isPresent()) return mixed;
+            }
+        }
         return Optional.empty();
+    }
+
+    /**
+     * Pool the raw inputs of all target recipes as if they were interchangeable. Even a
+     * mixture must pay at least the cheapest raw cost per output. Round only after scaling
+     * to the whole order, since different recipes can supply the last partial batch.
+     */
+    static <K> boolean insufficientRawStock(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
+        // Side outputs can replenish a raw input or supply the target itself.
+        if (graph.hasByproducts()) return false;
+        var counted = new HashSet<K>();
+        BigInteger available = ZERO;
+        BigInteger minimum = null;
+        for (var pattern : graph.patternsFor(target)) {
+            BigInteger raw = ZERO;
+            for (var input : pattern.inputs()) {
+                PlanningCancellation.check();
+                if (input.returned() || !graph.patternsFor(input.key()).isEmpty()) continue;
+                raw = raw.add(input.exactAmount());
+                if (counted.add(input.key())) {
+                    available = available.add(stock.getOrDefault(input.key(), ZERO).max(ZERO));
+                }
+            }
+            if (raw.signum() == 0) return false;
+            var required = amount.multiply(raw).subtract(ONE).divide(pattern.exactOutputAmount()).add(ONE);
+            minimum = minimum == null ? required : minimum.min(required);
+        }
+        return minimum != null && available.compareTo(minimum) < 0;
+    }
+
+    private static <K> boolean hasSmallChoice(CraftGraph<K> graph) {
+        if (graph.outputKeys().size() > 256) return false;
+        int patterns = 0;
+        boolean choice = false;
+        for (var key : graph.outputKeys()) {
+            int count = graph.patternsFor(key).size();
+            if (count > 512 - patterns) return false;
+            patterns += count;
+            choice |= count > 1;
+        }
+        return choice;
     }
 
     static <K> Optional<BigCraftingPlanner.Result<K>> fromTemplate(

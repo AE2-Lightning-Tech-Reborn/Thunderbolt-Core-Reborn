@@ -23,7 +23,7 @@ import java.util.Map;
  * @param itemsProcessed number of items visited by the linear demand pass, or recursive node
  *                       invocations performed by the bounded fallback. Request magnitude does not
  *                       affect this value because every firing count is handled in closed form.
- * @param budgetExhausted {@code true} when a shared work budget or cycle-orientation limit prevented
+ * @param budgetExhausted {@code true} when a shared budget, integer search limit or cycle-orientation cap prevented
  *                       further search. This is an internal search diagnostic, not a separate user
  *                       result. Missing items describe the selected route; even a completed search
  *                       does not prove that every possible route needs those items. Ordinary material
