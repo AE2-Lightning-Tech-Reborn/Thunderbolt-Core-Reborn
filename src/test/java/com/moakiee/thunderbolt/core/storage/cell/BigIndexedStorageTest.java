@@ -33,18 +33,7 @@ class BigIndexedStorageTest extends com.moakiee.thunderbolt.test.MinecraftCompon
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
         }
-        try {
-            appeng.api.stacks.AEKeyTypesInternal.getRegistry();
-        } catch (IllegalStateException ignored) {
-            var registry =
-                    new net.minecraft.core.MappedRegistry<appeng.api.stacks.AEKeyType>(
-                            appeng.api.stacks.AEKeyType.REGISTRY_KEY,
-                            com.mojang.serialization.Lifecycle.stable(),
-                            false);
-            appeng.api.stacks.AEKeyTypesInternal.setRegistry(registry);
-            appeng.api.stacks.AEKeyTypes.register(appeng.api.stacks.AEKeyType.items());
-            appeng.api.stacks.AEKeyTypes.register(appeng.api.stacks.AEKeyType.fluids());
-        }
+        com.moakiee.thunderbolt.ae2.TestKeyRegistry.ensureInitialized();
     }
 
     @Test

@@ -17,6 +17,7 @@ public final class TickProviderDispatchSchedule {
     static final int MAX_PATTERNS = 4_096;
     private final Reference2ObjectLinkedOpenHashMap<IPatternDetails, PatternSchedule> patterns =
             new Reference2ObjectLinkedOpenHashMap<>();
+    BatchDispatchScope scope;
     private long tick = Long.MIN_VALUE;
     private Object serviceIdentity;
     private long providerRevision = Long.MIN_VALUE;
