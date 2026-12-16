@@ -11,6 +11,73 @@ class BigExecutionRecoveryTest {
     private static final BigInteger AMOUNT = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.TWO);
 
     @Test
+    void mixedShortageAndCertifiedInputsAgreeBeforeAndAfterRestocking() {
+        var single = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 2)), null);
+        var pair = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)), null);
+        for (var n : List.of(BigInteger.valueOf(100), BigInteger.TEN.pow(19))) {
+            var amount = n.shiftLeft(1);
+            var a = n.multiply(BigInteger.valueOf(3));
+            var stock = Map.of("A", a.subtract(BigInteger.ONE), "B", n);
+            var required = Map.of("A", a, "B", n);
+            for (boolean reverse : List.of(false, true)) {
+                var graph = CraftGraph.<String>builder().stockExact("A", stock.get("A")).stockExact("B", n)
+                        .pattern(reverse ? pair : single).pattern(reverse ? single : pair).build();
+                var plan = BigCraftingPlanner.plan(graph, "X", amount, stock);
+                assertTrue(plan.verified());
+                assertFalse(plan.executable());
+                assertEquals(Map.of("A", BigInteger.ONE), plan.missing());
+                assertEquals(plan.missing(), plan.diagnostic().missing());
+                assertEquals(stock, plan.diagnostic().usedStock());
+                assertEquals(Map.of(single, n, pair, n), plan.diagnostic().firings());
+                assertEquals(Map.of("A", a, "B", n, "X", amount), plan.diagnostic().grossDemand());
+                assertEquals(required, plan.program().required());
+                assertEquals(amount, plan.program().delta().get("X"));
+                var refilled = BigCraftingPlanner.plan(graph.withAdditionalStock(Map.of("A", 1L)),
+                        "X", amount, required);
+                assertTrue(refilled.executable());
+                assertEquals(required, refilled.program().required());
+            }
+        }
+    }
+
+    @Test
+    void exchangesWholeBatchesAcrossThreeRoutes() {
+        var graph = CraftGraph.<String>builder().stock("A", 36).stock("B", 11)
+                .pattern("X", 2, List.of(CraftInput.of("A", 4)))
+                .pattern("X", 3, List.of(CraftInput.of("A", 3), CraftInput.of("B", 3)))
+                .pattern("X", 1, List.of(CraftInput.of("C", 4))).build();
+        var plan = BigCraftingPlanner.plan(graph, "X", BigInteger.valueOf(24),
+                Map.of("A", BigInteger.valueOf(36), "B", BigInteger.valueOf(11)));
+        assertEquals(Map.of("B", BigInteger.ONE), plan.missing());
+        assertEquals(Map.of("A", BigInteger.valueOf(36), "B", BigInteger.valueOf(12)), plan.program().required());
+        assertEquals(BigInteger.valueOf(24), plan.program().delta().get("X"));
+    }
+
+    @Test
+    void twoRawRecipesMatchExhaustiveMinimumShortage() {
+        var random = new Random(72461);
+        for (int trial = 0; trial < 300; trial++) {
+            int amount = 1 + random.nextInt(30);
+            int a = random.nextInt(60), b = random.nextInt(60);
+            int x = 1 + random.nextInt(5), y = 1 + random.nextInt(5);
+            var graph = CraftGraph.<String>builder().stock("A", a).stock("B", b)
+                    .pattern("X", 1, List.of(CraftInput.of("A", x), CraftInput.of("A", 1)))
+                    .pattern("X", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", y))).build();
+            int minimum = Integer.MAX_VALUE;
+            for (int i = 0; i <= amount; i++) {
+                int missingA = Math.max(0, amount + x * i - a);
+                int missingB = Math.max(0, y * (amount - i) - b);
+                minimum = Math.min(minimum, missingA + missingB);
+            }
+            var plan = BigCraftingPlanner.plan(graph, "X", BigInteger.valueOf(amount),
+                    Map.of("A", BigInteger.valueOf(a), "B", BigInteger.valueOf(b)));
+            assertTrue(plan.verified());
+            assertEquals(minimum, plan.missing().values().stream().mapToInt(BigInteger::intValueExact).sum(),
+                    "trial " + trial);
+        }
+    }
+
+    @Test
     void mixedOrderSkipsRetriesOnlyBelowTheExactRawStockBound() {
         var n = BigInteger.TEN.pow(19);
         var amount = n.shiftLeft(1);

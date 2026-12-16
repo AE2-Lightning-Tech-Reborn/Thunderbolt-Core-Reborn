@@ -17,6 +17,10 @@ final class BigExecutionRecovery {
     static <K> Optional<BigCraftingPlanner.Result<K>> recover(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
         long started = System.nanoTime();
+        // The same stock bound rules out both single-recipe and mixed templates.
+        boolean mixedRoutes = hasSmallChoice(graph);
+        if (mixedRoutes && insufficientRawStock(graph, target, amount, stock)) return Optional.empty();
+
         var direct = CraftPlannerV2.findExactExecutionTemplate(graph, target, amount, stock)
                 .flatMap(template -> fromTemplate(graph, target, amount, stock, template));
         if (direct.isPresent()) return direct;
@@ -42,7 +46,7 @@ final class BigExecutionRecovery {
         }
         // Output LCM misses stock ratios (e.g. two one-output recipes must alternate).
         // Bound retries by graph size as well as elapsed time, independently of order magnitude.
-        if (hasSmallChoice(graph) && !insufficientRawStock(graph, target, amount, stock)) {
+        if (mixedRoutes) {
             for (int batch : MIXED_BATCHES) {
                 if (batch == inferredBatch) continue;
                 if (System.nanoTime() - started >= 2_000_000_000L
