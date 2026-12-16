@@ -4,11 +4,12 @@ import static com.moakiee.thunderbolt.core.crafting.planner.LazyDiagnosticUnitCo
 import static com.moakiee.thunderbolt.core.crafting.planner.PlanSelection.betterPlan;
 import static com.moakiee.thunderbolt.core.crafting.planner.PlannerGraphHelpers.shortestInputDistances;
 import static com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.lookupId;
+import static com.moakiee.thunderbolt.core.crafting.planner.RouteCapacity.hasSelfReturnedSeed;
+import static com.moakiee.thunderbolt.core.crafting.planner.RouteCapacity.isSelfReturnedSeed;
 
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 import com.moakiee.thunderbolt.core.crafting.planner.LowWidthPartition.LowWidthComponent;
 import com.moakiee.thunderbolt.core.crafting.planner.LowWidthSolver.LowWidthSolve;
-import com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.IndexedLongMap;
 import com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.LazyCapacityOrderMap;
 import com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.RecursiveIndex;
 import com.moakiee.thunderbolt.core.crafting.planner.feedback.ConservativeFeedbackAnalysis;
@@ -478,7 +479,7 @@ public final class CraftPlannerV2<K> {
     private Map<K, Integer> orderItemToId;
     private boolean orderItemToIdPrimitive;
     private List<CraftPattern<K>>[] orderPatternsById;
-    private long[] capacityById;
+    private RouteCapacity<K> routeCapacity;
     private List<CraftPattern<K>>[] capacityOrderById;
     /**
      * Capacity is immutable after the DAG pass. Keep both the score and the stable order so fallback
@@ -1542,7 +1543,6 @@ public final class CraftPlannerV2<K> {
         }
         indexLinearContainerBootstrapReserves();
         indexSeedOrderedDependencyCone(order);
-        this.capacity = capacityFromOrder(order, items.size());
         ByproductSchedule<K> compiledByproductSchedule = lowWidthByproductSchedule(order);
         PreparedGraph<K> compiled = snapshotPreparedGraph(order, items, compiledByproductSchedule);
         diagnostics.recordCompilation(compiled, System.nanoTime() - compileStarted);
@@ -2167,14 +2167,15 @@ public final class CraftPlannerV2<K> {
             patternsByOutput.replaceAll((key, value) -> List.copyOf(value));
         }
         patternsByOutput = java.util.Collections.unmodifiableMap(patternsByOutput);
-        if (!(capacity instanceof IndexedLongMap<?>)) {
-            capacity = java.util.Collections.unmodifiableMap(capacity);
-        }
 
         var frozenSuppressed = snapshotPatternValues(suppressedPositiveFeedbackOutputs, Set::copyOf);
         var frozenContainerReserves = snapshotPatternValues(linearContainerBootstrapReserves, Map::copyOf);
         var frozenBootstraps = snapshotPatternValues(feedbackSeedBootstraps, List::copyOf);
         var frozenConverters = snapshotPatternValues(feedbackSeedConverters, List::copyOf);
+
+        routeCapacity = new RouteCapacity<>(graph, order, patternsByOutput, orderItems,
+                orderItemToId, orderItemToIdPrimitive, orderPatternsById, frozenBootstraps);
+        capacity = routeCapacity.capacity;
 
         // These structural tables are published read-only when compilation finishes. Capacity
         // scores may gain a memo entry later, but depend only on this fixed graph/capacity snapshot;
@@ -2186,7 +2187,7 @@ public final class CraftPlannerV2<K> {
         boolean denseOrderPatterns = orderPatternsById != null
                 && orderItemToId != null
                 && orderItems != null
-                && capacityById != null
+                && routeCapacity.values != null
                 && patternsByOutput.size() <= orderPatternsById.length;
         if (denseOrderPatterns && patternsByOutput.size() == orderPatternsById.length) {
             for (int i = 0, len = orderPatternsById.length; i < len; i++) {
@@ -2207,8 +2208,7 @@ public final class CraftPlannerV2<K> {
         if (denseOrderPatterns) {
             List<CraftPattern<K>>[] capOrderByIdArr = (List<CraftPattern<K>>[]) new List<?>[orderPatternsById.length];
             LazyCapacityOrderMap<K> lazyMap = new LazyCapacityOrderMap<>(
-                    graph, orderItems, orderItemToId, orderItemToIdPrimitive, orderPatternsById,
-                    capacityById, capacity, frozenBootstraps, capOrderByIdArr, contended);
+                    routeCapacity, capOrderByIdArr, contended);
             this.capacityOrderById = capOrderByIdArr;
             this.capacityOrderByOutput = lazyMap;
         } else {
@@ -2225,7 +2225,7 @@ public final class CraftPlannerV2<K> {
                 orderItemToId,
                 orderItemToIdPrimitive,
                 orderPatternsById,
-                capacityById,
+                routeCapacity,
                 capacityOrderById,
                 uncutPositiveFeedbackOutputs,
                 frozenSuppressed,
@@ -2237,7 +2237,6 @@ public final class CraftPlannerV2<K> {
                 requiresSeedOrderedPlanning,
                 hasSelfReturnedSeeds,
                 Set.copyOf(seedOrderedDependencyCone),
-                capacity,
                 capacityScoreByPattern,
                 capacityOrderByOutput,
                 byproductSchedule,
@@ -2263,7 +2262,7 @@ public final class CraftPlannerV2<K> {
         orderItemToId = prepared.itemToId;
         orderItemToIdPrimitive = prepared.itemToIdPrimitive;
         orderPatternsById = prepared.patternsById;
-        capacityById = prepared.capacityById;
+        routeCapacity = prepared.routeCapacity;
         capacityOrderById = prepared.capacityOrderById;
         uncutPositiveFeedbackOutputs = prepared.uncutPositiveFeedbackOutputs;
         suppressedPositiveFeedbackOutputs.putAll(prepared.suppressedPositiveFeedbackOutputs);
@@ -3303,187 +3302,6 @@ public final class CraftPlannerV2<K> {
         return loopInput;
     }
 
-    /** cap[X] = stock + max recipe-producible (reverse-topo, byproducts ignored = optimistic upper bound). */
-    private Map<K, Long> capacityFromOrder(List<K> order, int sizeHint) {
-        int n = order.size();
-        Map<K, Integer> idMap = orderItemToId;
-        boolean primitive = orderItemToIdPrimitive;
-        List<CraftPattern<K>>[] byId = orderPatternsById;
-        if (idMap != null && byId != null && byId.length == n && orderItems != null) {
-            long[] capArr = new long[n];
-            if (!feedbackSeedBootstraps.isEmpty()) {
-                Arrays.fill(capArr, -1L);
-            }
-            IndexedLongMap<K> cap = new IndexedLongMap<>(orderItems, idMap, primitive, capArr);
-            for (int i = n - 1; i >= 0; i--) {
-                PlanningCancellation.check();
-                @SuppressWarnings("unchecked")
-                K x = (K) orderItems[i];
-                long best = 0L;
-                List<CraftPattern<K>> patterns = byId[i];
-                for (int pIndex = 0, pLen = patterns.size(); pIndex < pLen; pIndex++) {
-                    CraftPattern<K> p = patterns.get(pIndex);
-                    best = Math.max(best, producibleViaIndexed(p, capArr, idMap, primitive, cap, null));
-                    if (Sat.isSaturated(best)) {
-                        break;
-                    }
-                }
-                capArr[i] = Sat.add(graph.stock(x), best);
-            }
-            this.capacityById = capArr;
-            return cap;
-        }
-        Map<K, Long> cap = HashMap.newHashMap(Math.max(n, sizeHint));
-        for (int i = n - 1; i >= 0; i--) {
-            PlanningCancellation.check();
-            K x = order.get(i);
-            long best = 0;
-            List<CraftPattern<K>> patterns = patternsByOutput.getOrDefault(x, List.of());
-            for (int pIndex = 0; pIndex < patterns.size(); pIndex++) {
-                CraftPattern<K> p = patterns.get(pIndex);
-                best = Math.max(best, producibleVia(p, cap));
-                if (Sat.isSaturated(best)) {
-                    break;
-                }
-            }
-            cap.put(x, Sat.add(graph.stock(x), best));
-        }
-        return cap;
-    }
-
-    private long producibleViaIndexed(
-            CraftPattern<K> p,
-            long[] capArr,
-            Map<K, Integer> idMap,
-            boolean primitiveIds,
-            Map<K, Long> cap,
-            Map<CraftPattern<K>, Long> memo) {
-        return producibleViaIndexedStatic(
-                p, graph, capArr, idMap, primitiveIds, cap, orderPatternsById, patternsByOutput,
-                feedbackSeedBootstraps, memo);
-    }
-
-    static <K> long producibleViaIndexedStatic(
-            CraftPattern<K> p,
-            CraftGraph<K> graph,
-            long[] capArr,
-            Map<K, Integer> idMap,
-            boolean primitiveIds,
-            Map<K, Long> cap,
-            List<CraftPattern<K>>[] patternsById,
-            Map<K, List<CraftPattern<K>>> patternsByOutput,
-            Map<CraftPattern<K>, List<FeedbackSeedBootstrap<K>>> bootstrapsByPattern,
-            Map<CraftPattern<K>, Long> memo) {
-        if (memo != null) {
-            Long cached = memo.get(p);
-            if (cached != null) {
-                return cached;
-            }
-        }
-        long bound = Sat.SAT;
-        boolean hasStateful = p.hasStatefulInputs();
-        boolean feedbackSeedsBootstrappable = hasStateful
-                && canBootstrapAllFeedbackSeedsStatic(graph, bootstrapsByPattern, p, cap);
-        List<CraftInput<K>> inputs = p.inputs();
-        for (int slot = 0, sLen = inputs.size(); slot < sLen; slot++) {
-            CraftInput<K> in = inputs.get(slot);
-            long c;
-            if (hasStateful && in.reusableStockSource() != null) {
-                int inId = lookupId(idMap, primitiveIds, in.key());
-                long capVal = inId < 0 ? 0L : Math.max(0L, capArr[inId]);
-                c = Sat.add(graph.reusableStock(in.reusableStockSource(), in.key()), capVal);
-                if (feedbackSeedsBootstrappable
-                        && feedbackSeedBootstrapStatic(graph, bootstrapsByPattern, p, in, cap) != null) {
-                    c = Math.max(c, in.amount());
-                }
-            } else if (hasStateful && isSelfReturnedSeed(p, in)) {
-                c = graph.stock(in.key());
-                int inId = lookupId(idMap, primitiveIds, in.key());
-                List<CraftPattern<K>> alternatives = inId >= 0
-                        ? patternsById[inId]
-                        : (patternsByOutput != null ? patternsByOutput.getOrDefault(in.key(), List.of()) : List.of());
-                for (int a = 0, aLen = alternatives.size(); a < aLen; a++) {
-                    CraftPattern<K> alternative = alternatives.get(a);
-                    if (alternative == p || hasSelfReturnedSeed(alternative)) continue;
-                    c = Sat.add(c, producibleViaIndexedStatic(
-                            alternative, graph, capArr, idMap, primitiveIds, cap, patternsById, patternsByOutput,
-                            bootstrapsByPattern, memo));
-                    if (c >= in.amount()) break;
-                }
-            } else {
-                int inId = lookupId(idMap, primitiveIds, in.key());
-                c = inId < 0 ? 0L : Math.max(0L, capArr[inId]);
-            }
-            bound = Math.min(bound, in.firingsFrom(c));
-            if (bound == 0) {
-                if (memo != null) {
-                    memo.put(p, 0L);
-                }
-                return 0;
-            }
-        }
-        long result = Sat.mul(bound, p.outputAmount());
-        if (memo != null) {
-            memo.put(p, result);
-        }
-        return result;
-    }
-
-    private long producibleVia(CraftPattern<K> p, Map<K, Long> cap) {
-        return producibleVia(p, cap, null);
-    }
-
-    private long producibleVia(
-            CraftPattern<K> p,
-            Map<K, Long> cap,
-            Map<CraftPattern<K>, Long> memo) {
-        if (memo != null) {
-            Long cached = memo.get(p);
-            if (cached != null) {
-                return cached;
-            }
-        }
-        long bound = Sat.SAT;
-        boolean feedbackSeedsBootstrappable = canBootstrapAllFeedbackSeeds(p, cap);
-        List<CraftInput<K>> inputs = p.inputs();
-        for (int slot = 0; slot < inputs.size(); slot++) {
-            CraftInput<K> in = inputs.get(slot);
-            long c;
-            if (in.reusableStockSource() != null) {
-                c = Sat.add(
-                        graph.reusableStock(in.reusableStockSource(), in.key()),
-                        cap.getOrDefault(in.key(), 0L));
-                if (feedbackSeedsBootstrappable
-                        && feedbackSeedBootstrap(p, in, cap) != null) {
-                    // One physical output-state token can be converted into the reusable seed. Once
-                    // that seed exists it supports every firing, exactly like a host-owned catalyst.
-                    c = Math.max(c, in.amount());
-                }
-            } else if (isSelfReturnedSeed(p, in)) {
-                c = graph.stock(in.key());
-                for (CraftPattern<K> alternative : patternsByOutput.getOrDefault(in.key(), List.of())) {
-                    if (alternative == p || hasSelfReturnedSeed(alternative)) continue;
-                    c = Sat.add(c, producibleVia(alternative, cap, memo));
-                    if (c >= in.amount()) break;
-                }
-            } else {
-                c = cap.getOrDefault(in.key(), 0L);
-            }
-            bound = Math.min(bound, in.firingsFrom(c)); // finite-use tools bound by uses·units
-            if (bound == 0) {
-                if (memo != null) {
-                    memo.put(p, 0L);
-                }
-                return 0;
-            }
-        }
-        long result = Sat.mul(bound, p.outputAmount());
-        if (memo != null) {
-            memo.put(p, result);
-        }
-        return result;
-    }
-
     @SuppressWarnings("unchecked")
     private void indexCapacityOrder() {
         capacityScoreByPattern.clear();
@@ -3500,7 +3318,7 @@ public final class CraftPlannerV2<K> {
                 }
                 for (int p = 0, pLen = ps.size(); p < pLen; p++) capacityScore(ps.get(p));
                 List<CraftPattern<K>> ordered = List.copyOf(groupedCapacityOrder(
-                        ps, this::capacityScore, this::preexistingStockCapacity));
+                        ps, this::capacityScore, routeCapacity::fromStock));
                 capOrderByIdArr[i] = ordered;
                 orders.put((K) orderItems[i], ordered);
             }
@@ -3517,38 +3335,14 @@ public final class CraftPlannerV2<K> {
             List<CraftPattern<K>> ordered = entry.getValue();
             for (int p = 0; p < ordered.size(); p++) capacityScore(ordered.get(p));
             ordered = groupedCapacityOrder(
-                    ordered, this::capacityScore, this::preexistingStockCapacity);
+                    ordered, this::capacityScore, routeCapacity::fromStock);
             orders.put(entry.getKey(), List.copyOf(ordered));
         }
         capacityOrderByOutput = java.util.Collections.unmodifiableMap(orders);
     }
 
     private long capacityScore(CraftPattern<K> pattern) {
-        Long cached = capacityScoreByPattern.get(pattern);
-        if (cached != null) {
-            return cached;
-        }
-        if (capacityById != null && orderItemToId != null) {
-            return producibleViaIndexed(pattern, capacityById, orderItemToId, orderItemToIdPrimitive,
-                    capacity, capacityScoreByPattern);
-        }
-        return producibleVia(pattern, capacity, capacityScoreByPattern);
-    }
-
-    /** Capacity supplied directly by the immutable inventory snapshot. */
-    private long preexistingStockCapacity(CraftPattern<K> pattern) {
-        return preexistingStockCapacityStatic(graph, pattern);
-    }
-
-    static <K> long preexistingStockCapacityStatic(CraftGraph<K> graph, CraftPattern<K> pattern) {
-        long bound = Sat.SAT;
-        List<CraftInput<K>> inputs = pattern.inputs();
-        for (int slot = 0, sLen = inputs.size(); slot < sLen; slot++) {
-            CraftInput<K> input = inputs.get(slot);
-            bound = Math.min(bound, input.firingsFrom(graph.stock(input.key())));
-            if (bound == 0) return 0L;
-        }
-        return Sat.mul(bound, pattern.outputAmount());
+        return routeCapacity.score(pattern, capacityScoreByPattern);
     }
 
     private void indexDirectRawConsumables() {
@@ -3572,44 +3366,6 @@ public final class CraftPlannerV2<K> {
         return capacityOrderByOutput.getOrDefault(
                 key, patternsByOutput.getOrDefault(key, List.of()));
     }
-
-    private boolean canBootstrapAllFeedbackSeeds(
-            CraftPattern<K> pattern, Map<K, Long> materialCapacity) {
-        return canBootstrapAllFeedbackSeedsStatic(graph, feedbackSeedBootstraps, pattern, materialCapacity);
-    }
-
-    private static <K> boolean canBootstrapAllFeedbackSeedsStatic(
-            CraftGraph<K> graph,
-            Map<CraftPattern<K>, List<FeedbackSeedBootstrap<K>>> bootstrapsByPattern,
-            CraftPattern<K> pattern,
-            Map<K, Long> materialCapacity) {
-        List<FeedbackSeedBootstrap<K>> bootstraps = bootstrapsByPattern.get(pattern);
-        if (bootstraps == null || bootstraps.isEmpty()) return false;
-        long requiredOutput = 0L;
-        long availableOutput = graph.stock(pattern.output());
-        Set<Object> countedStorageScopes = new HashSet<>();
-        boolean foundSeed = false;
-        for (CraftInput<K> seed : pattern.inputs()) {
-            FeedbackSeedBootstrap<K> bootstrap =
-                    feedbackSeedBootstrapStatic(graph, bootstrapsByPattern, pattern, seed, materialCapacity);
-            if (bootstrap == null) continue;
-            foundSeed = true;
-            long hostAvailable = graph.reusableStock(seed.reusableStockSource(), seed.key());
-            long seedShortfall = Math.max(0L, seed.amount() - hostAvailable);
-            if (feedbackBootstrapSeedCapacityStatic(graph, bootstrap, materialCapacity) < seedShortfall) {
-                return false;
-            }
-            requiredOutput = Sat.add(
-                    requiredOutput, bootstrap.outputUnitsFor(seedShortfall));
-            Object storageScope = seed.reusableStockSource().storageScope();
-            if (countedStorageScopes.add(storageScope)) {
-                availableOutput = Sat.add(
-                        availableOutput, graph.reusableStock(storageScope, pattern.output()));
-            }
-        }
-        return foundSeed && availableOutput >= requiredOutput;
-    }
-
 
     private CraftPlan<K> tryUnitBatchRecovery(List<K> order, K target, long amount) {
         var session = planningSession;
@@ -5245,88 +5001,13 @@ public final class CraftPlannerV2<K> {
     private record BorrowedReusableSeed(long amount, long pinnedExactAmount) {
     }
 
-    private static <K> boolean isSelfReturnedSeed(CraftPattern<K> pattern, CraftInput<K> input) {
-        return input.returned()
-                && input.uses() == CraftInput.INFINITE_USES
-                && pattern.output().equals(input.key());
-    }
-
     private boolean isFeedbackSeed(CraftPattern<K> pattern, CraftInput<K> input) {
         return feedbackSeedBootstrap(pattern, input) != null;
     }
 
     private FeedbackSeedBootstrap<K> feedbackSeedBootstrap(
             CraftPattern<K> pattern, CraftInput<K> input) {
-        return feedbackSeedBootstrap(pattern, input, capacity);
-    }
-
-    private FeedbackSeedBootstrap<K> feedbackSeedBootstrap(
-            CraftPattern<K> pattern,
-            CraftInput<K> input,
-            Map<K, Long> materialCapacity) {
-        return feedbackSeedBootstrapStatic(graph, feedbackSeedBootstraps, pattern, input, materialCapacity);
-    }
-
-    private static <K> FeedbackSeedBootstrap<K> feedbackSeedBootstrapStatic(
-            CraftGraph<K> graph,
-            Map<CraftPattern<K>, List<FeedbackSeedBootstrap<K>>> bootstrapsByPattern,
-            CraftPattern<K> pattern,
-            CraftInput<K> input,
-            Map<K, Long> materialCapacity) {
-        FeedbackSeedBootstrap<K> best = null;
-        long bestCapacity = -1L;
-        long bestStateCost = Long.MAX_VALUE;
-        List<FeedbackSeedBootstrap<K>> bootstraps = bootstrapsByPattern.get(pattern);
-        if (bootstraps == null) return null;
-        for (int i = 0; i < bootstraps.size(); i++) {
-            FeedbackSeedBootstrap<K> bootstrap = bootstraps.get(i);
-            if (bootstrap.seedInput() != input) continue;
-            long candidateCapacity =
-                    feedbackBootstrapSeedCapacityStatic(graph, bootstrap, materialCapacity);
-            long candidateStateCost = bootstrap.outputUnitsFor(input.amount());
-            if (best == null
-                    || candidateCapacity > bestCapacity
-                    || (candidateCapacity == bestCapacity
-                    && candidateStateCost < bestStateCost)) {
-                best = bootstrap;
-                bestCapacity = candidateCapacity;
-                bestStateCost = candidateStateCost;
-            }
-        }
-        return best;
-    }
-
-    /**
-     * Seed output supported by a converter's non-loop inputs. The loop-state input is reserved
-     * separately, so including it here would make the feedback edge prove its own capacity.
-     */
-    private long feedbackBootstrapSeedCapacity(
-            FeedbackSeedBootstrap<K> bootstrap, Map<K, Long> materialCapacity) {
-        return feedbackBootstrapSeedCapacityStatic(graph, bootstrap, materialCapacity);
-    }
-
-    private static <K> long feedbackBootstrapSeedCapacityStatic(
-            CraftGraph<K> graph, FeedbackSeedBootstrap<K> bootstrap, Map<K, Long> materialCapacity) {
-        CraftInput<K> seed = bootstrap.seedInput();
-        long availableLoopState = graph.stock(bootstrap.loopPattern().output());
-        if (seed.reusableStockSource() != null) {
-            availableLoopState = Sat.add(
-                    availableLoopState,
-                    graph.reusableStock(
-                            seed.reusableStockSource().storageScope(),
-                            bootstrap.loopPattern().output()));
-        }
-        long firings = bootstrap.converterInput().firingsFrom(availableLoopState);
-        for (CraftInput<K> auxiliary : bootstrap.converter().inputs()) {
-            if (auxiliary == bootstrap.converterInput()) continue;
-            long available = materialCapacity == null
-                    ? graph.stock(auxiliary.key())
-                    : materialCapacity.getOrDefault(
-                            auxiliary.key(), graph.stock(auxiliary.key()));
-            firings = Math.min(firings, auxiliary.firingsFrom(available));
-            if (firings == 0) return 0L;
-        }
-        return Sat.mul(firings, bootstrap.converter().outputAmount());
+        return RouteCapacity.bestBootstrap(graph, feedbackSeedBootstraps, pattern, input, capacity);
     }
 
     private boolean isFeedbackConverterInput(CraftPattern<K> pattern, CraftInput<K> input) {
@@ -5335,14 +5016,6 @@ public final class CraftPlannerV2<K> {
         for (int i = 0; i < converters.size(); i++) {
             FeedbackSeedBootstrap<K> bootstrap = converters.get(i);
             if (bootstrap.converterInput() == input) return true;
-        }
-        return false;
-    }
-
-    static <K> boolean hasSelfReturnedSeed(CraftPattern<K> pattern) {
-        var inputs = pattern.inputs();
-        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
-            if (isSelfReturnedSeed(pattern, inputs.get(s))) return true;
         }
         return false;
     }
