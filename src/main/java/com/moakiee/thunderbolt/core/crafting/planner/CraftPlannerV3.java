@@ -81,6 +81,27 @@ final class CraftPlannerV3 {
         private long maximum;
         private long upper = Long.MAX_VALUE;
         private CraftPlan<K> planned;
+        private long lastDagAmount;
+        private CraftPlan<K> lastDagPlan;
+
+        /** The game adapter consumes the plan directly. A DAG needs neither search budgets nor diagnostics. */
+        CraftPlan<K> gamePlan(CraftGraph<K> graph, K target, long amount) {
+            cache.reachableWork(graph, target);
+            if (cache.ordinaryDag() != null && graph.seedOnlyKeys().isEmpty()) {
+                if (amount == lastDagAmount && lastDagPlan != null) return lastDagPlan;
+                var plan = OrdinaryDagPlanner.tryPlan(graph, target, amount, cache.ordinaryDag());
+                if (plan != null) {
+                    lastDagAmount = amount;
+                    lastDagPlan = plan;
+                    return plan;
+                }
+            } else if (cache.scannedPatterns() > 0 && graph.ordinaryStock(target) == 0
+                    && graph.seedOnlyKeys().isEmpty() && !graph.hasHostFeedbackSeeds()) {
+                var direct = V3StockInputs.tryPlan(graph, target, amount);
+                if (direct != null) return direct;
+            }
+            return solve(graph, target, amount, this).planning().plan();
+        }
 
         void preparePartial(long amount) {
             if (requested != 0 && requested != amount) throw new IllegalArgumentException("request changed");

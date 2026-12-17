@@ -255,7 +255,9 @@ public final class FastCraftingPlanner {
         private CraftPlannerV2.PlanningSession<AEKey> plannerSession;
         @Nullable
         private final CraftPlannerV3.Session<AEKey> v3Session;
-        private final CpSatRankedFlowSolver.PlanningSession cpSatSession = new CpSatRankedFlowSolver.PlanningSession();
+        private final CpSatRankedFlowSolver.PlanningSession cpSatSession;
+        private ExactCraftPlan<AEKey> exactPreview;
+        private long exactAmount;
 
         public CalculationSession() {
             this(SolverKind.V2, false);
@@ -265,6 +267,7 @@ public final class FastCraftingPlanner {
             this.solverKind = solverKind;
             this.requireNative = requireNative;
             this.v3Session = solverKind == SolverKind.V3 ? new CraftPlannerV3.Session<>() : null;
+            this.cpSatSession = solverKind == SolverKind.CP_SAT ? new CpSatRankedFlowSolver.PlanningSession() : null;
         }
 
         static CalculationSession v3() {
@@ -420,7 +423,7 @@ public final class FastCraftingPlanner {
                 }
                 plan = solved.plan();
             } else if (session.v3Session != null) {
-                plan = CraftPlannerV3.solve(compiled.graph, output, amount, session.v3Session).planning().plan();
+                plan = session.v3Session.gamePlan(compiled.graph, output, amount);
             } else {
                 PlanningResult<AEKey> planning = CraftPlannerV2.planDetailed(
                         compiled.graph, output, amount,
@@ -431,7 +434,7 @@ public final class FastCraftingPlanner {
                 return FastAttempt.decline();
             }
             boolean needsExact = ExactPlanPreview.needsExact(plan);
-            plan = IdOnlyInputGroups.project(plan);
+            plan = projectInputs(plan, session.usesV3(), compiled.graph.hasTagConversions());
             boolean alternativeSources = (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0;
             boolean fuzzyInputs = (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0;
             if (exactPreview && needsExact) {
@@ -444,10 +447,17 @@ public final class FastCraftingPlanner {
             }
         }
         if (exactPreview && bytes == Long.MAX_VALUE) {
-            var exact = CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
-                    BigInteger.valueOf(amount), session.v2OrExactSession(), compiled.emittable);
+            var exact = session.exactPreview;
+            if (exact == null || amount != session.exactAmount) {
+                exact = IdOnlyInputGroups.project(CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
+                        BigInteger.valueOf(amount), session.v2OrExactSession(), compiled.emittable));
+                if (session.usesV3()) {
+                    session.exactPreview = exact;
+                    session.exactAmount = amount;
+                }
+            }
             return FastAttempt.handled(ExactPlanPreview.create(output, amount, multi,
-                    IdOnlyInputGroups.project(exact), compiled.durability, compiled.emittable,
+                    exact, compiled.durability, compiled.emittable,
                     key -> usableStock(snapshot, key, reservedStock)), Map.of());
         }
         // Emittable shortfalls are supplied by emitters, not crafted, so they don't make a plan
@@ -462,7 +472,8 @@ public final class FastCraftingPlanner {
         // A single flexible input can compete with a fixed slot in a later pattern.
         // Reserving strict slots within one operation cannot protect that later demand.
         if (session.usesV3() && !missing && (compiled.pathFlags & (FUZZY_INPUT_SLOTS | SLOT_REPLAY)) != 0
-                && compiled.durability.isEmpty() && plan.usedReusableStock().isEmpty()) {
+                && compiled.durability.isEmpty() && plan.usedReusableStock().isEmpty()
+                && !NativeSlotReplay.independentStock(converted, level)) {
             var checked = NativeSlotReplay.reconcile(plan, converted, level,
                     key -> usableStock(snapshot, key, reservedStock), session.requireNative);
             if (checked == null) {
@@ -494,6 +505,10 @@ public final class FastCraftingPlanner {
             return FastAttempt.infeasible(converted, plan.usedReusableStock());
         }
         return FastAttempt.handled(converted, plan.usedReusableStock());
+    }
+
+    static CraftPlan<AEKey> projectInputs(CraftPlan<AEKey> plan, boolean v3, boolean hasTags) {
+        return v3 && !hasTags ? plan : IdOnlyInputGroups.project(plan);
     }
 
     private static CompiledGraph compileGraph(
@@ -830,6 +845,10 @@ public final class FastCraftingPlanner {
                 boolean craftingPattern = isCraftingPattern(providerDetails);
                 var forced = forcedInputs != null && NativeSlotDependencies.ordinaryPattern(details)
                         ? NativeForcedInputs.forPlanning(inputs, level, snapshot, primaryIdentityCraftables) : null;
+                // Keep strict processing inputs flat until a slot actually needs alternatives.
+                boolean simple = mixedTagUnits && !craftingPattern && overloadView == null
+                        && conservativeDurabilityItems.isEmpty() && linkOwner.isEmpty() && outputScale == 1;
+                List<CraftInput<AEKey>> direct = simple ? new ArrayList<>(inputs.length) : null;
                 List<List<SlotChoice>> slotOptions = new ArrayList<>(inputs.length);
                 List<RequirementMode> slotRequirementModes = new ArrayList<>(inputs.length);
                 int firstDeferredSlot = -1;
@@ -872,11 +891,27 @@ public final class FastCraftingPlanner {
                     boolean sameIdClosure = overloadView != null
                             && overloadView.acceptsSameIdVariants(slot);
                     List<GenericStack> templates = inputTemplates(
-                            in, snapshot, primaryIdentityCraftables, level, exportBudget, pathFlags);
+                            in, snapshot, primaryIdentityCraftables, level, exportBudget, pathFlags, mixedTagUnits);
                     templates = addConservativeDurabilityTemplates(
                             in, templates, craftingService, snapshot, level,
                             conservativeDurabilityItems, exportBudget);
                     if (templates.size() > 1) pathFlags[0] |= SLOT_REPLAY;
+                    if (direct != null) {
+                        if (templates.size() == 1 && in.getRemainingKey(templates.getFirst().what()) == null) {
+                            exportBudget.consume();
+                            var template = templates.getFirst();
+                            itemUnitKeys.add(template.what());
+                            var input = CraftInput.of(template.what(), template.amount());
+                            long multiplier = Math.max(1, in.getMultiplier());
+                            direct.add(multiplier == 1 && input.amount() <= Sat.SAT ? input : input.scaled(multiplier));
+                            continue;
+                        }
+                        for (var input : direct) {
+                            slotOptions.add(List.of(new SlotChoice(List.of(input))));
+                            slotRequirementModes.add(RequirementMode.STRICT);
+                        }
+                        direct = null;
+                    }
                     if (forced != null && forced.get(slot) && templates.size() > 1
                             && templates.getFirst().equals(in.getPossibleInputs()[0])) {
                         templates = List.of(templates.getFirst());
@@ -1035,6 +1070,16 @@ public final class FastCraftingPlanner {
                 if (patternUnsatisfiable) {
                     continue; // skip this recipe; if nothing else makes `key` it surfaces as missing
                 }
+                if (direct != null) {
+                    exportBudget.consume();
+                    for (var input : direct) {
+                        requirementModes.require(input.key(), RequirementMode.STRICT);
+                        if (seen.add(input.key())) queue.add(input.key());
+                    }
+                    builder.pattern(new CraftPattern<>(key, primary.amount(), direct, byproducts, details));
+                    registeredForKey++;
+                    continue;
+                }
                 if (firstDeferredSlot >= 0) {
                     if (extraDeferredTagSlots == null && combos <= 1) {
                         List<SlotChoice> choices = expandSlotChoices(firstDeferredOpts, 1L, availability);
@@ -1142,9 +1187,32 @@ public final class FastCraftingPlanner {
             PrimaryIdentityCraftables craftableIndex,
             Level level,
             GraphExportBudget exportBudget,
-            int[] pathFlags) {
+            int[] pathFlags, boolean compact) {
         GenericStack[] possible = in.getPossibleInputs();
         if (possible.length > 1) pathFlags[0] |= FUZZY_INPUT_SLOTS;
+        if (compact && possible.length == 1 && possible[0] != null && possible[0].what() != null) {
+            var template = possible[0];
+            var key = template.what();
+            exportBudget.consume();
+            // A single declared key can still expand to stocked or craftable variants.
+            boolean valid = in.isValid(key, level);
+            LinkedHashMap<AEKey, GenericStack> expanded = null;
+            for (int pass = 0; pass < 2; pass++) {
+                var variants = pass == 0 ? snapshot.findFuzzyTemplates(key) : craftableIndex.get(key.dropSecondary());
+                for (var variant : variants) {
+                    exportBudget.consume();
+                    if (variant == null || key.equals(variant) || expanded != null && expanded.containsKey(variant)
+                            || !in.isValid(variant, level)) continue;
+                    if (expanded == null) {
+                        expanded = new LinkedHashMap<>();
+                        if (valid) expanded.put(key, template);
+                    }
+                    expanded.put(variant, new GenericStack(variant, template.amount()));
+                }
+            }
+            if (expanded != null) return new ArrayList<>(expanded.values());
+            return valid ? List.of(template) : List.of();
+        }
         return expandInputTemplates(
                 in,
                 possible,

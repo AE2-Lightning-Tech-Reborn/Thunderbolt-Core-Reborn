@@ -37,11 +37,18 @@ public final class GamePlanConversionBench {
     private static final com.sun.management.ThreadMXBean ALLOCATION =
             (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
 
+    private static final boolean V3 = CraftPlannerV3.enabled();
+
     private GamePlanConversionBench() {}
+
+    private static FastCraftingPlanner.CalculationSession newSession() {
+        return V3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+    }
 
     public static void main(String[] args) throws Throwable {
         // Real AE2 always loads multiple AEKey subclasses (AEItemKey, AEFluidKey, ...); load a
         // second bench subclass before timing so A/B do not diverge on single-subclass CHA.
+        System.err.println("Game planner: " + (newSession().usesV3() ? "v3" : "v2"));
         sink = new AuxiliaryKey("aux");
         boolean skipProjection = args.length > 0 && args[0].equals("skip-projection");
         if (args.length > 0 && !skipProjection) scenarioPrefix = args[0];
@@ -74,13 +81,13 @@ public final class GamePlanConversionBench {
                         case "thunderbolt$getCraftingProviderRevision" -> 1L;
                         default -> throw new UnsupportedOperationException(method.getName());
                     });
-            var session = new FastCraftingPlanner.CalculationSession();
+            var session = newSession();
             run("game-chain" + depth + "-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, keys[0], 1, false), 1);
+                    service, network, null, keys[0], 1, false, null, newSession()), 1);
             run("game-chain" + depth + "-probe", () -> sink = FastCraftingPlanner.tryAttempt(
                     service, network, null, keys[0], 1, false, null, session), 1);
             for (int count : new int[] {4, 8}) run("game-chain" + depth + "-probes" + count, () -> {
-                var series = new FastCraftingPlanner.CalculationSession();
+                var series = newSession();
                 for (int i = 1; i <= count; i++) sink = FastCraftingPlanner.tryAttempt(
                         service, network, null, keys[0], i, false, null, series);
             }, count);
@@ -110,7 +117,7 @@ public final class GamePlanConversionBench {
             run("game-chain" + depth + "-conversion", () -> {
                 // Same post-core pipeline, using the fixture's known absence of tag conversions.
                 if (ExactPlanPreview.needsExact(internal)) throw new AssertionError("ordinary fixture overflow");
-                var projected = skipProjection ? internal : IdOnlyInputGroups.project(internal);
+                var projected = skipProjection ? internal : FastCraftingPlanner.projectInputs(internal, V3, false);
                 long bytes = (long) computeBytes.invoke(projected, Map.of(), sources);
                 sink = convert.invoke(keys[0], 1L, projected, false, false, Map.of(), bytes,
                         Set.of(), new ChildCraftingSimulationState(network), null);
@@ -163,7 +170,7 @@ public final class GamePlanConversionBench {
                 inventory.insert(fuel, 100, Actionable.MODULATE);
                 var network = new ChildCraftingSimulationState(inventory);
                 var service = singlePatternService(target, source, Set.of(target));
-                var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 4, false);
+                var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 4, false, null, newSession());
                 long expectedRaw = mode.equals("returned") ? multiplier * 5 : 2 * multiplier * 4;
                 if (!check.handled() || check.plan() == null || check.plan().simulation()
                         || !check.plan().missingItems().isEmpty()
@@ -173,7 +180,7 @@ public final class GamePlanConversionBench {
                     throw new AssertionError("unexpected scaled input fixture for " + name);
                 }
                 runBatched(name, () -> sink = FastCraftingPlanner.tryAttempt(
-                        service, network, null, target, 4, false), 1, 2_000);
+                        service, network, null, target, 4, false, null, newSession()), 1, 2_000);
             }
         }
     }
@@ -195,16 +202,16 @@ public final class GamePlanConversionBench {
         inventory.insert(raw, 100, Actionable.MODULATE);
         var network = new ChildCraftingSimulationState(inventory);
         var service = singlePatternService(target, source, Set.of(target, side));
-        var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+        var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false, null, newSession());
         if (!check.handled() || check.plan() == null || check.plan().simulation()
                 || !check.plan().missingItems().isEmpty()
                 || check.plan().usedItems().get(raw) != 1L
                 || check.plan().patternTimes().get(source) != 1L) {
             throw new AssertionError("unexpected byproduct fixture plan");
         }
-        var session = new FastCraftingPlanner.CalculationSession();
+        var session = newSession();
         runBatched("game-byproducts-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                service, network, null, target, 1, false), 1, 2_000);
+                service, network, null, target, 1, false, null, newSession()), 1, 2_000);
         runBatched("game-byproducts-probe", () -> sink = FastCraftingPlanner.tryAttempt(
                 service, network, null, target, 1, false, null, session), 1, 2_000);
     }
@@ -226,14 +233,14 @@ public final class GamePlanConversionBench {
             var source = new FakePattern(target, slots);
             var network = new ChildCraftingSimulationState(inventory);
             var service = singlePatternService(target, source, Set.of(target));
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false, null, newSession());
             if (!check.handled() || check.plan() == null || check.plan().simulation()
                     || !check.plan().missingItems().isEmpty()
                     || check.plan().patternTimes().get(source) != 1L) {
                 throw new AssertionError("unexpected nine-single fixture plan");
             }
             run("game-combos-nine-single-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, target, 1, false), 1);
+                    service, network, null, target, 1, false, null, newSession()), 1);
         }
         // 2. Eight single-choice slots + last slot with two candidates
         {
@@ -253,14 +260,14 @@ public final class GamePlanConversionBench {
             var source = new FakePattern(target, slots);
             var network = new ChildCraftingSimulationState(inventory);
             var service = singlePatternService(target, source, Set.of(target));
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 2, false);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 2, false, null, newSession());
             if (!check.handled() || check.plan() == null || check.plan().simulation()
                     || !check.plan().missingItems().isEmpty()
                     || check.plan().patternTimes().get(source) != 2L) {
                 throw new AssertionError("unexpected last-two fixture plan");
             }
             run("game-combos-last-two-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, target, 2, false), 1);
+                    service, network, null, target, 2, false, null, newSession()), 1);
         }
         // 3. Four 4-candidate slots (256 combinations truncated at FUZZY_NONCYCLE_STEPS = 64 with ties)
         {
@@ -279,14 +286,14 @@ public final class GamePlanConversionBench {
             var source = new FakePattern(target, slots);
             var network = new ChildCraftingSimulationState(inventory);
             var service = singlePatternService(target, source, Set.of(target));
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false, null, newSession());
             if (!check.handled() || check.plan() == null || check.plan().simulation()
                     || !check.plan().missingItems().isEmpty()
                     || check.plan().patternTimes().get(source) != 1L) {
                 throw new AssertionError("unexpected tie-trunc fixture plan");
             }
             runBatched("game-combos-tie-trunc-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, target, 1, false), 1, 1_000);
+                    service, network, null, target, 1, false, null, newSession()), 1, 1_000);
         }
         // 4. Single declared template expanding to two same-ID craftable variants
         {
@@ -324,7 +331,7 @@ public final class GamePlanConversionBench {
                         case "thunderbolt$getCraftingProviderRevision" -> 1L;
                         default -> throw new UnsupportedOperationException(method.getName());
                     });
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false, null, newSession());
             if (!check.handled() || check.plan() == null || check.plan().simulation()
                     || !check.plan().missingItems().isEmpty()
                     || check.plan().patternTimes().get(rootPattern) != 1L
@@ -332,7 +339,7 @@ public final class GamePlanConversionBench {
                 throw new AssertionError("unexpected sameid-variant fixture plan");
             }
             run("game-combos-sameid-variant-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, target, 1, false), 1);
+                    service, network, null, target, 1, false, null, newSession()), 1);
         }
     }
 
@@ -381,20 +388,20 @@ public final class GamePlanConversionBench {
                     case "thunderbolt$getCraftingProviderRevision" -> 1L;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
-        var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 1, false);
+        var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 1, false, null, newSession());
         if (!check.handled() || check.plan() == null || check.plan().simulation()
                 || !check.plan().missingItems().isEmpty()
                 || check.plan().usedItems().get(keys[1]) != 1L
                 || check.plan().patternTimes().size() != 1) {
             throw new AssertionError("unexpected mid-stock game fixture plan");
         }
-        var session = new FastCraftingPlanner.CalculationSession();
+        var session = newSession();
         run("game-midstock-chain8-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                service, network, null, keys[0], 1, false), 1);
+                service, network, null, keys[0], 1, false, null, newSession()), 1);
         run("game-midstock-chain8-probe", () -> sink = FastCraftingPlanner.tryAttempt(
                 service, network, null, keys[0], 1, false, null, session), 1);
         for (int count : new int[] {4, 8}) run("game-midstock-chain8-probes" + count, () -> {
-            var series = new FastCraftingPlanner.CalculationSession();
+            var series = newSession();
             for (int i = 1; i <= count; i++) sink = FastCraftingPlanner.tryAttempt(
                     service, network, null, keys[0], i, false, null, series);
         }, count);
@@ -457,7 +464,7 @@ public final class GamePlanConversionBench {
                     case "thunderbolt$getCraftingProviderRevision" -> 1L;
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
-        var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false);
+        var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 1, false, null, newSession());
         if (!check.handled() || check.plan() == null || check.plan().simulation()
                 || !check.plan().missingItems().isEmpty()
                 || check.plan().usedItems().get(raw) != 2L
@@ -465,9 +472,9 @@ public final class GamePlanConversionBench {
                 || check.plan().bytes() != 20L) {
             throw new AssertionError("unexpected catalog fixture plan for " + prefix);
         }
-        var session = new FastCraftingPlanner.CalculationSession();
+        var session = newSession();
         runBatched(prefix + "-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                service, network, null, target, 1, false), 1, 512);
+                service, network, null, target, 1, false, null, newSession()), 1, 512);
         runBatched(prefix + "-probe", () -> sink = FastCraftingPlanner.tryAttempt(
                 service, network, null, target, 1, false, null, session), 1, 512);
     }
@@ -489,14 +496,14 @@ public final class GamePlanConversionBench {
             var inventory = new ListCraftingInventory(key -> {});
             var network = new ChildCraftingSimulationState(inventory);
             var service = mapService(patterns, patterns.keySet());
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 1, true);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 1, true, null, newSession());
             if (!check.handled() || check.plan() == null || !check.plan().simulation()
                     || check.plan().missingItems().get(keys[depth]) != (1L << depth)) {
                 throw new AssertionError("unexpected missing-preview game fixture");
             }
-            var session = new FastCraftingPlanner.CalculationSession();
+            var session = newSession();
             runBatched("game-missing-preview-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, keys[0], 1, true), 1, 2_000);
+                    service, network, null, keys[0], 1, true, null, newSession()), 1, 2_000);
             runBatched("game-missing-preview-probe", () -> sink = FastCraftingPlanner.tryAttempt(
                     service, network, null, keys[0], 1, true, null, session), 1, 4_000);
         }
@@ -516,7 +523,7 @@ public final class GamePlanConversionBench {
             var network = new ChildCraftingSimulationState(inventory);
             var service = mapService(patterns, patterns.keySet());
             long[] probes = {64L, 32L, 48L, 40L, 36L, 38L, 37L};
-            var checkSession = new FastCraftingPlanner.CalculationSession();
+            var checkSession = newSession();
             for (long amt : probes) {
                 var res = FastCraftingPlanner.tryAttempt(service, network, null, target, amt, false, null, checkSession);
                 if (!res.handled() || (res.plan() != null) != (amt <= 37L)) {
@@ -524,7 +531,7 @@ public final class GamePlanConversionBench {
                 }
             }
             runBatched("game-craftless-bisect", () -> {
-                var series = new FastCraftingPlanner.CalculationSession();
+                var series = newSession();
                 for (long amt : probes) {
                     sink = FastCraftingPlanner.tryAttempt(service, network, null, target, amt, false, null, series);
                 }
@@ -559,7 +566,7 @@ public final class GamePlanConversionBench {
             inventory.insert(waterCell, 32, Actionable.MODULATE);
             var network = new ChildCraftingSimulationState(inventory);
             var service = mapService(patterns, patterns.keySet());
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 12, false);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, target, 12, false, null, newSession());
             if (!check.handled() || check.plan() == null || check.plan().simulation()
                     || !check.plan().missingItems().isEmpty()
                     || check.plan().usedItems().get(filled) != 1L
@@ -567,7 +574,7 @@ public final class GamePlanConversionBench {
                 throw new AssertionError("unexpected container-cycle game fixture");
             }
             runBatched("game-container-cycle-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, target, 12, false), 1, 1_000);
+                    service, network, null, target, 12, false, null, newSession()), 1, 1_000);
         }
         // 4. Multi-step chain with isolated unconsumed byproducts
         if ("game-isolated-byproduct-chain-first".startsWith(scenarioPrefix)
@@ -589,13 +596,13 @@ public final class GamePlanConversionBench {
             inventory.insert(keys[depth], 256, Actionable.MODULATE);
             var network = new ChildCraftingSimulationState(inventory);
             var service = mapService(patterns, patterns.keySet());
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 2, false);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], 2, false, null, newSession());
             if (!check.handled() || check.plan() == null || check.plan().simulation()
                     || !check.plan().missingItems().isEmpty()) {
                 throw new AssertionError("unexpected isolated-byproduct-chain game fixture");
             }
             runBatched("game-isolated-byproduct-chain-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, keys[0], 2, false), 1, 1_000);
+                    service, network, null, keys[0], 2, false, null, newSession()), 1, 1_000);
         }
         // 5. Sequential different orders sharing a 2,048-entry catalog
         if ("game-multi-target-sequential".startsWith(scenarioPrefix)
@@ -616,14 +623,14 @@ public final class GamePlanConversionBench {
             var network = new ChildCraftingSimulationState(inventory);
             var service = mapService(patterns, craftables);
             for (AEKey t : targets) {
-                var check = FastCraftingPlanner.tryAttempt(service, network, null, t, 4, false);
+                var check = FastCraftingPlanner.tryAttempt(service, network, null, t, 4, false, null, newSession());
                 if (!check.handled() || check.plan() == null || check.plan().simulation()) {
                     throw new AssertionError("unexpected multi-target-sequential fixture for " + t);
                 }
             }
             runBatched("game-multi-target-sequential", () -> {
                 for (AEKey t : targets) {
-                    sink = FastCraftingPlanner.tryAttempt(service, network, null, t, 4, false);
+                    sink = FastCraftingPlanner.tryAttempt(service, network, null, t, 4, false, null, newSession());
                 }
             }, targets.length, 200);
         }
@@ -644,14 +651,14 @@ public final class GamePlanConversionBench {
             inventory.insert(keys[depth], 1024, Actionable.MODULATE);
             var network = new ChildCraftingSimulationState(inventory);
             var service = mapService(patterns, patterns.keySet());
-            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], Sat.SAT, false);
+            var check = FastCraftingPlanner.tryAttempt(service, network, null, keys[0], Sat.SAT, false, null, newSession());
             if (!check.handled() || check.plan() == null || !check.plan().simulation()
                     || com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports.get(check.plan()) == null) {
                 throw new AssertionError("unexpected exact-big-preview game fixture");
             }
-            var session = new FastCraftingPlanner.CalculationSession();
+            var session = newSession();
             runBatched("game-exact-big-preview-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    service, network, null, keys[0], Sat.SAT, false), 1, 1_000);
+                    service, network, null, keys[0], Sat.SAT, false, null, newSession()), 1, 1_000);
             runBatched("game-exact-big-preview-probe", () -> sink = FastCraftingPlanner.tryAttempt(
                     service, network, null, keys[0], Sat.SAT, false, null, session), 1, 2_000);
         }
@@ -693,9 +700,9 @@ public final class GamePlanConversionBench {
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         run("game-fuzzy-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                service, network, null, output, 2, false), 1);
+                service, network, null, output, 2, false, null, newSession()), 1);
         run("game-fuzzy-probes2", () -> {
-            var session = new FastCraftingPlanner.CalculationSession();
+            var session = newSession();
             for (int amount = 1; amount <= 2; amount++) sink = FastCraftingPlanner.tryAttempt(
                     service, network, null, output, amount, false, null, session);
         }, 2);
@@ -722,14 +729,14 @@ public final class GamePlanConversionBench {
             for (AEKey p : planks) chestInv.insert(p, 24, Actionable.MODULATE);
             var chestNet = new ChildCraftingSimulationState(chestInv);
             var chestSvc = singlePatternService(chest, chestPattern, Set.of(chest));
-            var check = FastCraftingPlanner.tryAttempt(chestSvc, chestNet, null, chest, 8, false);
+            var check = FastCraftingPlanner.tryAttempt(chestSvc, chestNet, null, chest, 8, false, null, newSession());
             if (!check.handled() || check.plan() == null || check.plan().simulation()
                     || !check.plan().missingItems().isEmpty()
                     || check.plan().patternTimes().get(chestPattern) != 8L) {
                 throw new AssertionError("unexpected fuzzy-multi-plank fixture plan");
             }
             runBatched("game-fuzzy-multi-plank-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                    chestSvc, chestNet, null, chest, 8, false), 1, 1_000);
+                    chestSvc, chestNet, null, chest, 8, false, null, newSession()), 1, 1_000);
         }
     }
 
@@ -757,9 +764,9 @@ public final class GamePlanConversionBench {
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
         run("game-alternatives-first", () -> sink = FastCraftingPlanner.tryAttempt(
-                service, network, null, output, 1, false), 1);
+                service, network, null, output, 1, false, null, newSession()), 1);
         run("game-alternatives-probes2", () -> {
-            var session = new FastCraftingPlanner.CalculationSession();
+            var session = newSession();
             for (int amount = 1; amount <= 2; amount++) sink = FastCraftingPlanner.tryAttempt(
                     service, network, null, output, amount, false, null, session);
         }, 2);
