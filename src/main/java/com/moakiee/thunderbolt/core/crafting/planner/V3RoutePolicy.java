@@ -1,6 +1,8 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.HashSet;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -21,6 +23,8 @@ final class V3RoutePolicy<K> {
     private final Map<K, CraftPattern<K>> selected = new LinkedHashMap<>();
     private final Map<CraftPattern<K>, V3TokenLoop<K>> loops = new IdentityHashMap<>();
     private boolean preferReady;
+    private V3StockSupport<K> support;
+    private V3TokenCycles<K> cycles;
 
     private V3RoutePolicy(CraftGraph<K> graph, CraftPlannerV3.Budget budget) {
         this.budget = budget;
@@ -40,7 +44,17 @@ final class V3RoutePolicy<K> {
         attempt.selected.clear();
         attempt.loops.clear();
         attempt.preferReady = true;
-        return attempt.run(target, amount);
+        var second = attempt.run(target, amount);
+        if (second != null || budget.refused) return second;
+        // Keep the two inexpensive policies unchanged. The wider candidate model is used
+        // only after both failed, and it must pass the same exact material certificate.
+        var support = V3StockSupport.build(graph, target, budget);
+        if (support == null) return null;
+        var supported = new V3RoutePolicy<>(graph, budget);
+        supported.preferReady = true;
+        supported.support = support;
+        supported.cycles = new V3TokenCycles<>(graph, support, budget);
+        return supported.run(target, amount);
     }
 
     private CraftPlan<K> run(K target, long amount) {
@@ -61,6 +75,12 @@ final class V3RoutePolicy<K> {
                     stock.put(key, -need);
                     continue;
                 }
+                // A stocked boundary may be oversubscribed while discovering a policy.
+                // The integer model, built afterwards, settles the shared inventory exactly.
+                if (support != null && graph.ordinaryStock(key) > 0) {
+                    stock.put(key, -need);
+                    continue;
+                }
                 var route = selected.get(key);
                 if (route == null) {
                     if (graph.patternsFor(key).isEmpty()) {
@@ -70,7 +90,11 @@ final class V3RoutePolicy<K> {
                         continue;
                     }
                     route = select(key, need, pending);
-                    if (route == null) return null;
+                    if (route == null) {
+                        if (support == null) return null;
+                        stock.put(key, -need);
+                        continue;
+                    }
                     selected.put(key, route);
                 }
                 if (!expand(key, need, route, pending, next)) return null;
@@ -80,10 +104,15 @@ final class V3RoutePolicy<K> {
                 for (var entry : deferred.entrySet()) {
                     if (!budget.spend()) return null;
                     long left = available(entry.getKey()) - entry.getValue();
+                    if (left < 0 && cycles != null) {
+                        var supplied = cycles.supplyProduct(entry.getKey(), -left, stock, gross, next);
+                        if (supplied == V3TokenCycles.Supply.FAILED) return null;
+                        if (supplied == V3TokenCycles.Supply.ADDED) continue;
+                    }
                     shortfall |= left < 0;
                     stock.put(entry.getKey(), left);
                 }
-                if (shortfall) {
+                if (shortfall && support == null) {
                     if (!V3LeafRepair.cover(graph, selected, stock, gross, firings, budget)) return null;
                     for (K key : deferred.keySet()) if (available(key) < 0) return null;
                 }
@@ -91,6 +120,7 @@ final class V3RoutePolicy<K> {
             pending = next;
         }
         if (!pending.isEmpty()) return null;
+        if (support != null) return support.repair(cycles, target, amount, budget);
         return V3TokenLoop.replay(graph, firings, target, amount, loops);
     }
 
@@ -119,6 +149,10 @@ final class V3RoutePolicy<K> {
     }
 
     private boolean expand(K key, long need, CraftPattern<K> route, Map<K, Long> pending, Map<K, Long> next) {
+        if (cycles != null) {
+            var supplied = cycles.supply(key, need, route, stock, gross, next);
+            if (supplied != V3TokenCycles.Supply.SKIPPED) return supplied == V3TokenCycles.Supply.ADDED;
+        }
         long times = Sat.ceilDiv(need, route.outputAmount());
         long made = Sat.mul(times, route.outputAmount());
         if (made >= Sat.SAT) return false;
@@ -126,7 +160,7 @@ final class V3RoutePolicy<K> {
         long total = firings.merge(route, times, Sat::add);
         if (total >= Sat.SAT) return false;
         var loop = loops.get(route);
-        if (total == times && route.byproducts().size() == 1
+        if (support == null && total == times && route.byproducts().size() == 1
                 && !pending.containsKey(route.byproducts().getFirst().key())) {
             loop = V3TokenLoop.find(graph, route, times, budget);
             if (budget.refused) return false;
@@ -135,7 +169,9 @@ final class V3RoutePolicy<K> {
         for (var by : route.byproducts()) {
             if (loop != null) break;
             if (!budget.spend()) return false;
-            long extra = Sat.add(available(by.key()), Sat.mul(times, by.amount()));
+            long units = Sat.mul(times, by.amount());
+            long extra = support == null ? Sat.add(available(by.key()), units) : available(by.key()) + units;
+            if (units >= Sat.SAT) return false;
             if (extra >= Sat.SAT) return false;
             stock.put(by.key(), extra);
         }
@@ -164,6 +200,9 @@ final class V3RoutePolicy<K> {
         Map<K, Long> draws = null;
         for (var route : graph.patternsFor(key)) {
             if (!budget.spend()) return null;
+            if (support != null && (cycles.internalSeedRoute(route)
+                    || support.depth(route) == Integer.MAX_VALUE || closesCycle(key, route))) continue;
+            if (budget.refused) return null;
             if (route.hasStatefulInputs() || !route.executionSlots().isEmpty()
                     || route.outputAmount() >= Sat.SAT || !route.output().equals(key)) return null;
             long times = Sat.ceilDiv(need, route.outputAmount());
@@ -205,7 +244,9 @@ final class V3RoutePolicy<K> {
             // This heuristic (including unlike units) affects ordering only, never feasibility.
             if (!Double.isFinite(pressure) && route.inputs().size() > 1)
                 pressure = inputUnits / route.outputAmount();
-            var candidate = new Rank(joint, preferReady && ready, pressure, times * route.outputAmount() - need,
+            if (support != null) joint = 0;
+            var candidate = new Rank(joint, preferReady && ready,
+                    support == null ? 0 : support.depth(route), pressure, times * route.outputAmount() - need,
                     route.outputAmount(), route.byproducts().size(), ready, route.executionCost());
             int order = rank == null ? 1 : candidate.compareTo(rank);
             // Keep stable tag order on the first pass. Scanning every member's producers
@@ -222,6 +263,21 @@ final class V3RoutePolicy<K> {
             }
         }
         return best; // Stable pattern order breaks any remaining tie.
+    }
+
+    private boolean closesCycle(K key, CraftPattern<K> route) {
+        var seen = new HashSet<K>();
+        var pending = new ArrayDeque<K>();
+        for (var input : route.inputs()) pending.addLast(input.key());
+        while (!pending.isEmpty()) {
+            K input = pending.removeFirst();
+            if (!budget.spend()) return true;
+            if (key.equals(input)) return true;
+            if (!seen.add(input)) continue;
+            var producer = selected.get(input);
+            if (producer != null) for (var slot : producer.inputs()) pending.addLast(slot.key());
+        }
+        return false;
     }
 
     // For a tag tie, prefer members with fewer competing co-product obligations, then cheaper support.
@@ -247,11 +303,12 @@ final class V3RoutePolicy<K> {
         return new Support(conflicts, cost);
     }
 
-    private record Rank(int joint, boolean fromStock, double pressure, long waste, long batch,
+    private record Rank(int joint, boolean fromStock, int depth, double pressure, long waste, long batch,
             int sides, boolean ready, int cost) {
         int compareTo(Rank other) {
             int order = Integer.compare(joint, other.joint);
             if (order == 0) order = Boolean.compare(fromStock, other.fromStock);
+            if (order == 0) order = Integer.compare(other.depth, depth);
             if (order == 0) order = Double.compare(other.pressure, pressure);
             if (order == 0) order = Long.compare(other.waste, waste);
             if (order == 0) order = Long.compare(other.batch, batch);

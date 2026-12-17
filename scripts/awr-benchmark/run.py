@@ -322,6 +322,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--time-limit", type=float, default=40, help="cooperative planning deadline in seconds per query")
     parser.add_argument("--target-stock", choices=("additional", "available"), default="additional")
+    parser.add_argument("--output-anchors", choices=("all", "first"), default="all",
+                        help="eligible primary outputs per physical recipe (default: all)")
     args = parser.parse_args()
     engine = f"tb-{args.planner}"
     if args.warmup < 0 or args.repeats < 1 or not math.isfinite(args.time_limit) or not 0 < args.time_limit <= 3600:
@@ -358,6 +360,7 @@ def main():
                     "normalized": source(normalized)}
         config = {"type": "config", "dataset": dataset, "profile": engine, "config": engine,
                   "target_stock_policy": args.target_stock, "warmup_passes": args.warmup,
+                  "output_anchors": args.output_anchors,
                   "repeats": args.repeats, "time_limit_seconds": args.time_limit,
                   "counts": counts, "normalize_ms": normalize_ms, "versions": versions,
                   "sources": sources, "manifest": manifest, "input_path": str(normalized),
@@ -370,7 +373,9 @@ def main():
                   "recipe_exec_unit": "physical_prepared_recipe_executions_excluding_tags",
                   "cost_policy": "sum Recipe.cost * physical executions; v1/v2 real default=1, tags=0",
                   "recipe_exec_policy": "unweighted physical executions excluding tags, compatible with old AW cost",
-                  "multi_output_policy": "one full-output projection per anchor; sum firings by original recipe id",
+                  "multi_output_policy": ("one full-output projection per anchor; sum firings by original recipe id"
+                                          if args.output_anchors == "all" else
+                                          "only the serialized first output is primary; retain all physical outputs"),
                   "workstations": "recipe registry metadata; no capacity or inventory charge",
                   "firings_include_tag_transfers": True, "jvm_arguments": ["-Xmx3g", "-Xss16m"]}
         path = run_dir / "config.json"

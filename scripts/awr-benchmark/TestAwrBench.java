@@ -38,6 +38,27 @@ public final class TestAwrBench {
         checkRow(joint, Map.of(0, 2L), 3, 1, 8, 2, 0); // Both outputs fund one downstream recipe.
         checkRow(joint, Map.of(0, 1L), 4, 1, 0, 0, 1); // Explicit tag, no real execution.
 
+        var firstOnly = read(false, false,
+                new Recipe(1, 3, 7, new long[][]{{2, 5}}, new long[][]{{0, 2}}),
+                new Recipe(3, 1, 1, new long[0][], new long[][]{{1, 3}, {2, 5}}),
+                new Recipe(4, 1, 0, new long[0][], new long[][]{{0, 1}}));
+        check(firstOnly.originals().size() == 3 && firstOnly.recipes().size() == 3,
+                "first-only retains one registered primary per recipe");
+        check(firstOnly.recipes().stream().noneMatch(p -> p.output() == 2),
+                "first-only does not register secondary-output anchors");
+        check(firstOnly.recipes().getFirst().byproducts().equals(List.of(CraftOutput.of(2, 5))),
+                "first-only retains incidental outputs");
+        checkRow(firstOnly, Map.of(0, 2L), 3, 1, 8, 2, 0);
+        checkRow(firstOnly, Map.of(0, 1L), 4, 1, 0, 0, 1);
+        for (boolean useV3 : List.of(false, true)) {
+            var builder = CraftGraph.<Integer>builder().stock(0, 2);
+            firstOnly.recipes().forEach(builder::pattern);
+            var row = AwrBench.run(firstOnly, builder.build(), Map.of(0, 2L),
+                    new AwrBench.Query(2, "secondary-only", 5), "available", 10_000_000_000L, useV3);
+            check(Boolean.FALSE.equals(row.get("feasible")),
+                    "first-only cannot fire an undemanded primary for its side output: " + row);
+        }
+
         var seed = read(false, new Recipe(1, 2, 4, new long[][]{{2, 1}}, new long[][]{{1, 1}}));
         check(AwrBench.replay(seed, Map.of(0, BigInteger.TWO), Map.of(1, 1L), 2, 2).equals("pass"),
                 "returned/growing seed replay includes all outputs");
@@ -214,6 +235,10 @@ public final class TestAwrBench {
     }
 
     static AwrBench.InputGraph read(boolean legacy, Recipe... recipes) throws IOException {
+        return read(legacy, true, recipes);
+    }
+
+    static AwrBench.InputGraph read(boolean legacy, boolean allAnchors, Recipe... recipes) throws IOException {
         var path = Files.createTempFile("awr-adapter-test-", ".bin");
         try {
             try (var out = new DataOutputStream(Files.newOutputStream(path))) {
@@ -229,7 +254,7 @@ public final class TestAwrBench {
                     for (var item : recipe.inputs) { out.writeInt((int) item[0]); out.writeLong(item[1]); }
                 }
             }
-            return AwrBench.readGraph(path);
+            return AwrBench.readGraph(path, allAnchors);
         } finally {
             Files.deleteIfExists(path);
         }

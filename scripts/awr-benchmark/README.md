@@ -32,6 +32,10 @@ The adapter retains every positive byproduct from v2/v3 and the prepared recipe'
 
 AW indexes every output of a physical recipe as a producer. To preserve that behavior, TB receives one anchor projection per output, with the same complete inputs, the same cost, and all remaining outputs as `CraftOutput` byproducts. All projections share one source object identifying the original prepared recipe. Each selected projection firing is a complete physical execution. The report **sums** projection counts by the original recipe ID; it never deduplicates counts or grants extra output without paying for another execution. Independent validation and replay use the original full output list and these aggregated counts.
 
+Use `--output-anchors first` for a comparison that registers only the serialized first output as a primary. Every incidental output, input, and execution cost is retained. The default `all` retains the AW model. Both modes record `output_anchors` in the result header. The first serialized output may have been reordered by an exporter, so this comparison establishes the chosen primary restriction only. Native AE2 acceptance requires the actual encoded patterns and their declared primary outputs.
+
+The [Wormgate cycle report](../../docs/planner-v3-wormgate.zh-CN.md) compares both modes on a runtime-exported chemical recipe graph, with [import, witness and isolated-JVM reproduction tools](../planner-v3/wormgate/README.md). Its inventories are synthetic and its sorted output order does not recover native encoded primaries.
+
 An AWR recipe is a tag conversion only when its **prepared output ID is at or above `n_real`**. The adapter verifies that every such recipe produces exactly one tag unit from exactly one real member unit, has cost 0, no workstation, and no byproducts or additional effects; otherwise it rejects the dataset. All ordinary recipes—including genuine 1:1 recipes—retain their positive cost. Real byproducts must refer to real items, and output IDs must be unique within one prepared recipe. The imported edges use the explicit APIs:
 
 ```java
