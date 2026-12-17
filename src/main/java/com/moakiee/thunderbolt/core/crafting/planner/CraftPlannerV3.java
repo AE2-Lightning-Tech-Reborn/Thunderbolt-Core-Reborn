@@ -231,6 +231,37 @@ final class CraftPlannerV3 {
                 }
             }
             boolean ordinary = ordinary();
+            CraftPlan<K> pricedAlternative = null;
+            if (ordinary && !graph.hasByproducts() && graph.hasTagConversions()
+                    && work > V3MaterialSearch.MAX_GRAPH_WORK && shared.remaining >= work / 2) {
+                // A full-closure proof leaves only the replenishment preview to compute.
+                // Quantity probes still need the shared budget for their smaller witnesses.
+                if (session.requested == 0 && work <= FeasibleConsumptionOptimizer.PRIMARY_MAX_REGION_WORK
+                        && shared.remaining >= 2 * work && shared.tryConsume(work)) {
+                    attempts.add(Path.CAPACITY);
+                    if (InfeasibilityCertificate.proveIndexedShortage(graph, target, amount, null,
+                            cache.ensurePrimaryInputIndex())) {
+                        status = Status.PROVEN_INFEASIBLE;
+                        path = Path.CAPACITY;
+                        attempts.add(Path.FIXED);
+                        var fixed = CraftPlannerV2.allocateFixed(cache, amount, shared.remaining, DEFAULT, null, true);
+                        best = fixed.plan();
+                        allocation = fixed.diagnostics();
+                        cutoff = best.budgetExhausted();
+                        return finish();
+                    }
+                }
+                attempts.add(Path.PRICED);
+                var priced = V3PricedRoutes.tryPlan(graph, cache.ensurePrimaryInputIndex(), amount,
+                        new Budget(shared, shared.remaining / 2));
+                if (priced != null) {
+                    if (!priced.compareWithPortfolio()) {
+                        accept(Path.PRICED, priced.plan());
+                        return finish();
+                    }
+                    pricedAlternative = priced.plan();
+                }
+            }
             if (ordinary && !graph.hasTagConversions() && work <= V3MaterialSearch.MAX_GRAPH_WORK
                     && cache.scannedPatterns() >= 64 && shared.remaining >= 16 * work
                     && UnitBatchDagRecovery.admits(graph, target, amount, work) && materialSearch() != null) {
@@ -295,6 +326,10 @@ final class CraftPlannerV3 {
             if (best == null) finishPreview(ordinary);
             if (ordinary && best.feasible() && (session.requested == 0 || session.requested == amount)
                     && shared.remaining > 0) optimizeRequestedAmount();
+            if (pricedAlternative != null) {
+                if (!best.feasible()) best = null;
+                accept(Path.PRICED, pricedAlternative);
+            }
             // The cost search can run out on a tight but feasible order. A gap model
             // may be easier. Retry once, after preserving the normal shortage preview.
             if (ordinary && !best.feasible() && session.requested == 0 && !attempts.contains(Path.QUANTITY)

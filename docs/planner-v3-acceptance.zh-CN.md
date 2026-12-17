@@ -56,3 +56,61 @@ $focus=@('--profile','extended','--dataset','player-sparse-alternatives-seed2026
 python scripts/planner-stress/run.py @awr @focus --planner v2 --output build/check/focus-a
 python scripts/planner-stress/run.py @awr @focus --planner v3 --output build/check/focus-b --compare build/check/focus-a/summary.json
 ```
+
+## 真实包整单计价与缺料预览
+
+放宽上限后，ATM 的 `random20/4520/100000` 走过 `FRONTIER / RANKED / OPTIMIZED`，NAST 的 `none/1073/100000` 走过 `FIXED / RANKED / BATCH / OPTIMIZED`。两者都能回放，但局部降本后仍比 V2 贵。现在 V3 复用入口索引，按消费者传播原料价格，拒绝形成自依赖的生产路线。每次替换生产者都按拓扑顺序汇总共享需求、扣库存、取整批次，再比较整单执行成本。通过原图回放的候选才参与选优。上述两笔均由 `PRICED` 解出，搜索工作量分别从 869,101 降至 624,730、从 156,161 降至 23,320。
+
+| 真实包 / 库存 / 目标 / 数量 | V2 成本 | 上阶段 V3 成本 | 本阶段 V3 成本 |
+|---|---:|---:|---:|
+| atm / random20 / 4520 / 100000 | 2,693,594 | 3,503,894 | 2,177,291 |
+| atm / leaves / 15302 / 100000 | 110,437 | 309,106 | 59,050 |
+| nast / none / 1073 / 100000 | 1,985,974 | 3,698,226 | 1,712,148 |
+| nast / none / 1073 / 1 | 29 | 47 | 29 |
+| atm / none / 24721 / 1 | 22 | 22 | 20 |
+| nast / none / 3891 / 1 | 20 | 20 | 19 |
+| nast / leaves / 11686 / 100000 | 700 | 700 | 624 |
+
+两档 `full --jobs 4` 均为 396/582，已知可行 278/278，已知不可行 112/112 获证，余下 74 笔为 `missing`。两版共同解出的真实包请求中，放宽上限下 52 笔降本、66 笔持平，默认上限下 22 笔降本、48 笔持平。成本升高分别从 20 和 8 笔降至 0。两档均无硬失败，并行检查按规则标为 `REVIEW`。大数请求放宽上限后 5 笔解出、1 笔获证缺料，默认上限下工业 S3 的 `exact-frontier` 两版均为 `unverified`。
+
+首轮固定 `0x4` 的 `extended` A/B/B/A 每次预热 1 遍、测量 3 遍。三笔已降本的请求按原始行列出两次独立 JVM 的中位数。成本变化会使门禁跳过对应计时比较。
+
+| 请求 | V2 耗时（ms） | V3 耗时（ms） | V2 → V3 分配（KiB，首组） |
+|---|---:|---:|---:|
+| atm / none / 24721 / 1 | 475.08、460.63 | 160.93、209.53 | 123,872 → 28,169 |
+| nast / none / 3891 / 1 | 54.94、321.10 | 9.97、11.82 | 14,772 → 1,809 |
+| nast / leaves / 11686 / 100000 | 25.68、25.84 | 14.49、16.67 | 7,409 → 1,975 |
+
+首轮 `player`、`optimization` 和 `extended` 均有 `FAIL`。除小包预览外，`player` 的科技树 DAG `mid-partial/1502/257` 两组多用 1.62–1.69 ms，`extended` 的 `batch-frontier-s3/buffered/2/4093` 两组多用 1.05–1.20 ms，混合副产物和原版配方也出现单组超线。工业 S3 大数 `exact-frontier` 共用同一大数求解器，按 A/B/B/A 顺序每组三次计时分别有 0、1、1、2 次达到 10 秒超时。
+
+小包的两笔缺料预览先前尝试 `CAPACITY / TAG_REPAIR / PRICED / FIXED / RANKED`。现对预算充足的普通标签闭包提前检查全图缺料证书，获证后只调用一次固定分配生成补料明细。证书限于当前请求量。两档全量检查中两笔明细均与上阶段一致。
+
+修复后按 `extended --dataset recipes-small` 重跑 A/B/B/A。两次 V2 各有一笔触发 `OptionalWorkLimit`。下表各取 V2 三次都正常返回缺料明细的同组对照，V3 两笔合计 12 次计时均正常返回缺料明细。两次 V3 的 `acceptance.json` 均为 `REVIEW`，硬失败为零，复核项为 V2 异常和另一笔 `random20/142/100000` 的预算与行为变化。
+
+| 小包请求 | 对照组 | V2 → V3 耗时（ms） | V2 → V3 分配（B） |
+|---|---|---:|---:|
+| leaves / 504 / 100000 | A1 → B1 | 167.35 → 103.45 | 1,875,360 → 986,792 |
+| none / 376 / 1 | A2 → B2 | 209.77 → 12.18 | 2,274,944 → 868,768 |
+
+Gradle 测试通过，Python 42 项通过、4 项跳过。游戏微测首轮 P0 的 `game-midstock-chain8-probes8` 从 18,982 ns 增至 19,570 ns（+3.10%），P1 通过。沿用同一 V2 基线和参数复跑完整 V3 微测，该项为 17,858 ns。P0 耗时 / 分配下降 26.25% / 15.29%，P1 下降 53.92% / 29.43%，两层均为 `PASS`。三套完整离线计时仍待用缺料修复后的版本重新验收。
+
+```powershell
+# 复用上文的 $awr、$limits 和 JDK 21 环境，先在独立终端做并行正确性检查。
+foreach ($mode in 'relaxed','default') {
+    $extra = @()
+    if ($mode -eq 'default') { $extra = $limits }
+    python scripts/planner-stress/run.py @awr @extra --profile full --jobs 4 --planner v2 --output "build/check/$mode-a"
+    python scripts/planner-stress/run.py @awr @extra --profile full --jobs 4 --planner v3 --output "build/check/$mode-b" --compare "build/check/$mode-a/summary.json"
+}
+
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+foreach ($group in 'player','optimization','extended','small') {
+    $options = @('--profile',$group,'--jobs','1')
+    if ($group -eq 'small') { $options = @('--profile','extended','--dataset','recipes-small','--jobs','1') }
+    $out = "build/check/$group"
+    python scripts/planner-stress/run.py @awr @options --planner v2 --output "$out-a1"
+    python scripts/planner-stress/run.py @awr @options --planner v3 --output "$out-b1" --compare "$out-a1/summary.json"
+    python scripts/planner-stress/run.py @awr @options --planner v3 --output "$out-b2" --compare "$out-a1/summary.json"
+    python scripts/planner-stress/run.py @awr @options --planner v2 --output "$out-a2"
+}
+```

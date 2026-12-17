@@ -825,12 +825,20 @@ public final class CraftPlannerV2<K> {
     // plan on the session or alter the preview selected by the existing replenishment rules.
     static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
             AllocationOrder order, java.util.function.BiConsumer<CraftPlan<K>, ConservativeReplenishment<K>> onBaseline) {
+        return allocateFixed(session, amount, limit, order, onBaseline, false);
+    }
+
+    // A proof applies only to this amount. Keep it on the allocator, outside the session cache.
+    static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
+            AllocationOrder order, java.util.function.BiConsumer<CraftPlan<K>, ConservativeReplenishment<K>> onBaseline,
+            boolean certifiedShortage) {
         if (session.refineMissing) throw new IllegalStateException("fixed allocator cannot replan previews");
         long started = System.nanoTime();
         var diagnostics = new DiagnosticsCollector(session.reachableWorkEstimate, session.searchWorkBudget.initial, session);
         var budget = new SearchBudget(limit, session.searchWorkBudget, diagnostics);
         var key = new Orientation<K>(List.of(), false, order == AllocationOrder.STOCK_FIRST ? 1 : 0);
         var planner = allocator(session, key, DEFAULT_VISIT_CAP, budget, diagnostics);
+        planner.certifiedGlobalInfeasible = certifiedShortage;
         var raw = planner.run(session.target, amount, List.of(), session.admittedDagIndex());
         var plan = UnorderedByproductSafety.protect(session.graph, raw, session.target, amount);
         session.preparedByOrientation.put(key, planner.preparedGraph);
