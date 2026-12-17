@@ -11,7 +11,7 @@ public final class LongIndustrial {
     public static void main(String[] args) throws Exception {
         if (args.length != 1) throw new IllegalArgumentException("expected the generated dataset directory");
         System.out.println("kind items target ceiling request selected work probes hits missed cutoff gross initial micros");
-        for (int seed : new int[]{17}) for (int scale:new int[]{2,4}) {
+        for (int seed : new int[]{17, 7919, 42683, 20261108}) for (int scale:new int[]{2,3,4}) {
             String name = "industrial-pack-s" + scale + "-seed" + seed;
             String prefix = Path.of(args[0], Integer.toString(seed), name).toString();
             try {
@@ -42,7 +42,8 @@ public final class LongIndustrial {
         var power = prices(base, targets, cell);
 
         for (int target:targets) for (int ceiling : new int[]{17, 997, 4093}) {
-            for (long request: new long[]{4194303L, Integer.MAX_VALUE, 1L<<32, 1L<<40, 1L<<50, 1L<<56}) {
+            for (long request: new long[]{4194303L, Integer.MAX_VALUE, 1L<<32, 1L<<40,
+                    1L<<50, 1L<<56, Sat.SAT, Long.MAX_VALUE}) {
                 check(input, base, target, ceiling, request, Map.of(cell, power.get(target)*ceiling));
             }
         }
@@ -84,7 +85,15 @@ public final class LongIndustrial {
         long crafted=0, cached=0, lost=0, gross=full.planning().plan().grossDemand().values().stream().mapToLong(Long::longValue).max().orElse(0);
         int attempts=1, hits=0;
         String trace=request+"-"+work;
-        for(long bit=Long.highestOneBit(request);bit>0;bit/=2){
+        long maximum = session.maximumBelow(request);
+        if (maximum > 0) {
+            if (maximum != ceiling) throw new AssertionError("false maximum " + maximum + " expected " + ceiling);
+            var witness = verify(input, graph, target, ceiling, ceiling, session);
+            if (witness.searchWork() != 0) throw new AssertionError("maximum was not cached");
+            crafted = maximum;
+            attempts++;
+            hits++;
+        } else for(long bit=Long.highestOneBit(request);bit>0;bit/=2){
           long amount=crafted+bit;
           if(amount>=request)continue;
           var x=CraftPlannerV3.solve(graph,target,amount,session);

@@ -55,12 +55,18 @@ final class V3IntegerDictionary {
     private long deferred;
 
     private V3IntegerDictionary(int width, int patterns, Budget budget, Mode mode, int workLimit) {
+        this(width, patterns, budget, mode, workLimit, BASE_WORK);
+    }
+
+    private V3IntegerDictionary(int width, int patterns, Budget budget, Mode mode, int workLimit,
+            int solverWorkLimit) {
         this.width = width;
         this.variables = width - 2;
         this.idColumn = width - 1;
         this.budget = budget;
         this.mode = mode;
-        this.remaining = Math.min(mode == Mode.EXACT ? BASE_WORK + BASE_WORK / 2 : BASE_WORK, workLimit);
+        this.remaining = Math.min(mode == Mode.EXACT ? solverWorkLimit + solverWorkLimit / 2 : solverWorkLimit,
+                workLimit);
         this.counts = new long[patterns];
     }
 
@@ -69,7 +75,12 @@ final class V3IntegerDictionary {
     }
 
     static Solution minimize(long[] root, int width, int patterns, Budget budget, Mode mode, int workLimit) {
-        var run = new V3IntegerDictionary(width, patterns, budget, mode, workLimit);
+        return minimize(root, width, patterns, budget, mode, workLimit, BASE_WORK);
+    }
+
+    static Solution minimize(long[] root, int width, int patterns, Budget budget, Mode mode,
+            int workLimit, int solverWorkLimit) {
+        var run = new V3IntegerDictionary(width, patterns, budget, mode, workLimit, solverWorkLimit);
         boolean optimal;
         try {
             optimal = run.optimize(root);

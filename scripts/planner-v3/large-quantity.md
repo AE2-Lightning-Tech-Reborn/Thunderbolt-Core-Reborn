@@ -219,13 +219,18 @@ Both runs reached the exact feasible maxima on all 143,360 orders, producing 257
 
 ## Oversized industrial requests
 
-[LongIndustrial.java](LongIndustrial.java) reuses the generated seed 17 S2 and S4 datasets, the power-cell bound above, and independent physical replay. Run after the first generation and compilation sections while the AWR classes and shell variables are in scope.
+[LongIndustrial.java](LongIndustrial.java) tests twelve AWR industrial graphs (four fixed seeds across S2, S3 and S4) with independent production-weight ceilings. Each of eight targets per graph is tested at ceilings 17, 997 and 4,093. Requests include 4,194,303, 2,147,483,647, 2^32, 2^40, 2^50, 2^56, `Sat.SAT` and `Long.MAX_VALUE`. Every ceiling plan and selected maximum is physically replayed from the original normalized recipe IDs. The bound is applied only to ordinary unseeded graphs and does not reject a candidate plan. It may return a weaker bound or none whenever its input assumptions are uncertain.
+
+To run:
 
 ```bash
 javac --release 21 -proc:none -cp "$classes:$fast:$gson" -d "$classes" scripts/planner-v3/LongIndustrial.java
-java -Xmx3g -Xss1m -XX:ActiveProcessorCount=2 -cp "$classes:$fast:$gson" \
+java -Xmx3g -Xss1m -XX:ActiveProcessorCount=2 -cp "$classes:$fast:$gson" \\
   com.moakiee.thunderbolt.core.crafting.planner.LongIndustrial "$samples" > "$classes/oversized.txt"
-awk '$1=="order" {n++; short+=($6<$4); exhausted+=($7==262144)} END {print n,short,exhausted}' "$classes/oversized.txt"
+awk '$1=="order" {n++; short+=($6<$4); exhausted+=($7>=262144); if($7>peak)peak=$7} \\
+  END {print "orders",n,"short",short,"budget-exhausted",exhausted,"peak-work",peak}' "$classes/oversized.txt"
 ```
 
-Each of eight targets per graph has a fresh replayed ceiling of 17, 997 or 4,093. Requests are 4,194,303, 2,147,483,647 and powers of two with exponents 32, 40, 50 and 56. With the default graph guard and search limit, 228 of 288 orders returned zero after exhausting 262,144 work. At 4,194,303 alone, 21 of 48 orders fell short. S2 target 7365 with 17 units attainable and a request of 2^50 spent 19,009 work on the full request and exhausted the shared counter on probe 14. All subsequent probes including one unit remained unresolved. This is a known limitation of the graph search. The probe excludes AE2 export, exact display conversion, host deadlines and live execution. Short orders are recorded for comparison and do not abort the run.
+The full run covered 2,304 orders. Every order certified the exact planted ceiling with an independently replayed plan, including the long-boundary requests. No quantity probe consumed the shared 262,144-unit budget. Peak work was 43,597. The former implementation missed 228 of 288 requests in the original S2/S4 seed 17 selection, exhausting its budget on unreachable high bits. The new necessary bound counts only inputs common to every target route, discounts byproduct-capable keys, and uses raw inventory to skip quantities above the maximum possible. This cap never establishes feasibility. A plan at the cap must be recovered and replayed before AE2 `CRAFT_LESS` may return a maximum. The existing binary search continues for lower amounts if the cap has no replayable witness.
+
+This is a deterministic synthetic AWR workload with an independently constructed linear supply certificate. It does not establish coverage of all real modpack recipes or live AE2 tick deadlines. Independent random physical-witness checks are also in `V3FrontierLimitTest`.

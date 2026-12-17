@@ -18,8 +18,8 @@ import java.util.Map;
  */
 final class V3MaterialSearch<K> {
     static final int MAX_GRAPH_WORK = 4096;
-    static final int MAX_COST_PATTERNS = 16;
-    private static final int MAX_DECISION_DEPTH = 96;
+    static final int MAX_COST_PATTERNS = 512;
+    private static final int MAX_DECISION_DEPTH = 512;
     record Outcome<K>(CraftPlan<K> plan, Path path, Status status) {}
 
     private final CraftGraph<K> graph;

@@ -97,6 +97,35 @@ class V3JointComponentsTest {
     }
 
     @Test
+    void exactJointAssemblySupportsMoreThanSixtyFourRootBatches() {
+        int parts = 40;
+        long batches = 80;
+        var b = CraftGraph.<String>builder().stock("R", parts * batches / 2);
+        var inputs = new ArrayList<CraftInput<String>>();
+        for (int i = 0; i < parts; i++) {
+            String primary = "A" + i, side = "B" + i;
+            b.pattern(primary, 2, List.of(of("R", 1)), List.of(CraftOutput.of(side, 2)));
+            inputs.add(of(primary, 1));
+            inputs.add(of(side, 1));
+        }
+        var graph = b.pattern("T", 1, inputs).build();
+        var index = PrimaryInputIndex.build(graph, "T");
+        assertTrue(V3JointComponents.admits(graph, "T", index));
+        var result = V3JointComponents.solve(graph, "T", batches, index,
+                new CraftPlannerV3.Budget(LIMIT));
+
+        assertNotNull(result);
+        assertTrue(result.optimal());
+        assertEquals(batches, result.plan().firings().get(graph.patternsFor("T").getFirst()));
+        assertEquals(parts * batches / 2, result.plan().usedStock().get("R"));
+        assertEquals(parts * batches / 2,
+                result.plan().firings().entrySet().stream()
+                        .filter(entry -> entry.getKey().output().startsWith("A"))
+                        .mapToLong(Map.Entry::getValue).sum());
+        assertNotNull(CraftPlannerV3.replay(graph, result.plan().firings(), "T", batches));
+    }
+
+    @Test
     void duplicateSlotsAndInventoryDifferencesSurviveLocalMemoization() {
         var b = CraftGraph.<String>builder().stock("R", 10).stock("S", 10)
                 .stock("P0", 2).stock("P1", 1).stock("A2", 6).stock("B2", 4)

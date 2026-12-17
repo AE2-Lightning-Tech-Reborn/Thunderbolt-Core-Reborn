@@ -17,13 +17,14 @@ import java.util.List;
  */
 final class V3BulkMix {
     private static final int MAX_KEYS = 24;
-    private static final int MAX_PATTERNS = 40;
+    static final int MAX_PATTERNS = 40;
     // Partitioned DAGs may have many keys but few co-product constraints. Bound
     // their actual dictionary before allocating it, including every auxiliary row.
     static final int MIN_ASSEMBLY_WORK = 1_024;
     private static final int MAX_ASSEMBLY_KEYS = 64;
     private static final int MAX_ASSEMBLY_PATTERNS = 80;
     private static final int MAX_ASSEMBLY_CELLS = 8_192;
+    private static final int MAX_ASSEMBLY_QUANTITY_WORK = 1_048_576;
     private static final int MAX_TAG_KEYS = 40;
     private static final int MAX_TAG_PATTERNS = 128;
 
@@ -123,6 +124,14 @@ final class V3BulkMix {
         return balance(graph, target, amount, index, budget, Mode.QUANTITY, false);
     }
 
+    /** Joint quantity model for a partitioned DAG that exceeds the compact dictionary limits. */
+    static <K> Quantity<K> largestAssembly(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, Budget budget) {
+        if (index == null || !graph.hasByproducts() || index.keys.size() > MAX_ASSEMBLY_KEYS
+                || index.patternCount > MAX_ASSEMBLY_PATTERNS) return null;
+        return balance(graph, target, amount, index, budget, Mode.QUANTITY, true);
+    }
+
     /** A fixed retry accepts only a complete replay. Bounds and partial vectors cannot fill it. */
     static <K> Quantity<K> exact(CraftGraph<K> graph, K target, long amount,
             PrimaryInputIndex<K> index, Budget budget) {
@@ -212,7 +221,10 @@ final class V3BulkMix {
                 // except for replay. The dictionary still caps its own work.
                 int limitWork = mode == Mode.EXACT || pass > 0 || assembly
                         ? budget.remaining() - scan - sides : budget.remaining() / 2;
-                result = V3IntegerDictionary.minimize(table, run.width, n, budget, mode, limitWork);
+                result = assembly && mode == Mode.JOINT_QUANTITY
+                        ? V3IntegerDictionary.minimize(table, run.width, n, budget, mode, limitWork,
+                                MAX_ASSEMBLY_QUANTITY_WORK)
+                        : V3IntegerDictionary.minimize(table, run.width, n, budget, mode, limitWork);
                 if (pass > 0 && result == null) return new Quantity<>(0, null, false, amount);
                 if (!canRetry || pass > 0 || result != null && result.hasVector() || !budget.spend(scan)) break;
 

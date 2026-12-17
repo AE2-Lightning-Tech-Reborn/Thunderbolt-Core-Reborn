@@ -16,6 +16,11 @@ public final class AssemblyQuantityOracle {
     private static final int N = Integer.getInteger("assembly.parts", 12);
     private static final int CAP = Integer.getInteger("assembly.limit", 12);
     private static final long SEED = Long.getLong("assembly.seed", 20261216L);
+    private static final int WORK = Integer.getInteger("assembly.work", CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+    private static final String ONLY_FAMILY = System.getProperty("assembly.family", "");
+    private static final int FIRST_SAMPLE = Integer.getInteger("assembly.first", 0);
+    private static final int LAST_SAMPLE = Integer.getInteger("assembly.last", COUNT);
+    private static final String DEBUG_CASE = System.getProperty("assembly.debugCase", "");
     private enum Family { DIRECT, STOCKED, EXTRA, REPEATED }
 
     private record Part(int primary, int side, int perPart, int yield, int ready,
@@ -32,6 +37,21 @@ public final class AssemblyQuantityOracle {
     private final String id;
     private final CraftGraph<String> graph;
     private int work, replays, peak;
+
+    private boolean debug() { return id.equals(DEBUG_CASE); }
+
+    private String describe(CraftPattern<String> recipe) {
+        return recipe.inputs() + " -> " + recipe.outputAmount() + " " + recipe.output()
+                + (recipe.byproducts().isEmpty() ? "" : " + " + recipe.byproducts())
+                + " [" + recipe.executionCost() + "]";
+    }
+
+    private void dumpCase() {
+        if (!debug()) return;
+        System.err.printf("CASE %s seed=%d request=%d rootYield=%d direct=%d stock=%s parts=%s%n",
+                id, SEED, request, rootYield, direct, stock, parts);
+        for (var recipe : recipes) System.err.println("RECIPE " + describe(recipe));
+    }
 
     private AssemblyQuantityOracle(Family family, int sample) {
         this.family = family;
@@ -165,10 +185,20 @@ public final class AssemblyQuantityOracle {
         var r = CraftPlannerV3.solve(graph, "X", quantity, session);
         work += r.searchWork();
         peak = Math.max(peak, work);
-        if (r.searchWork() < 0 || work > CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET)
+        if (r.searchWork() < 0 || work > WORK)
             throw new AssertionError(id + " work " + work);
         boolean can = truth[Math.ceilDiv(quantity, rootYield)];
         boolean ok = r.planning().plan().feasible();
+        if (debug()) {
+            var plan = r.planning().plan();
+            System.err.printf("PROBE q=%d oracle=%s status=%s path=%s delta=%d total=%d feasible=%s maximum=%d cached=%d%n",
+                    quantity, can, r.status(), r.path(), r.searchWork(), work, ok,
+                    session.maximumBelow(request), session.certifiedAmountBelow(request));
+            if (ok) {
+                System.err.println("PLAN used=" + plan.usedStock() + " execution=" + plan.executionCount());
+                plan.firings().forEach((recipe, count) -> System.err.println("FIRE " + count + " x " + describe(recipe)));
+            }
+        }
         if (!can && ok || can && r.status() == CraftPlannerV3.Status.PROVEN_INFEASIBLE)
             throw new AssertionError(id + " false verdict for " + quantity);
         if (ok) replay(r.planning().plan(), quantity);
@@ -178,6 +208,7 @@ public final class AssemblyQuantityOracle {
     private record Result(boolean gap, boolean walkMissed, boolean missed, boolean freshLost, int peak, int replayed) {}
 
     private Result run() {
+        dumpCase();
         int batches = Math.ceilDiv(request, rootYield);
         boolean[] truth = new boolean[batches + 1];
         int maximum = 0;
@@ -186,7 +217,7 @@ public final class AssemblyQuantityOracle {
             maximum = Math.min(request, n * rootYield);
             if (n > 1 && !truth[n - 1]) gap = true;
         }
-        var session = new CraftPlannerV3.Session<String>();
+        var session = new CraftPlannerV3.Session<String>(WORK);
         session.preparePartial(request);
         int walk = probe(session, request, truth) ? request : 0;
         for (int bit = Integer.highestOneBit(request); walk < request && bit > 0; bit >>= 1) {
@@ -198,7 +229,7 @@ public final class AssemblyQuantityOracle {
         if (proved > 0 && proved != maximum) throw new AssertionError(id + " false maximum");
         if (hit > walk && !probe(session, hit, truth)) throw new AssertionError(id + " lost cached result");
         work = 0;
-        boolean lost = maximum > 0 && !probe(new CraftPlannerV3.Session<>(), maximum, truth);
+        boolean lost = maximum > 0 && !probe(new CraftPlannerV3.Session<>(WORK), maximum, truth);
         if (Math.max(walk, hit) != maximum || lost)
             System.err.printf("%s request=%d max=%d walk=%d hit=%d lost=%s peak=%d%n", id, request, maximum, walk, hit, lost, peak);
         return new Result(gap, walk != maximum, Math.max(walk, hit) != maximum, lost, peak, replays);
@@ -208,8 +239,10 @@ public final class AssemblyQuantityOracle {
         if (COUNT < 1 || N < 1 || N > 256 || CAP < 4 || CAP > 1024) throw new IllegalArgumentException();
         int fail = 0;
         for (var family : Family.values()) {
+            if (!ONLY_FAMILY.isEmpty() && !family.name().equalsIgnoreCase(ONLY_FAMILY)) continue;
             int gaps = 0, walk = 0, missed = 0, lost = 0, peak = 0, replays = 0;
-            for (int i = 0; i < COUNT; i++) {
+            int cases = Math.max(0, Math.min(COUNT, LAST_SAMPLE) - Math.max(0, FIRST_SAMPLE));
+            for (int i = Math.max(0, FIRST_SAMPLE); i < Math.min(COUNT, LAST_SAMPLE); i++) {
                 var result = new AssemblyQuantityOracle(family, i).run();
                 if (result.gap) gaps++;
                 if (result.walkMissed) walk++;
@@ -218,8 +251,8 @@ public final class AssemblyQuantityOracle {
                 peak = Math.max(peak, result.peak);
                 replays += result.replayed;
             }
-            System.out.printf("%s parts=%d cases=%d gaps=%d walkMissed=%d missed=%d freshLost=%d peak=%d replays=%d%n",
-                    family, N, COUNT, gaps, walk, missed, lost, peak, replays);
+            System.out.printf("%s parts=%d cases=%d start=%d gaps=%d walkMissed=%d missed=%d freshLost=%d peak=%d replays=%d%n",
+                    family, N, cases, Math.max(0, FIRST_SAMPLE), gaps, walk, missed, lost, peak, replays);
             fail += missed + lost;
         }
         if (fail > 0 && Boolean.getBoolean("assembly.strict")) throw new AssertionError(fail + " quantity mismatches");

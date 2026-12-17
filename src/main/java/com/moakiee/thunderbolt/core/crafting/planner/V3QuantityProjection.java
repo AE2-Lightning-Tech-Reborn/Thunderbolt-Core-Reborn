@@ -43,6 +43,12 @@ final class V3QuantityProjection {
 
     static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,
             PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget) {
+        return largest(graph, target, amount, index, budget, null);
+    }
+
+    static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget,
+            V3QuantitySearch.Batch<K> incumbent) {
         if (index == null || index.hasStatefulInputs || !graph.hasByproducts()
                 || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
                 || amount <= 0 || amount >= Sat.SAT || !target.equals(index.keys.getFirst())) return null;
@@ -112,14 +118,15 @@ final class V3QuantityProjection {
         }
         // Preserve the original graph and its bound when no row was reduced.
         if (unchanged && !V3BulkMix.admitsJoint(index))
-            return choose(graph, target, amount, index, budget);
+            return choose(graph, target, amount, index, budget, incumbent);
         var reduced = graph.withPatterns(selected);
         var smaller = PrimaryInputIndex.build(reduced, target);
         var mix = V3BulkMix.admitsJoint(smaller)
                 ? V3BulkMix.largest(reduced, target, amount, smaller, budget) : null;
+        var reducedIncumbent = projectSeed(reduced, target, rows, incumbent);
         var solution = mix != null && mix.plan() != null
-                ? new V3QuantitySearch.Batch<>(mix.amount(), mix.plan())
-                : choose(reduced, target, amount, smaller, budget);
+                ? new V3QuantitySearch.Batch<>(mix.amount(), mix.plan(), mix.optimal())
+                : choose(reduced, target, amount, smaller, budget, reducedIncumbent);
         if (solution == null) return null;
         var expanded = new IdentityHashMap<CraftPattern<K>, Long>();
         for (var row : rows) {
@@ -132,13 +139,32 @@ final class V3QuantityProjection {
             }
         }
         var plan = CraftPlannerV3.replay(graph, expanded, target, solution.amount());
-        return plan == null ? null : new V3QuantitySearch.Batch<>(solution.amount(), plan);
+        if (plan == null) return null;
+        // Every original route is retained or represented by an equivalent expanded row.
+        // The only inlined chain has a unique unstocked producer, no side outputs and an
+        // exact integral firing ratio. Dropped raw-input rows only relax constraints.
+        // Thus a maximum over this projection is an upper bound on the original graph,
+        // while the replay above supplies the matching original-graph witness.
+        return new V3QuantitySearch.Batch<>(solution.amount(), plan, solution.maximum());
     }
 
     private static <K> V3QuantitySearch.Batch<K> choose(CraftGraph<K> graph, K target, long amount,
-            PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget) {
+            PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget,
+            V3QuantitySearch.Batch<K> incumbent) {
         var fixed = V3BatchCeiling.largest(graph, target, amount, index, budget);
-        return fixed != null ? fixed : V3JointComponents.largest(graph, target, amount, index, budget);
+        return fixed != null ? fixed : V3JointComponents.largest(graph, target, amount, index, budget, incumbent);
+    }
+
+    private static <K> V3QuantitySearch.Batch<K> projectSeed(CraftGraph<K> graph, K target,
+            List<Row<K>> rows, V3QuantitySearch.Batch<K> incumbent) {
+        if (incumbent == null || incumbent.plan() == null || incumbent.amount() <= 0) return null;
+        var fired = new IdentityHashMap<CraftPattern<K>, Long>();
+        for (var row : rows) {
+            long count = incumbent.plan().firings().getOrDefault(row.recipe, 0L);
+            if (count > 0) fired.put(row.reduced, count);
+        }
+        var plan = CraftPlannerV3.replay(graph, fired, target, incumbent.amount());
+        return plan == null ? null : new V3QuantitySearch.Batch<>(incumbent.amount(), plan);
     }
 
     private static final class Row<K> {

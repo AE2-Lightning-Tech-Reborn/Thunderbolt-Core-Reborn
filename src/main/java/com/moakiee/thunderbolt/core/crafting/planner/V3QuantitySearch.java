@@ -9,6 +9,8 @@ final class V3QuantitySearch<K> {
     private static final int MAX_NEARBY_PROBES = 4;
     private static final int MIN_MODEL_WORK = 4_096;
     private static final int MAX_MODEL_WORK = 131_072;
+    private static final int MAX_QUANTITY_MODEL_WORK = 256_000;
+    private static final int MAX_LARGE_ASSEMBLY_PREPASS_WORK = 16_384;
     private static final int MAX_PRICE_WORK = 98_304;
     private static final int MAX_CORRECTION_WORK = 163_840;
 
@@ -34,10 +36,44 @@ final class V3QuantitySearch<K> {
     }
 
     Batch<K> largest(long requested) {
+        var seed = index != null && V3BulkMix.admitsJoint(index) ? seedPartial(requested) : null;
+        if (graph.hasByproducts() && V3JointComponents.admits(graph, target, index)
+                && !V3BulkMix.admitsJoint(index)) {
+            int assemblyWork = Math.min(MAX_MODEL_WORK, shared.remaining / 2);
+            assemblyWork = Math.min(assemblyWork,
+                    Math.min(MAX_LARGE_ASSEMBLY_PREPASS_WORK, shared.remaining / 10));
+            var assembly = V3BulkMix.largestAssembly(graph, target, requested, index,
+                    new Budget(shared, assemblyWork));
+            if (assembly != null && assembly.plan() != null && assembly.amount() > 0) {
+                var candidate = new Batch<>(assembly.amount(), price(assembly.amount(), assembly.plan()), assembly.optimal());
+                seed = better(seed, candidate);
+                if (candidate.amount() == requested || candidate.maximum()) return seed;
+            }
+            if (assembly != null && assembly.plan() == null && assembly.upper() > 0
+                    && assembly.upper() < requested) {
+                int probes = (int) Math.min(64, assembly.upper());
+                long candidate = assembly.upper();
+                for (int i = 0; i < probes && candidate > 0; i++, candidate--) {
+                    int slice = Math.min(MAX_MODEL_WORK, shared.remaining / 2);
+                    if (slice < MIN_MODEL_WORK) break;
+                    var attempt = V3JointComponents.quantityFeasibility(graph, target, candidate, index,
+                            new Budget(shared, slice));
+                    if (attempt.result() != null) {
+                        var plan = price(candidate, attempt.result().plan());
+                        return better(seed, new Batch<>(candidate, plan, true));
+                    }
+                    if (!attempt.provenInfeasible()) break;
+                }
+            }
+        }
         if (graph.hasByproducts() && !V3BulkMix.admitsJoint(index)) {
             var projected = V3QuantityProjection.largest(graph, target, requested, index,
-                    new Budget(shared, Math.min(MAX_MODEL_WORK, shared.remaining / 2)));
-            if (projected != null) return projected;
+                    new Budget(shared, Math.min(MAX_QUANTITY_MODEL_WORK,
+                            shared.remaining - shared.remaining / 64)), seed);
+            if (projected != null) {
+                seed = better(seed, projected);
+                if (projected.amount() == requested || projected.maximum()) return seed;
+            }
         }
         var result = V3BulkMix.largest(graph, target, requested, index,
                 new Budget(shared, Math.min(MAX_MODEL_WORK, shared.remaining - shared.remaining / 3)));
@@ -45,18 +81,49 @@ final class V3QuantitySearch<K> {
             // A large coefficient can overflow the dictionary even on a small graph.
             var fixed = V3BatchCeiling.largest(graph, target, requested, index,
                     new Budget(shared, Math.min(16_384, shared.remaining / 4)));
-            if (fixed != null && (result == null || fixed.amount() > result.amount())) return fixed;
+            if (fixed != null && (result == null || fixed.amount() > result.amount())) {
+                if (fixed.maximum()) return better(seed, fixed);
+                seed = better(seed, fixed);
+            }
         }
-        if (result == null) return null;
+        if (result == null) return seed;
         if (result.amount() == requested) return new Batch<>(requested, result.plan());
         if (!result.optimal() && (material != null || graph.hasByproducts())) {
             var larger = nearUpperBound(result, requested);
-            if (larger != null) return larger;
+            seed = better(seed, larger);
         }
         // The gap objective ignores execution cost. Price the selected amount
         // before binary probes consume the reserve. A failed search retains the witness.
-        return result.amount() == 0 ? null
-                : new Batch<>(result.amount(), price(result.amount(), result.plan()), result.optimal());
+        return better(seed, result.amount() == 0 ? null
+                : new Batch<>(result.amount(), price(result.amount(), result.plan()), result.optimal()));
+    }
+
+    private static <K> Batch<K> better(Batch<K> incumbent, Batch<K> candidate) {
+        if (candidate == null) return incumbent;
+        return incumbent == null || candidate.amount() > incumbent.amount() || candidate.maximum()
+                ? candidate : incumbent;
+    }
+
+    /**
+     * Preserve an affordable CRAFT_LESS probe before spending most of the shared
+     * order budget on a proof over every quantity. These are the same descending
+     * power-of-two quantities the host's maximum search tests first. A witness is
+     * useful even when the bounded maximum model cannot finish.
+     */
+    private Batch<K> seedPartial(long requested) {
+        if (requested <= 1 || !graph.hasByproducts() || shared.remaining < 16_384
+                || !V3JointComponents.admits(graph, target, index)) return null;
+        var budget = new Budget(shared, Math.min(65_536, shared.remaining / 4));
+        for (long candidate = Long.highestOneBit(requested); candidate > 0; candidate >>>= 1) {
+            if (candidate >= requested) continue;
+            if (budget.remaining() < V3BulkMix.MIN_ASSEMBLY_WORK) break;
+            var joint = V3JointComponents.feasible(graph, target, candidate, index, budget);
+            if (joint != null && joint.plan() != null) {
+                return new Batch<>(candidate, joint.plan());
+            }
+            if (budget.refused) break;
+        }
+        return null;
     }
 
     private Batch<K> nearUpperBound(V3BulkMix.Quantity<K> result, long requested) {
@@ -101,7 +168,16 @@ final class V3QuantitySearch<K> {
     CraftPlan<K> exact(long amount) {
         var result = V3BulkMix.exact(graph, target, amount, index,
                 new Budget(shared, Math.min(MAX_MODEL_WORK, shared.remaining)));
-        return result == null ? null : price(result.amount(), result.plan());
+        if (result != null) return price(result.amount(), result.plan());
+        if (graph.hasByproducts() && index != null && !V3BulkMix.admitsJoint(index)
+                && V3JointComponents.admits(graph, target, index)) {
+            int slice = Math.min(MAX_QUANTITY_MODEL_WORK, shared.remaining - shared.remaining / 64);
+            var projected = V3QuantityProjection.largest(graph, target, amount, index,
+                    new Budget(shared, slice));
+            if (projected != null && projected.amount() == amount)
+                return price(amount, projected.plan());
+        }
+        return null;
     }
 
     private CraftPlan<K> price(long amount, CraftPlan<K> witness) {

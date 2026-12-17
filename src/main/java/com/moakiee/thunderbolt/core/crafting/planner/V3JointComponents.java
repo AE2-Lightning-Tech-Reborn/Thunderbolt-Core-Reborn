@@ -47,6 +47,9 @@ final class V3JointComponents<K> {
     private final BitSet sideKeys = new BitSet();
     private int work;
     private CraftInput<K> omittedSide;
+    private boolean provenInfeasible;
+
+    record QuantityAttempt<K>(JointResult<K> result, boolean provenInfeasible) {}
 
     private V3JointComponents(CraftGraph<K> graph, K target, long amount, PrimaryInputIndex<K> index, Budget budget) {
         this.graph = graph;
@@ -63,7 +66,7 @@ final class V3JointComponents<K> {
 
     @SuppressWarnings("deprecation")
     static <K> boolean admits(CraftGraph<K> graph, K target, PrimaryInputIndex<K> index) {
-        if (index == null || index.patternCount <= V3MaterialSearch.MAX_COST_PATTERNS
+        if (index == null
                 || (long) index.keys.size() + index.patternCount + index.inputCount > V3MaterialSearch.MAX_GRAPH_WORK
                 || index.hasStatefulInputs || !graph.hasByproducts()
                 || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
@@ -90,33 +93,73 @@ final class V3JointComponents<K> {
         return prefer(separate, run.together());
     }
 
-    static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,
+    /** Find a replayed witness for a lower CRAFT_LESS probe without pricing every route. */
+    static <K> JointResult<K> feasible(CraftGraph<K> graph, K target, long amount,
             PrimaryInputIndex<K> index, Budget budget) {
-        if (amount <= 0 || amount >= Sat.SAT || !admits(graph, target, index)) return null;
+        if (amount <= 0 || amount >= Sat.SAT || budget.remaining() < V3BulkMix.MIN_ASSEMBLY_WORK) return null;
+        if (!admits(graph, target, index)) return V3BulkMix.tryJointResult(graph, target, amount, index, budget);
         var run = new V3JointComponents<>(graph, target, amount, index, budget);
-        if (run.batches > Long.SIZE || !run.partition()) return null;
-        return run.batchRange();
+        if (!run.partition()) return V3BulkMix.tryJointResult(graph, target, amount, index, budget);
+        return run.choices();
     }
 
-    private V3QuantitySearch.Batch<K> batchRange() {
+    static <K> QuantityAttempt<K> quantityFeasibility(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, Budget budget) {
+        if (amount <= 0 || amount >= Sat.SAT || budget.remaining() < V3BulkMix.MIN_ASSEMBLY_WORK)
+            return new QuantityAttempt<>(null, false);
+        if (!admits(graph, target, index)) return new QuantityAttempt<>(
+                V3BulkMix.tryJointResult(graph, target, amount, index, budget), false);
+        var run = new V3JointComponents<>(graph, target, amount, index, budget);
+        if (!run.partition()) return new QuantityAttempt<>(null, false);
+        var candidate = run.choices();
+        if (candidate != null) return new QuantityAttempt<>(candidate, false);
+        if (run.provenInfeasible) return new QuantityAttempt<>(null, true);
+        candidate = run.combine();
+        if (candidate == null) candidate = run.together();
+        return new QuantityAttempt<>(candidate, false);
+    }
+
+    static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, Budget budget) {
+        return largest(graph, target, amount, index, budget, null);
+    }
+
+    static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, Budget budget, V3QuantitySearch.Batch<K> incumbent) {
+        if (amount <= 0 || amount >= Sat.SAT || !admits(graph, target, index)) return null;
+        var run = new V3JointComponents<>(graph, target, amount, index, budget);
+        if (!run.partition()) return null;
+        return run.batchRange(incumbent);
+    }
+
+    private V3QuantitySearch.Batch<K> batchRange(V3QuantitySearch.Batch<K> incumbent) {
         if (parts.isEmpty() || parts.size() > 256
                 || index.keys.size() - produced.cardinality() > V3AssemblyChoices.MAX_MATERIALS) return null;
         for (var part : parts.values()) if (part.patterns > V3AssemblyChoices.MAX_PATTERNS) return null;
         int allowance = budget.remaining() - 2 * work;
         if (allowance <= 0 || !budget.spend(work)) return null;
-        var search = new V3AssemblyChoices<>(graph, index, produced, rawUsed, budget, allowance, parts.size(), (int) batches);
+        var search = new V3AssemblyChoices<>(graph, index, produced, rawUsed, budget, allowance,
+                parts.size(), batches, work);
         try {
             for (var part : parts.values()) {
                 PlanningCancellation.check();
-                if (!search.add(part.routes, part.inputs)) return null;
+                if (!search.add(part.routes, part.inputs)) {
+                    provenInfeasible = search.provesImpossible();
+                    return null;
+                }
+            }
+            if (incumbent != null && incumbent.plan() != null && incumbent.amount() > 0) {
+                long incumbentBatches = incumbent.plan().firings().getOrDefault(root, 0L);
+                search.seedQuantity(incumbentBatches, incumbent.plan().firings());
             }
             var vector = new IdentityHashMap<CraftPattern<K>, Long>();
-            int count = search.largestInto(vector);
+            long count = search.largestInto(vector);
             if (count == 0 || !budget.spend(work)) return null;
             vector.put(root, (long) count);
             long filled = Math.min(amount, Sat.mul(count, root.outputAmount()));
             var plan = CraftPlannerV3.replay(graph, vector, target, filled);
-            return plan == null ? null : new V3QuantitySearch.Batch<>(filled, plan);
+            return plan == null ? null : new V3QuantitySearch.Batch<>(filled, plan,
+                    filled == amount || search.quantityMaximumProven());
         } catch (ArithmeticException overflow) {
             return null;
         }
@@ -129,14 +172,15 @@ final class V3JointComponents<K> {
     }
 
     private JointResult<K> choices() {
-        if (parts.isEmpty() || parts.size() > V3AssemblyChoices.MAX_PARTS || batches > V3AssemblyChoices.MAX_BATCHES
+        if (parts.isEmpty() || parts.size() > V3AssemblyChoices.MAX_PARTS
                 || index.keys.size() - produced.cardinality() > V3AssemblyChoices.MAX_MATERIALS) return null;
         for (var part : parts.values()) if (part.patterns > V3AssemblyChoices.MAX_PATTERNS) return null;
 
         // Keep a replay in reserve even if the final search stops before proving optimality.
         int allowance = Math.min(32_768, budget.remaining() - 2 * work);
         if (allowance <= 0 || !budget.spend(work)) return null;
-        var search = new V3AssemblyChoices<>(graph, index, produced, rawUsed, budget, allowance, parts.size(), 0);
+        var search = new V3AssemblyChoices<>(graph, index, produced, rawUsed, budget, allowance,
+                parts.size(), 0, 0);
         var vector = new IdentityHashMap<CraftPattern<K>, Long>();
         vector.put(root, batches);
         try {
@@ -147,7 +191,11 @@ final class V3JointComponents<K> {
                 if (!search.add(part.routes, needs)) return null;
             }
             var complete = search.mergeInto(vector);
-            if (complete == V3AssemblyChoices.Result.NONE || !budget.spend(work)) return null;
+            if (complete == V3AssemblyChoices.Result.NONE) {
+                provenInfeasible = search.provesImpossible();
+                return null;
+            }
+            if (!budget.spend(work)) return null;
             var replay = CraftPlannerV3.replay(graph, vector, target, amount);
             return replay == null ? null : new JointResult<>(replay, complete == V3AssemblyChoices.Result.OPTIMAL);
         } catch (ArithmeticException overflow) {

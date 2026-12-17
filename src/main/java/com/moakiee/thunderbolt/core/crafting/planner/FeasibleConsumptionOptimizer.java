@@ -43,6 +43,12 @@ import java.util.function.IntPredicate;
  */
 final class FeasibleConsumptionOptimizer {
     static final int MAX_PROBES = 32;
+    /** Extra bounded probes used only by V3 to cross a rejected, higher-cost route transition. */
+    static final int MAX_DETOUR_PROBES = 42;
+    private static final int MAX_DETOUR_BRANCH_PROBES = 16;
+    static final int MAX_V3_PROBES = MAX_PROBES + MAX_DETOUR_PROBES;
+    private static final int MAX_DETOUR_SEEDS = 4;
+    private static final int MAX_DETOUR_EXECUTION_MULTIPLIER = 2;
     static final long MAX_NANOS = 2_800_000_000L;
     static final long EXPORT_RESERVE_NANOS = 50_000_000L;
     /**
@@ -55,6 +61,7 @@ final class FeasibleConsumptionOptimizer {
     static final int MIN_GAIN_PERCENT = 1;
     /** Cheapest fireable alternatives kept per key the incumbent touches. */
     static final int REGION_ALTERNATIVES = 8;
+    private static final int V3_REGION_ALTERNATIVES = 64;
     static final int MAX_REGION_PATTERNS = 2048;
     /** Stock price rounds for the whole-graph policy proposal. */
     static final int POLICY_ROUNDS = 6;
@@ -71,7 +78,12 @@ final class FeasibleConsumptionOptimizer {
     static final boolean TRACE = Boolean.getBoolean("thunderbolt.feasibleOptimizationTrace");
     static final ThreadLocal<String> LAST_TRACE = new ThreadLocal<>();
 
-    record Result<K>(CraftPlan<K> plan, int probes, int improvements, int pruned) {}
+    record Result<K>(CraftPlan<K> plan, int probes, int improvements, int pruned,
+            List<CraftPlan<K>> detourSeeds, List<String> probeTrace) {
+        Result(CraftPlan<K> plan, int probes, int improvements, int pruned) {
+            this(plan, probes, improvements, pruned, List.of(), List.of());
+        }
+    }
 
     /** A null order leaves the rank fallback's DAG check at its original call site. */
     private record Policy<K>(Map<K, List<CraftPattern<K>>> selected, List<K> order) {}
@@ -200,9 +212,24 @@ final class FeasibleConsumptionOptimizer {
     static <K> Result<K> optimize(CraftGraph<K> graph, K target, long amount, CraftPlan<K> initial,
             int probeLimit, Function<CraftGraph<K>, CraftPlan<K>> oracle, IndexCache<K> cache,
             IntPredicate spendWork) {
+        return optimizeInternal(graph, target, amount, initial, probeLimit, oracle, cache, spendWork, false, false);
+    }
+
+    /** V3 can explore a few rejected route plans as private seeds, then keep only a global improvement. */
+    static <K> Result<K> optimizeWithDetours(CraftGraph<K> graph, K target, long amount,
+            CraftPlan<K> initial, int probeLimit, Function<CraftGraph<K>, CraftPlan<K>> oracle,
+            IndexCache<K> cache, IntPredicate spendWork) {
+        return optimizeInternal(graph, target, amount, initial, probeLimit, oracle, cache, spendWork, true, true);
+    }
+
+    private static <K> Result<K> optimizeInternal(CraftGraph<K> graph, K target, long amount,
+            CraftPlan<K> initial, int probeLimit, Function<CraftGraph<K>, CraftPlan<K>> oracle,
+            IndexCache<K> cache, IntPredicate spendWork, boolean collectDetours, boolean exploreDetours) {
         var state = new Search<>(graph, target, amount, initial, probeLimit, oracle, cache, spendWork);
+        if (collectDetours) state.enableDetours();
         try {
             state.run();
+            if (exploreDetours) state.exploreDetours();
             state.mixSmallBatches();
             state.mixTerminalBatches();
             state.probeAvailableAlternatives();
@@ -211,7 +238,8 @@ final class FeasibleConsumptionOptimizer {
             state.stop = "time";
         }
         if (TRACE) LAST_TRACE.set(state.trace());
-        return new Result<>(state.best, state.probes, state.improvements, state.pruned);
+        return new Result<>(state.best, state.probes, state.improvements, state.pruned,
+                List.copyOf(state.detourSeeds), state.traceProbes == null ? List.of() : List.copyOf(state.traceProbes));
     }
 
     /** Calculation-owned recipe index. Stock limits and propagation remain private to each probe. */
@@ -301,12 +329,17 @@ final class FeasibleConsumptionOptimizer {
         private final CraftGraph<K> graph;
         private final K target;
         private final long amount;
-        private final int limit;
+        private int limit;
         private final Function<CraftGraph<K>, CraftPlan<K>> oracle;
         private final IndexCache<K> cache;
         private final IntPredicate spendWork;
+        private boolean collectDetours;
+        private List<CraftPlan<K>> detourSeeds = List.of();
+        private Set<Map<CraftPattern<K>, Long>> exploredDetours = Set.of();
         private CraftPlan<K> best;
         private int probes;
+        private int detourRuns;
+        private int detourProbes;
         private int mixedProbes;
         private int improvements;
         private int pruned;
@@ -432,6 +465,7 @@ final class FeasibleConsumptionOptimizer {
         private long initialExecutions, initialStock;
         private final List<Long> oracleNanos = TRACE ? new ArrayList<>() : null;
         private int regionSize;
+        private final List<String> traceProbes = TRACE ? new ArrayList<>() : null;
 
         Search(CraftGraph<K> graph, K target, long amount, CraftPlan<K> initial, int limit,
                 Function<CraftGraph<K>, CraftPlan<K>> oracle, IndexCache<K> cache, IntPredicate spendWork) {
@@ -443,6 +477,92 @@ final class FeasibleConsumptionOptimizer {
             this.oracle = oracle;
             this.cache = cache;
             this.spendWork = spendWork;
+        }
+
+        private void enableDetours() {
+            collectDetours = true;
+            detourSeeds = new ArrayList<>(MAX_DETOUR_SEEDS);
+            exploredDetours = new HashSet<>();
+            limit = Math.min(MAX_V3_PROBES, limit);
+        }
+
+        /** Keep rejected plans as private seeds and adopt them only after they find a better result. */
+        private void exploreDetours() {
+            if (detourSeeds.isEmpty() || probes >= limit) return;
+            int remaining = Math.min(MAX_DETOUR_PROBES, limit - probes);
+            while (!detourSeeds.isEmpty() && remaining > 0) {
+                PlanningCancellation.check();
+                detourSeeds.sort((left, right) -> {
+                    int retained = Integer.compare(detourRetainedPatterns(right), detourRetainedPatterns(left));
+                    if (retained != 0) return retained;
+                    int novelty = Integer.compare(detourNovelty(right), detourNovelty(left));
+                    if (novelty != 0) return novelty;
+                    int cost = Long.compare(executionCount(left), executionCount(right));
+                    return cost != 0 ? cost : Long.compare(stockCount(left), stockCount(right));
+                });
+                CraftPlan<K> seed = detourSeeds.removeFirst();
+                if (!seed.feasible() || !withinDetourRange(seed)
+                        || !exploredDetours.add(Map.copyOf(seed.firings()))) continue;
+                int allowance = Math.min(remaining, MAX_DETOUR_BRANCH_PROBES);
+                if (TRACE) traceProbes.add("detour-seed/" + detourRetainedPatterns(seed) + "/"
+                        + detourNovelty(seed) + "/" + candidateSummary(seed));
+                detourRuns++;
+                var branch = optimizeInternal(graph, target, amount, seed, allowance, oracle, cache,
+                        spendWork, true, false);
+                int spent = Math.min(allowance, branch.probes());
+                probes += spent;
+                detourProbes += spent;
+                pruned += branch.pruned();
+                remaining -= spent;
+                if (TRACE) for (String probe : branch.probeTrace())
+                    traceProbes.add("detour-probe/" + probe);
+                if (TRACE) traceProbes.add("detour-result/" + spent + "/"
+                        + (branch.plan() == null ? "null" : candidateSummary(branch.plan())));
+                boolean improved = branch.plan() != null && acceptCandidate(branch.plan());
+                if (improved) {
+                    if (TRACE) traceProbes.add("detour-improve/" + candidateSummary(best));
+                    detourSeeds.clear();
+                }
+                for (var candidate : branch.detourSeeds()) retainDetour(candidate);
+            }
+        }
+
+        private boolean withinDetourRange(CraftPlan<K> candidate) {
+            BigInteger candidateCost = BigInteger.valueOf(executionCount(candidate));
+            BigInteger incumbentCost = BigInteger.valueOf(executionCount(best));
+            return candidateCost.compareTo(incumbentCost.multiply(
+                    BigInteger.valueOf(MAX_DETOUR_EXECUTION_MULTIPLIER))) <= 0;
+        }
+
+        private int detourNovelty(CraftPlan<K> candidate) {
+            Map<CraftPattern<K>, Long> incumbent = best.firings();
+            int novelty = 0;
+            for (var pattern : candidate.firings().keySet()) if (!incumbent.containsKey(pattern)) novelty++;
+            return novelty;
+        }
+
+        private int detourRetainedPatterns(CraftPlan<K> candidate) {
+            Map<CraftPattern<K>, Long> incumbent = best.firings();
+            int retained = 0;
+            for (var pattern : candidate.firings().keySet()) if (incumbent.containsKey(pattern)) retained++;
+            return retained;
+        }
+
+        private void retainDetour(CraftPlan<K> candidate) {
+            if (!collectDetours || !candidate.feasible() || !withinDetourRange(candidate)
+                    || detourNovelty(candidate) == 0
+                    || exploredDetours.contains(Map.copyOf(candidate.firings()))) return;
+            for (var retained : detourSeeds) if (retained.firings().equals(candidate.firings())) return;
+            detourSeeds.add(candidate);
+            detourSeeds.sort((left, right) -> {
+                int retained = Integer.compare(detourRetainedPatterns(right), detourRetainedPatterns(left));
+                if (retained != 0) return retained;
+                int novelty = Integer.compare(detourNovelty(right), detourNovelty(left));
+                if (novelty != 0) return novelty;
+                int cost = Long.compare(executionCount(left), executionCount(right));
+                return cost != 0 ? cost : Long.compare(stockCount(left), stockCount(right));
+            });
+            if (detourSeeds.size() > MAX_DETOUR_SEEDS) detourSeeds.removeLast();
         }
 
         /** Finish small ordinary DAGs with integer batch mixes under the same budgets. */
@@ -1169,7 +1289,12 @@ final class FeasibleConsumptionOptimizer {
             // Dropping a tag member can force the remaining member to cover both
             // exact and fuzzy slots. Prove shortage on the full graph minus that edge,
             // a superset of the restricted region and its grafts.
-            if (!localWorthwhileExcluding(withdrawn)
+            boolean localWorthwhile = localWorthwhileExcluding(withdrawn);
+            if (TRACE && Integer.toString(target.hashCode()).equals(
+                    System.getProperty("thunderbolt.feasibleOptimizationTraceTarget")))
+                System.err.println("withdraw=" + index.patterns.get(withdrawn[0]).source()
+                        + " worthwhile=" + localWorthwhile);
+            if (!localWorthwhile
                     || (jointSecondary != null && withdrawn.length == 1
                         && jointRawShortage(best.usedStock(), jointSecondary, withdrawn[0]))) {
                 pruned++;
@@ -1178,6 +1303,11 @@ final class FeasibleConsumptionOptimizer {
             int version = regionVersion;
             boolean improved = probe(regionGraphExcluding(withdrawn));
             var rerouted = lastCandidate;
+            if (TRACE && Integer.toString(target.hashCode()).equals(
+                    System.getProperty("thunderbolt.feasibleOptimizationTraceTarget")))
+                System.err.println("withdraw-result=" + index.patterns.get(withdrawn[0]).source()
+                        + " improved=" + improved + " candidate="
+                        + (rerouted == null ? "null" : candidateSummary(rerouted)));
             int[] reroutedIds = null;
             if (!improved && rerouted != null) {
                 reroutedIds = ids(rerouted);
@@ -1386,11 +1516,12 @@ final class FeasibleConsumptionOptimizer {
                 for (int j = index.needStart[p]; j < index.needStart[p + 1]; j++) touched.add(index.needKey[j]);
             }
             touched.add(index.keyId(target));
-            int[] topIds = new int[REGION_ALTERNATIVES];
-            double[] topCosts = new double[REGION_ALTERNATIVES];
+            int regionAlternatives = collectDetours ? V3_REGION_ALTERNATIVES : REGION_ALTERNATIVES;
+            int[] topIds = new int[regionAlternatives];
+            double[] topCosts = new double[regionAlternatives];
             for (int key : touched) {
                 PlanningCancellation.check();
-                int cap = Math.min(REGION_ALTERNATIVES, MAX_REGION_PATTERNS - list.size);
+                int cap = Math.min(regionAlternatives, MAX_REGION_PATTERNS - list.size);
                 if (cap <= 0) break;
                 int topCount = 0;
                 for (int j = index.producerStart[key]; j < index.producerStart[key + 1]; j++) {
@@ -1430,7 +1561,7 @@ final class FeasibleConsumptionOptimizer {
             for (int f = 0; f < filled.size && list.size < MAX_REGION_PATTERNS; f++) {
                 PlanningCancellation.check();
                 int key = filled.data[f];
-                int cap = Math.min(REGION_ALTERNATIVES, MAX_REGION_PATTERNS - list.size);
+                int cap = Math.min(regionAlternatives, MAX_REGION_PATTERNS - list.size);
                 int topCount = 0;
                 outer:
                 for (int k = index.producerStart[key]; k < index.producerStart[key + 1]; k++) {
@@ -1750,12 +1881,26 @@ final class FeasibleConsumptionOptimizer {
             if (TRACE) oracleNanos.add(System.nanoTime() - probeStarted);
             lastCandidate = null;
             if (candidate == null) {
+                if (TRACE) traceProbes.add("null");
                 exhausted = true;
                 return false;
             }
             for (var entry : candidate.usedStock().entrySet())
-                if (entry.getValue() < 0 || entry.getValue() > candidateGraph.stock(entry.getKey())) return false;
+                if (entry.getValue() < 0 || entry.getValue() > candidateGraph.stock(entry.getKey())) {
+                    if (TRACE) traceProbes.add("invalid-stock/" + candidateSummary(candidate));
+                    return false;
+                }
             lastCandidate = candidate;
+            if (!acceptCandidate(candidate)) {
+                retainDetour(candidate);
+                if (TRACE) traceProbes.add("reject/" + candidateSummary(candidate));
+                return false;
+            }
+            if (TRACE) traceProbes.add("improve/" + candidateSummary(candidate));
+            return true;
+        }
+
+        private boolean acceptCandidate(CraftPlan<K> candidate) {
             if (comparison == null || comparison.incumbent != best) comparison = new PlanImprovement<>(best);
             BigInteger cost = comparison.improvedCost(candidate);
             if (cost == null) return false;
@@ -1782,6 +1927,24 @@ final class FeasibleConsumptionOptimizer {
             limitedStockPlan = null;
             limitedStockGraph = null;
             return true;
+        }
+
+        private String candidateSummary(CraftPlan<K> plan) {
+            var text = new StringBuilder().append(executionCount(plan)).append(':');
+            boolean first = true;
+            for (var entry : plan.firings().entrySet()) {
+                if (!first) text.append(',');
+                first = false;
+                var pattern = entry.getKey();
+                String source = String.valueOf(pattern.source());
+                int id = source.indexOf("id=");
+                int end = id < 0 ? -1 : source.indexOf(',', id);
+                text.append(pattern.output()).append('#')
+                        .append(id < 0 ? source.hashCode()
+                                : source.substring(id + 3, end < 0 ? source.indexOf(']', id) : end))
+                        .append('x').append(entry.getValue());
+            }
+            return text.toString();
         }
 
         /**
@@ -3278,10 +3441,29 @@ final class FeasibleConsumptionOptimizer {
             text.append(",\"stock0\":").append(initialStock).append(",\"stock1\":").append(bestStockCount());
             text.append(",\"oracle\":").append(probes - mixedProbes).append(",\"mixed\":").append(mixedProbes)
                     .append(",\"improvements\":").append(improvements);
+            if (collectDetours) text.append(",\"detourSeeds\":").append(detourSeeds.size())
+                    .append(",\"detourRuns\":").append(detourRuns)
+                    .append(",\"detourProbes\":").append(detourProbes);
             text.append(",\"pruned\":").append(pruned);
             text.append(",\"indexMs\":").append(indexNanos / 1e6).append(",\"propMs\":").append(propagationNanos / 1e6);
             text.append(",\"oracleMs\":[");
             for (int i = 0; i < oracleNanos.size(); i++) text.append(i == 0 ? "" : ",").append(oracleNanos.get(i) / 1e6);
+            text.append("],\"regionSources\":[");
+            if (region != null) {
+                for (int i = 0; i < region.length; i++) {
+                    if (i != 0) text.append(',');
+                    String source = String.valueOf(index.patterns.get(region[i]).source());
+                    text.append('"').append(source.replace("\\", "\\\\").replace("\"", "\\\"")).append('"');
+                }
+            }
+            text.append("],\"probeResults\":[");
+            if (traceProbes != null) {
+                for (int i = 0; i < traceProbes.size(); i++) {
+                    if (i != 0) text.append(',');
+                    String probe = traceProbes.get(i);
+                    text.append('"').append(probe.replace("\\", "\\\\").replace("\"", "\\\"")).append('"');
+                }
+            }
             text.append("],\"totalMs\":").append((System.nanoTime() - started) / 1e6).append('}');
             return text.toString();
         }

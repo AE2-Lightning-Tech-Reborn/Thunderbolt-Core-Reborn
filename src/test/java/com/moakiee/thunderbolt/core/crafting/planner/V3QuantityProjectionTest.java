@@ -29,7 +29,7 @@ class V3QuantityProjectionTest {
             var result = V3JointComponents.largest(graph, "T", 8, index, new CraftPlannerV3.Budget(131_072));
             assertNotNull(result);
             assertEquals(6, result.amount());
-            assertFalse(result.maximum());
+            assertTrue(result.maximum());
             assertNotNull(CraftPlannerV3.replay(graph, result.plan().firings(), "T", 6));
             assertEquals(2 * parts + 12, graph.stock("R"));
         }
@@ -51,6 +51,27 @@ class V3QuantityProjectionTest {
         assertNotNull(result);
         assertEquals(64, result.amount());
         assertEquals(16L, result.plan().usedStock().get("R"));
+    }
+
+    @Test
+    void sparseBatchRangesFindTheMaximumBeyondSixtyFourRootFirings() {
+        int parts = 16;
+        var builder = CraftGraph.<String>builder().stock("R", parts * 64);
+        var slots = new ArrayList<CraftInput<String>>();
+        for (int i = 0; i < parts; i++) {
+            String primary = "A" + i, side = "B" + i;
+            builder.pattern(primary, 2, List.of(of("R", 1)), List.of(CraftOutput.of(side, 2)));
+            slots.add(of(primary, 1));
+            slots.add(of(side, 1));
+        }
+        var graph = builder.pattern("T", 1, slots).build();
+        var result = V3JointComponents.largest(graph, "T", 256, PrimaryInputIndex.build(graph, "T"),
+                new CraftPlannerV3.Budget(131_072));
+        assertNotNull(result);
+        assertEquals(128, result.amount());
+        assertTrue(result.maximum());
+        assertEquals(1_024L, result.plan().usedStock().get("R"));
+        assertNotNull(CraftPlannerV3.replay(graph, result.plan().firings(), "T", 128));
     }
 
     private static V3QuantitySearch.Batch<String> largest(CraftGraph<String> graph, long amount) {
@@ -118,6 +139,50 @@ class V3QuantityProjectionTest {
         assertEquals(Map.of("R", 2L, "D", 12L, "E", 6L), plan.usedStock());
         assertEquals(Map.of(joint, 2L, intermediate, 6L, graph.patternsFor("T").getFirst(), 6L), plan.firings());
         assertEquals(38L, plan.executionCount().longValueExact());
+    }
+
+    @Test
+    void projectedJointSearchCarriesItsMaximumProofAfterOriginalReplay() {
+        int parts = 14;
+        var builder = CraftGraph.<String>builder().stock("R", 2 * parts + 12).stock("S", 1);
+        var slots = new ArrayList<>(List.of(of("R", 1), of("R", 1)));
+        for (int i = 0; i < parts; i++) {
+            String a = "A" + i, b = "B" + i;
+            builder.pattern(a, 4, List.of(of("R", 1)), List.of(CraftOutput.of(b, 3)))
+                    .pattern(a, 2, List.of(of("S", 1)), List.of(CraftOutput.of(b, 1)));
+            slots.add(of(a, 1));
+            slots.add(of(b, 1));
+        }
+        var graph = builder.pattern("T", 1, slots).build();
+        var result = largest(graph, 8);
+        assertNotNull(result);
+        assertEquals(6, result.amount());
+        assertTrue(result.maximum());
+        assertNotNull(CraftPlannerV3.replay(graph, result.plan().firings(), "T", 6));
+    }
+
+    @Test
+    void exactWideJointSearchUsesTheQuantityProjectionForItsFullRequest() {
+        int parts = 14;
+        var builder = CraftGraph.<String>builder().stock("R", 2 * parts + 12).stock("S", 1);
+        var slots = new ArrayList<>(List.of(of("R", 1), of("R", 1)));
+        for (int i = 0; i < parts; i++) {
+            String a = "A" + i, b = "B" + i;
+            builder.pattern(a, 4, List.of(of("R", 1)), List.of(CraftOutput.of(b, 3)))
+                    .pattern(a, 2, List.of(of("S", 1)), List.of(CraftOutput.of(b, 1)));
+            slots.add(of(a, 1));
+            slots.add(of(b, 1));
+        }
+        var graph = builder.pattern("T", 1, slots).build();
+        var index = PrimaryInputIndex.build(graph, "T");
+        assertFalse(V3BulkMix.admitsJoint(index));
+
+        var plan = new V3QuantitySearch<>(graph, "T", index, null,
+                new CraftPlannerV2.SharedCounterBudget(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET)).exact(6);
+
+        assertNotNull(plan);
+        assertTrue(plan.feasible());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "T", 6));
     }
 
     @Test
