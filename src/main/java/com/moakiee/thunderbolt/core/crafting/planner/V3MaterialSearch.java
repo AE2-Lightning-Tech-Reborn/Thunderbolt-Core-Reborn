@@ -117,6 +117,81 @@ final class V3MaterialSearch<K> {
         return tail == n ? order : null;
     }
 
+    /** Rank full batches by unit cost, then price the last partial batch at its actual size. */
+    Outcome<K> priceBatches(long amount, Budget budget) {
+        int work = index.keys.size() + index.patternCount + index.inputCount;
+        if (!budget.spend(3 * work)) return null;
+        double[] unit = new double[order.length];
+        double[] cost = new double[patterns.size()];
+        for (int i = order.length - 1; i >= 0; i--) {
+            PlanningCancellation.check();
+            int key = order[i];
+            int first = index.patternStarts[key], end = index.patternStarts[key + 1];
+            if (first == end) {
+                unit[key] = availability[key] > 0 ? 0 : MAX_GRAPH_WORK;
+                continue;
+            }
+            unit[key] = Double.POSITIVE_INFINITY;
+            for (int p = first; p < end; p++) {
+                var route = patterns.get(p);
+                double price = route.executionCost();
+                int slot = index.inputStarts[p];
+                for (var input : route.inputs()) price += unit[index.inputKeys[slot++]] * input.amount();
+                cost[p] = price;
+                unit[key] = Math.min(unit[key], price / route.outputAmount());
+            }
+        }
+        var plan = pricedPlan(amount, cost, false);
+        if (plan == null) return null;
+        if (plan.feasible()) return new Outcome<>(plan, Path.PRICED, Status.FEASIBLE);
+        if (budget.spend(work) && InfeasibilityCertificate.proveIndexedShortage(graph, target, amount, plan, index))
+            return new Outcome<>(plan, Path.CAPACITY, Status.PROVEN_INFEASIBLE);
+        // A shared leaf can run out after several individually cheap choices. Try the
+        // narrower input sets first, leaving those shared materials for fixed consumers.
+        if (!budget.spend(2 * work)) return null;
+        plan = pricedPlan(amount, cost, true);
+        return plan != null && plan.feasible() ? new Outcome<>(plan, Path.PRICED, Status.FEASIBLE) : null;
+    }
+
+    private CraftPlan<K> pricedPlan(long amount, double[] cost, boolean narrow) {
+        long[] need = new long[order.length];
+        need[0] = amount;
+        var counts = new IdentityHashMap<CraftPattern<K>, Long>();
+        for (int key : order) {
+            PlanningCancellation.check();
+            long remaining = need[key] - availability[key];
+            int first = index.patternStarts[key], end = index.patternStarts[key + 1];
+            if (remaining <= 0 || first == end) continue;
+            if (need[key] >= Sat.SAT) return null;
+            for (int pass = 0; remaining > 0; pass++) {
+                int chosen = first;
+                double best = Double.POSITIVE_INFINITY;
+                for (int p = first; p < end; p++) {
+                    var route = patterns.get(p);
+                    double score = pass == 0 && !narrow ? cost[p] / route.outputAmount()
+                            : cost[p] * Sat.ceilDiv(remaining, route.outputAmount());
+                    int width = narrow ? Integer.compare(route.inputs().size(), patterns.get(chosen).inputs().size()) : 0;
+                    if (width < 0 || width == 0 && score < best) {
+                        best = score;
+                        chosen = p;
+                    }
+                }
+                var route = patterns.get(chosen);
+                long times = pass == 0 && !narrow ? remaining / route.outputAmount()
+                        : Sat.ceilDiv(remaining, route.outputAmount());
+                if (times == 0) continue;
+                counts.merge(route, times, Sat::add);
+                remaining -= Sat.mul(times, route.outputAmount());
+                int slot = index.inputStarts[chosen];
+                for (var input : route.inputs()) {
+                    int id = index.inputKeys[slot++];
+                    need[id] = Sat.add(need[id], Sat.mul(input.amount(), times));
+                }
+            }
+        }
+        return CraftPlannerV3.replay(graph, counts, target, amount, true);
+    }
+
     Outcome<K> bulk(long amount, Budget budget) {
         var minimum = V3BulkMix.solve(index, patterns, availability, amount, budget);
         if (minimum != null) {

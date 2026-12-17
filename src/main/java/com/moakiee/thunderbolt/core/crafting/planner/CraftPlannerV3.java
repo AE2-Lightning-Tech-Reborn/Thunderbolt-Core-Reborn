@@ -231,6 +231,19 @@ final class CraftPlannerV3 {
                 }
             }
             boolean ordinary = ordinary();
+            if (ordinary && !graph.hasTagConversions() && work <= V3MaterialSearch.MAX_GRAPH_WORK
+                    && cache.scannedPatterns() >= 64 && shared.remaining >= 16 * work
+                    && UnitBatchDagRecovery.admits(graph, target, amount, work) && materialSearch() != null) {
+                attempts.add(Path.PRICED);
+                var candidate = session.search.priceBatches(amount, new Budget(shared, 8 * work));
+                if (candidate != null) {
+                    best = candidate.plan();
+                    path = candidate.path();
+                    status = candidate.status();
+                    attempts.add(path);
+                    return finish();
+                }
+            }
             if (ordinary && graph.hasTagConversions() && work <= V3MaterialSearch.MAX_GRAPH_WORK
                     && shared.remaining >= 1_024) {
                 var budget = new Budget(shared, Math.min(16_384, shared.remaining / 4));
@@ -690,6 +703,7 @@ final class CraftPlannerV3 {
 
         private boolean shouldImprove() {
             if (path == Path.RING || path == Path.BULK) return false;
+            if (path == Path.COVER && cache.scannedPatterns() > V3MaterialSearch.MAX_COST_PATTERNS) return false;
             // On compact joint networks the joint policy already considers all co-products.
             // A much wider unit-flow network is split by the optimizer's region cap, separating
             // consumers that competed for the same stock. Preserve the complete allocation.
@@ -713,6 +727,8 @@ final class CraftPlannerV3 {
                     shared::tryConsume, cache.lowWidthWorkBudget));
             boolean unitFeasible = best != null;
             if (unitFeasible && graph.hasTagConversions() && shared.tryConsume(work)) exactTagBatches(keys);
+            if (unitFeasible && cache.scannedPatterns() > FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS
+                    && !hasSpareStock(index)) return;
             // Unit batches preserve shared stock but can waste executions on buffered chains.
             // A fixed order also handles sparse exceptions cheaply before opening the integer tree.
             if (shared.remaining > 0) allocate();
@@ -720,6 +736,15 @@ final class CraftPlannerV3 {
             // allocation fails, a short pass on the fixed witness usually suffices.
             if (!unitFeasible && best != null) probeLimit = 6;
             else if (path == Path.UNIT_FLOW && cache.scannedPatterns() > 128) probeLimit = 8;
+        }
+
+        private boolean hasSpareStock(PrimaryInputIndex<K> index) {
+            for (int i = 1; i < index.keys.size(); i++) {
+                if ((i & 255) == 0) PlanningCancellation.check();
+                K key = index.keys.get(i);
+                if (graph.stock(key) > best.usedStock().getOrDefault(key, 0L)) return true;
+            }
+            return false;
         }
 
         private void exactTagBatches(List<K> keys) {
@@ -836,6 +861,18 @@ final class CraftPlannerV3 {
                     attempts.add(Path.CAPACITY);
                     path = Path.CAPACITY;
                     status = Status.PROVEN_INFEASIBLE;
+                    if (session.requested == 0 && shared.remaining >= 2 * scan
+                            && JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount)) {
+                        var extra = Map.of(assemblyBound.raw(), assemblyBound.minimum());
+                        attempts.add(Path.COVER);
+                        var covered = JointProductExactCoverRecovery.tryBoundedCover(
+                                graph.withAdditionalOrdinaryStock(extra), target, amount,
+                                new Budget(shared, shared.remaining / 2)::spend);
+                        if (covered != null) {
+                            var shortage = MissingRefinement.suppliedPlan(graph, covered, extra, covered);
+                            if (!shortage.feasible()) best = shortage;
+                        }
+                    }
                     return;
                 }
             } else if (session.search == null && (V3BulkMix.admitsJoint(index)
@@ -856,7 +893,7 @@ final class CraftPlannerV3 {
             }
             if (JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount)) {
                 attempts.add(Path.COVER);
-                accept(Path.COVER, JointProductExactCoverRecovery.tryPlan(graph, target, amount, shared::tryConsume));
+                accept(Path.COVER, JointProductExactCoverRecovery.tryBoundedCover(graph, target, amount, shared::tryConsume));
                 if (best != null) return;
             }
             boolean tryJoint = true;

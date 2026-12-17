@@ -28,3 +28,31 @@ $env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
 python scripts/planner-stress/run_micro.py @micro --output build/check/game-b --compare build/check/game-a/micro-summary.json
 $env:JAVA_TOOL_OPTIONS=$null
 ```
+
+## 离线稀疏替代与宽装配
+
+稀疏 DAG 先按单位成本选整批，再按余量重算末批。共享原料不足时尝试输入种类较少的路线。缺料结论需要全图证书，批次向量按原图回放。宽图的单位流已耗尽可达库存时省去第二次固定分配，有余量时仍比较两者。联合产物覆盖沿用节点、操作数和共享预算，V3 使用请求截止时间，消除独立 100 ms 计时器导致的冷启动漏解。装配下界给出缺料量时，先在补足该量的库存上验证覆盖。
+
+固定 `0x4` 的 `extended` 子集共 10 笔，每笔预热 1 次、计时 3 次。V3 的 21 个可行样本全部解出，9 个缺料样本全部获证。分层比较为 P0 `PASS`、P2 `REVIEW`，硬失败为零。V2 覆盖单三次解出两次，V3 三次成本均为 25。下表按原始行取中位数，含行为变化导致门禁跳过计时比较的单据。
+
+| 场景 | V2 → V3 耗时（ms） | V2 → V3 分配（KiB） | V2 → V3 执行成本 |
+|---|---:|---:|---:|
+| sparse / primary-ready / 65 | 272.19 → 8.85 | 8,360 → 197 | 103,903 → 95,723 |
+| sparse / fallback-mix / 65 | 303.36 → 5.21 | 5,377 → 372 | 55,550 → 55,550 |
+| sparse / all-short / 1 | 15.69 → 0.88 | 8,424 → 182 | 缺料 |
+| sparse / all-short / 65 | 16.02 → 1.12 | 8,133 → 205 | 缺料 |
+| layered S3 / witness | 1,171.28 → 47.18 | 36,681 → 1,502 | 35,842,624,248 → 35,842,624,248 |
+| layered S3 / buffered | 890.00 → 104.54 | 73,937 → 1,893 | 18,213,604,576 → 18,213,604,576 |
+| exact-cover S3 / witness | 995.50 → 24.27 | 7,623 → 1,317 | 25 → 25 |
+
+`full --jobs 4` 放宽与默认上限均为 396/582，已知可行 278/278，已知不可行 112/112 获证。真实包成本升高分别为 20 和 8 笔。默认上限下两版的工业 S3 大数 `exact-frontier` 均为 `unverified`，放宽后通过。Gradle 通过。Python 共 42 项通过、4 项跳过。游戏微测 P0 耗时 / 分配下降 20.02% / 15.29%，P1 下降 52.17% / 28.60%，两层均为 `PASS`。
+
+```powershell
+$awr=@('--suite','build/planner-player-scenarios','build/planner-stress-suite','build/planner-modpack-universal','build/planner-modpack-s4-inputs',
+       '--awrlib','build/planner-stress-reader/awrlib.py','--corpus-dir','recipes','--baseline-plans','build/planner-stress-baseline-plans')
+$limits=@('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=65536','--jvm-arg=-Dthunderbolt.maxCraftSearchWork=262144')
+$focus=@('--profile','extended','--dataset','player-sparse-alternatives-seed20261206','--dataset','stress-layered-s3-seed20261106','--dataset','stress-exact-cover-s3-seed20261106')
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+python scripts/planner-stress/run.py @awr @focus --planner v2 --output build/check/focus-a
+python scripts/planner-stress/run.py @awr @focus --planner v3 --output build/check/focus-b --compare build/check/focus-a/summary.json
+```
