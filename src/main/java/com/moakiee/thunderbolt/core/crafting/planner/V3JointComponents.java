@@ -44,6 +44,7 @@ final class V3JointComponents<K> {
     private final Map<Integer, Part<K>> parts = new LinkedHashMap<>();
     private final Map<CraftPattern<K>, Long> counts = new IdentityHashMap<>();
     private final long[] rawUsed;
+    private long[] outputBalance, primaryDemand, primaryMinimum;
     private final BitSet sideKeys = new BitSet();
     private int work;
     private CraftInput<K> omittedSide;
@@ -547,9 +548,9 @@ final class V3JointComponents<K> {
 
     private record Move<K>(CraftPattern<K> from, CraftPattern<K> to, int other, int delta, int released) {}
 
-    // Preserve primary and side outputs per firing. Rank by additional cost per unit of
-    // scarce stock, but move only whole batches. Merging routes can change the last-batch
-    // allowance, so these substitutions still require the final original-graph replay.
+    // Rank by additional cost per unit of scarce stock and move whole batches. In the
+    // adaptive experiment a lower-yield route may consume existing surplus. Its primary
+    // demand and final-batch allowance must still fit before the original-graph replay.
     private int substitute(int shortage, long excess) {
         var moves = new ArrayList<Move<K>>();
         K key = index.keys.get(shortage);
@@ -562,7 +563,9 @@ final class V3JointComponents<K> {
                 if (!key.equals(input.key()) || input.amount() > Integer.MAX_VALUE) continue;
                 for (var to : routes) {
                     if (!budget.spend(1 + to.byproducts().size())) return -1;
-                    if (to == from || to.inputs().size() != 1 || from.outputAmount() != to.outputAmount()
+                    if (to == from || to.inputs().size() != 1
+                            || from.outputAmount() != to.outputAmount()
+                                    && (!V3SearchScheduler.enabled() || to.outputAmount() > from.outputAmount())
                             || !from.byproducts().equals(to.byproducts())) continue;
                     K other = to.inputs().getFirst().key();
                     int id = index.keyId(other);
@@ -581,7 +584,26 @@ final class V3JointComponents<K> {
             long units = move.to.inputs().getFirst().amount();
             long available = graph.ordinaryStock(index.keys.get(move.other)) - rawUsed[move.other];
             long times = Math.min(old, Math.min(Sat.ceilDiv(excess, move.released), available / units));
+            int output = index.keyId(move.from.output());
+            long previousTo = counts.getOrDefault(move.to, 0L);
+            if (move.from.outputAmount() != move.to.outputAmount()) {
+                if (!ensureOutputBalances()) return -1;
+                long loss = move.from.outputAmount() - move.to.outputAmount();
+                times = Math.min(times, Math.max(0, outputBalance[output]) / loss);
+            }
+            if (outputBalance != null && times > 0
+                    && minimumAfter(move, old, previousTo, times, output) > primaryDemand[output]) {
+                // Removing the final firing of a route also removes its rounding allowance.
+                // All smaller moves retain that allowance and have a nonincreasing minimum.
+                if (times != old) continue;
+                times--;
+            }
             if (times <= 0) continue;
+            if (outputBalance != null) {
+                primaryMinimum[output] = minimumAfter(move, old, previousTo, times, output);
+                long loss = Math.subtractExact(move.from.outputAmount(), move.to.outputAmount());
+                outputBalance[output] = Math.subtractExact(outputBalance[output], Math.multiplyExact(times, loss));
+            }
             if (times == old) counts.remove(move.from);
             else counts.put(move.from, old - times);
             if (counts.merge(move.to, times, Sat::add) >= Sat.SAT) return -1;
@@ -591,6 +613,57 @@ final class V3JointComponents<K> {
             if (excess <= 0) return Math.ceilDiv(move.delta, move.released);
         }
         return -1;
+    }
+
+    private long minimumAfter(Move<K> move, long from, long to, long times, int output) {
+        try {
+            return primaryMinimum[output] - primaryMinimum(move.from, from) - primaryMinimum(move.to, to)
+                    + primaryMinimum(move.from, from - times) + primaryMinimum(move.to, to + times);
+        } catch (ArithmeticException overflow) {
+            // This mix cannot be certified in signed-long accounting. Leave it for
+            // another substitution or the original-graph joint solver to investigate.
+            return Long.MAX_VALUE;
+        }
+    }
+
+    private static long primaryMinimum(CraftPattern<?> route, long times) {
+        return times == 0 ? 0 : Math.addExact(Math.multiplyExact(route.outputAmount(), times - 1), 1);
+    }
+
+    private boolean ensureOutputBalances() {
+        if (outputBalance != null) return true;
+        if (!budget.spend(work)) return false;
+        var balance = new long[index.keys.size()];
+        var demand = new long[balance.length];
+        var minimum = new long[balance.length];
+        demand[0] = amount;
+        try {
+            for (var entry : counts.entrySet()) {
+                PlanningCancellation.check();
+                var route = entry.getKey();
+                long times = entry.getValue();
+                int output = index.keyId(route.output());
+                balance[output] = Math.addExact(balance[output], Math.multiplyExact(route.outputAmount(), times));
+                minimum[output] = Math.addExact(minimum[output], primaryMinimum(route, times));
+                for (var side : route.byproducts()) {
+                    int key = index.keyId(side.key());
+                    if (key >= 0) balance[key] = Math.addExact(balance[key], Math.multiplyExact(side.amount(), times));
+                }
+                for (var input : route.inputs()) {
+                    int key = index.keyId(input.key());
+                    demand[key] = Math.addExact(demand[key], Math.multiplyExact(input.amount(), times));
+                }
+            }
+            for (int key = 0; key < balance.length; key++)
+                balance[key] = Math.subtractExact(Math.addExact(balance[key],
+                        graph.ordinaryStock(index.keys.get(key))), demand[key]);
+        } catch (ArithmeticException overflow) {
+            return false;
+        }
+        outputBalance = balance;
+        primaryDemand = demand;
+        primaryMinimum = minimum;
+        return true;
     }
 
     // A flexible batch may have taken the only material usable by a later batch. Give

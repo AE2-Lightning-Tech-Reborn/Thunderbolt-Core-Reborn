@@ -1,0 +1,6 @@
+allprojects {
+    tasks.withType(Test).configureEach {
+        systemProperty 'thunderbolt.plannerV3.adaptiveScheduling', 'true'
+        systemProperty 'thunderbolt.plannerV3.searchQuantum', System.getProperty('experiment.quantum', '1024')
+    }
+}

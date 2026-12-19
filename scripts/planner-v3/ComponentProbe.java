@@ -2,60 +2,101 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.regex.Pattern;
 
-/** Offline component screen. Each method sees the same original stock, never another method's answer. */
+/** Every method and work checkpoint sees the original inventory and a fresh search. */
 public final class ComponentProbe {
-    enum Method { DAG, MIX, RING, COVER, JOINT, PRICED, FIXED, RANKED }
+    enum Method {
+        DAG, MIX, ADAPTIVE, MATERIAL, PRIMARY, RETRY, CUTS, REVERSE, FRACTIONAL, DEMAND,
+        RING, COVER, JOINT, PRICED, FIXED, RANKED;
+        boolean dictionary() { return ordinal() >= PRIMARY.ordinal() && ordinal() <= DEMAND.ordinal(); }
+    }
+
+    private static final class Unsupported extends RuntimeException {
+        Unsupported() { super(null, null, false, false); }
+    }
 
     private static CraftPlan<Integer> solve(Method method, CraftGraph<Integer> graph, int target, long amount,
-            PrimaryInputIndex.EntryScan<Integer> scan) {
+            PrimaryInputIndex.EntryScan<Integer> scan, CraftPlannerV3.Budget budget) {
+        if (scan.index() == null) throw new Unsupported();
+        if (method.dictionary()) {
+            var search = V3MaterialSearch.compileAdmitted(graph, target, scan.index());
+            if (search != null) {
+                if (!V3BulkMix.admitsOrdinary(scan.index().keys.size(), scan.patternCount())) throw new Unsupported();
+                var result = search.bulk(amount, budget);
+                return result == null ? null : result.plan();
+            }
+            if (!graph.hasByproducts() || !V3BulkMix.admitsJoint(scan.index())) throw new Unsupported();
+            return V3BulkMix.tryJoint(graph, target, amount, scan.index(), budget);
+        }
         return switch (method) {
             case FIXED, RANKED -> {
                 var session = new CraftPlannerV2.PlanningSession<Integer>();
                 session.refineMissing = session.optimizeFeasible = false;
                 int work = session.reachableWork(graph, target);
-                if (work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) yield null;
-                int fallback = CraftPlannerV2.fallbackWorkBudget(work);
-                session.bind(graph, target, 1_000_000, fallback, fallback);
+                if (work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) throw new Unsupported();
+                int limit = budget.remaining(), fallback = CraftPlannerV2.fallbackWorkBudget(work);
+                session.bind(graph, target, limit, fallback, fallback);
                 var order = method == Method.FIXED ? CraftPlannerV2.AllocationOrder.DEFAULT
                         : CraftPlannerV2.AllocationOrder.STOCK_FIRST;
-                yield CraftPlannerV2.allocateFixed(session, amount, 1_000_000, order).plan();
+                var result = CraftPlannerV2.allocateFixed(session, amount, limit, order);
+                int used = limit - session.searchWorkBudget.remaining;
+                if (used > 0 && !budget.spend(used)) throw new AssertionError("fixed budget overrun");
+                yield result.plan();
             }
-            case DAG -> scan.deterministicOrdinaryDag() == null ? null
-                    : OrdinaryDagPlanner.tryPlan(graph, target, amount, scan.deterministicOrdinaryDag());
-            case MIX -> {
-                var search = V3MaterialSearch.compile(graph, target);
-                yield search == null ? null : search.solve(amount, new CraftPlannerV3.Budget(1_000_000)).plan();
+            case DAG -> {
+                if (scan.deterministicOrdinaryDag() == null) throw new Unsupported();
+                yield budget.spend(scan.work())
+                        ? OrdinaryDagPlanner.tryPlan(graph, target, amount, scan.deterministicOrdinaryDag()) : null;
+            }
+            case MIX, ADAPTIVE, MATERIAL -> {
+                var search = V3MaterialSearch.compileAdmitted(graph, target, scan.index());
+                if (search == null) throw new Unsupported();
+                yield search.solve(amount, budget).plan();
             }
             case RING -> {
                 var assembly = ConservativeRingSearch.candidateAssembly(graph, scan.index(), target, amount);
-                yield assembly == null ? null : ConservativeRingSearch.tryPlan(graph, scan.index(), assembly,
-                        amount, new CraftPlannerV2.SharedCounterBudget(1_000_000)::tryConsume);
+                if (assembly == null) throw new Unsupported();
+                yield ConservativeRingSearch.tryPlan(graph, scan.index(), assembly, amount, budget::spend);
             }
-            case COVER -> !JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount) ? null
-                    : JointProductExactCoverRecovery.tryPlan(graph, target, amount,
-                            new CraftPlannerV2.SharedCounterBudget(1_000_000)::tryConsume);
-            case JOINT -> V3RoutePolicy.tryPlan(graph, target, amount, new CraftPlannerV3.Budget(1_000_000));
+            case COVER -> {
+                if (!JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount)) throw new Unsupported();
+                yield JointProductExactCoverRecovery.tryPlan(graph, target, amount, budget::spend);
+            }
+            case JOINT -> V3RoutePolicy.tryPlan(graph, target, amount, budget);
             case PRICED -> {
                 var index = new FeasibleConsumptionOptimizer.IndexCache<Integer>(true);
                 index.shareEntryIndex(scan.index());
                 index.expectSize(graph, target, scan.distances().size(), scan.patternCount(), scan.inputCount(), 0);
-                var result = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, index,
-                        new CraftPlannerV2.SharedCounterBudget(1_000_000)::tryConsume);
+                var result = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, index, budget::spend);
                 yield result == null ? null : result.plan();
             }
+            default -> throw new AssertionError(method);
         };
     }
 
     public static void main(String[] args) throws Exception {
-        System.out.println("request,work,method,status,ms,cost");
-        var filter = Pattern.compile(System.getProperty("bench.methods", ".*"));
+        System.out.println("request,graph_id,dataset,graph_work,keys,patterns,inputs,sides,alternatives,stocked,amount,"
+                + "budget,consumed_work,method,status,ms,allocated_bytes,cost,group,search_allocation,search_work,"
+                + "first_vector_work,exhausted,incomplete,model_count,graph_group");
+        var filter = Pattern.compile(System.getProperty("bench.methods", "DAG|MIX|RING|COVER|JOINT|PRICED|FIXED|RANKED"));
+        int[] budgets = Arrays.stream(System.getProperty("bench.budgets", "1000000").split(","))
+                .mapToInt(Integer::parseInt).distinct().sorted().toArray();
+        if (budgets.length == 0 || budgets[0] < 1) throw new IllegalArgumentException("positive budgets required");
+        double seconds = Double.parseDouble(System.getProperty("bench.seconds", "0.5"));
+        if (!Double.isFinite(seconds) || seconds <= 0 || seconds > 60) throw new IllegalArgumentException("invalid timeout");
+        int limit = Integer.getInteger("bench.limit", Integer.MAX_VALUE), observed = 0;
         for (var file : args) {
             var cfg = AwrBench.JSON.fromJson(Files.readString(Path.of(file)), com.google.gson.JsonObject.class);
-            var input = AwrBench.readGraph(Path.of(cfg.get("input_path").getAsString()));
+            String dataset = cfg.get("dataset").getAsString();
+            String anchors = cfg.has("output_anchors") ? cfg.get("output_anchors").getAsString() : "all";
+            if (!anchors.equals("all") && !anchors.equals("first"))
+                throw new IllegalArgumentException("invalid output_anchors");
+            var input = AwrBench.readGraph(Path.of(cfg.get("input_path").getAsString()), anchors.equals("all"));
             var queries = AwrBench.readQueries(Path.of(cfg.get("targets_path").getAsString()), input.nItems());
             var graphs = new HashMap<String, CraftGraph<Integer>>();
             for (var entry : cfg.getAsJsonObject("stock_paths").entrySet()) {
@@ -66,6 +107,7 @@ public final class ComponentProbe {
                 graphs.put(entry.getKey(), builder.build());
             }
             for (var r : AwrBench.selectRequests(cfg, queries)) {
+                if (observed++ == limit) return;
                 var graph = graphs.get(r.stock());
                 int target = r.query().target();
                 long amount = switch (cfg.get("target_stock_policy").getAsString()) {
@@ -74,29 +116,85 @@ public final class ComponentProbe {
                     default -> throw new IllegalArgumentException("unknown stock policy");
                 };
                 var scan = PrimaryInputIndex.scanReachable(graph, target, 8_000_000);
-                var key = cfg.get("dataset").getAsString() + "/" + r.stock() + "/" + (target + 1) + "/" + r.query().amount();
+                var key = dataset + "/" + r.stock() + "/" + (target + 1) + "/" + r.query().amount();
+                int alternatives = 0, stocked = 0;
+                if (scan.index() != null) {
+                    var index = scan.index();
+                    for (int i = 0; i < index.keys.size(); i++) {
+                        if (index.patternStarts[i + 1] - index.patternStarts[i] > 1) alternatives++;
+                        if (graph.ordinaryStock(index.keys.get(i)) > 0) stocked++;
+                    }
+                }
+                String graphGroup = graphGroup(graph, scan.index(), scan.patternCount(), alternatives);
                 for (var method : Method.values()) {
                     if (!filter.matcher(method.name()).matches()) continue;
-                    CraftPlan<Integer> answer = null;
-                    long start = System.nanoTime();
-                    String status = "none";
-                    try (var ignored = PlanningCancellation.limitOptionalWork(500_000_000L)) {
-                        answer = solve(method, graph, target, amount, scan);
-                    } catch (PlanningCancellation.OptionalWorkLimit stop) {
-                        status = "cutoff";
+                    for (int allocation : budgets) {
+                        var budget = new CraftPlannerV3.Budget(allocation);
+                        var observations = new ArrayList<V3SolverStatistics.Observation>();
+                        CraftPlan<Integer> answer = null;
+                        String status = "none";
+                        String adaptive = System.getProperty("thunderbolt.plannerV3.adaptiveScheduling");
+                        String pass = System.getProperty("thunderbolt.plannerV3.dictionaryPass");
+                        long bytes = AwrBench.allocatedBytes(), start = System.nanoTime();
+                        try (var stats = V3SolverStatistics.observe(observations::add);
+                                var deadline = PlanningCancellation.limitOptionalWork((long) (seconds * 1e9))) {
+                            System.setProperty("thunderbolt.plannerV3.adaptiveScheduling", Boolean.toString(
+                                    method == Method.ADAPTIVE || method == Method.MATERIAL || method.dictionary()));
+                            System.setProperty("thunderbolt.plannerV3.dictionaryPass",
+                                    method.dictionary() || method == Method.MATERIAL ? method.name() : "");
+                            answer = solve(method, graph, target, amount, scan, budget);
+                            if (budget.refused || answer != null && answer.budgetExhausted()) status = "cutoff";
+                            else if (budget.used == 0) status = "declined";
+                        } catch (Unsupported unsupported) {
+                            status = "unsupported";
+                        } catch (PlanningCancellation.OptionalWorkLimit stop) {
+                            status = "time_cutoff";
+                        } finally {
+                            restore("thunderbolt.plannerV3.adaptiveScheduling", adaptive);
+                            restore("thunderbolt.plannerV3.dictionaryPass", pass);
+                        }
+                        double ms = (System.nanoTime() - start) / 1e6;
+                        bytes = bytes < 0 ? -1 : AwrBench.allocatedBytes() - bytes;
+                        if (answer != null && answer.feasible()) {
+                            status = AwrBench.replay(input, AwrBench.physicalFirings(answer), answer.usedStock(), target, amount);
+                            if (!"pass".equals(status) || !answer.supported() || !answer.missing().isEmpty()
+                                    || answer.usedStock().entrySet().stream().anyMatch(e -> e.getValue() <= 0
+                                            || e.getValue() > graph.stock(e.getKey())))
+                                throw new AssertionError(key + " " + method + " " + status);
+                        }
+                        var active = observations.stream().filter(o -> o.work() > 0).toList();
+                        var single = active.size() == 1 ? active.getFirst() : null;
+                        if (budget.used > allocation) throw new AssertionError("budget overrun");
+                        System.out.printf(Locale.ROOT, "%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.4f,%d,%s,%s,%d,%d,%d,%s,%s,%d,%s%n",
+                                csv(key), csv(dataset + "/" + (target + 1)), csv(dataset), scan.work(),
+                                scan.index() == null ? 0 : scan.index().keys.size(), scan.patternCount(), scan.inputCount(),
+                                scan.byproductCount(), alternatives, stocked, amount, allocation, budget.used, method, status,
+                                ms, bytes, "pass".equals(status) ? answer.executionCount() : "",
+                                single == null ? "" : single.features().group(), single == null ? -1 : single.allocation(),
+                                single == null ? -1 : single.work(), single == null ? -1 : single.firstVectorWork(),
+                                single != null && single.exhausted(), single != null && single.incomplete(), active.size(),
+                                csv(graphGroup));
                     }
-                    double ms = (System.nanoTime() - start) / 1e6;
-                    if (answer != null && answer.feasible()) {
-                        status = AwrBench.replay(input, AwrBench.physicalFirings(answer), answer.usedStock(), target, amount);
-                        if (!"pass".equals(status) || !answer.supported() || !answer.missing().isEmpty()
-                                || answer.usedStock().entrySet().stream().anyMatch(e -> e.getValue() <= 0
-                                        || e.getValue() > graph.stock(e.getKey())))
-                            throw new AssertionError(key + " " + method + " " + status);
-                    }
-                    System.out.printf(Locale.ROOT, "%s,%d,%s,%s,%.4f,%s%n", key, scan.work(), method, status, ms,
-                            "pass".equals(status) ? answer.executionCount() : "");
                 }
             }
         }
     }
+
+    private static void restore(String key, String value) {
+        if (value == null) System.clearProperty(key);
+        else System.setProperty(key, value);
+    }
+
+    private static String graphGroup(CraftGraph<?> graph, PrimaryInputIndex<?> index, int patterns,
+            int alternatives) {
+        if (index == null) return "unindexed";
+        String kind = index.hasStatefulInputs ? "stateful"
+                : graph.hasTagConversions() ? "tag" : graph.hasByproducts() ? "co-product" : "ordinary";
+        String size = patterns <= 16 ? "small" : patterns <= 64 ? "medium" : "large";
+        String routes = alternatives == 0 ? "single-route"
+                : alternatives <= 4 ? "few-alternative-items" : "many-alternative-items";
+        return kind + "/" + size + "/" + routes;
+    }
+
+    private static String csv(String value) { return '"' + value.replace("\"", "\"\"") + '"'; }
 }

@@ -4,6 +4,9 @@ import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Budget;
 
 import java.math.BigInteger;
 import java.util.Arrays;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.EnumMap;
 
 /**
  * Integer minimization on a small, dual-feasible dictionary. Every pivot is exact.
@@ -17,9 +20,14 @@ import java.util.Arrays;
 final class V3IntegerDictionary {
     enum Mode { COST, QUANTITY, EXACT, TAG_QUANTITY, TAG_RETRY, JOINT_QUANTITY }
 
+    @FunctionalInterface
+    interface CandidateValidator {
+        boolean accept(long[] vector, long cost);
+    }
+
     // Exact retries work on a flat objective. Separate cut generation, branching and
     // tie-breaking explicitly from the cost and maximum-quantity passes.
-    private enum Pass {
+    enum Pass {
         PRIMARY, RETRY, CUTS, REVERSE, FRACTIONAL, DEMAND;
 
         boolean cut(int depth) {
@@ -43,16 +51,23 @@ final class V3IntegerDictionary {
     private final int variables;
     private final int width;
     private final int idColumn;
-    private final Budget budget;
+    private Budget budget;
     private final long[][] tables = new long[MAX_DEPTH][];
     private final long[] counts;
     private long ceiling = Long.MAX_VALUE;
     private int retryReserve;
     private int remaining;
+    private int allocation;
     private Pass pass = Pass.PRIMARY;
     private long lowerBound;
     private long threshold = Long.MAX_VALUE;
     private long deferred;
+    private boolean adaptiveOptimal;
+    private V3SolverProfile.Features features;
+    private List<Search> searches;
+    private EnumMap<Pass, RootBasis> rootBases;
+    private CandidateValidator validator;
+    private int validationWork;
 
     private V3IntegerDictionary(int width, int patterns, Budget budget, Mode mode, int workLimit) {
         this(width, patterns, budget, mode, workLimit, BASE_WORK);
@@ -68,6 +83,7 @@ final class V3IntegerDictionary {
         this.remaining = Math.min(mode == Mode.EXACT ? solverWorkLimit + solverWorkLimit / 2 : solverWorkLimit,
                 workLimit);
         this.counts = new long[patterns];
+        this.allocation = remaining;
     }
 
     record Solution(long[] counts, long cost, long lowerBound, boolean optimal) {
@@ -80,21 +96,108 @@ final class V3IntegerDictionary {
 
     static Solution minimize(long[] root, int width, int patterns, Budget budget, Mode mode,
             int workLimit, int solverWorkLimit) {
+        return minimize(root, width, patterns, budget, mode, workLimit, solverWorkLimit, null, 0);
+    }
+
+    static Solution minimizeValidated(long[] root, int width, int patterns, Budget budget,
+            int workLimit, CandidateValidator validator, int validationWork) {
+        return minimize(root, width, patterns, budget, Mode.COST, workLimit, BASE_WORK, validator, validationWork);
+    }
+
+    private static Solution minimize(long[] root, int width, int patterns, Budget budget, Mode mode,
+            int workLimit, int solverWorkLimit, CandidateValidator validator, int validationWork) {
         var run = new V3IntegerDictionary(width, patterns, budget, mode, workLimit, solverWorkLimit);
+        run.validator = validator;
+        run.validationWork = Math.max(0, validationWork);
+        V3SolverStatistics.model(root, width, patterns, mode, run.allocation);
         boolean optimal;
         try {
-            optimal = run.optimize(root);
+            // Quantity searches retain their threshold and reduced-cost algorithms.
+            // Independent probes can still measure any individual resumable pass.
+            boolean independentPass = !System.getProperty("thunderbolt.plannerV3.dictionaryPass", "").isEmpty();
+            optimal = V3SearchScheduler.enabled() && (mode == Mode.COST || independentPass)
+                    ? run.optimizeAdaptive(root) : run.optimize(root);
         } catch (ArithmeticException overflow) {
             // A large minor invalidates the proof but cannot affect a saved vector.
             optimal = false;
         }
+        run.reportSearches();
+        return run.solution(optimal);
+    }
+
+    private Solution solution(boolean optimal) {
         // A dual bound survives a cutoff even when no branch yielded an integer
         // vector. It can guide a fixed-quantity retry but cannot authorize output.
-        if (run.ceiling == Long.MAX_VALUE)
-            return !optimal && mode != Mode.COST && run.lowerBound > 0
-                    ? new Solution(null, Long.MAX_VALUE, run.lowerBound, false) : null;
-        return new Solution(run.counts, run.ceiling, optimal ? run.ceiling : run.lowerBound,
-                optimal || run.lowerBound == run.ceiling);
+        if (ceiling == Long.MAX_VALUE)
+            return !optimal && mode != Mode.COST && lowerBound > 0
+                    ? new Solution(null, Long.MAX_VALUE, lowerBound, false) : null;
+        return new Solution(counts, ceiling, optimal ? ceiling : lowerBound, optimal || lowerBound == ceiling);
+    }
+
+    /** All passes keep their own basis and stack, and share only valid bounds on this model. */
+    private boolean optimizeAdaptive(long[] root) {
+        var scheduler = new V3SearchScheduler(() -> Math.min(remaining, budget.remaining()),
+                () -> adaptiveOptimal || ceiling != Long.MAX_VALUE && ceiling == lowerBound);
+        addSearches(root, scheduler);
+        scheduler.run();
+        return adaptiveOptimal;
+    }
+
+    private void addSearches(long[] root, V3SearchScheduler scheduler) {
+        searches = new ArrayList<>();
+        rootBases = new EnumMap<>(Pass.class);
+        features = V3SolverProfile.features(root, width, counts.length, mode);
+        String only = System.getProperty("thunderbolt.plannerV3.dictionaryPass", "");
+        if (!only.isEmpty() && !only.equals("MATERIAL")) Pass.valueOf(only);
+        for (var strategy : Pass.values()) {
+            if (only.isEmpty() || strategy.name().equals(only)) {
+                var search = new Search(root, strategy);
+                searches.add(search);
+                scheduler.add(search);
+            }
+        }
+    }
+
+    private void reportSearches() {
+        if (searches == null) return;
+        for (var search : searches)
+            V3SolverStatistics.report(new V3SolverStatistics.Observation(features, search.strategy.name(),
+                    allocation, search.work, search.firstVectorWork, search.exhausted,
+                    search.incomplete, search.bestCost, search.bound));
+    }
+
+    /** An admitted ordinary model can participate in a larger portfolio using the same counter. */
+    static final class Cooperative {
+        private final V3IntegerDictionary run;
+        private final long[] root;
+
+        Cooperative(long[] root, int width, int patterns, Budget budget,
+                CandidateValidator validator, int validationWork) {
+            this.root = root;
+            int limit = budget.remaining();
+            run = new V3IntegerDictionary(width, patterns, budget, Mode.COST, limit, limit);
+            run.validator = validator;
+            run.validationWork = Math.max(0, validationWork);
+            V3SolverStatistics.model(root, width, patterns, Mode.COST, limit);
+        }
+
+        void addTo(V3SearchScheduler scheduler) { run.addSearches(root, scheduler); }
+        void resume(Budget budget) {
+            if (run.budget == budget) return;
+            int work = run.searches == null ? 0 : run.searches.stream().mapToInt(search -> search.work).sum();
+            run.budget = budget;
+            run.remaining = budget.remaining();
+            run.allocation = work + run.remaining;
+        }
+        Solution solution() { return run.solution(run.adaptiveOptimal); }
+        long lowerBound() { return run.lowerBound; }
+        boolean provenInfeasible() { return run.adaptiveOptimal && run.ceiling == Long.MAX_VALUE; }
+        void incumbent(long[] vector, long cost) {
+            if (cost >= run.ceiling) return;
+            System.arraycopy(vector, 0, run.counts, 0, run.counts.length);
+            run.ceiling = cost;
+        }
+        void report() { run.reportSearches(); }
     }
 
     private boolean spend(int work) {
@@ -239,38 +342,247 @@ final class V3IntegerDictionary {
         // headroom, so cut earlier on the ordinary feasibility pass.
         // With auxiliary variables for primary demand, branch-only search
         // repeatedly shifts the same fractional batch between co-producers.
-        boolean jointCost = mode == Mode.COST && variables > counts.length;
-        if (row == width || mode == Mode.TAG_QUANTITY || pass.cut(depth)
-                || jointCost && (depth & 1) != 0 || depth > 0 && depth % variables == 0) {
-            // Gomory cut. Removing integer parts leaves a nonnegative sum whose
-            // fractional part must complement the fractional constant term.
+        if (useCut(depth, row)) {
             long[] child = child(table, depth);
-            int extra = table.length;
-            // Negating an integral row gives another valid cut. With auxiliary
-            // last-batch rows and a fixed target, take the larger violation.
-            // Negate residues, not signed coefficients that may be Long.MIN_VALUE.
-            boolean reverse = mode == Mode.EXACT && variables > counts.length + 1
-                    && fraction >= scale - fraction;
-            child[extra] = reverse ? -fraction : fraction - scale;
-            for (int j = 1; j <= variables; j++) {
-                long residue = Math.floorMod(table[row + j], scale);
-                child[extra + j] = reverse && residue != 0 ? scale - residue : residue;
-            }
+            writeCut(table, child, row, scale, fraction);
             return search(child, scale, depth + 1);
         }
         for (int branch = 0; branch < 2; branch++) {
             if (table[width] / scale >= ceiling) return true;
             boolean up = (split > 0) == (branch == 0);
             long[] child = child(table, depth);
-            int extra = table.length;
-            // Add either x - ceil(x*) >= 0 or floor(x*) - x >= 0 at the current basis.
-            child[extra] = up ? fraction - scale : -fraction;
-            for (int j = 1; j <= variables; j++) {
-                child[extra + j] = up ? table[row + j] : Math.negateExact(table[row + j]);
-            }
+            writeBranch(table, child, row, scale, fraction, up);
             if (!search(child, scale, depth + 1)) return false;
         }
         return true;
+    }
+
+    private boolean useCut(int depth, int row) {
+        boolean jointCost = mode == Mode.COST && variables > counts.length;
+        return row == width || mode == Mode.TAG_QUANTITY || pass.cut(depth)
+                || jointCost && (depth & 1) != 0 || depth > 0 && depth % variables == 0;
+    }
+
+    private void writeCut(long[] table, long[] child, int row, long scale, long fraction) {
+        // Gomory cut. Every basic variable and the objective is integral. Negating
+        // residues avoids overflow even when a signed coefficient is Long.MIN_VALUE.
+        int extra = table.length;
+        boolean reverse = mode == Mode.EXACT && variables > counts.length + 1 && fraction >= scale - fraction;
+        child[extra] = reverse ? -fraction : fraction - scale;
+        for (int j = 1; j <= variables; j++) {
+            long residue = Math.floorMod(table[row + j], scale);
+            child[extra + j] = reverse && residue != 0 ? scale - residue : residue;
+        }
+    }
+
+    private void writeBranch(long[] table, long[] child, int row, long scale, long fraction, boolean up) {
+        // Add either x - ceil(x*) >= 0 or floor(x*) - x >= 0 at the current basis.
+        int extra = table.length;
+        child[extra] = up ? fraction - scale : -fraction;
+        for (int j = 1; j <= variables; j++)
+            child[extra + j] = up ? table[row + j] : Math.negateExact(table[row + j]);
+    }
+
+    /** A paused scan owns all live dictionaries. It never restarts the root on a new quantum. */
+    private final class Search implements V3SearchScheduler.Task {
+        private final long[] root;
+        private final Pass strategy;
+        private final long[][] storage = new long[MAX_DEPTH][];
+        private final Frame[] stack = new Frame[MAX_DEPTH + 1];
+        private int depth;
+        private boolean started;
+        private boolean done;
+        private boolean incomplete;
+        private boolean exhausted;
+        private int work;
+        private int firstVectorWork = -1;
+        private long bestCost = Long.MAX_VALUE;
+        private long bound;
+
+        Search(long[] root, Pass strategy) {
+            this.root = root;
+            this.strategy = strategy;
+        }
+
+        @Override public int minimumWork() {
+            if (done || adaptiveOptimal || ceiling != Long.MAX_VALUE && ceiling == lowerBound) return 0;
+            if (!started) return Math.ceilDiv(root.length, 16);
+            var frame = stack[depth];
+            if (frame.candidate != null) return validationWork;
+            return frame.split != 0 ? 0 : Math.ceilDiv(frame.table.length, 16);
+        }
+
+        @Override public double prior(int spent) {
+            return V3SolverProfile.weight(features, strategy.name(), spent, ceiling != Long.MAX_VALUE);
+        }
+
+        @Override public int weightGroup() { return 1; }
+
+        @Override public V3SearchScheduler.Step advance(int quantum) {
+            if (adaptiveOptimal || ceiling != Long.MAX_VALUE && ceiling == lowerBound) {
+                done = true;
+                return new V3SearchScheduler.Step(0, true, false);
+            }
+            pass = strategy;
+            int before = remaining;
+            long previousCeiling = ceiling, previousBound = lowerBound;
+            try {
+                // These pairs have identical root pivot rules. They advance the same
+                // relaxation instead of paying for duplicate prefixes. Once feasible,
+                // its basis stays immutable and each pass keeps its own branch stack.
+                Pass rootOrder = switch (strategy) {
+                    case RETRY -> Pass.PRIMARY;
+                    case DEMAND -> Pass.CUTS;
+                    default -> strategy;
+                };
+                var basis = rootBases.get(rootOrder);
+                if (basis != null && basis.failed) {
+                    incomplete = done = true;
+                    return step(before, false);
+                }
+                if (!started) {
+                    if (basis == null) {
+                        if (!spend(Math.ceilDiv(root.length, 16))) return step(before, false);
+                        basis = new RootBasis(root.clone(), 1);
+                        rootBases.put(rootOrder, basis);
+                    }
+                    stack[0] = new Frame(basis.table, basis.scale);
+                    started = true;
+                } else if (depth == 0 && stack[0].split == 0 && stack[0].candidate == null) {
+                    stack[0] = new Frame(basis.table, basis.scale);
+                }
+                while (!done) {
+                    if (ceiling != Long.MAX_VALUE && ceiling == lowerBound) { done = true; break; }
+                    var frame = stack[depth];
+                    var table = frame.table;
+                    if (frame.candidate != null) {
+                        // Another continuation may have improved the shared incumbent
+                        // while this vector was waiting for its physical replay.
+                        if (frame.candidateCost >= ceiling) { pop(); continue; }
+                        if (validationWork > 0 && (before - remaining >= quantum
+                                || validationWork > remaining || validationWork > budget.remaining())) break;
+                        if (validationWork > 0 && !spend(validationWork)) break;
+                        if (validator.accept(frame.candidate, frame.candidateCost)) {
+                            System.arraycopy(frame.candidate, 0, counts, 0, counts.length);
+                            saveVector(frame.candidateCost, before);
+                        } else {
+                            // An integral balance can violate execution constraints omitted
+                            // by this relaxation. It supplies no incumbent and leaves this
+                            // pass incomplete. Other pivot orders may find another witness.
+                            incomplete = true;
+                        }
+                        pop();
+                        continue;
+                    }
+                    if (frame.split != 0) {
+                        if (frame.nextChild == (frame.cut ? 1 : 2) || table[width] / frame.scale >= ceiling) {
+                            pop();
+                            continue;
+                        }
+                        boolean up = (frame.split > 0) == (frame.nextChild++ == 0);
+                        long[] child = child(table, depth, storage);
+                        int row = Math.abs(frame.split);
+                        long fraction = table[row] % frame.scale;
+                        if (frame.cut) writeCut(table, child, row, frame.scale, fraction);
+                        else writeBranch(table, child, row, frame.scale, fraction, up);
+                        stack[++depth] = new Frame(child, frame.scale);
+                        continue;
+                    }
+                    int charge = Math.ceilDiv(table.length, 16);
+                    if (before - remaining >= quantum || charge > remaining || charge > budget.remaining()) break;
+                    if (!spend(charge)) break;
+                    long bound = Math.ceilDiv(table[width], frame.scale);
+                    if (depth == 0) {
+                        this.bound = Math.max(this.bound, bound);
+                        lowerBound = Math.max(lowerBound, bound);
+                    }
+                    if (bound >= ceiling || mode == Mode.EXACT && bound > 0) { pop(); continue; }
+                    int row = leavingRow(table);
+                    if (row >= 0) {
+                        int col = enteringColumn(table, row);
+                        if (col == 0) pop();
+                        else {
+                            frame.scale = pivot(table, row, col, frame.scale);
+                            if (depth == 0) basis.scale = frame.scale;
+                        }
+                        continue;
+                    }
+                    int split = table[width] % frame.scale != 0 ? width : chooseSplit(table, frame.scale);
+                    if (split == 0) {
+                        var candidate = validator == null ? counts : new long[counts.length];
+                        Arrays.fill(candidate, 0);
+                        for (int r = 2 * width; r < table.length; r += width) {
+                            int id = (int) table[r + idColumn];
+                            if (id <= counts.length) candidate[id - 1] = table[r] / frame.scale;
+                        }
+                        long cost = table[width] / frame.scale;
+                        if (validator == null) {
+                            saveVector(cost, before);
+                            pop();
+                        } else {
+                            frame.candidate = candidate;
+                            frame.candidateCost = cost;
+                        }
+                    } else if (depth == MAX_DEPTH) {
+                        incomplete = true;
+                        pop();
+                    } else {
+                        frame.split = split;
+                        frame.cut = useCut(depth, Math.abs(split));
+                    }
+                }
+            } catch (ArithmeticException overflow) {
+                // A partially pivoted basis cannot be resumed. Other passes and an
+                // already saved integer vector remain valid.
+                if (depth == 0) {
+                    for (var basis : rootBases.values())
+                        if (basis.table == stack[0].table) basis.failed = true;
+                }
+                incomplete = done = true;
+            }
+            return step(before, ceiling < previousCeiling || lowerBound > previousBound);
+        }
+
+        private void saveVector(long cost, int before) {
+            ceiling = cost;
+            bestCost = cost;
+            if (firstVectorWork < 0) firstVectorWork = work + before - remaining;
+        }
+
+        private V3SearchScheduler.Step step(int before, boolean progress) {
+            int charged = before - remaining;
+            work += charged;
+            return new V3SearchScheduler.Step(charged, done, progress);
+        }
+
+        private void pop() {
+            stack[depth] = null;
+            if (depth-- == 0) {
+                depth = 0;
+                done = true;
+                if (!incomplete) exhausted = adaptiveOptimal = true;
+            }
+        }
+    }
+
+    private static final class RootBasis {
+        final long[] table;
+        long scale;
+        boolean failed;
+
+        RootBasis(long[] table, long scale) { this.table = table; this.scale = scale; }
+    }
+
+    private static final class Frame {
+        final long[] table;
+        long scale;
+        int split;
+        int nextChild;
+        boolean cut;
+        long[] candidate;
+        long candidateCost;
+
+        Frame(long[] table, long scale) { this.table = table; this.scale = scale; }
     }
 
     private V3ReducedCostSearch levels(long[] table, long scale, int reserve) {
@@ -408,8 +720,12 @@ final class V3IntegerDictionary {
 
     // Siblings share storage. Every additional constraint introduces one integral slack.
     private long[] child(long[] table, int depth) {
-        long[] next = tables[depth];
-        if (next == null) next = tables[depth] = new long[table.length + width];
+        return child(table, depth, tables);
+    }
+
+    private long[] child(long[] table, int depth, long[][] storage) {
+        long[] next = storage[depth];
+        if (next == null) next = storage[depth] = new long[table.length + width];
         System.arraycopy(table, 0, next, 0, table.length);
         next[table.length + idColumn] = variables + table.length / width - 1;
         return next;

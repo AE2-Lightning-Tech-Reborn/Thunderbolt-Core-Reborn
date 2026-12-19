@@ -15,7 +15,15 @@ class V3MaterialQuantityTest {
     // possible amounts prematurely used to return 127 even when 128 fit.
     @Test
     void partialModeStillFindsTheFullRequest() {
-        var graph = chain(new int[]{0, 16, 16, 0, 8, 0, 0, 8, 80, 8, 16, 8, 40}, new int[][]{
+        var graph = fullRequestGraph();
+        checkPlan(graph, 128, CraftPlannerV3.solve(graph, 0, 128));
+        var session = new CraftPlannerV3.Session<Integer>();
+        session.preparePartial(128);
+        checkPlan(graph, 128, CraftPlannerV3.solve(graph, 0, 128, session));
+    }
+
+    static CraftGraph<Integer> fullRequestGraph() {
+        return chain(new int[]{0, 16, 16, 0, 8, 0, 0, 8, 80, 8, 16, 8, 40}, new int[][]{
                 {0, 3, 3, 8, 2}, {0, 4, 1, 10, 1}, {0, 3, 1, 11, 3}, {0, 3, 3, 12, 3},
                 {1, 3, 3, 8, 2}, {1, 3, 3, 10, 1}, {1, 4, 2, 9, 1},
                 {2, 1, 1, 8, 2}, {2, 4, 2, 12, 2}, {2, 4, 2, 8, 2},
@@ -25,10 +33,6 @@ class V3MaterialQuantityTest {
                 {6, 4, 2, 9, 2}, {6, 2, 3, 12, 1},
                 {7, 4, 3, 11, 1}
         });
-        checkPlan(graph, 128, CraftPlannerV3.solve(graph, 0, 128));
-        var session = new CraftPlannerV3.Session<Integer>();
-        session.preparePartial(128);
-        checkPlan(graph, 128, CraftPlannerV3.solve(graph, 0, 128, session));
     }
 
     // Reduced from QuantityOracle 4/197876. A whole-batch reference solver

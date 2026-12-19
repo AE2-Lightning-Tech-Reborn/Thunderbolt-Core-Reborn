@@ -215,9 +215,15 @@ class V3BulkMixTest {
         var budget = new CraftPlannerV3.Budget(4096);
         var candidate = V3BulkMix.tryJointResult(graph, "X", 2, index, budget);
         assertNotNull(candidate);
-        assertFalse(candidate.optimal());
         assertTrue(candidate.plan().feasible());
-        assertEquals(BigInteger.valueOf(5), candidate.plan().executionCount());
+        // A different search order may close the gap inside this slice. A
+        // still-suboptimal witness must never acquire an optimality flag.
+        if (candidate.optimal()) assertEquals(BigInteger.valueOf(4), candidate.plan().executionCount());
+        else assertTrue(candidate.plan().executionCount().compareTo(BigInteger.valueOf(5)) <= 0);
+        if (!V3SearchScheduler.enabled()) {
+            assertFalse(candidate.optimal());
+            assertEquals(BigInteger.valueOf(5), candidate.plan().executionCount());
+        }
         assertTrue(budget.used > 0 && budget.remaining() > 0);
         var complete = V3BulkMix.tryJointResult(graph, "X", 2, index, new CraftPlannerV3.Budget(131_072));
         assertNotNull(complete);
