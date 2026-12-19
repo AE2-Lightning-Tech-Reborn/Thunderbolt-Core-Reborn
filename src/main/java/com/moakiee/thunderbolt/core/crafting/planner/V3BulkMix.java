@@ -51,12 +51,20 @@ final class V3BulkMix {
     /** A bounded search may also yield a replayable incumbent without a proof of optimality. */
     static <K> Solution solve(PrimaryInputIndex<K> index, List<CraftPattern<K>> patterns,
             long[] stock, long amount, Budget budget) {
+        var model = ordinaryModel(index, patterns, stock, amount, budget);
+        return model == null ? null : V3IntegerDictionary.minimize(model.root(), model.width(), patterns.size(),
+                budget, Mode.COST, budget.remaining() / 2);
+    }
+
+    record OrdinaryModel(long[] root, int width) {}
+
+    static <K> OrdinaryModel ordinaryModel(PrimaryInputIndex<K> index, List<CraftPattern<K>> patterns,
+            long[] stock, long amount, Budget budget) {
         if (!admitsOrdinary(stock.length, patterns.size()) || budget.remaining() < 4_096) return null;
         var run = new V3BulkMix(patterns.size());
         if (!budget.spend(index.inputCount + patterns.size() + stock.length)) return null;
         try {
-            var root = run.ordinaryRows(index, patterns, stock, amount);
-            return V3IntegerDictionary.minimize(root, run.width, patterns.size(), budget, Mode.COST, budget.remaining() / 2);
+            return new OrdinaryModel(run.ordinaryRows(index, patterns, stock, amount), run.width);
         } catch (ArithmeticException overflow) {
             return null;
         }
@@ -200,6 +208,18 @@ final class V3BulkMix {
         var run = new V3BulkMix(n + demand.auxiliaries + gap);
         boolean canRetry = wideTag && sides == 0;
         boolean fixed = mode == Mode.EXACT;
+        long costAmount = amount;
+        class ValidatedCandidate {
+            CraftPlan<K> plan;
+
+            boolean accept(long[] vector, long cost) {
+                var candidate = replayBalance(graph, target, costAmount, index, patterns, stock, demand, vector);
+                if (candidate == null || !candidate.executionCount().equals(BigInteger.valueOf(cost))) return false;
+                plan = candidate;
+                return true;
+            }
+        }
+        var validated = V3SearchScheduler.enabled() && mode == Mode.COST ? new ValidatedCandidate() : null;
         Solution result;
         try {
             int extra = demand.size + demand.auxiliaries + gap;
@@ -221,7 +241,10 @@ final class V3BulkMix {
                 // except for replay. The dictionary still caps its own work.
                 int limitWork = mode == Mode.EXACT || pass > 0 || assembly
                         ? budget.remaining() - scan - sides : budget.remaining() / 2;
-                result = assembly && mode == Mode.JOINT_QUANTITY
+                result = validated != null
+                        ? V3IntegerDictionary.minimizeValidated(table, run.width, n, budget, limitWork,
+                                validated::accept, scan + sides)
+                        : assembly && mode == Mode.JOINT_QUANTITY
                         ? V3IntegerDictionary.minimize(table, run.width, n, budget, mode, limitWork,
                                 MAX_ASSEMBLY_QUANTITY_WORK)
                         : V3IntegerDictionary.minimize(table, run.width, n, budget, mode, limitWork);
@@ -241,25 +264,33 @@ final class V3BulkMix {
             return null;
         }
         if (result == null) return null;
+        if (validated != null)
+            return validated.plan == null ? null : new Quantity<>(amount, validated.plan, result.optimal(), amount);
         if (!result.hasVector()) {
             long upper = amount - result.lowerBound();
             return partial && upper > 0 ? new Quantity<>(0, null, false, upper) : null;
         }
         if (!budget.spend(scan + sides)) return null;
         long filled = partial ? amount - result.cost() : amount;
-        if (filled <= 0 || filled > amount || !demand.trim(index, patterns, stock, filled, result.counts()))
-            return null;
-        var fired = new IdentityHashMap<CraftPattern<K>, Long>();
-        for (int p = 0; p < n; p++) {
-            long count = result.counts()[p];
-            if (count > 0 && fired.merge(patterns.get(p), count, Sat::add) >= Sat.SAT) return null;
-        }
-        var plan = index.hasStatefulInputs
-                ? CraftPlannerV3.replayConsumables(graph, fired, target, filled)
-                : CraftPlannerV3.replaySmall(graph, fired, target, filled);
+        if (filled <= 0 || filled > amount) return null;
+        var plan = replayBalance(graph, target, filled, index, patterns, stock, demand, result.counts());
         if (plan == null || !partial && !plan.executionCount().equals(BigInteger.valueOf(result.cost())))
             return null;
         return new Quantity<>(filled, plan, result.optimal(), partial ? amount - result.lowerBound() : amount);
+    }
+
+    private static <K> CraftPlan<K> replayBalance(CraftGraph<K> graph, K target, long amount,
+            PrimaryInputIndex<K> index, List<CraftPattern<K>> patterns, long[] stock,
+            V3DemandRows demand, long[] vector) {
+        if (!demand.trim(index, patterns, stock, amount, vector)) return null;
+        var fired = new IdentityHashMap<CraftPattern<K>, Long>();
+        for (int p = 0; p < patterns.size(); p++) {
+            long count = vector[p];
+            if (count > 0 && fired.merge(patterns.get(p), count, Sat::add) >= Sat.SAT) return null;
+        }
+        return index.hasStatefulInputs
+                ? CraftPlannerV3.replayConsumables(graph, fired, target, amount)
+                : CraftPlannerV3.replaySmall(graph, fired, target, amount);
     }
 
     // A binding spends at least its cheapest whole bundle. Value each raw key once,

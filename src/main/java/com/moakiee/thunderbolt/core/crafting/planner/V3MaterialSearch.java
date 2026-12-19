@@ -28,6 +28,11 @@ final class V3MaterialSearch<K> {
     private final List<CraftPattern<K>> patterns;
     private final int[] order;
     private final long[] availability;
+    private V3MaterialCapacity capacityBounds;
+    private boolean capacityInspected;
+    // One quantity is retained within this session's immutable graph and stock snapshot.
+    // A different quantity releases the old continuation and all of its dictionaries.
+    private AdaptiveRun continuation;
 
     private V3MaterialSearch(CraftGraph<K> graph, K target, PrimaryInputIndex<K> index,
             List<CraftPattern<K>> patterns, int[] order, long[] availability) {
@@ -193,6 +198,10 @@ final class V3MaterialSearch<K> {
     }
 
     Outcome<K> bulk(long amount, Budget budget) {
+        if (V3SearchScheduler.enabled()) {
+            var outcome = adaptive(amount, budget, false);
+            return outcome.plan() == null ? null : outcome;
+        }
         var minimum = V3BulkMix.solve(index, patterns, availability, amount, budget);
         if (minimum != null) {
             var replayed = replay(minimum.counts(), amount);
@@ -205,6 +214,7 @@ final class V3MaterialSearch<K> {
     Outcome<K> solve(long amount, Budget budget) {
         if (amount <= 0 || amount >= Sat.SAT) return new Outcome<>(null, Path.SKIPPED, Status.UNRESOLVED);
         PlanningCancellation.check();
+        if (V3SearchScheduler.enabled()) return adaptive(amount, budget, true);
         var bulk = bulk(amount, budget);
         if (bulk != null) return bulk;
         // Bound the full uncut closure, not a particular route or the missing-items preview.
@@ -217,6 +227,109 @@ final class V3MaterialSearch<K> {
         if (run.found != null) return new Outcome<>(run.found, run.path, Status.FEASIBLE);
         if (run.incomplete || budget.refused) return new Outcome<>(null, Path.CUTOFF, Status.UNRESOLVED);
         return new Outcome<>(null, Path.INTEGER_SEARCH, Status.PROVEN_INFEASIBLE);
+    }
+
+    private Outcome<K> adaptive(long amount, Budget budget, boolean allowMaterial) {
+        if (amount <= 0 || amount >= Sat.SAT) return new Outcome<>(null, Path.SKIPPED, Status.UNRESOLVED);
+        PlanningCancellation.check();
+        if (continuation == null || continuation.run.amount != amount)
+            continuation = new AdaptiveRun(amount, budget);
+        return continuation.resume(budget, allowMaterial);
+    }
+
+    /** Both the scheduler and each search retain their positions across quantity-price retries. */
+    private final class AdaptiveRun {
+        private final Run run;
+        private final MaterialTask material;
+        private final V3SearchScheduler scheduler;
+        private V3IntegerDictionary.Cooperative dictionary;
+        private CraftPlan<K> sharedIncumbent;
+        private final boolean capacityInfeasible;
+
+        AdaptiveRun(long amount, Budget budget) {
+            run = new Run(budget, amount);
+            run.trackCost = true;
+            run.balance[0] -= amount;
+            material = new MaterialTask(run,
+                    new V3SolverProfile.Features(graph.hasTagConversions() ? "TAG_COST" : "ORDINARY_COST",
+                            patterns.size(), patterns.size(), order.length));
+            capacityInfeasible = InfeasibilityCertificate.isDirectTargetPureRawInfeasible(
+                    graph, target, amount, index, null)
+                    || InfeasibilityCertificate.proveFarkasPotentialInfeasible(
+                            graph, target, amount, null, index, null);
+            scheduler = new V3SearchScheduler(() -> run.budget.remaining(), this::complete);
+            ensureDictionary();
+            scheduler.add(material);
+        }
+
+        private void ensureDictionary() {
+            if (dictionary != null || capacityInfeasible) return;
+            var model = V3BulkMix.ordinaryModel(index, patterns, availability, run.amount, run.budget);
+            if (model == null) return;
+            material.features = V3SolverProfile.features(
+                    model.root(), model.width(), patterns.size(), V3IntegerDictionary.Mode.COST);
+            dictionary = new V3IntegerDictionary.Cooperative(model.root(), model.width(), patterns.size(), run.budget,
+                    (vector, cost) -> {
+                        var candidate = replay(vector, run.amount);
+                        if (candidate == null || !candidate.executionCount().equals(BigInteger.valueOf(cost)))
+                            return false;
+                        if (run.offer(candidate)) run.path = Path.BULK_CANDIDATE;
+                        return true;
+                    }, index.inputCount + patterns.size() + order.length);
+            dictionary.addTo(scheduler);
+        }
+
+        private boolean complete() {
+            if (capacityInfeasible) return true;
+            if (dictionary != null) {
+                if (run.found != null && run.found != sharedIncumbent
+                        && run.found.executionCount().bitLength() < 63) {
+                    var vector = new long[patterns.size()];
+                    var firings = new IdentityHashMap<>(run.found.firings());
+                    for (int p = 0; p < vector.length; p++) {
+                        var count = firings.remove(patterns.get(p));
+                        if (count != null) vector[p] = count;
+                    }
+                    dictionary.incumbent(vector, run.found.executionCount().longValueExact());
+                    sharedIncumbent = run.found;
+                }
+                if (dictionary.provenInfeasible()) return true;
+                var solution = dictionary.solution();
+                if (solution != null && solution.hasVector() && solution.optimal() && run.found != null
+                        && run.found.executionCount().equals(BigInteger.valueOf(solution.cost()))) {
+                    run.path = Path.BULK;
+                    return true;
+                }
+                if (run.found != null && run.found.executionCount().equals(BigInteger.valueOf(dictionary.lowerBound()))) {
+                    run.path = Path.BULK;
+                    return true;
+                }
+            }
+            return material.done;
+        }
+
+        Outcome<K> resume(Budget budget, boolean allowMaterial) {
+            run.budget = budget;
+            material.enabled = allowMaterial;
+            material.allocation = material.work + budget.remaining();
+            if (!complete()) {
+                ensureDictionary();
+                if (dictionary != null) dictionary.resume(budget);
+                scheduler.run();
+            }
+            if (material.exhausted && !run.incomplete && run.path == Path.BULK_CANDIDATE)
+                run.path = Path.BULK;
+            if (dictionary != null) dictionary.report();
+            V3SolverStatistics.report(new V3SolverStatistics.Observation(material.features, "MATERIAL",
+                    material.allocation, material.work, material.firstVectorWork,
+                    material.exhausted && !run.incomplete, run.incomplete, material.bestCost,
+                    material.exhausted && !run.incomplete ? material.bestCost : 0));
+            if (run.found != null) return new Outcome<>(run.found, run.path, Status.FEASIBLE);
+            if (capacityInfeasible) return new Outcome<>(null, Path.CAPACITY, Status.PROVEN_INFEASIBLE);
+            return material.exhausted && !run.incomplete || dictionary != null && dictionary.provenInfeasible()
+                    ? new Outcome<>(null, Path.INTEGER_SEARCH, Status.PROVEN_INFEASIBLE)
+                    : new Outcome<>(null, Path.CUTOFF, Status.UNRESOLVED);
+        }
     }
 
     /** Reuse the rollback search with an execution ceiling. A cutoff keeps the last replayed mix. */
@@ -269,7 +382,7 @@ final class V3MaterialSearch<K> {
 
     /** All mutable inventory, counts and undo information belong to one amount probe. */
     private final class Run {
-        private final Budget budget;
+        private Budget budget;
         private final long[] balance = availability.clone();
         private final long[] counts = new long[patterns.size()];
         private final int[] trail = new int[counts.length];
@@ -284,7 +397,12 @@ final class V3MaterialSearch<K> {
         private int[] costOrder;
         private long ceiling = -1;
         private long cost;
+        private boolean trackCost;
+        private BigInteger largeCost;
         private long[] leafAmounts;
+        private long[] upperSupply;
+        private long balanceVersion, supplyVersion = -1;
+        private boolean deferredCapacity;
 
         Run(Budget budget, long amount) {
             this.budget = budget;
@@ -353,21 +471,7 @@ final class V3MaterialSearch<K> {
                 return;
             }
             if (p == end || budget.refused) return;
-            if (ceiling >= 0) {
-                // Even unlimited stock cannot beat the cheapest remaining cost per output.
-                // Optimistic rounding only prunes the optional improvement search.
-                boolean cheaper = false;
-                for (int i = p; i < end; i++) {
-                    var route = patterns.get(costOrder[i]);
-                    long allowance = Sat.mul(ceiling - cost, route.outputAmount());
-                    // Saturation can hide a strict inequality. Keep the branch in that case.
-                    if (allowance == Sat.SAT || Sat.mul(need, route.executionCost()) < allowance) {
-                        cheaper = true;
-                        break;
-                    }
-                }
-                if (!cheaper) return;
-            }
+            if (!canImprove(p, end, need)) return;
             int id = costOrder == null ? p : costOrder[p];
             long out = patterns.get(id).outputAmount();
             long upper = capacity(id, need, reserved);
@@ -385,11 +489,46 @@ final class V3MaterialSearch<K> {
             }
         }
 
+        private boolean canImprove(int first, int end, long need) {
+            if (ceiling < 0) return true;
+            long spent = largeCost == null ? cost : Long.MAX_VALUE;
+            if (spent >= ceiling) return false;
+            // This is an optimistic cost bound. Saturation keeps the branch alive.
+            for (int i = first; i < end; i++) {
+                var route = patterns.get(costOrder == null ? i : costOrder[i]);
+                long allowance = Sat.mul(ceiling - spent, route.outputAmount());
+                if (allowance == Sat.SAT || Sat.mul(need, route.executionCost()) < allowance) return true;
+            }
+            return false;
+        }
+
         private long available(int key, long[] reserved) {
             return Math.max(0, balance[key] - (reserved == null ? 0 : reserved[key]));
         }
 
         long capacity(int p, long need, long[] reserved) {
+            long cap = rawCapacity(p, need, reserved);
+            if (cap == 0) return 0;
+            if (!capacityInspected) {
+                capacityBounds = V3MaterialCapacity.compile(index, patterns, order);
+                capacityInspected = true;
+            }
+            if (capacityBounds == null || !capacityBounds.useful(p)) return cap;
+            if (supplyVersion != balanceVersion) {
+                // An optional bound must leave work for the actual branch. A short
+                // continuation can keep its original raw-material capacity instead.
+                if (budget.remaining() < 2 * capacityBounds.work || !budget.spend(capacityBounds.work)) {
+                    deferredCapacity = true;
+                    return cap;
+                }
+                if (upperSupply == null) upperSupply = new long[balance.length];
+                capacityBounds.update(balance, upperSupply);
+                supplyVersion = balanceVersion;
+            }
+            return capacityBounds.limit(p, upperSupply, cap);
+        }
+
+        private long rawCapacity(int p, long need, long[] reserved) {
             var pattern = patterns.get(p);
             long cap = Sat.ceilDiv(need, pattern.outputAmount());
             int start = index.inputStarts[p], end = index.inputStarts[p + 1];
@@ -445,7 +584,8 @@ final class V3MaterialSearch<K> {
         boolean apply(int p, long times) {
             if (!budget.spend()) return false;
             var route = patterns.get(p);
-            if (ceiling >= 0 && Sat.mul(route.executionCost(), times) >= ceiling - cost) return false;
+            if (ceiling >= 0 && (largeCost != null
+                    || Sat.mul(route.executionCost(), times) >= ceiling - cost)) return false;
             if (Sat.mul(route.outputAmount(), times) >= Sat.SAT) { incomplete = true; return false; }
             int start = index.inputStarts[p];
             var inputs = route.inputs();
@@ -463,36 +603,241 @@ final class V3MaterialSearch<K> {
             }
             trail[top++] = p;
             counts[p] = times;
-            if (ceiling >= 0) cost += times * route.executionCost();
+            balanceVersion++;
+            if (ceiling >= 0 || trackCost) changeCost(route.executionCost(), times, true);
             return true;
         }
 
         void undo(int mark) {
+            if (top > mark) balanceVersion++;
             while (top > mark) {
                 int p = trail[--top], start = index.inputStarts[p];
                 var inputs = patterns.get(p).inputs();
                 for (int i = 0; i < inputs.size(); i++)
                     balance[index.inputKeys[start + i]] += counts[p] * inputs.get(i).amount();
-                if (ceiling >= 0) cost -= counts[p] * patterns.get(p).executionCost();
+                if (ceiling >= 0 || trackCost) changeCost(patterns.get(p).executionCost(), counts[p], false);
                 counts[p] = 0;
             }
         }
 
         boolean certify(long[] vector) {
             var candidate = replay(vector, amount);
-            if (candidate != null) {
-                found = candidate;
-                if (ceiling >= 0) ceiling = candidate.executionCount().longValueExact();
-            }
+            if (candidate != null) offer(candidate);
             return candidate != null;
+        }
+
+        private boolean offer(CraftPlan<K> candidate) {
+            var value = candidate.executionCount();
+            if (found != null && found.executionCount().compareTo(value) <= 0) return false;
+            found = candidate;
+            if (ceiling >= 0 || trackCost && patterns.size() <= MAX_COST_PATTERNS && value.bitLength() <= 31)
+                ceiling = value.longValueExact();
+            return true;
+        }
+
+        private void changeCost(int weight, long times, boolean add) {
+            if (weight == 0) return;
+            if (largeCost == null) {
+                try {
+                    long delta = Math.multiplyExact(times, weight);
+                    cost = add ? Math.addExact(cost, delta) : Math.subtractExact(cost, delta);
+                    return;
+                } catch (ArithmeticException overflow) {
+                    largeCost = BigInteger.valueOf(cost);
+                }
+            }
+            var delta = BigInteger.valueOf(times).multiply(BigInteger.valueOf(weight));
+            largeCost = add ? largeCost.add(delta) : largeCost.subtract(delta);
+            if (largeCost.bitLength() < 63) {
+                cost = largeCost.longValueExact();
+                largeCost = null;
+            }
         }
 
         void tryBalance(int position) {
             var vector = V3TightBalance.solve(index, patterns, order, position, balance, budget);
             if (vector == null) return;
             for (int i = 0; i < top; i++) vector[trail[i]] = counts[trail[i]];
+            var previous = found;
             certify(vector);
-            if (found != null) path = Path.MATERIAL_BALANCE;
+            if (found != previous) path = Path.MATERIAL_BALANCE;
         }
+    }
+
+    /** Consumer-before-producer rollback with a persistent inventory and undo trail. */
+    private final class MaterialTask implements V3SearchScheduler.Task {
+        private final Run run;
+        private V3SolverProfile.Features features;
+        private int allocation;
+        private final MaterialFrame[] stack = new MaterialFrame[2 * patterns.size() + 2];
+        private int depth = -1;
+        private boolean done;
+        private boolean exhausted;
+        private boolean enabled = true;
+        private int work, sliceStart, nextMinimum, firstVectorWork = -1;
+        private long bestCost = Long.MAX_VALUE;
+
+        MaterialTask(Run run, V3SolverProfile.Features features) {
+            this.run = run;
+            this.features = features;
+            this.allocation = run.budget.remaining();
+            push(true, 0, 0, 0, 0, null);
+        }
+
+        @Override public int minimumWork() { return nextMinimum; }
+        @Override public boolean enabled() { return enabled; }
+
+        @Override public double prior(int spent) {
+            return V3SolverProfile.weight(features, "MATERIAL", spent, run.found != null);
+        }
+
+        @Override public V3SearchScheduler.Step advance(int quantum) {
+            int before = run.budget.used;
+            sliceStart = before;
+            var previous = run.found;
+            int transitions = 0;
+            while (!done) {
+                if ((transitions++ & 255) == 0) PlanningCancellation.check();
+                var frame = stack[depth];
+                boolean paid = run.budget.remaining() > 0 && run.budget.used - before < quantum;
+                if (!(frame.advance ? advance(frame, paid) : mix(frame, paid))) {
+                    nextMinimum = 1;
+                    break;
+                }
+            }
+            int charged = run.budget.used - before;
+            work += charged;
+            return new V3SearchScheduler.Step(charged, done, run.found != previous);
+        }
+
+        private boolean advance(MaterialFrame frame, boolean paid) {
+            if (frame.state != 0) { pop(); return true; }
+            while (frame.position < order.length) {
+                int key = order[frame.position];
+                long need = -run.balance[key];
+                if (need <= 0) { frame.position++; continue; }
+                int first = index.patternStarts[key], end = index.patternStarts[key + 1];
+                if (first == end) { pop(); return true; }
+                if (end > first + 1) {
+                    long[] reserved = null;
+                    if (!run.triedBalance) {
+                        if (!paid) return false;
+                        run.triedBalance = true;
+                        var previous = run.found;
+                        run.tryBalance(frame.position);
+                        noteCandidate(previous);
+                        if (frame.position > 0) reserved = run.forcedLeafDemand(frame.position + 1);
+                    }
+                    frame.state = 1;
+                    push(false, frame.position + 1, first, end, need, reserved);
+                    return true;
+                }
+                if (!paid) return false;
+                frame.position++;
+                if (!run.apply(first, Sat.ceilDiv(need, patterns.get(first).outputAmount()))) pop();
+                return true;
+            }
+            var previous = run.found;
+            if (!run.certify(run.counts)) run.incomplete = true;
+            else {
+                if (run.found != previous) run.path = Path.INTEGER_SEARCH;
+                noteCandidate(previous);
+                if (run.ceiling < 0) { done = true; return true; }
+            }
+            pop();
+            return true;
+        }
+
+        private void noteCandidate(CraftPlan<K> previous) {
+            if (run.found == previous) return;
+            if (firstVectorWork < 0) firstVectorWork = work + run.budget.used - sliceStart;
+            if (run.found.executionCount().bitLength() < 63)
+                bestCost = Math.min(bestCost, run.found.executionCount().longValueExact());
+        }
+
+        private boolean mix(MaterialFrame frame, boolean paid) {
+            if (frame.state == 0) {
+                if (frame.need <= 0) {
+                    frame.state = 4;
+                    push(true, frame.position, 0, 0, 0, null);
+                    return true;
+                }
+                if (frame.pattern == frame.end || !run.canImprove(frame.pattern, frame.end, frame.need)) {
+                    pop();
+                    return true;
+                }
+                bound(frame, true);
+                frame.state = 1;
+            }
+            if (frame.state == 4) { pop(); return true; }
+            if (frame.state == 3) {
+                run.undo(frame.mark);
+                frame.times--;
+                frame.state = 1;
+            }
+            if (frame.state == 1) {
+                // A tiny earlier slice may have deferred propagation. Once more
+                // work is available, tighten this frame before enumerating the
+                // remaining counts. Its parent inventory has been restored here.
+                if (paid && frame.deferredCapacity && capacityBounds != null
+                        && run.budget.remaining() >= 2 * capacityBounds.work)
+                    bound(frame, false);
+                if (frame.times < frame.lower || !run.canImprove(frame.pattern, frame.end, frame.need)) {
+                    pop();
+                    return true;
+                }
+                if (!paid || !run.budget.spend()) return false;
+                frame.state = 2;
+                return true;
+            }
+            if (frame.times > 0 && !paid) return false;
+            if (frame.times == 0 || run.apply(frame.pattern, frame.times)) {
+                frame.state = 3;
+                push(false, frame.position, frame.pattern + 1, frame.end,
+                        frame.need - frame.times * patterns.get(frame.pattern).outputAmount(), frame.reserved);
+            } else {
+                frame.times--;
+                frame.state = 1;
+            }
+            return true;
+        }
+
+        private void bound(MaterialFrame frame, boolean initial) {
+            run.deferredCapacity = false;
+            long upper = run.capacity(frame.pattern, frame.need, frame.reserved);
+            frame.times = initial ? upper : Math.min(frame.times, upper);
+            long rest = 0;
+            for (int p = frame.pattern + 1; p < frame.end && rest < frame.need; p++)
+                rest = Sat.add(rest, Sat.mul(run.capacity(p, frame.need, frame.reserved), patterns.get(p).outputAmount()));
+            long lower = rest >= frame.need ? 0
+                    : Sat.ceilDiv(frame.need - rest, patterns.get(frame.pattern).outputAmount());
+            frame.lower = initial ? lower : Math.max(frame.lower, lower);
+            frame.deferredCapacity = run.deferredCapacity;
+        }
+
+        private void push(boolean advance, int position, int pattern, int end, long need, long[] reserved) {
+            var frame = stack[++depth];
+            if (frame == null) frame = stack[depth] = new MaterialFrame();
+            frame.advance = advance;
+            frame.position = position;
+            frame.pattern = pattern;
+            frame.end = end;
+            frame.need = need;
+            frame.reserved = reserved;
+            frame.mark = run.top;
+            frame.state = 0;
+        }
+
+        private void pop() {
+            run.undo(stack[depth].mark);
+            if (--depth < 0) exhausted = done = true;
+        }
+    }
+
+    private static final class MaterialFrame {
+        boolean advance, deferredCapacity;
+        int position, pattern, end, mark, state;
+        long need, times, lower;
+        long[] reserved;
     }
 }

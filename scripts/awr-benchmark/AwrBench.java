@@ -69,7 +69,11 @@ public final class AwrBench {
             throw new IllegalArgumentException("invalid benchmark limits");
         long limitNanos = (long) (seconds * 1_000_000_000.0);
         long loadStart = System.nanoTime();
-        InputGraph input = readGraph(Path.of(config.get("input_path").getAsString()));
+        String anchors = config.has("output_anchors") ? config.get("output_anchors").getAsString() : "all";
+        if (!anchors.equals("all") && !anchors.equals("first"))
+            throw new IllegalArgumentException("invalid output_anchors");
+        config.addProperty("output_anchors", anchors);
+        InputGraph input = readGraph(Path.of(config.get("input_path").getAsString()), anchors.equals("all"));
         List<Query> queries = readQueries(Path.of(config.get("targets_path").getAsString()), input.nItems);
         List<Request> requests = selectRequests(config, queries);
         int workers = config.has("request_workers") ? config.get("request_workers").getAsInt() : 1;
@@ -157,6 +161,10 @@ public final class AwrBench {
     }
 
     static InputGraph readGraph(Path path) throws IOException {
+        return readGraph(path, true);
+    }
+
+    static InputGraph readGraph(Path path, boolean allAnchors) throws IOException {
         try (var in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
             int first = in.readInt();
             boolean extended = first == NORMALIZED_MAGIC;
@@ -207,7 +215,9 @@ public final class AwrBench {
                     // AW indexes every physical output as a producer. Each alternate anchor is
                     // one complete execution: same inputs, every other output, and one cost.
                     // Reuse this exact source object; Integer boxing does not preserve identity.
-                    for (int anchor = 0; anchor < outputs.size(); anchor++) {
+                    // The first-only mode mirrors an adapter which preserves a declared primary.
+                    // The normalized file's first output supplies that declaration for this test.
+                    for (int anchor = 0; anchor < (allAnchors ? outputs.size() : 1); anchor++) {
                         var primary = outputs.get(anchor);
                         var byproducts = new ArrayList<>(outputs);
                         byproducts.remove(anchor);

@@ -1,6 +1,6 @@
 # V2 and experimental V3 comparison
 
-See the [December 16 checkpoint and assembly quantity oracle](../../docs/planner-v3-checkpoint.zh-CN.md) for the latest scope and outstanding failures. See the [earlier results](../../docs/planner-v3-tuning.zh-CN.md) and [component screen](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
+See the [cooperative scheduling and December 18 presolve experiments](../../docs/planner-v3-scheduling.zh-CN.md) for the latest measurements and the [December 17 checkpoint and assembly quantity oracle](../../docs/planner-v3-checkpoint.zh-CN.md) for earlier scope and outstanding failures. The [Wormgate cycle report](../../docs/planner-v3-wormgate.zh-CN.md) and [reproduction tools](wormgate/README.md) cover the latest large-quantity cycle validation. See the [earlier results](../../docs/planner-v3-tuning.zh-CN.md) and [component screen](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
 
 Run from the Thunderbolt checkout with JDK 21 and a local FastUtil 8.5.12 jar. These fixtures use the ordinary Java planner with fresh sessions. They measure offline planning, excluding graph construction, oracle work, validation, AE2 and the game.
 

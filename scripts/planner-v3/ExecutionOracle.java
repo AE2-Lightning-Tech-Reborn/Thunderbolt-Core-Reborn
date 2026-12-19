@@ -29,7 +29,7 @@ public final class ExecutionOracle {
     private enum Suite {
         DAG, JOINT, NESTED, LOOP, RETURN, UNSEEDED, SPLIT,
         DRAIN, SEEDMIX, ZEROSEED, PAY, TARGETSIDE, SELFSIDE, CO2, CHAIN,
-        REPEAT_DAG, REPEAT_JOINT, REPEAT_NESTED, REPEAT_LOOP, IDENTITY;
+        REPEAT_DAG, REPEAT_JOINT, REPEAT_NESTED, REPEAT_LOOP, RADIANCE, IDENTITY;
 
         static final Set<Suite> BASIC = EnumSet.range(DAG, SPLIT);
         static final Set<Suite> EXTENDED = EnumSet.range(DRAIN, CHAIN);
@@ -175,12 +175,99 @@ public final class ExecutionOracle {
 
     private static final class Oracle {
         final Request request;
+        final boolean radiance;
         int remaining = MAX_STATES;
         boolean depthLimit;
         final Set<Long> visited = new HashSet<>();
         final List<Integer> order = new ArrayList<>();
 
-        Oracle(Request request) { this.request = request; }
+        Oracle(Request request, boolean radiance) {
+            this.request = request;
+            this.radiance = radiance;
+        }
+
+        // This suite has exactly one token, three unit transfers, and a finite feed stock.
+        // Its transfer order is forced by the current token state. X consumes only external
+        // products and cannot enable a transfer, so every valid count vector is a prefix
+        // of this walk followed by exactly goal assemblies. Check every prefix independently.
+        // Guard the complete shape here so future generator changes cannot weaken the oracle.
+        String radianceWitness() {
+            if (request.recipes.size() != 5 || request.repeated != 0 || request.sharedSource)
+                throw new AssertionError("unexpected radiance shape");
+            var assembly = request.recipes.getFirst();
+            if (assembly.output != X || assembly.yield != 1 || !Arrays.equals(assembly.sides, amounts())
+                    || !Arrays.equals(assembly.inputs, amounts(A, assembly.inputs[A],
+                            B, assembly.inputs[B], C, assembly.inputs[C]))
+                    || assembly.inputs[A] <= 0 || assembly.inputs[B] <= 0 || assembly.inputs[C] <= 0)
+                throw new AssertionError("unexpected radiance assembly");
+            var seed = request.recipes.get(1);
+            if (seed.output != U || seed.yield != 1 || !Arrays.equals(seed.inputs, amounts(R, 1))
+                    || !Arrays.equals(seed.sides, amounts()))
+                throw new AssertionError("unexpected radiance seed");
+            int position = -1;
+            int tokens = 0;
+            for (int key = 0; key < KEYS; key++) {
+                int n = request.stock[key];
+                if (key == S) {
+                    if (n < 0 || n > MAX_DEPTH - request.goal - 1)
+                        throw new AssertionError("unexpected radiance feed stock");
+                } else if (key == R || key >= U) {
+                    if (n < 0 || n > 1) throw new AssertionError("unexpected radiance token stock");
+                    tokens += n;
+                    if (n == 1) position = key == R ? 0 : key - U;
+                } else if (n != 0) throw new AssertionError("unexpected radiance external stock");
+            }
+            if (tokens != 1) throw new AssertionError("radiance requires exactly one token");
+            for (int step = 0; step < 3; step++) {
+                var recipe = request.recipes.get(step + 2);
+                int state = U + (step + 1) % 3;
+                int product = A + step;
+                int units = recipe.output == product ? recipe.yield : recipe.sides[product];
+                if (units <= 0 || recipe.inputs[S] <= 0
+                        || !Arrays.equals(recipe.inputs, amounts(U + step, 1, S, recipe.inputs[S]))
+                        || !(recipe.output == product && recipe.yield == units
+                                && Arrays.equals(recipe.sides, amounts(state, 1))
+                            || recipe.output == state && recipe.yield == 1
+                                && Arrays.equals(recipe.sides, amounts(product, units))))
+                    throw new AssertionError("unexpected radiance transfer");
+            }
+            int[] inventory = request.stock.clone();
+            int[] counts = new int[request.recipes.size()];
+            counts[0] = request.goal;
+            long code = request.goal * bit(0);
+            if (inventory[R] == 1) {
+                seed.apply(inventory, 1);
+                counts[1] = 1;
+                code += bit(1);
+                order.add(1);
+            }
+            while (remaining > 0) {
+                remaining--;
+                int[] demand = request.physicalDemand(counts);
+                boolean enough = true;
+                for (int key = A; key <= C; key++)
+                    enough &= inventory[key] >= assembly.inputs[key] * request.goal;
+                if (enough && request.supportsPrimary(counts, demand) && request.connected(counts)) {
+                    for (int key = 0; key < KEYS; key++) demand[key] = Math.min(demand[key], request.stock[key]);
+                    if (allOrders(counts, demand, code, new HashSet<>()) == Replay.SAFE) {
+                        var complete = new ArrayList<>(order);
+                        for (int i = 0; i < request.goal; i++) complete.add(0);
+                        return "witness=" + Arrays.toString(counts) + " witnessDraw=" + format(demand)
+                                + " order=" + complete;
+                    }
+                }
+                int id = 2 + position;
+                var transfer = request.recipes.get(id);
+                if (!transfer.enabled(inventory)) return null;
+                transfer.apply(inventory, 1);
+                counts[id]++;
+                code += bit(id);
+                order.add(id);
+                position = (position + 1) % 3;
+            }
+            remaining = -1;
+            return null;
+        }
 
         // For a fixed withdrawal and count vector, equal remainders imply equal inventory.
         // A state is safe only after every enabled successor has been discharged.
@@ -244,7 +331,7 @@ public final class ExecutionOracle {
                 return new Finding(Verdict.INVALID_PLAN, "inconsistent feasible status");
             int[] counts = new int[request.recipes.size()];
             if (!plan.feasible()) {
-                String proof = witness(counts, request.stock.clone(), 0);
+                String proof = radiance ? radianceWitness() : witness(counts, request.stock.clone(), 0);
                 boolean negative = result.status() == CraftPlannerV3.Status.PROVEN_INFEASIBLE;
                 if (proof != null) return new Finding(negative ? Verdict.FALSE_PROOF : Verdict.MISS, proof);
                 if (remaining < 0 || depthLimit) return new Finding(Verdict.SEARCH_LIMIT);
@@ -312,6 +399,7 @@ public final class ExecutionOracle {
     // Keep each suite's draw order stable, including registration choices for repeated suites.
     private static Request generate(Suite suite, Random random, int index) {
         if (suite == Suite.IDENTITY) return identity(index);
+        if (suite == Suite.RADIANCE) return radiance(random);
         boolean repeat = Suite.REPEATED.contains(suite);
         Suite shape = repeat ? Suite.valueOf(suite.name().substring("REPEAT_".length())) : suite;
         int goal = positive(random, 4);
@@ -329,6 +417,28 @@ public final class ExecutionOracle {
             for (int i = 0; i < recipes.size(); i++) if (random.nextInt(3) != 0) mask |= 1 << i;
         }
         return new Request(goal, stock, recipes, mask, false);
+    }
+
+    private static Request radiance(Random random) {
+        int goal = positive(random, 3);
+        int[] stock = amounts(S, random.nextInt(25));
+        int seed = random.nextInt(4);
+        stock[seed == 3 ? R : U + seed] = 1;
+        int primaries = random.nextInt(8);
+        var recipes = new ArrayList<Recipe>();
+        recipes.add(new Recipe(X, 1,
+                amounts(A, positive(random, 3), B, positive(random, 3), C, positive(random, 3)), amounts()));
+        recipes.add(new Recipe(U, 1, amounts(R, 1), amounts()));
+        for (int step = 0; step < 3; step++) {
+            int next = U + (step + 1) % 3;
+            int product = A + step;
+            int units = positive(random, 3);
+            boolean statePrimary = (primaries & 1 << step) != 0;
+            recipes.add(new Recipe(statePrimary ? next : product, statePrimary ? 1 : units,
+                    amounts(U + step, 1, S, positive(random, 2)),
+                    amounts(statePrimary ? product : next, statePrimary ? units : 1)));
+        }
+        return new Request(goal, stock, recipes, 0, false);
     }
 
     private static void assembly(Suite suite, List<Recipe> recipes, Random r) {
@@ -469,7 +579,7 @@ public final class ExecutionOracle {
                 if (only >= 0 && index != only) continue;
                 var ids = new IdentityHashMap<CraftPattern<Integer>, Integer>();
                 var result = CraftPlannerV3.solve(request.graph(ids), X, request.goal);
-                var finding = new Oracle(request).audit(result, ids);
+                var finding = new Oracle(request, suite == Suite.RADIANCE).audit(result, ids);
                 int seen = stats.merge(finding.verdict, 1, Integer::sum);
                 total.merge(finding.verdict, 1, Integer::sum);
                 boolean noteworthy = switch (finding.verdict) {

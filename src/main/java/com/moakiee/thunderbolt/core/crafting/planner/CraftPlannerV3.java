@@ -26,9 +26,10 @@ final class CraftPlannerV3 {
 
     enum Status { FEASIBLE, PROVEN_INFEASIBLE, UNRESOLVED }
     enum Path {
-        SKIPPED, REUSED, STOCK, DAG, FRONTIER, UNIT_FLOW, CAPACITY, MATERIAL_BALANCE, INTEGER_SEARCH, BULK, BULK_CANDIDATE,
+        SKIPPED, REUSED, STOCK, DAG, FRONTIER, UNIT_FLOW, CAPACITY, PRESOLVED, MATERIAL_BALANCE, INTEGER_SEARCH, BULK, BULK_CANDIDATE,
         RING, COVER, QUANTITY, SMALL_SEARCH,
-        TAG_REPAIR, PRICED, REGION, JOINT_OUTPUT, FIXED, RANKED, BATCH, REDUCED, OPTIMIZED, CUTOFF
+        TAG_REPAIR, PRICED, REGION, JOINT_OUTPUT, PRODUCIBILITY_ORIENTATION, CYCLE_ORIENTATION, COMPATIBILITY_RECOVERY,
+        FIXED, RANKED, BATCH, REDUCED, OPTIMIZED, CUTOFF
     }
 
     record Result<K>(PlanningResult<K> planning, Path path, Status status, int searchWork, Set<Path> attempts) {}
@@ -36,6 +37,7 @@ final class CraftPlannerV3 {
     /** A local ceiling over the calculation-wide counter. A refused slice never consumes the reserve. */
     static final class Budget {
         private final CraftPlannerV2.SharedCounterBudget shared;
+        private final Budget parent;
         private final int limit;
         int used;
         boolean refused;
@@ -46,16 +48,27 @@ final class CraftPlannerV3 {
 
         Budget(CraftPlannerV2.SharedCounterBudget shared, int limit) {
             this.shared = shared;
+            this.parent = null;
+            this.limit = limit;
+        }
+
+        private Budget(Budget parent, int limit) {
+            this.shared = parent.shared;
+            this.parent = parent;
             this.limit = limit;
         }
 
         int remaining() { return Math.min(limit - used, shared.remaining); }
 
+        Budget slice(int work) { return new Budget(this, Math.min(Math.max(0, work), remaining())); }
+
         boolean spend() { return spend(1); }
 
         boolean spend(int work) {
             int charge = Math.max(1, work);
-            if (charge > limit - used || !shared.tryConsume(charge)) {
+            boolean accepted = charge <= limit - used
+                    && (parent == null ? shared.tryConsume(charge) : parent.spend(charge));
+            if (!accepted) {
                 refused = true;
                 return false;
             }
@@ -67,11 +80,14 @@ final class CraftPlannerV3 {
     static final class Session<K> {
         // No stock-dependent plan may escape its graph, target and calculation thread.
         private final CraftPlannerV2.PlanningSession<K> cache = new CraftPlannerV2.PlanningSession<>();
+        private CraftPlannerV2.SharedCounterBudget compatibilityRecoveryWork;
         private final int limit;
         private V3MaterialSearch<K> search;
         private boolean inspected;
         private V3CompactProjection<K> compact;
         private boolean compactInspected;
+        private V3StockPruning.Projection<K> stockPruning;
+        private boolean stockPruningInspected;
         private boolean scanned;
         private Map<K, List<CraftPattern<K>>> frontier;
         private final V3Replenishment.Limits supplyLimits = new V3Replenishment.Limits();
@@ -184,6 +200,8 @@ final class CraftPlannerV3 {
         private int regionCostRemaining = 32_768;
         private boolean nestedRegionOptimization;
         private long optimizationNanos;
+        private final int compatibilityReserve;
+        private final Budget compatibilityBudget;
 
         Request(CraftGraph<K> graph, K target, long amount, Session<K> session) {
             this.graph = graph;
@@ -193,7 +211,20 @@ final class CraftPlannerV3 {
             cache = session.cache;
             work = cache.reachableWork(graph, target);
             fallback = CraftPlannerV2.fallbackWorkBudget(work);
-            cache.bind(graph, target, session.limit, fallback, fallback);
+            var index = cache.ensurePrimaryInputIndex();
+            compatibilityReserve = V3CompatibilityRouteRecovery.admits(
+                    graph, index, work, amount, session.limit)
+                    ? V3CompatibilityRouteRecovery.RESERVE : 0;
+            if (compatibilityReserve > 0) {
+                if (session.compatibilityRecoveryWork == null)
+                    session.compatibilityRecoveryWork = new CraftPlannerV2.SharedCounterBudget(compatibilityReserve);
+                compatibilityBudget = session.compatibilityRecoveryWork.remaining > 0
+                        ? new Budget(session.compatibilityRecoveryWork, session.compatibilityRecoveryWork.remaining)
+                        : null;
+            } else {
+                compatibilityBudget = null;
+            }
+            cache.bind(graph, target, session.limit - compatibilityReserve, fallback, fallback);
             shared = cache.searchWorkBudget;
             before = shared.remaining;
             reused = session.scanned;
@@ -294,6 +325,23 @@ final class CraftPlannerV3 {
                     }
                 }
             }
+            // V2's successful independent route was its stock-independent producibility ranking.
+            // It also solved ordinary cyclic graphs with no byproducts, so admit on cycles rather
+            // than on the presence of byproducts. V3 builds its own oriented view, finds a witness
+            // with its linear pass, and replays the counts on the original graph.
+            if (best == null && ordinary && status != Status.PROVEN_INFEASIBLE
+                    && work <= V3ProducibilityOrientationSearch.MAX_GRAPH_WORK && shared.remaining >= 32_768
+                    && V3ProducibilityOrientationSearch.mayContainCycle(cache.ensurePrimaryInputIndex())) {
+                attempts.add(Path.PRODUCIBILITY_ORIENTATION);
+                int reserve = Math.min(65_536, shared.remaining / 4);
+                int allowance = Math.max(0, shared.remaining - reserve);
+                if (allowance > 0) {
+                    var result = V3ProducibilityOrientationSearch.search(graph, target, amount,
+                            cache.ensurePrimaryInputIndex(), new Budget(shared, allowance));
+                    cutoff |= result.cutoff();
+                    accept(Path.PRODUCIBILITY_ORIENTATION, result.plan());
+                }
+            }
             // A wide joint graph can spend the whole request budget pricing an
             // infeasible top amount before its quantity projection gets a turn.
             // In CRAFT_LESS mode, reserve the bounded projection first so its
@@ -310,6 +358,18 @@ final class CraftPlannerV3 {
                     ? searchOrdinary() : null;
             if (terminal != null && terminal.status() == BatchOptimizationResult.Status.COMPLETE
                     && best != null) return finish();
+            if (best == null && ordinary && status != Status.PROVEN_INFEASIBLE
+                    && compatibilityBudget != null) {
+                attempts.add(Path.COMPATIBILITY_RECOVERY);
+                best = V3CompatibilityRouteRecovery.tryPlan(
+                        graph, target, amount, work,
+                        compatibilityBudget);
+                if (best != null) {
+                    path = Path.COMPATIBILITY_RECOVERY;
+                    status = Status.FEASIBLE;
+                    return finish();
+                }
+            }
             // Wide groups can require an integer split across several overlapping tags.
             // A direct order still needs the full amount, including its fixed non-tag slots.
             if (ordinary && best == null && session.requested == 0 && graph.hasTagConversions()
@@ -597,6 +657,49 @@ final class CraftPlannerV3 {
             return terminal;
         }
 
+        private void presolved() {
+            if (!session.stockPruningInspected) {
+                session.stockPruningInspected = true;
+                var budget = new Budget(shared, shared.remaining / 8);
+                session.stockPruning = V3StockPruning.compile(graph, target, cache.ensurePrimaryInputIndex(), budget);
+            }
+            var projection = session.stockPruning;
+            if (projection == null) return;
+            attempts.add(Path.PRESOLVED);
+            if (projection.targetUnreachable() && graph.ordinaryStock(target) < amount) {
+                // Confirm a negative result with the existing certificate on the
+                // entire original closure. Removed alternatives supply no proof.
+                if (work <= shared.remaining / 2 && shared.tryConsume(work)
+                        && InfeasibilityCertificate.proveIndexedShortage(graph, target, amount,
+                                null, cache.ensurePrimaryInputIndex())) {
+                    path = Path.CAPACITY;
+                    attempts.add(Path.CAPACITY);
+                    status = Status.PROVEN_INFEASIBLE;
+                }
+                return;
+            }
+            if (projection.scan().work() > V3MaterialSearch.MAX_GRAPH_WORK) return;
+            var reduced = projection.graph();
+            var budget = new Budget(shared, Math.min(shared.remaining / 4, 32_768));
+            var dag = projection.scan().deterministicOrdinaryDag();
+            CraftPlan<K> candidate = null;
+            if (dag != null) {
+                if (budget.spend(projection.scan().work()))
+                    candidate = OrdinaryDagPlanner.tryPlan(reduced, target, amount, dag);
+            } else {
+                var index = projection.scan().index();
+                if (index == null) index = PrimaryInputIndex.build(reduced, target);
+                var material = V3MaterialSearch.compileAdmitted(reduced, target, index);
+                if (material != null) candidate = material.solve(amount, budget).plan();
+                else if (V3BulkMix.admitsJoint(index))
+                    candidate = V3BulkMix.tryJoint(reduced, target, amount, index, budget);
+            }
+            // A projection never supplies a missing-items preview or a solver's
+            // negative conclusion. Successful counts retain original pattern identities.
+            if (candidate != null && budget.spend(projection.scan().work()))
+                accept(Path.PRESOLVED, replay(graph, candidate.firings(), target, amount));
+        }
+
         private void finishPreview(boolean ordinary) {
             if (status != Status.PROVEN_INFEASIBLE && graph.hasTagConversions() && shared.remaining > 0 && ordinary) {
                 attempts.add(Path.TAG_REPAIR);
@@ -714,6 +817,7 @@ final class CraftPlannerV3 {
             }
             if (best == null) price();
             if (best == null && beyondMix && !multipleBatches) stockFirst();
+            if (best == null && beyondMix && shared.remaining > 0) presolved();
         }
 
         // A fixed cut can strand a partial inventory behind an interchangeable input.
@@ -934,6 +1038,10 @@ final class CraftPlannerV3 {
             boolean tryJoint = true;
             if (work > V3MaterialSearch.MAX_GRAPH_WORK) {
                 price();
+                if (best == null && shared.remaining > 0) {
+                    presolved();
+                    if (best != null || status == Status.PROVEN_INFEASIBLE) return;
+                }
                 if (partialAssemblyStock()) {
                     // In a wide assembly a single co-product pass can cover many siblings.
                     // Compare it with the priced plan, which may use buffered intermediates.
@@ -949,7 +1057,10 @@ final class CraftPlannerV3 {
                         cyclicSeed = ranked.plan();
                 }
             }
-            if (best == null && tryJoint) cutoff |= jointCandidate(shared.remaining);
+            if (best == null && tryJoint) {
+                tryCycleOrientationPortfolio();
+                if (best == null) cutoff |= jointCandidate(shared.remaining);
+            }
             // On small orders the first full expansion can spend orders of magnitude more
             // than a stocked route. Charge one ranking step per pattern in the shared index.
             if (path == Path.JOINT_OUTPUT && work > V3MaterialSearch.MAX_GRAPH_WORK
@@ -961,6 +1072,23 @@ final class CraftPlannerV3 {
             var budget = new Budget(shared, allowance);
             accept(Path.JOINT_OUTPUT, V3RoutePolicy.tryPlan(graph, target, amount, budget));
             return budget.refused;
+        }
+
+        /** Try additional V3-owned cycle cuts when the ranked DAG view did not find a witness. */
+        private void tryCycleOrientationPortfolio() {
+            if (!ordinary() || !graph.hasByproducts() || status == Status.PROVEN_INFEASIBLE
+                    || best != null || work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) return;
+            if (work <= V3CycleOrientationSearch.MAX_GRAPH_WORK && shared.remaining >= 8_192) {
+                attempts.add(Path.CYCLE_ORIENTATION);
+                int allowance = Math.min(16_384, shared.remaining / 3);
+                if (allowance > 0) {
+                    var result = V3CycleOrientationSearch.search(
+                            graph, target, amount, null, new Budget(shared, allowance), 8);
+                    cutoff |= result.cutoff();
+                    accept(Path.CYCLE_ORIENTATION, result.plan());
+                    if (best != null) return;
+                }
+            }
         }
 
         // Pricing an entire batch with one policy can miss partial inventory on multiple
@@ -1065,6 +1193,16 @@ final class CraftPlannerV3 {
                         + " regionCostRemaining=" + regionCostRemaining);
             if (local.ordinaryDag() != null && !Boolean.getBoolean("thunderbolt.plannerV3.skipRegionDag"))
                 return OrdinaryDagPlanner.tryPlan(reduced, target, amount, local.ordinaryDag());
+            if (reduced.hasByproducts() && size <= V3ProducibilityOrientationSearch.MAX_GRAPH_WORK) {
+                int available = Math.max(0, shared.remaining - reserve);
+                int allowance = Math.min(16_384, available / 2);
+                if (allowance > 0) {
+                    attempts.add(Path.PRODUCIBILITY_ORIENTATION);
+                    var result = V3ProducibilityOrientationSearch.search(reduced, target, amount,
+                            local.ensurePrimaryInputIndex(), new Budget(shared, allowance));
+                    if (result.plan() != null) return result.plan();
+                }
+            }
             // Avoid repeatedly enumerating wide regions of a much larger closure.
             if (!Boolean.getBoolean("thunderbolt.plannerV3.skipRegionMaterial")
                     && size <= V3MaterialSearch.MAX_GRAPH_WORK && (work <= V3MaterialSearch.MAX_GRAPH_WORK
@@ -1099,6 +1237,15 @@ final class CraftPlannerV3 {
                                 " cost="+materialPlan.executionCount()+" items="+materialPlan.itemsProcessed());
                     if (materialPlan != null) return materialPlan;
                     if (supplied != null && result.status() == Status.PROVEN_INFEASIBLE) return preview;
+                }
+            }
+            if (reduced.hasByproducts()) {
+                int allowance = Math.min(16_384, Math.max(0, (shared.remaining - reserve) / 4));
+                if (allowance > 0) {
+                    attempts.add(Path.CYCLE_ORIENTATION);
+                    var cycleCandidate = V3CycleOrientationSearch.search(
+                            reduced, target, amount, best, new Budget(shared, allowance), 12);
+                    if (cycleCandidate.plan() != null) return cycleCandidate.plan();
                 }
             }
             local.refineMissing = local.optimizeFeasible = false;
@@ -1217,7 +1364,8 @@ final class CraftPlannerV3 {
                 path = Path.CUTOFF;
                 best = CraftPlannerV2.markBudgetExhausted(best);
             }
-            int consumed = before - shared.remaining;
+            int consumed = before - shared.remaining
+                    + (compatibilityBudget == null ? 0 : compatibilityBudget.used);
             // A single immutable high-water mark bounds retention across a binary search.
             if (consumed > 0) session.remember(amount, best);
             long elapsed = Math.max(0L, System.nanoTime() - start);
