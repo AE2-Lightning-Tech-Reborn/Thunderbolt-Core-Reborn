@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import generate
 import modpack
 import player_scenarios
 import profiles
+from profiles import validate_oracle  # Used by the standalone workload checks.
 import performance
 
 HERE = Path(__file__).resolve().parent
@@ -61,38 +63,6 @@ def load_adapter():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def validate_oracle(case, graph):
-    """Validate the saved witness and cut against the actual prepared columns."""
-    w = generate.Workload(case["dataset"], case["family"], case["scale"], case["seed"], case["amount"])
-    w.target = str(case["target"])
-    for rid, r in enumerate(graph.recipes):
-        w.recipes.append(generate.Recipe(str(rid), str(r.out + 1), r.out_amt,
-                                         {str(k + 1): v for k, v in r.inputs},
-                                         {str(k + 1): v for k, v in r.byproducts}, r.cost))
-    w.blocks = [(block["repeat"], [(str(r), n) for r, n in block["steps"]]) for block in case["witness"]]
-    required, cost = generate.witness_summary(w)
-    for name in ("witness", "buffered"):
-        profile = case["profiles"][name]
-        if cost != profile["witness_cost"] or any(profile["stock"].get(k, 0) < v for k, v in required.items()):
-            raise ValueError(f"{case['dataset']}: invalid {name} witness")
-    potential = case["potential"]
-    for r in w.recipes:
-        incoming = sum(v * potential[k] for k, v in r.inputs.items())
-        outgoing = r.amount * potential[r.output] + sum(v * potential[k] for k, v in r.sides.items())
-        if incoming < outgoing:
-            raise ValueError(f"{case['dataset']}: invalid cut column {r.name}")
-    cut = case["profiles"]["resource-cut"]
-    available = sum(v * potential[k] for k, v in cut["stock"].items())
-    demand = case["amount"] * potential[w.target]
-    if available >= demand or cut["certificate"]["stock_potential"] != available:
-        raise ValueError(f"{case['dataset']}: invalid resource cut")
-    if case["family"] == "batch-frontier":
-        for profile in case["profiles"].values():
-            raw = sum(profile["stock"].values())
-            if profile["optimal_cost"] != generate.batch_optimum(w, raw):
-                raise ValueError(f"{case['dataset']}: invalid DP optimum")
 
 
 def classify(row, expected):
@@ -138,15 +108,29 @@ def behavior_digest(row):
     return profiles.digest_json({key: row[key] for key in fields if key in row})
 
 
+def validate_pair_order(rows, keys, config, planner):
+    samples = [row for row in rows if row.get("type") in ("warmup", "query")]
+    expected = []
+    for repeat in range(-config["warmup"], config["repeats"]):
+        for index, key in enumerate(keys):
+            first = "v2" if (repeat + index) % 2 == 0 else "v3"
+            expected.append((key, repeat, 1 if planner == first else 2))
+    actual = [(f"{row['stock']}/{row['target']}/{row['amount']}", row["repeat"], row.get("pair_position"))
+              for row in samples]
+    if actual != expected:
+        raise ValueError(f"{planner}: interleaved pair order differs from selection")
+
+
 def summarize(out, cases, configuration, selected_meta=None, planner="v2"):
     ordinary_meta, big_meta = selected_meta or ({}, {})
     samples, big_samples, inputs = {}, {}, {}
-    paths, statuses_v3 = Counter(), Counter()
     engine = f"tb-{planner}"
     for case in cases:
         dataset = case["dataset"]
         inputs[dataset] = case["input_fingerprint"]
         rows = [json.loads(line) for line in (out / f"{dataset}.{engine}.jsonl").read_text(encoding="utf-8").splitlines()]
+        if configuration.get("interleave"):
+            validate_pair_order(rows, case["selected_queries"], configuration, planner)
         if any(row.get("config", "tb-v2") != engine or row.get("profile", "tb-v2") != engine for row in rows):
             raise ValueError(f"{dataset}: expected {engine} planner rows")
         measured = [row for row in rows if row.get("type") == "query"]
@@ -212,8 +196,6 @@ def summarize(out, cases, configuration, selected_meta=None, planner="v2"):
             if planner == "v3":
                 entry["v3_paths"] = dict(Counter(r.get("v3_path", "NO_RESULT") for r in group))
                 entry["v3_statuses"] = dict(Counter(r.get("v3_status", r["status"]) for r in group))
-                paths.update(entry["v3_paths"])
-                statuses_v3.update(entry["v3_statuses"])
             samples[key] = entry
         selected_big = case.get("selected_big_queries", ())
         if selected_big:
@@ -274,6 +256,11 @@ def summarize(out, cases, configuration, selected_meta=None, planner="v2"):
                 if meta.get("scenarios"):
                     entry["scenarios"] = meta["scenarios"]
                 big_samples[key] = entry
+    return write_summary(out, planner, configuration, inputs, samples, big_samples)
+
+
+def write_summary(out, planner, configuration, inputs, samples, big_samples, projected_from=None):
+    engine = f"tb-{planner}"
     families = {}
     for family in sorted({row["family"] for row in samples.values()}):
         group = [r for r in samples.values() if r["family"] == family]
@@ -303,9 +290,20 @@ def summarize(out, cases, configuration, selected_meta=None, planner="v2"):
     summary = {"schema": 2, "planner": planner, "configuration": configuration, "inputs": inputs,
                "tiers": tiers, "families": families, "queries": samples, "big_queries": big_samples}
     if planner == "v3":
+        paths, statuses_v3 = Counter(), Counter()
+        for row in samples.values():
+            paths.update(row["v3_paths"])
+            statuses_v3.update(row["v3_statuses"])
         summary.update(v3_paths=dict(paths), v3_statuses=dict(statuses_v3))
+    if projected_from:
+        summary["projected_from"] = projected_from
+    if out is None:
+        return summary
     (out / "summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    lines = [f"# Planner workload results ({engine} ordinary, BigCraftingPlanner exact)", ""]
+    lines = [f"# Planner workload results ({engine} ordinary, BigCraftingPlanner exact)", "",
+             run_label(configuration), ""]
+    if projected_from:
+        lines += ["Projected from the frozen extended run.", ""]
     if planner == "v3":
         lines += ["## Measured ordinary samples", "", f"Paths {dict(paths)}", "", f"Statuses {dict(statuses_v3)}", ""]
     lines += ["## Summary by tier", "",
@@ -341,7 +339,22 @@ def summarize(out, cases, configuration, selected_meta=None, planner="v2"):
     return summary
 
 
+def run_label(config):
+    if config.get("interleave"):
+        mode = "Interleaved V2/V3 in a shared JVM (exploratory)"
+    elif config.get("jobs", 1) > 1:
+        mode = "Parallel correctness check"
+    elif config.get("single_jvm"):
+        mode = "Shared JVM development check"
+    else:
+        mode = "Independent JVMs"
+    big = "skipped (--skip-big), partial coverage" if config.get("skip_big") else "included per selection"
+    return f"{mode}. Big requests {big}."
+
+
 def compare(baseline, current):
+    if baseline.get("projected_from") != current.get("projected_from"):
+        raise ValueError("comparison origins differ; project both extended runs together")
     for field in ("configuration", "inputs"):
         if baseline[field] != current[field]:
             raise ValueError(f"comparison {field} differ; use identical inputs and benchmark settings")
@@ -426,6 +439,12 @@ def compare(baseline, current):
                                            "percent": (100 * (new["metrics"][field]["median"] / old["metrics"][field]["median"] - 1)
                                                        if old["metrics"][field]["median"] else None)}
                                    for field in old["metrics"].keys() & new["metrics"].keys()}}
+    for row in result.values():
+        if current["configuration"].get("interleave"):
+            row["timing_comparable"] = False
+            row["review_reasons"].append("interleaved-jvm-run")
+        if current["configuration"].get("skip_big"):
+            row["skip_big"] = True
     return result
 
 
@@ -435,6 +454,8 @@ def evaluate_acceptance(comparison, policy=None):
     hard_failures = []
     review_items = []
     tiers_report = {}
+    if any(r.get("skip_big") for r in comparison.values()):
+        review_items.append("Big requests skipped (--skip-big), partial coverage")
 
     for tier in profiles.VALID_TIERS:
         rows = [(k, r) for k, r in comparison.items() if r.get("tier", "P1") == tier]
@@ -538,8 +559,13 @@ def comparison_markdown(comparison, acceptance=None):
     title = "# Planner optimization comparison"
     if ordinary:
         title += f" ({ordinary['planner_before']} → {ordinary['planner_after']})"
+        if "interleaved-jvm-run" in ordinary["review_reasons"]:
+            title += " — exploratory interleaved JVM"
     lines = [
         title,
+        "",
+        "Big requests skipped (--skip-big), partial coverage." if any(r.get("skip_big") for r in comparison.values())
+        else "Big requests included per selection.",
         "",
         f"**Acceptance verdict**: `{acceptance['verdict']}`",
         "",
@@ -628,18 +654,127 @@ def collect_entries(suite_dirs, corpus_dir, synthetic_only, profile, datasets=()
     return list(entries.values()), suite_hashes, selection, selected
 
 
+def write_comparison(out, baseline, current):
+    comparison = compare(baseline, current)
+    acceptance = evaluate_acceptance(comparison)
+    for name, data in (("comparison", comparison), ("acceptance", acceptance)):
+        (out / f"{name}.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    (out / "comparison.md").write_text(comparison_markdown(comparison, acceptance), encoding="utf-8")
+
+
+def write_performance(out):
+    report = performance.analyze(out)
+    destination = out / "performance"
+    destination.mkdir()
+    (destination / "performance.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (destination / "performance.md").write_text(performance.render(report), encoding="utf-8")
+
+
+def check_outcomes(summary):
+    for kind in ("queries", "big_queries"):
+        if any(BAD_OUTCOMES & row["classification"].keys() for row in summary.get(kind, {}).values()):
+            raise RuntimeError("invalid plans or engine errors; see summary.json and raw JSONL")
+
+
+def run_configs(java, cp, env, flags, configs, main_class, shared, workers=1):
+    groups = defaultdict(list)
+    for path in configs:
+        args = tuple(flags[path.parent.name])
+        groups[args, None if shared else path].append(path)
+    for (args, _), paths in groups.items():
+        print(f"Running {main_class} on {len(paths)} dataset(s) starting with {paths[0].parent.name}", flush=True)
+        command = [java, *args, "-cp", cp, "com.moakiee.thunderbolt.core.crafting.planner." + main_class]
+        if workers > 1:
+            command.extend(["--workers", str(workers)])
+        subprocess.run([*command, *paths], cwd=REPO, env=env, check=True)
+    return len(groups)
+
+
+def read_extended(path):
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    config = summary["configuration"]
+    frozen, entries = profiles.load_selection(profiles.SELECTIONS["extended"])
+    if (summary.get("projected_from") or config["profile"] != "extended" or config["selection_sha256"] != profiles.digest_json(frozen)
+            or summary["inputs"].keys() != entries.keys()):
+        raise ValueError("projection requires the complete frozen extended selection")
+    ordinary, big = profiles.selection_metadata(entries)
+    if config.get("skip_big"):
+        big = {}
+    for kind, expected in (("queries", ordinary), ("big_queries", big)):
+        if summary[kind].keys() != expected.keys():
+            raise ValueError(f"extended {kind} differ from the frozen selection")
+        for key, row in summary[kind].items():
+            if row["samples"] != config["repeats"] or sum(row["classification"].values()) != row["samples"]:
+                raise ValueError(f"{key}: incomplete samples")
+    return summary
+
+
+def project_summary(source, profile, out=None):
+    selection, entries = profiles.load_selection(profiles.SELECTIONS[profile])
+    config = source["configuration"].copy()
+    origin = {"profile": "extended", "selection_sha256": config["selection_sha256"]}
+    config.update(profile=profile, selection_sha256=profiles.digest_json(selection),
+                  dataset_jvm_args={name: config["dataset_jvm_args"][name] for name in entries})
+    inputs, ordinary, big = {}, {}, {}
+    for name, entry in entries.items():
+        fingerprint = source["inputs"][name].copy()
+        if fingerprint["awr"] != entry["awr_sha256"]:
+            raise ValueError(f"{name}: projection AWR fingerprint mismatch")
+        inputs[name] = fingerprint
+        for kind, stocks, rows in (("queries", "stocks", ordinary), ("big_queries", "big_stocks", big)):
+            selected = entry.get(kind, ())
+            if not selected or kind == "big_queries" and config.get("skip_big"):
+                fingerprint.pop(stocks, None)
+                continue
+            subset = {}
+            for query in selected:
+                key = f"{name}/{query['key']}"
+                row = source[kind][key].copy()
+                if row["target_name"] != query["name"] or row.get("witness_ref") != query.get("witness_ref"):
+                    raise ValueError(f"{key}: projection name or witness mismatch")
+                stock = query["key"].split("/")[0]
+                subset[stock] = fingerprint[stocks][stock]
+                row["tier"] = query["tier"]
+                row.pop("scenarios", None)
+                if query.get("scenarios"):
+                    row["scenarios"] = query["scenarios"]
+                rows[key] = row
+            fingerprint[stocks] = subset
+    return write_summary(out, source.get("planner", "v2"), config, inputs, ordinary, big, origin)
+
+
+def project_reports(path, baseline_path, out):
+    started = time.perf_counter()
+    source = read_extended(path)
+    baseline = read_extended(baseline_path) if baseline_path else None
+    if baseline:
+        compare(baseline, source)  # Check the full inputs before dropping any rows.
+    out.mkdir(parents=True, exist_ok=False)
+    for profile in ("player", "optimization", "extended"):
+        directory = out / profile
+        directory.mkdir()
+        current = project_summary(source, profile, directory)
+        if baseline:
+            write_comparison(directory, project_summary(baseline, profile), current)
+    (out / "timing.json").write_text(json.dumps({"total_seconds": time.perf_counter() - started}) + "\n",
+                                     encoding="utf-8")
+    check_outcomes(source)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--planner", choices=("v2", "v3"), default="v2",
                         help="ordinary planner (default: v2). Exact big requests always use BigCraftingPlanner")
-    parser.add_argument("--suite", type=Path, nargs="+", required=True, help="one or more frozen suite directories")
+    parser.add_argument("--suite", type=Path, nargs="+", help="one or more frozen suite directories")
     parser.add_argument("--profile", choices=("smoke", "player", "optimization", "extended", "full"), default="optimization",
                         help="smoke: 15+1 quick regression; player: 34+5 real-player & corpus focus; optimization: 26+3 tiered core; extended: 86+6 full pressure; full: all cases once")
     parser.add_argument("--dataset", action="append", default=[], help="limit profile to this dataset (repeatable)")
     parser.add_argument("--exclude-dataset", action="append", default=[], help="omit this dataset from the profile (repeatable)")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent workers for correctness checks; use 1 for timed comparisons")
+    parser.add_argument("--skip-big", action="store_true", help="omit exact BigCraftingPlanner controls (partial coverage)")
+    parser.add_argument("--interleave", action="store_true", help="exploratory paired V2/V3 runs in shared JVMs")
     parser.add_argument("--single-jvm", action="store_true", help="run all selected configs sequentially in one JVM (development smoke only; never for formal timing comparisons)")
-    parser.add_argument("--awrlib", type=Path, required=True, help="trusted AW bench/awrlib.py")
+    parser.add_argument("--awrlib", type=Path, help="trusted AW bench/awrlib.py")
     parser.add_argument("--corpus-dir", type=Path, help="directory with all five recipes-*.awr files")
     parser.add_argument("--baseline-plans", type=Path, help="frozen matching AW manifests")
     parser.add_argument("--synthetic-only", action="store_true", help="development smoke check; omits real regression corpora")
@@ -652,7 +787,22 @@ def main():
     parser.add_argument("--time-limit", type=float, default=10)
     parser.add_argument("--jvm-arg", action="append", default=[], help="extra JVM argument, e.g. --jvm-arg=-Dthunderbolt.maxCraftSearchWork=2000000")
     parser.add_argument("--compare", type=Path, help="prior summary.json from an identical run configuration")
+    parser.add_argument("--project", type=Path, help="project an extended summary.json into all three timed profiles")
     args = parser.parse_args()
+    if args.project:
+        if (not args.output or args.list or args.interleave or args.skip_big or args.dataset or args.exclude_dataset
+                or args.single_jvm or args.jobs != 1 or args.warmup is not None or args.repeats is not None
+                or args.jvm_arg or args.synthetic_only):
+            parser.error("use --project with --output and optional --compare; coverage comes from the source")
+        return project_reports(args.project, args.compare, args.output)
+    if not args.suite or not args.awrlib:
+        parser.error("--suite and --awrlib are required for a live run")
+    if args.interleave and (args.jobs != 1 or args.single_jvm or args.compare or args.planner != "v2"):
+        parser.error("--interleave runs V2 and V3 together, requires --jobs 1 and provides its own comparison")
+    if args.interleave and args.warmup is None:
+        args.warmup = 1
+    if args.interleave and args.warmup < 1:
+        parser.error("--interleave requires at least one warmup")
     engine = f"tb-{args.planner}"
     args.warmup, args.repeats = profiles.measurement_defaults(args.profile, args.warmup, args.repeats)
     if not args.list and args.output is None:
@@ -676,19 +826,25 @@ def main():
                "adapter_java": adapter.source(HERE.parent / "awr-benchmark" / "AwrBench.java"),
                "adapter_big_java": adapter.source(HERE.parent / "awr-benchmark" / "AwrBigBench.java"),
                "tb_source_tree": adapter.tb_source_hash()}
-    base_jvm_args = ["-Xmx3g", "-Xss16m", "-XX:ActiveProcessorCount=1",
+    # Leave capacity for GC and tiered compilation while keeping controlled runs on one processor.
+    processors = min(os.cpu_count() or 1, args.jobs + 2) if args.jobs > 1 else 1
+    base_jvm_args = ["-Xmx3g", "-Xss16m", f"-XX:ActiveProcessorCount={processors}",
                      "-Dthunderbolt.maxReachablePlanningWork=2000000",
                      "-Dthunderbolt.maxCraftSearchWork=2000000"]
     jvm_args = base_jvm_args + args.jvm_arg
     requests, big_requests = {}, {}
+    paths = {case["dataset"]: directory / (case["dataset"] + ".awr") for case, directory in entries}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        awr_hashes = dict(zip(paths, pool.map(adapter.sha256, paths.values())))
     for case, data_dir in entries:
         dataset = case["dataset"]
         plans = data_dir if "profiles" in case else args.baseline_plans.resolve()
         targets = profiles.read_targets(plans / f"{dataset}.targets.tsv")
         stocks = case.get("profiles", dict.fromkeys(("none", "leaves", "random20")))
-        awr_hash = adapter.sha256(data_dir / f"{dataset}.awr")
+        awr_hash = awr_hashes[dataset]
         requests[dataset] = profiles.select_queries(selected.get(dataset), targets, stocks, awr_hash)
-        big_requests[dataset] = profiles.select_big_queries(selected.get(dataset), case.get("big_requests", ()), awr_hash)
+        big_requests[dataset] = [] if args.skip_big else profiles.select_big_queries(
+            selected.get(dataset), case.get("big_requests", ()), awr_hash)
         extra = f" (+{len(big_requests[dataset])} big)" if big_requests[dataset] else ""
         print(f"{dataset}: {len(requests[dataset])} requests{extra}", flush=True)
     total_big = sum(map(len, big_requests.values()))
@@ -699,8 +855,14 @@ def main():
     java, javac, env = adapter.java_environment(args.java_home)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
+    raw = out / "v2" if args.interleave else out
+    if args.interleave:
+        raw.mkdir()
+        (out / "v3").mkdir()
     Graph = adapter.load_reader(args.awrlib.resolve())
-    configuration = {"suite_sha256": suite_hashes, "reader_sha256": adapter.sha256(args.awrlib),
+    versions = {"tb": adapter.git_state(REPO)}
+    sources["validators"] = profiles.validator_hashes(adapter)
+    configuration = {"suite_sha256": suite_hashes, "reader_sha256": sources["normalizer"]["sha256"],
                      "profile": args.profile, "selection_sha256": profiles.digest_json(selection),
                      "warmup": args.warmup, "repeats": args.repeats, "time_limit": args.time_limit,
                      "java_version": subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True).strip(),
@@ -713,11 +875,15 @@ def main():
         configuration["jobs"] = args.jobs
     if args.single_jvm:
         configuration["single_jvm"] = True
+    if args.skip_big:
+        configuration["skip_big"] = True
+    if args.interleave:
+        configuration["interleave"] = True
     configuration["harness_sha256"] = sources["adapter_java"]["sha256"]
     configuration["big_harness_sha256"] = sources["adapter_big_java"]["sha256"]
     configuration["adapter_sha256"] = sources["adapter_python"]["sha256"]
     configuration["runner_sha256"] = sources["runner"]["sha256"]
-    configuration["profiles_sha256"] = adapter.sha256(HERE / "profiles.py")
+    configuration["profiles_sha256"] = sources["validators"]["profiles.py"]
     configuration["dataset_jvm_args"] = {}
     for case, data_dir in entries:
         dataset = case["dataset"]
@@ -725,19 +891,8 @@ def main():
         run_dir.mkdir()
         plans = data_dir if "profiles" in case else args.baseline_plans.resolve()
         awr, meta, targets = (data_dir / f"{dataset}.awr", plans / f"{dataset}.meta.tsv", plans / f"{dataset}.targets.tsv")
-        def validate(graph):
-            if "profiles" not in case:
-                return
-            if adapter.sha256(awr) != case["awr_sha256"] or graph.counts() != case["counts"]:
-                raise ValueError(f"{dataset}: suite input mismatch")
-            if case.get("family", "").startswith("player-"):
-                player_scenarios.validate_case(case, graph)
-            elif "query_oracles" in case:
-                modpack.validate_case(case, graph)
-            else:
-                validate_oracle(case, graph)
-        normalized, counts, preparation = profiles.prepare_graph(adapter, Graph, awr, meta, case,
-                                                                 args.cache_dir.resolve(), sources, validate)
+        normalized, counts, preparation = profiles.prepare_graph(
+            adapter, Graph, awr, meta, case, args.cache_dir.resolve(), sources, awr_hash=awr_hashes[dataset])
         print(f"Prepared {dataset}: cache {'hit' if preparation['cache_hit'] else 'miss'}", flush=True)
         if "profiles" in case:
             groups = case["profiles"]
@@ -760,9 +915,11 @@ def main():
                 raise ValueError(f"{dataset}: oracle target mismatch")
         selected_stocks = {key.split("/")[0] for key in requests[dataset]}
         stocks = {name: path for name, path in stocks.items() if name in selected_stocks}
-        manifest = {"awr": adapter.source(awr), "meta": adapter.source(meta), "targets": adapter.source(targets),
+        manifest = {"awr": {"path": str(awr), "sha256": awr_hashes[dataset]},
+                    "meta": {"path": str(meta), "sha256": preparation["meta_sha256"]},
+                    "targets": adapter.source(targets),
                     "stocks": {name: adapter.source(path) for name, path in stocks.items()},
-                    "normalized": adapter.source(normalized)}
+                    "normalized": {"path": str(normalized), "sha256": preparation["normalized_sha256"]}}
         case["input_fingerprint"] = {"awr": manifest["awr"]["sha256"], "targets": manifest["targets"]["sha256"],
                                      "normalized": manifest["normalized"]["sha256"],
                                      "stocks": {name: entry["sha256"] for name, entry in manifest["stocks"].items()}}
@@ -823,9 +980,9 @@ def main():
             big_config = {
                 "type": "config", "dataset": dataset, "profile": "tb-v2-big", "config": "tb-v2-big",
                 "warmup_passes": args.warmup, "repeats": args.repeats, "time_limit_seconds": args.time_limit,
-                "counts": counts, "preparation": preparation, "versions": {"tb": adapter.git_state(REPO)},
+                "counts": counts, "preparation": preparation, "versions": versions,
                 "sources": sources, "manifest": manifest, "input_path": str(normalized),
-                "big_requests": big_entries, "output_path": str(out / f"{dataset}.tb-v2-big.jsonl"),
+                "big_requests": big_entries, "output_path": str(raw / f"{dataset}.tb-v2-big.jsonl"),
                 "jvm_arguments": dataset_args,
             }
             big_config_path = run_dir / "big-config.json"
@@ -834,19 +991,23 @@ def main():
         config = {"type": "config", "dataset": dataset, "profile": engine, "config": engine,
                   "target_stock_policy": "additional", "warmup_passes": args.warmup, "repeats": args.repeats,
                   "time_limit_seconds": args.time_limit, "counts": counts, "preparation": preparation,
-                  "versions": {"tb": adapter.git_state(REPO)}, "sources": sources, "manifest": manifest,
+                  "versions": versions, "sources": sources, "manifest": manifest,
                   "input_path": str(normalized), "targets_path": str(targets),
                   "stock_paths": {name: str(path) for name, path in stocks.items()},
                   "query_selection": requests[dataset],
-                  "output_path": str(out / f"{dataset}.{engine}.jsonl"), "jvm_arguments": dataset_args}
+                  "output_path": str(raw / f"{dataset}.{engine}.jsonl"), "jvm_arguments": dataset_args}
         if args.jobs > 1:
-            config["request_workers"] = 1 if args.profile == "smoke" else min(args.jobs, len(requests[dataset]))
+            config["request_workers"] = min(args.jobs, len(requests[dataset]))
+        if args.interleave:
+            config["paired_output_path"] = str(out / "v3" / f"{dataset}.tb-v3.jsonl")
         config_path = run_dir / "config.json"
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         configs.append(config_path)
         cases.append(case)
     if args.compare:
         previous = json.loads(args.compare.read_text(encoding="utf-8"))
+        if previous.get("projected_from"):
+            raise ValueError("project both extended runs together")
         if previous["configuration"] != configuration or previous["inputs"] != {c["dataset"]: c["input_fingerprint"] for c in cases}:
             raise ValueError("comparison inputs or settings differ; create a matching baseline")
     if args.single_jvm:
@@ -858,52 +1019,38 @@ def main():
     preparation_seconds = time.perf_counter() - started
     cp = adapter.build_cached_classpath(out, args.cache_dir.resolve(), javac, configuration["java_version"], env,
                                         extra_sources=(HERE.parent / "awr-benchmark" / "AwrBench.java",
-                                                       HERE.parent / "awr-benchmark" / "AwrBigBench.java"))
-    def run_dataset(config):
-        print(f"Running {config.parent.name}", flush=True)
-        subprocess.run([java, *configuration["dataset_jvm_args"][config.parent.name], "-cp", cp,
-                        "com.moakiee.thunderbolt.core.crafting.planner.AwrBench", config], cwd=REPO, env=env, check=True)
-    def run_big_dataset(config):
-        print(f"Running big-number requests for {config.parent.name}", flush=True)
-        subprocess.run([java, *configuration["dataset_jvm_args"][config.parent.name], "-cp", cp,
-                        "com.moakiee.thunderbolt.core.crafting.planner.AwrBigBench", config], cwd=REPO, env=env, check=True)
-    if args.single_jvm:
-        shared_args = next(iter(configuration["dataset_jvm_args"].values()))
-        print(f"Running {len(configs)} datasets in a single JVM", flush=True)
-        subprocess.run([java, *shared_args, "-cp", cp,
-                        "com.moakiee.thunderbolt.core.crafting.planner.AwrBench", *configs], cwd=REPO, env=env, check=True)
-        if big_configs:
-            subprocess.run([java, *shared_args, "-cp", cp,
-                            "com.moakiee.thunderbolt.core.crafting.planner.AwrBigBench", *big_configs], cwd=REPO, env=env, check=True)
-    elif args.profile == "smoke" and args.jobs > 1:
-        with ThreadPoolExecutor(max_workers=min(args.jobs, len(configs))) as pool:
-            list(pool.map(run_dataset, configs))
-        for big_config in big_configs:
-            run_big_dataset(big_config)
-    else:
-        for config in configs:
-            run_dataset(config)
-        for big_config in big_configs:
-            run_big_dataset(big_config)
-    selected_meta = profiles.selection_metadata(selected)
-    summary = summarize(out, cases, configuration, selected_meta=selected_meta, planner=args.planner)
-    if args.compare:
-        comparison = compare(json.loads(args.compare.read_text(encoding="utf-8")), summary)
-        acceptance = evaluate_acceptance(comparison)
-        (out / "comparison.json").write_text(json.dumps(comparison, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        (out / "acceptance.json").write_text(json.dumps(acceptance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        (out / "comparison.md").write_text(comparison_markdown(comparison, acceptance), encoding="utf-8")
-    report = performance.analyze(out)
-    destination = out / "performance"
-    destination.mkdir()
-    (destination / "performance.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    (destination / "performance.md").write_text(performance.render(report), encoding="utf-8")
-    (out / "timing.json").write_text(json.dumps({"prepare_seconds": preparation_seconds,
-                                                "total_seconds": time.perf_counter() - started}, indent=2) + "\n", encoding="utf-8")
-    print((out / "summary.md").read_text(encoding="utf-8"))
-    if any(BAD_OUTCOMES & row["classification"].keys() for row in summary["queries"].values()) or any(
-            BAD_OUTCOMES & row["classification"].keys() for row in summary.get("big_queries", {}).values()):
-        raise RuntimeError("invalid plans or engine errors; see summary.json and raw JSONL")
+                                                       HERE.parent / "awr-benchmark" / "AwrBigBench.java"),
+                                        source_tree=sources["tb_source_tree"])
+    compiled = time.perf_counter()
+    shared = args.single_jvm or args.jobs > 1 or args.interleave
+    flags = configuration["dataset_jvm_args"]
+    ordinary_jvms = run_configs(java, cp, env, flags, configs, "AwrBench", shared, args.jobs)
+    ordinary_done = time.perf_counter()
+    big_jvms = run_configs(java, cp, env, flags, big_configs, "AwrBigBench", shared)
+    measured = time.perf_counter()
+    meta = profiles.selection_metadata(selected)
+    summary = summarize(raw, cases, configuration, selected_meta=meta, planner=args.planner)
+    write_performance(raw)
+    if args.interleave:
+        # The exact planner is a shared control. Both summaries use the very same observations.
+        for path in raw.glob("*.tb-v2-big.jsonl"):
+            shutil.copyfile(path, out / "v3" / path.name)
+        previous = summary
+        summary = summarize(out / "v3", cases, configuration, selected_meta=meta, planner="v3")
+        write_performance(out / "v3")
+    if args.compare or args.interleave:
+        write_comparison(out, previous, summary)
+    finished = time.perf_counter()
+    timing = {"prepare_seconds": preparation_seconds, "classpath_seconds": compiled - started - preparation_seconds,
+              "ordinary_seconds": ordinary_done - compiled, "big_seconds": measured - ordinary_done,
+              "ordinary_jvms": ordinary_jvms, "big_jvms": big_jvms, "report_seconds": finished - measured,
+              "total_seconds": finished - started}
+    (out / "timing.json").write_text(json.dumps(timing, indent=2) + "\n", encoding="utf-8")
+    print((raw / "summary.md").read_text(encoding="utf-8"))
+    if args.interleave:
+        print((out / "v3" / "summary.md").read_text(encoding="utf-8"))
+        check_outcomes(previous)
+    check_outcomes(summary)
 
 
 if __name__ == "__main__":

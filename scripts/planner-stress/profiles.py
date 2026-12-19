@@ -2,7 +2,12 @@
 import hashlib
 import json
 from pathlib import Path
+import tempfile
 import time
+
+import generate
+import modpack
+import player_scenarios
 
 HERE = Path(__file__).resolve().parent
 VALID_TIERS = ("P0", "P1", "P2")
@@ -124,37 +129,90 @@ def select_big_queries(entry, big_requests, awr_hash):
     return selected
 
 
-def prepare_graph(adapter, Graph, awr, meta, case, cache, sources, validate):
-    """Cache normalization plus full oracle validation, independent of planner code."""
+def validate_oracle(case, graph):
+    """Validate the saved witness and cut against the actual prepared columns."""
+    w = generate.Workload(case["dataset"], case["family"], case["scale"], case["seed"], case["amount"])
+    w.target = str(case["target"])
+    for rid, r in enumerate(graph.recipes):
+        w.recipes.append(generate.Recipe(str(rid), str(r.out + 1), r.out_amt,
+                                         {str(k + 1): v for k, v in r.inputs},
+                                         {str(k + 1): v for k, v in r.byproducts}, r.cost))
+    w.blocks = [(block["repeat"], [(str(r), n) for r, n in block["steps"]]) for block in case["witness"]]
+    required, cost = generate.witness_summary(w)
+    for name in ("witness", "buffered"):
+        profile = case["profiles"][name]
+        if cost != profile["witness_cost"] or any(profile["stock"].get(k, 0) < v for k, v in required.items()):
+            raise ValueError(f"{case['dataset']}: invalid {name} witness")
+    potential = case["potential"]
+    for r in w.recipes:
+        incoming = sum(v * potential[k] for k, v in r.inputs.items())
+        outgoing = r.amount * potential[r.output] + sum(v * potential[k] for k, v in r.sides.items())
+        if incoming < outgoing:
+            raise ValueError(f"{case['dataset']}: invalid cut column {r.name}")
+    cut = case["profiles"]["resource-cut"]
+    available = sum(v * potential[k] for k, v in cut["stock"].items())
+    demand = case["amount"] * potential[w.target]
+    if available >= demand or cut["certificate"]["stock_potential"] != available:
+        raise ValueError(f"{case['dataset']}: invalid resource cut")
+    if case["family"] == "batch-frontier":
+        for profile in case["profiles"].values():
+            raw = sum(profile["stock"].values())
+            if profile["optimal_cost"] != generate.batch_optimum(w, raw):
+                raise ValueError(f"{case['dataset']}: invalid DP optimum")
+
+
+def validator_hashes(adapter):
+    return {name: adapter.sha256(HERE / name)
+            for name in ("profiles.py", "generate.py", "modpack.py", "player_scenarios.py")}
+
+
+def validate_prepared(case, graph, awr_hash):
+    if "profiles" not in case:
+        return
+    if awr_hash != case["awr_sha256"] or graph.counts() != case["counts"]:
+        raise ValueError(f"{case['dataset']}: suite input mismatch")
+    if case.get("family", "").startswith("player-"):
+        player_scenarios.validate_case(case, graph)
+    elif "query_oracles" in case:
+        modpack.validate_case(case, graph)
+    else:
+        validate_oracle(case, graph)
+
+
+def prepare_graph(adapter, Graph, awr, meta, case, cache, sources, validate=None, *, awr_hash=None):
+    """Cache normalization and proofs independently of scheduling and report code."""
+    started = time.perf_counter()
     signature = {
         "schema": 1,
-        "awr": adapter.sha256(awr),
+        "awr": awr_hash or adapter.sha256(awr),
         "meta": adapter.sha256(meta),
         "reader": sources["normalizer"]["sha256"],
         "adapter": sources["adapter_python"]["sha256"],
-        "validator": {
-            name: adapter.sha256(HERE / name)
-            for name in ("run.py", "profiles.py", "generate.py", "modpack.py", "player_scenarios.py")
-        },
+        "validator": sources.get("validators") or validator_hashes(adapter),
         "oracle": digest_json({k: v for k, v in case.items() if k != "input_directory"}),
     }
     directory = cache / digest_json(signature)
     directory.mkdir(parents=True, exist_ok=True)
     binary, record = directory / "normalized.bin", directory / "validated.json"
-    started = time.perf_counter()
-    if record.is_file() and binary.is_file():
+    hit = record.is_file() and binary.is_file()
+    info = {"cache_hit": hit, "meta_sha256": signature["meta"]}
+    if hit:
         saved = json.loads(record.read_text(encoding="utf-8"))
-        if saved["signature"] == signature and adapter.sha256(binary) == saved["normalized_sha256"]:
-            return binary, saved["counts"], {"cache_hit": True, "prepare_ms": (time.perf_counter() - started) * 1000}
-        raise ValueError(f"invalid graph cache: {directory}; recycle this entry and retry")
-    counts, normalize_ms = adapter.normalize(Graph, awr, meta, binary, validate=validate)
-    record.write_text(
-        json.dumps({"signature": signature, "counts": counts, "normalized_sha256": adapter.sha256(binary)}, indent=2)
-        + "\n",
-        encoding="utf-8",
-    )
-    return binary, counts, {
-        "cache_hit": False,
-        "prepare_ms": (time.perf_counter() - started) * 1000,
-        "normalize_ms": normalize_ms,
-    }
+        if saved["signature"] != signature or adapter.sha256(binary) != saved["normalized_sha256"]:
+            raise ValueError(f"invalid graph cache: {directory}; recycle this entry and retry")
+    else:
+        if validate is None:
+            def validate(graph):
+                validate_prepared(case, graph, signature["awr"])
+        with tempfile.TemporaryDirectory(dir=directory) as scratch:
+            staged = Path(scratch) / binary.name
+            counts, info["normalize_ms"] = adapter.normalize(Graph, awr, meta, staged, validate=validate)
+            if adapter.sha256(awr) != signature["awr"] or adapter.sha256(meta) != signature["meta"]:
+                raise ValueError(f"input changed during normalization: {awr}")
+            saved = {"signature": signature, "counts": counts, "normalized_sha256": adapter.sha256(staged)}
+            staged_record = Path(scratch) / record.name
+            staged_record.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
+            staged.replace(binary)
+            staged_record.replace(record)
+    info.update(prepare_ms=(time.perf_counter() - started) * 1000, normalized_sha256=saved["normalized_sha256"])
+    return binary, saved["counts"], info

@@ -10,6 +10,7 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.Function;
@@ -48,11 +49,46 @@ public final class AwrBench {
 
     public static void main(String[] args) throws Exception {
         if (args.length < 1) throw new IllegalArgumentException("usage: AwrBench config.json [config2.json ...]");
-        for (String arg : args) runConfig(Path.of(arg));
+        if (!args[0].equals("--workers")) {
+            for (String arg : args) runConfig(Path.of(arg));
+            return;
+        }
+        int workers = Integer.parseInt(args[1]);
+        // Only the shared request pool calls the planner. Drain small graphs before each large one.
+        try (var pool = Executors.newFixedThreadPool(workers);
+             var loaders = Executors.newFixedThreadPool(Math.min(workers, 4))) {
+            var pending = new ArrayList<Future<Void>>();
+            for (int i = 2; i < args.length; i++) {
+                var config = readConfig(Path.of(args[i]));
+                if (config.getAsJsonObject("counts").get("n_recipe").getAsInt() >= 100_000) {
+                    for (var task : pending) task.get();
+                    pending.clear();
+                    runConfig(config, pool);
+                } else {
+                    pending.add(loaders.submit(() -> {
+                        runConfig(config, pool);
+                        return null;
+                    }));
+                }
+            }
+            for (var task : pending) task.get();
+        }
+    }
+
+    private static JsonObject readConfig(Path path) throws IOException {
+        return JSON.fromJson(Files.readString(path), JsonObject.class);
     }
 
     static void runConfig(Path configPath) throws Exception {
-        JsonObject config = JSON.fromJson(Files.readString(configPath), JsonObject.class);
+        var config = readConfig(configPath);
+        int workers = config.has("request_workers") ? config.get("request_workers").getAsInt() : 1;
+        if (workers < 1) throw new IllegalArgumentException("request_workers must be positive");
+        try (var pool = workers > 1 ? Executors.newFixedThreadPool(workers) : null) {
+            runConfig(config, pool);
+        }
+    }
+
+    private static void runConfig(JsonObject config, ExecutorService pool) throws Exception {
         String engine = config.has("config") ? config.get("config").getAsString() : "tb-v2";
         if (!engine.equals("tb-v2") && !engine.equals("tb-v3"))
             throw new IllegalArgumentException("unknown planner: " + engine);
@@ -76,18 +112,18 @@ public final class AwrBench {
         InputGraph input = readGraph(Path.of(config.get("input_path").getAsString()), anchors.equals("all"));
         List<Query> queries = readQueries(Path.of(config.get("targets_path").getAsString()), input.nItems);
         List<Request> requests = selectRequests(config, queries);
-        int workers = config.has("request_workers") ? config.get("request_workers").getAsInt() : 1;
-        if (workers < 1) throw new IllegalArgumentException("request_workers must be positive");
-        workers = Math.min(workers, requests.size());
+        boolean paired = config.has("paired_output_path");
+        if (paired && (pool != null || useV3 || warmup == 0))
+            throw new IllegalArgumentException("interleaving requires serial warmed V2/V3 pairs");
+        var builder = CraftGraph.<Integer>builder();
+        input.recipes.forEach(builder::pattern);
+        var recipes = builder.build();
         var stocks = new LinkedHashMap<String, Map<Integer, Long>>();
         var graphs = new LinkedHashMap<String, CraftGraph<Integer>>();
         for (var entry : config.getAsJsonObject("stock_paths").entrySet()) {
             var stock = readStock(Path.of(entry.getValue().getAsString()), input.nItems);
-            var builder = CraftGraph.<Integer>builder();
-            input.recipes.forEach(builder::pattern);
-            stock.forEach(builder::stock);
             stocks.put(entry.getKey(), stock);
-            graphs.put(entry.getKey(), builder.build());
+            graphs.put(entry.getKey(), stockView(input, recipes, stock));
         }
         config.addProperty("load_ms", millis(loadStart));
         config.addProperty("java", System.getProperty("java.runtime.version"));
@@ -101,43 +137,72 @@ public final class AwrBench {
         config.addProperty("physical_recipe_count", input.originals.size());
         config.addProperty("projected_pattern_count", input.recipes.size());
         Files.createDirectories(output.getParent());
+        String dataset = config.get("dataset").getAsString();
         Function<Request, Map<String, Object>> plan = r ->
                 run(input, graphs.get(r.stock), stocks.get(r.stock), r.query, policy, limitNanos, useV3);
-        try (var pool = workers > 1 ? Executors.newFixedThreadPool(workers) : null;
-             var out = new PrintWriter(Files.newBufferedWriter(output, StandardCharsets.UTF_8))) {
+        Path other = paired ? Path.of(config.get("paired_output_path").getAsString()) : null;
+        try (var out = new PrintWriter(Files.newBufferedWriter(output, StandardCharsets.UTF_8));
+             var v3 = paired ? new PrintWriter(Files.newBufferedWriter(other, StandardCharsets.UTF_8)) : null) {
             out.println(JSON.toJson(config));
+            if (paired) {
+                var second = config.deepCopy();
+                second.addProperty("config", "tb-v3");
+                second.addProperty("profile", "tb-v3");
+                second.addProperty("output_path", other.toString());
+                second.addProperty("paired_output_path", output.toString());
+                v3.println(JSON.toJson(second));
+            }
             for (int pass = -warmup; pass < repeats; pass++) {
-                int done = 0;
+                // Queue a pass before joining it. A slow first request must not idle other workers.
                 var pending = new ArrayDeque<Future<Map<String, Object>>>();
-                int submitted = 0;
+                if (pool != null) {
+                    for (Request request : requests) pending.add(pool.submit(() -> plan.apply(request)));
+                }
+                int index = 0;
                 for (Request request : requests) {
-                    Query query = request.query;
-                    Map<String, Object> row;
-                    if (pool == null) {
-                        row = plan.apply(request);
+                    if (paired) {
+                        boolean v3First = ((pass + index) & 1) != 0;
+                        var graph = graphs.get(request.stock);
+                        var stock = stocks.get(request.stock);
+                        var first = run(input, graph, stock, request.query, policy, limitNanos, v3First);
+                        var second = run(input, graph, stock, request.query, policy, limitNanos, !v3First);
+                        first.put("pair_position", 1);
+                        second.put("pair_position", 2);
+                        writeRow(out, v3First ? second : first, dataset, "tb-v2", request, pass);
+                        writeRow(v3, v3First ? first : second, dataset, "tb-v3", request, pass);
                     } else {
-                        // Bound retained plans and emit on one thread in frozen request order.
-                        while (pending.size() < workers && submitted < requests.size()) {
-                            Request next = requests.get(submitted++);
-                            pending.addLast(pool.submit(() -> plan.apply(next)));
-                        }
-                        row = pending.removeFirst().get();
+                        var row = pool == null ? plan.apply(request) : pending.removeFirst().get();
+                        writeRow(out, row, dataset, engine, request, pass);
                     }
-                    row.put("type", pass < 0 ? "warmup" : "query");
-                    row.put("dataset", config.get("dataset").getAsString());
-                    row.put("profile", engine); row.put("config", engine);
-                    row.put("stage", "-");
-                    row.put("stock", request.stock); row.put("target", query.target + 1);
-                    row.put("name", query.name); row.put("target_name", query.name); row.put("amount", query.amount);
-                    row.put("repeat", pass); row.put("warmup", pass < 0);
-                    out.println(JSON.toJson(row)); out.flush();
-                    if (out.checkError()) throw new IOException("failed writing " + output);
-                    if (++done % 8 == 0) System.out.printf("PROGRESS %s pass=%d %d/%d%n",
-                            config.get("dataset").getAsString(), pass, done, requests.size());
+                    if (++index % 8 == 0) System.out.printf("PROGRESS %s pass=%d %d/%d%n",
+                            dataset, pass, index, requests.size());
                 }
             }
         }
         System.out.println("DONE " + output);
+    }
+
+    static CraftGraph<Integer> stockView(InputGraph input, CraftGraph<Integer> recipes, Map<Integer, Long> stock) {
+        if (!stock.containsValue(0L)) return recipes.withAdditionalStock(stock);
+        // withAdditionalStock omits explicit zeros. The incumbent certificate compares exact key sets.
+        var builder = CraftGraph.<Integer>builder();
+        input.recipes.forEach(builder::pattern);
+        stock.forEach(builder::stock);
+        return builder.build();
+    }
+
+    private static void writeRow(PrintWriter out, Map<String, Object> row, String dataset, String engine,
+                                 Request request, int pass) throws IOException {
+        Query query = request.query;
+        row.put("type", pass < 0 ? "warmup" : "query");
+        row.put("dataset", dataset);
+        row.put("profile", engine); row.put("config", engine);
+        row.put("stage", "-");
+        row.put("stock", request.stock); row.put("target", query.target + 1);
+        row.put("name", query.name); row.put("target_name", query.name); row.put("amount", query.amount);
+        row.put("repeat", pass); row.put("warmup", pass < 0);
+        out.println(JSON.toJson(row));
+        if (out.checkError()) throw new IOException("failed writing " + dataset + " " + engine);
     }
 
     static List<Request> selectRequests(JsonObject config, List<Query> queries) {

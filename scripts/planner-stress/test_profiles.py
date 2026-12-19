@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check sparse request identity, v2 player-oriented profiles, cache invalidation and tiered acceptance."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -233,9 +234,96 @@ class ProfileChecks(unittest.TestCase):
             case["profiles"]["witness"]["expected"] = "infeasible"
             binary, _, _ = prepare()
             self.assertEqual(len(calls), 4)
-            binary.write_bytes(b"corrupted")
+            stamp = binary.stat()
+            binary.write_bytes(b"x" * stamp.st_size)
+            os.utime(binary, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
             with self.assertRaisesRegex(ValueError, "invalid graph cache"):
                 prepare()
+
+    def test_projection_rebuilds_frozen_order_stock_tiers_and_full_gate(self):
+        frozen, entries = profiles.load_selection(profiles.SELECTIONS["extended"])
+        config = {"profile": "extended", "repeats": 3, "selection_sha256": profiles.digest_json(frozen),
+                  "dataset_jvm_args": {n: [n] for n in entries}}
+        source = {"configuration": config, "inputs": {}, "queries": {}, "big_queries": {}, "planner": "v3"}
+        for name, entry in entries.items():
+            fingerprint = {"awr": entry["awr_sha256"]}
+            source["inputs"][name] = fingerprint
+            for kind, stocks in (("queries", "stocks"), ("big_queries", "big_stocks")):
+                for query in entry.get(kind, ()):
+                    stock, target, amount = query["key"].split("/")
+                    fingerprint.setdefault(stocks, {})[stock] = stock
+                    row = {"tier": "P2", "family": name, "target_name": query["name"], "samples": 3,
+                           "scale": None, "classification": {"solved": 3}, "budget_exhausted": 0,
+                           "v3_paths": {"DAG": 3}, "v3_statuses": {"FEASIBLE": 3}, "scenarios": ["old"],
+                           "metrics": {"plan_ms": {"median": 2}}, "cost_min": 10, "cost_max": 10}
+                    if kind == "big_queries":
+                        row.update(witness_ref=query.get("witness_ref"), exceeds_long_stock_items_min=0,
+                                   exceeds_long_stock_items_max=0)
+                    source[kind][f"{name}/{query['key']}"] = row
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "summary.json"
+            path.write_text(json.dumps(source, sort_keys=True), encoding="utf-8")
+            run.project_reports(path, path, root / "reports")
+            for profile in ("player", "optimization", "extended"):
+                dest = root / "reports" / profile
+                _, selected = profiles.load_selection(profiles.SELECTIONS[profile])
+                expected, big = profiles.selection_metadata(selected)
+                result = run.project_summary(source, profile)
+                self.assertEqual(list(expected), list(result["queries"]))
+                self.assertEqual(list(big), list(result["big_queries"]))
+                self.assertEqual(result["v3_paths"], {"DAG": 3 * len(expected)})
+                for k, meta in expected.items():
+                    self.assertEqual(result["queries"][k]["tier"], meta["tier"])
+                    self.assertEqual(result["queries"][k].get("scenarios", []), meta["scenarios"])
+                for name, fingerprint in result["inputs"].items():
+                    self.assertEqual(set(fingerprint["stocks"]),
+                                     {q["key"].split("/")[0] for q in selected[name]["queries"]})
+                comp = run.compare(result, result)
+                self.assertEqual(json.loads((dest / "summary.json").read_text(encoding="utf-8")), result)
+                self.assertEqual(json.loads((dest / "acceptance.json").read_text(encoding="utf-8")),
+                                 run.evaluate_acceptance(comp))
+                self.assertEqual((dest / "comparison.md").read_text(encoding="utf-8"), run.comparison_markdown(comp))
+                with self.assertRaisesRegex(ValueError, "origins"):
+                    run.compare(result, {**result, "projected_from": None})
+            source["big_queries"].clear()
+            path.write_text(json.dumps(source), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "big_queries"):
+                run.read_extended(path)
+            config["skip_big"] = True
+            path.write_text(json.dumps(source), encoding="utf-8")
+            partial = run.project_summary(run.read_extended(path), "optimization")
+            self.assertFalse(partial["big_queries"])
+            self.assertFalse(any("big_stocks" in f for f in partial["inputs"].values()))
+            next(iter(source["queries"].values()))["samples"] = 1
+            path.write_text(json.dumps(source), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "incomplete samples"):
+                run.read_extended(path)
+
+    def test_interleaved_order_and_partial_or_shared_gate(self):
+        config = {"warmup": 1, "repeats": 3, "interleave": True}
+        rows = [{"type": "warmup" if i < 0 else "query", "stock": "s", "target": target, "amount": 1,
+                 "repeat": i, "pair_position": 1 + ((i + target - 1) % 2)}
+                for i in range(-1, 3) for target in (1, 2)]
+        keys = ["s/1/1", "s/2/1"]
+        run.validate_pair_order(rows, keys, config, "v2")
+        with self.assertRaisesRegex(ValueError, "pair order"):
+            run.validate_pair_order(rows, keys, config, "v3")
+        for row in rows:
+            row["pair_position"] = 3 - row["pair_position"]
+        run.validate_pair_order(rows, keys, config, "v3")
+        sample = {"samples": 3, "tier": "P1", "classification": {"solved": 3}, "cost_min": 10, "cost_max": 10,
+                  "budget_exhausted": 0, "metrics": {"plan_ms": {"median": 100}}}
+        for mode in (config, {"skip_big": True}):
+            summary = {"configuration": mode, "inputs": {}, "queries": {"test": sample}}
+            comparison = run.compare(summary, summary)
+            self.assertEqual(run.evaluate_acceptance(comparison)["verdict"], "REVIEW")
+            if mode.get("interleave"):
+                self.assertFalse(comparison["test"]["timing_comparable"])
+            else:
+                self.assertIn("--skip-big", run.comparison_markdown(comparison))
+            comparison["test"]["cost_after"] = [11, 11]
+            self.assertEqual(run.evaluate_acceptance(comparison)["verdict"], "FAIL")
 
     def test_summary_rejects_substituted_queries_and_duplicate_repeats(self):
         with tempfile.TemporaryDirectory() as directory:
