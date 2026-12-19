@@ -780,11 +780,13 @@ public final class GamePlanConversionBench {
 
     private static void runBatched(String name, Operation operation, int probes, int batch) throws Throwable {
         if (!name.startsWith(scenarioPrefix)) return;
+        boolean quick = Boolean.getBoolean("thunderbolt.bench.quick");
+        if (quick) batch = Math.min(batch, 1_000);
         long thread = Thread.currentThread().threadId();
         long warmupStarted = System.nanoTime();
         for (int group = 0; group < 12 || System.nanoTime() - warmupStarted < 500_000_000L; group++)
             for (int i = 0; i < batch; i++) operation.run();
-        for (int group = -12; group < 15; group++) {
+        for (int group = quick ? 0 : -12; group < 15; group++) {
             long bytes = ALLOCATION.getThreadAllocatedBytes(thread);
             long started = System.nanoTime();
             for (int i = 0; i < batch; i++) operation.run();

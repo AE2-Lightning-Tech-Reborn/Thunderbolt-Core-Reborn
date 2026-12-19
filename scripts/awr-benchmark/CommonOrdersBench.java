@@ -284,11 +284,13 @@ public final class CommonOrdersBench {
                     "isolated-byproduct-chain-first", "reusable-tool-chain-first" -> 1_000;
             default -> 2_000;
         };
+        boolean quick = Boolean.getBoolean("thunderbolt.bench.quick");
+        if (quick) batch = Math.min(batch, 5_000);
         long thread = Thread.currentThread().threadId();
         long warmupStarted = System.nanoTime();
         for (int group = 0; group < 10 || System.nanoTime() - warmupStarted < 500_000_000L; group++)
             for (int i = 0; i < batch; i++) operation.run();
-        for (int group = -10; group < 15; group++) {
+        for (int group = quick ? 0 : -10; group < 15; group++) {
             long bytes = ALLOCATION.getThreadAllocatedBytes(thread);
             long started = System.nanoTime();
             for (int i = 0; i < batch; i++) operation.run();

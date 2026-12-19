@@ -11,6 +11,7 @@ from pathlib import Path
 import statistics
 import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -82,6 +83,9 @@ def summarize_micro(rows, configuration):
 
 def compare_micro(baseline, current, policy=None):
     policy = policy or DEFAULT_MICRO_POLICY
+    quick = current["configuration"].get("quick", False)
+    if baseline["configuration"].get("quick", False) != quick:
+        raise ValueError("quick and standard micro samples require separate comparisons")
     if baseline["scenarios"].keys() != current["scenarios"].keys():
         raise ValueError("micro benchmark scenario sets differ")
     items = {}
@@ -103,6 +107,8 @@ def compare_micro(baseline, current, policy=None):
         }
     tiers_report = {}
     hard_failures, review_items = [], []
+    if quick:
+        review_items.append("Quick micro run with capped batches. Confirm with standard independent JVMs.")
     for tier in ("P0", "P1"):
         group = [(k, v) for k, v in items.items() if v["tier"] == tier]
         if not group:
@@ -162,7 +168,10 @@ def compare_micro(baseline, current, policy=None):
 
 
 def render_summary(summary):
-    lines = ["# Planner micro-benchmark results", "",
+    title = "# Planner micro-benchmark results"
+    if summary["configuration"].get("quick"):
+        title += " (quick, exploratory)"
+    lines = [title, "",
              "| Tier | Scenario | Samples | Median (µs) | P95 (µs) | Median B |",
              "| --- | --- | ---: | ---: | ---: | ---: |"]
     for name, row in summary["scenarios"].items():
@@ -220,6 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("common", "game", "all"), default="all")
     parser.add_argument("--filter", default="", help="scenario name prefix filter")
+    parser.add_argument("--quick", action="store_true", help="exploratory capped batches with one warmup phase")
     parser.add_argument("--runs", type=int, default=2, help="independent JVM invocations per benchmark")
     parser.add_argument("--java-home")
     parser.add_argument("--cache-dir", type=Path, default=REPO / "build" / "planner-stress-cache")
@@ -228,6 +238,7 @@ def main():
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    started = time.perf_counter()
     adapter = load_adapter()
     java, javac, env = adapter.java_environment(args.java_home)
     out = args.output.resolve()
@@ -243,6 +254,10 @@ def main():
         targets.append(("game", "com.moakiee.thunderbolt.core.crafting.planner.GamePlanConversionBench"))
     cp = adapter.build_cached_classpath(out, args.cache_dir.resolve(), javac, java_version, env, extra_sources=tuple(sources))
     jvm_args = ["-Xms3g", "-Xmx3g", "-Xbatch", "-XX:ActiveProcessorCount=1"]
+    if args.quick:
+        jvm_args.append("-Dthunderbolt.bench.quick=true")
+    compiled = time.perf_counter()
+    runs = []
     all_rows = []
     for label, main_cls in targets:
         for idx in range(args.runs):
@@ -250,12 +265,16 @@ def main():
             if args.filter:
                 cmd.append(args.filter)
             print(f"Running {label} micro-bench ({idx + 1}/{args.runs})", flush=True)
+            run_start = time.perf_counter()
             proc = subprocess.run(cmd, cwd=REPO, env=env, text=True, stdout=subprocess.PIPE, check=True)
+            runs.append({"suite": label, "run": idx, "seconds": time.perf_counter() - run_start})
             (out / f"{label}.run{idx}.jsonl").write_text(proc.stdout, encoding="utf-8")
             for line in proc.stdout.splitlines():
                 if line.strip().startswith("{"):
                     all_rows.append(json.loads(line))
     config = {"suite": args.suite, "filter": args.filter, "runs": args.runs, "java_version": java_version, "jvm_args": jvm_args}
+    if args.quick:
+        config["quick"] = True
     summary = summarize_micro(all_rows, config)
     (out / "micro-summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (out / "micro-summary.md").write_text(render_summary(summary), encoding="utf-8")
@@ -265,6 +284,8 @@ def main():
         print(render_comparison(comp))
     else:
         print(render_summary(summary))
+    timing = {"classpath_seconds": compiled - started, "runs": runs, "total_seconds": time.perf_counter() - started}
+    (out / "timing.json").write_text(json.dumps(timing, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

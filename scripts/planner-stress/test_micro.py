@@ -26,6 +26,14 @@ class MicroBenchChecks(unittest.TestCase):
             self.assertEqual(acceptance["review_items"], comparison["review_items"])
             self.assertEqual(acceptance["policy"], run_micro.DEFAULT_MICRO_POLICY)
 
+    def test_quick_results_require_matching_mode_and_cannot_pass_formal_gate(self):
+        rows = [{"scenario": "chain8-stock-first", "probes": 1, "ns": 5000.0, "bytes": 4000.0}]
+        quick = run_micro.summarize_micro(rows, {"quick": True})
+        faster = run_micro.summarize_micro([{**rows[0], "ns": 4000}], {"quick": True})
+        self.assertEqual(run_micro.compare_micro(quick, faster)["verdict"], "REVIEW")
+        with self.assertRaisesRegex(ValueError, "quick"):
+            run_micro.compare_micro(run_micro.summarize_micro(rows, {}), faster)
+
     def test_summarize_and_tiered_comparison(self):
         base_rows = [
             {"scenario": "diamond-shared-batch-first", "probes": 1, "ns": 5000.0, "bytes": 4000.0},
