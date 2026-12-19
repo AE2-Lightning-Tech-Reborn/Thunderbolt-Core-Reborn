@@ -76,6 +76,29 @@ python scripts/planner-v3/run_oracles.py --java-home C:/JAVA/jdk-21 --jvm-arg=-D
 
 两档 full 的分类和共同可解成本计数与第一轮一致。串行复核 51 / 57 笔，2 / 3 笔补料差异，分类与成本一致。[补料复算](../scripts/planner-v3/README.md#replenishment-check)用 4 个 worker，默认 182+32+32、放宽 175+39+39 次全部通过原向量回放和新会话复算。Gradle、独立性、TestAwrBench、执行 1,284、标签 1,792、联合组件 15,600、装配数量 400、大图 7,168 个会话通过。按[独立数量校验](../scripts/planner-v3/quantity-oracle.md)的两个区间生成 5,312 张图，report 加 --strict，71,448 次探测全部选到 Z3 上界，未核实证明为零。下一轮转向工业图计价的整图缓冲区。
 
+### 第三轮 · 计价索引和前向传播
+
+工业 S3 的 64 笔普通单 JFR 中，3,492 个规划执行样本有 853 个落在 FeasibleConsumptionOptimizer.Search.run 调用树上。分配采样中，传播、整图 long 缓冲和转 double 的权重约为 748、558、604 MiB。V2 和 V3 共用这段实现。现在只在单个样板内用 long 饱和合并重复槽，再一次写入 double 计价表。可触发样板按发现顺序入队，直接复用执行序数组。全部库存、仅原料、无库存三组计价策略依次缩小键集，跳过相同集合。候选仍按原图整数库存重计并回放。
+
+日常交叉测量取 extended 的工业 S1 / S3 / S4 普通单。初筛时其他验证进程也在运行，两个方向分别用 0 和 1 次预热，合并分配 −6.68%、耗时 +6.19%。其中 S3 仓库 25963 在第二组的探测中位数从 8 次变到 30 次。下表单独串行按旧、新、新、旧重跑，统一预热 1 次，每个版本每单共 6 个样本，逐单取中位数再求和。
+
+| 层级 | 单数 | e35dbbc ms → 本轮 ms | 分配 MiB | 工作量 |
+|---|---:|---:|---:|---:|
+| P1 | 11 | 14,602.41 → 13,667.98 | 1,599.76 → 1,543.47 | 8,762,045.5 → 8,880,888 |
+| P2 | 5 | 9,137.72 → 8,447.14 | 1,318.45 → 1,124.25 | 2,373,105 → 2,232,009.5 |
+
+每侧 72 次可行、24 次缺料。总耗时 −6.85%、分配 −8.58%。S4 冷启动 38922 在本轮有 1/6 次只完成 JOINT_OUTPUT，成本 33,470,272,484，其余 5 次及旧版 6 次均由 FRONTIER 达到 12,778,463,801。0 预热的初筛中两版都出现了高值，V2 放宽档未解出该单。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+$industrial=@('--dataset','industrial-pack-s1-seed20261108','--dataset','industrial-pack-s3-seed20261108','--dataset','industrial-pack-s4-seed20261108')
+# 每侧使用该版的 classpath，按上述顺序各运行两次，$run 取不同目录。
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile extended --jobs 1 --skip-big @industrial --output "$run/industrial"
+```
+
+两档 full 的分类和相对 V2 的降本笔数与第二轮相同，batch-frontier 各 12 笔共同可解均达精确最优。串行复核 6 / 79 笔，分类一致。放宽并行有两笔 S1 成本高于第二轮，串行均未复现，默认 / 放宽各有 2 / 4 笔补料与本轮并行值不同。Gradle、独立性、TestAwrBench 以及第二轮所列全部 Oracle 和两档补料复算通过。计价探测存在墙钟波动，停止细调策略顺序，下一轮检查游戏端重复创建的 AE2 库存视图。
+
 ## 早期验收
 
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。
