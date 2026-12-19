@@ -22,17 +22,18 @@ public final class V3BigTemplate {
                 || !V3LargeFrontier.admits(graph, target, 1)) return Optional.empty();
         int limit = Math.min(CraftPlannerV2.bigTemplateSearchBudget(), CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
         var budget = new CraftPlannerV3.Budget(Math.min(262_144, limit));
-        // Leave the original exact planner time to run if a short template cannot repeat.
+        // Limit speculative route selection. Once it has a replayed witness, exact verification
+        // uses the remaining work counter and the caller's deadline.
         long slice = PlanningCancellation.remainingNanos(4_000_000_000L) / 4;
         if (slice < 1_000_000L) return Optional.empty();
+        CraftPlan<K> plan;
         try (var ignored = PlanningCancellation.limitOptionalWork(slice)) {
-            var plan = search(graph, target, amount, stock, budget);
-            if (plan == null) return Optional.empty();
-            return certify.apply(plan, budget::spend);
+            plan = search(graph, target, amount, stock, budget);
         } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
             PlanningCancellation.check();
             return Optional.empty();
         }
+        return plan == null ? Optional.empty() : certify.apply(plan, budget::spend);
     }
 
     static <K> CraftPlan<K> search(CraftGraph<K> graph, K target, BigInteger amount,

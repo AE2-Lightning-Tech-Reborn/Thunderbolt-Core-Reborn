@@ -15,7 +15,21 @@ public final class CommonOrdersBench {
 
     private CommonOrdersBench() {}
 
+    private static final boolean V3 = CraftPlannerV3.enabled();
+
+    @FunctionalInterface
+    private interface Session {
+        CraftPlan<String> plan(CraftGraph<String> graph, String target, long amount);
+    }
+
+    private static Session newSession() {
+        if (V3) return new CraftPlannerV3.Session<String>()::gamePlan;
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        return (graph, target, amount) -> CraftPlannerV2.planDetailed(graph, target, amount, session).plan();
+    }
+
     public static void main(String[] args) {
+        System.err.println("Core planner: " + (V3 ? "v3" : "v2"));
         scenario = args.length == 0 ? null : args[0];
         // Original 13 scenarios (names preserved for historical comparability)
         measure("chain8-stock-first", chain(256), "L0", 1, false);
@@ -34,10 +48,10 @@ public final class CommonOrdersBench {
         int[] depths = reverse ? new int[] {256, 64, 8} : new int[] {8, 64, 256};
         for (int depth : depths) {
             var midGraph = unitMidStockChain(depth, 1);
-            var verify = CraftPlannerV2.planDetailed(midGraph, "L0", 1, new CraftPlannerV2.PlanningSession<>());
-            if (!verify.plan().feasible() || verify.plan().itemsProcessed() != 2
-                    || verify.plan().firings().size() != 1
-                    || !verify.plan().grossDemand().equals(Map.of("L0", 1L, "L1", 1L))) {
+            var verify = newSession().plan(midGraph, "L0", 1);
+            if (!verify.feasible() || verify.itemsProcessed() != 2
+                    || verify.firings().size() != 1
+                    || !verify.grossDemand().equals(Map.of("L0", 1L, "L1", 1L))) {
                 throw new AssertionError("unexpected mid-stock plan at depth " + depth);
             }
             measure("midstock-chain" + depth + "-probe", midGraph, "L0", 1, true);
@@ -48,37 +62,37 @@ public final class CommonOrdersBench {
 
         // Player-scenario core benchmarks aligned with tbv2-optimization-roadmap-and-acceptance.zh-CN.md
         var diamond = diamondSharedBatchGraph();
-        var diamondCheck = CraftPlannerV2.planDetailed(diamond, "machine", 65, new CraftPlannerV2.PlanningSession<>());
-        if (!diamondCheck.plan().feasible()) {
+        var diamondCheck = newSession().plan(diamond, "machine", 65);
+        if (!diamondCheck.feasible()) {
             throw new AssertionError("unexpected infeasible diamond-shared-batch fixture");
         }
         measure("diamond-shared-batch-first", diamond, "machine", 65, false);
         measure("diamond-shared-batch-probe", diamond, "machine", 65, true);
 
         var isoByproduct = isolatedByproductChainGraph();
-        var isoCheck = CraftPlannerV2.planDetailed(isoByproduct, "B0", 16, new CraftPlannerV2.PlanningSession<>());
-        if (!isoCheck.plan().feasible()) {
+        var isoCheck = newSession().plan(isoByproduct, "B0", 16);
+        if (!isoCheck.feasible()) {
             throw new AssertionError("unexpected infeasible isolated-byproduct-chain fixture");
         }
         measure("isolated-byproduct-chain-first", isoByproduct, "B0", 16, false);
 
         var reusableTool = reusableToolChainGraph();
-        var toolCheck = CraftPlannerV2.planDetailed(reusableTool, "T0", 32, new CraftPlannerV2.PlanningSession<>());
-        if (!toolCheck.plan().feasible()) {
+        var toolCheck = newSession().plan(reusableTool, "T0", 32);
+        if (!toolCheck.feasible()) {
             throw new AssertionError("unexpected infeasible reusable-tool-chain fixture");
         }
         measure("reusable-tool-chain-first", reusableTool, "T0", 32, false);
 
         var durabilityContainer = durabilityContainerChainGraph();
-        var dcCheck = CraftPlannerV2.planDetailed(durabilityContainer, "D0", 20, new CraftPlannerV2.PlanningSession<>());
-        if (!dcCheck.plan().feasible()) {
+        var dcCheck = newSession().plan(durabilityContainer, "D0", 20);
+        if (!dcCheck.feasible()) {
             throw new AssertionError("unexpected infeasible durability-container-chain fixture");
         }
         measure("durability-container-chain-first", durabilityContainer, "D0", 20, false);
 
         var largeCatalog = largeCatalogLocalGraph(2000);
-        var catCheck = CraftPlannerV2.planDetailed(largeCatalog, "L0", 16, new CraftPlannerV2.PlanningSession<>());
-        if (!catCheck.plan().feasible()) {
+        var catCheck = newSession().plan(largeCatalog, "L0", 16);
+        if (!catCheck.feasible()) {
             throw new AssertionError("unexpected infeasible large-catalog-local fixture");
         }
         measure("large-catalog-local-first", largeCatalog, "L0", 16, false);
@@ -185,18 +199,18 @@ public final class CommonOrdersBench {
 
     private static void measureCraftLessBisect(String name, CraftGraph<String> graph) {
         long[] probes = {64L, 32L, 48L, 40L, 36L, 38L, 37L};
-        var verifySession = new CraftPlannerV2.PlanningSession<String>();
+        var verifySession = newSession();
         for (long amt : probes) {
-            var res = CraftPlannerV2.planDetailed(graph, "L0", amt, verifySession);
+            var res = verifySession.plan(graph, "L0", amt);
             boolean expected = amt <= 37L;
-            if (res.plan().feasible() != expected) {
+            if (res.feasible() != expected) {
                 throw new AssertionError("unexpected craftless bisect result for " + amt);
             }
         }
         run(name, () -> {
-            var session = new CraftPlannerV2.PlanningSession<String>();
+            var session = newSession();
             for (long amt : probes) {
-                sink = CraftPlannerV2.planDetailed(graph, "L0", amt, session);
+                sink = session.plan(graph, "L0", amt);
             }
         }, probes.length);
     }
@@ -242,18 +256,17 @@ public final class CommonOrdersBench {
 
     private static void measure(String name, CraftGraph<String> graph, String target,
             long amount, boolean reuse) {
-        var session = reuse ? new CraftPlannerV2.PlanningSession<String>() : null;
+        var session = reuse ? newSession() : null;
         run(name, () -> {
-            sink = CraftPlannerV2.planDetailed(graph, target, amount,
-                    reuse ? session : new CraftPlannerV2.PlanningSession<>());
+            sink = (reuse ? session : newSession()).plan(graph, target, amount);
         }, 1);
     }
 
     private static void measureSeries(String name, CraftGraph<String> graph, int probes) {
         run(name, () -> {
-            var session = new CraftPlannerV2.PlanningSession<String>();
+            var session = newSession();
             for (int i = 1; i <= probes; i++)
-                sink = CraftPlannerV2.planDetailed(graph, "L0", i, session);
+                sink = session.plan(graph, "L0", i);
         }, probes);
     }
 

@@ -86,11 +86,11 @@ final class PrimaryInputIndex<K> {
         }
     }
 
-    record EntryScan<K>(int work, int patternCount, int inputCount, int byproductCount,
+    record EntryScan<K>(int work, int patternCount, int inputCount, int byproductCount, boolean hasStatefulInputs,
             Map<K, Integer> distances, PrimaryInputIndex<K> index,
             DeterministicOrdinaryDag<K> deterministicOrdinaryDag) {
         static <K> EntryScan<K> overLimit(int maxWork) {
-            return new EntryScan<>(maxWork + 1, 0, 0, 0, null, null, null);
+            return new EntryScan<>(maxWork + 1, 0, 0, 0, false, null, null, null);
         }
     }
 
@@ -159,7 +159,7 @@ final class PrimaryInputIndex<K> {
         List<CraftPattern<K>> rootRoutes = graph.patternsFor(target);
         if (rootRoutes.isEmpty()) {
             return maxWork < 1 ? EntryScan.overLimit(maxWork)
-                    : new EntryScan<>(1, 0, 0, 0, Map.of(target, 0), null,
+                    : new EntryScan<>(1, 0, 0, 0, false, Map.of(target, 0), null,
                             DeterministicOrdinaryDag.singleLeaf(target));
         }
         HashMap<K, Integer> keyIds = new HashMap<>();
@@ -285,7 +285,7 @@ final class PrimaryInputIndex<K> {
             }
         }
         Map<K, Integer> distMap = buildLightweightDistanceMap(keys, keyIds, false, dists.data);
-        return new EntryScan<>(finalWork, patCount, inCount, bpCount, distMap, null, fastDag);
+        return new EntryScan<>(finalWork, patCount, inCount, bpCount, hasStateful, distMap, null, fastDag);
     }
 
     private static <K> int validateExtraordinaryDeterministicDag(
@@ -413,7 +413,7 @@ final class PrimaryInputIndex<K> {
         inputStarts.add(inCount);
         var index = new PrimaryInputIndex<>(keys, keyIds, true, dists.data, patCount, inCount,
                 patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
-        return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index, null);
+        return new EntryScan<>(finalWork, patCount, inCount, bpCount, hasStateful, index.distancesMap(), index, null);
     }
 
     /** Kahn topological sort over compact single-route edges; returns {@code null} iff cyclic. */

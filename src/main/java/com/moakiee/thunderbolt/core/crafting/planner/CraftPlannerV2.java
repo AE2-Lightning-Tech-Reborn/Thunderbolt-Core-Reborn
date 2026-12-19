@@ -191,6 +191,7 @@ public final class CraftPlannerV2<K> {
         long conservativeSearchNanos;
         private long missingRefinementNanos;
         private int reachableWorkEstimate;
+        boolean hasStatefulInputs;
         private Map<K, Integer> inputDistances;
         private PrimaryInputIndex<K> primaryInputIndex;
         private PrimaryInputIndex.DeterministicOrdinaryDag<K> deterministicOrdinaryDag;
@@ -215,6 +216,7 @@ public final class CraftPlannerV2<K> {
             this.deterministicOrdinaryDag = source.deterministicOrdinaryDag;
             this.scannedPatternCount = source.scannedPatternCount;
             this.scannedInputCount = source.scannedInputCount;
+            this.hasStatefulInputs = source.hasStatefulInputs;
             this.cycleAnalysis = source.cycleAnalysis;
             this.structuralIndex = source.structuralIndex;
         }
@@ -259,6 +261,7 @@ public final class CraftPlannerV2<K> {
                     deterministicOrdinaryDag = scan.deterministicOrdinaryDag();
                     scannedPatternCount = scan.patternCount();
                     scannedInputCount = scan.inputCount();
+                    hasStatefulInputs = scan.hasStatefulInputs();
                     consumptionIndex.shareEntryIndex(primaryInputIndex);
                     consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
                             scan.patternCount(), scan.inputCount(), scan.byproductCount());

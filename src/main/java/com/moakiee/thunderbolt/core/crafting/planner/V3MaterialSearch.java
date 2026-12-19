@@ -128,12 +128,37 @@ final class V3MaterialSearch<K> {
         if (!budget.spend(3 * work)) return null;
         double[] unit = new double[order.length];
         double[] cost = new double[patterns.size()];
+        priceRoutes(unit, cost, Map.of());
+        var plan = pricedPlan(amount, cost, false);
+        if (plan == null) return null;
+        if (plan.feasible()) return new Outcome<>(plan, Path.PRICED, Status.FEASIBLE);
+        if (budget.spend(work) && InfeasibilityCertificate.proveIndexedShortage(graph, target, amount, plan, index)) {
+            // A preview can change its own prices when the player supplies the missing raw
+            // materials. Reprice just those leaves and replay against the original stock.
+            if (plan.missing().size() > 1 && budget.spend(3 * work)) {
+                priceRoutes(unit, cost, plan.missing());
+                var alternative = pricedPlan(amount, cost, false);
+                if (alternative != null && !alternative.feasible() && !alternative.missing().isEmpty()
+                        && alternative.missing().size() < plan.missing().size()
+                        && plan.missing().keySet().containsAll(alternative.missing().keySet())
+                        && alternative.executionCount().compareTo(plan.executionCount()) <= 0) plan = alternative;
+            }
+            return new Outcome<>(plan, Path.CAPACITY, Status.PROVEN_INFEASIBLE);
+        }
+        // A shared leaf can run out after several individually cheap choices. Try the
+        // narrower input sets first, leaving those shared materials for fixed consumers.
+        if (!budget.spend(2 * work)) return null;
+        plan = pricedPlan(amount, cost, true);
+        return plan != null && plan.feasible() ? new Outcome<>(plan, Path.PRICED, Status.FEASIBLE) : null;
+    }
+
+    private void priceRoutes(double[] unit, double[] cost, Map<K, Long> supplied) {
         for (int i = order.length - 1; i >= 0; i--) {
             PlanningCancellation.check();
             int key = order[i];
             int first = index.patternStarts[key], end = index.patternStarts[key + 1];
             if (first == end) {
-                unit[key] = availability[key] > 0 ? 0 : MAX_GRAPH_WORK;
+                unit[key] = availability[key] > 0 || supplied.containsKey(index.keys.get(key)) ? 0 : MAX_GRAPH_WORK;
                 continue;
             }
             unit[key] = Double.POSITIVE_INFINITY;
@@ -146,16 +171,6 @@ final class V3MaterialSearch<K> {
                 unit[key] = Math.min(unit[key], price / route.outputAmount());
             }
         }
-        var plan = pricedPlan(amount, cost, false);
-        if (plan == null) return null;
-        if (plan.feasible()) return new Outcome<>(plan, Path.PRICED, Status.FEASIBLE);
-        if (budget.spend(work) && InfeasibilityCertificate.proveIndexedShortage(graph, target, amount, plan, index))
-            return new Outcome<>(plan, Path.CAPACITY, Status.PROVEN_INFEASIBLE);
-        // A shared leaf can run out after several individually cheap choices. Try the
-        // narrower input sets first, leaving those shared materials for fixed consumers.
-        if (!budget.spend(2 * work)) return null;
-        plan = pricedPlan(amount, cost, true);
-        return plan != null && plan.feasible() ? new Outcome<>(plan, Path.PRICED, Status.FEASIBLE) : null;
     }
 
     private CraftPlan<K> pricedPlan(long amount, double[] cost, boolean narrow) {

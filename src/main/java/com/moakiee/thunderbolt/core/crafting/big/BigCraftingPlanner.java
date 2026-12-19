@@ -46,6 +46,11 @@ public final class BigCraftingPlanner {
 
     private static <K> Result<K> planCandidate(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
+        // On a large closure, try the bounded template before preparing every alternative.
+        // The exact recount and prefix certificate still use the original inventory.
+        var projected = V3BigTemplate.tryUnit(graph, target, amount, stock,
+                (template, spend) -> certifyUnit(graph, target, amount, stock, template, spend));
+        if (projected.isPresent()) return projected.get();
         var result = diagnosticResult(graph, target, amount, stock);
         if (!result.verified() && needsPhysicalRecount(result.diagnostic(), target)) {
             // Keep the original report unless the alternative passes the entire exact proof.
@@ -53,10 +58,6 @@ public final class BigCraftingPlanner {
             if (physical.isPresent()) return physical.get();
         }
         if (!result.executable() && amount.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
-            // Keep whole-order rounding whenever the exact diagnostic already executes.
-            var repeated = V3BigTemplate.tryUnit(graph, target, amount, stock,
-                    (template, spend) -> certifyUnit(graph, target, amount, stock, template, spend));
-            if (repeated.isPresent()) return repeated.get();
             return BigExecutionRecovery.recover(graph, target, amount, stock).orElse(result);
         }
         return result;
@@ -75,12 +76,11 @@ public final class BigCraftingPlanner {
     private static <K> Optional<Result<K>> certifyUnit(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
             CraftPlan<K> template, IntPredicate spend) {
+        var compact = V3BigRecount.tryPlan(graph, target, amount, stock, template, spend);
+        if (compact.isPresent()) return compact;
         if (!hasPartialBatch(template, target)) {
             var repeated = BigExecutionRecovery.fromTemplate(graph, target, amount, stock, template, spend);
             if (repeated.isPresent()) return repeated;
-        } else {
-            var compact = V3BigRecount.tryPlan(graph, target, amount, stock, template, spend);
-            if (compact.isPresent()) return compact;
         }
         return recount(graph, target, amount, stock, template.firings().keySet(), spend);
     }

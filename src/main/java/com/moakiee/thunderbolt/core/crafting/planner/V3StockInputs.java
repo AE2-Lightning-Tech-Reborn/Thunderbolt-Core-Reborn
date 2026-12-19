@@ -23,6 +23,9 @@ final class V3StockInputs<K> {
         long output = first.outputAmount();
         long remaining = Sat.ceilDiv(amount, output);
         if (Sat.mul(remaining, output) >= Sat.SAT) return null;
+        // Reject a mandatory unstocked input before allocating the withdrawal maps.
+        if (routes.size() == 1 && !graph.hasTagConversions() && !first.inputs().isEmpty()
+                && graph.stock(first.inputs().getFirst().key()) == 0) return null;
         var allocation = new V3StockInputs<>(graph);
         allocation.gross.put(target, amount);
         if (routes.size() == 1) {
