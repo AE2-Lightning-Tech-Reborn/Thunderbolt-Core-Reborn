@@ -1371,6 +1371,9 @@ public final class CraftPlannerV2<K> {
                     },
                     supplied -> probeReplenishment(supplied, target, amount),
                     count -> diagnostics.missingRefinementImprovements++);
+        } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
+            // Building the supply bound can hit the private deadline before the first probe.
+            return plan;
         } finally {
             long elapsed = Math.max(0L, System.nanoTime() - started);
             session.missingRefinementNanos += elapsed;

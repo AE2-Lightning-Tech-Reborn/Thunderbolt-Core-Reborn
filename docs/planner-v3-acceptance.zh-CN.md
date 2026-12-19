@@ -224,6 +224,29 @@ player 和 extended 的 vanilla/none/97/1 耗时多 1.687 ms。extended 另有�
 
 标准微测 74 项每项 30 批，P0 69 项耗时 −25.09%、分配 −17.52%，P1 5 项 −56.27%、−32.24%，均 PASS。下一轮转向无库存闭包和可逆转换的补料探测。
 
+### 第五轮 · 可逆物料平衡和空库存补料
+
+可逆样板的两个净物料列互为相反数，正反次数之差可用一个带符号的整数区间表示。V3SupplyBounds 在完整普通小图中按原始批次配对，用每行的最大剩余量给出可以删减的补料上限。取各区间最接近零的次数，只有原样板在实际库存上回放成功才直接采用。该向量在每个方向都达到必需次数下界。区间不够紧或回放失败时继续原有规划。空库存第一步证明扩展到小图，保留零输入路线检查。V2 在构造补料下界时也受可选截止保护，超出本次细化时间就返回已有预览。
+
+单核、独立 JVM、1 次预热后 5 次计时的日常专项。
+
+| 场景 | 49c9c3d ms → 本轮 ms | 分配 KiB | 结果 |
+|---|---:|---:|---|
+| 压缩与解压 4 单 | 58.39 → 23.42 | 1,655 → 678 | 有库存成本仍为 24 和 3,133，工作量 1,213 / 1,326 → 166 / 166 |
+| 原版代表 4 单 | 32.92 → 30.23 | 732 → 604 | 空库存地毯从 18.28 降至 9.75 ms，leaves/1227 从 13.59 升至 19.69 ms |
+
+压缩图空库存单数量 1 的补料从 5 种降至 4 种，耗时多 0.67 ms。数量 128 的一项补料从 1,024 降至 718，其他项持平。首次试验只合并正反批次，后者仍探测 24 次，接入剩余量下界后为 5 次。V2 的 recipes-small 单独复核 12 次，3 次可行、9 次缺料，零错误。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS=$enable
+python "$bench/run.py" @plannerBenchArgs --profile extended --planner v3 --jobs 1 --skip-big --repeats 5 --dataset player-compression-dag-seed20261206 --dataset recipes-vanilla --output "$run/bounds"
+$env:JAVA_TOOL_OPTIONS=$null
+python "$bench/run.py" @plannerBenchArgs --profile extended --jobs 1 --planner v2 --dataset recipes-small --output "$run/small"
+```
+
+Gradle 2,151 通过、5 跳过。两档 full 的分类、降本计数和独立回放与第四轮相同。串行复核 52 / 22 单，分类与成本一致，补料仍有 1 / 6 笔变化。独立性、TestAwrBench、执行、标签、装配、联合组件、大图、5,312 个精确数量上界及 246 / 253 次补料复算通过。下一轮转向星门和工业图的局部成本搜索。
+
 ## 早期验收
 
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。

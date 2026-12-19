@@ -2,15 +2,15 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Map;
 
 /**
  * Necessary whole-batch bounds on the uncut material equations of a replenishment probe.
- * For each stock vector, begin with [0, infinity] batches per distinct material balance.
+ * Opposite balances can share a signed batch count. Other counts start nonnegative.
  * In each row, give the item every possible output and subtract only mandatory inputs.
  * The resulting slack bounds both the minimum production and maximum consumption.
- * These inequalities can reject a proposed reduction, never authorize a plan.
+ * A candidate from the bounds still needs a physical replay on the original graph.
  */
 final class V3SupplyBounds<K> {
     private static final int MAX_PATTERNS = 256;
@@ -19,6 +19,7 @@ final class V3SupplyBounds<K> {
     private final long[] original, lower, upper;
     private final int[] first, next, producer;
     private final long[] coefficients;
+    private int[] reverse;
     private int edges;
 
     private V3SupplyBounds(PrimaryInputIndex<K> index, int capacity) {
@@ -32,8 +33,13 @@ final class V3SupplyBounds<K> {
         coefficients = new long[capacity];
     }
 
-    @SuppressWarnings("deprecation")
     static <K> V3SupplyBounds<K> compile(CraftGraph<K> graph, PrimaryInputIndex<K> index, long amount) {
+        return compile(graph, index, amount, false);
+    }
+
+    @SuppressWarnings("deprecation")
+    static <K> V3SupplyBounds<K> compile(CraftGraph<K> graph, PrimaryInputIndex<K> index, long amount,
+            boolean exactBatches) {
         PlanningCancellation.check();
         if (index == null || index.patternCount > MAX_PATTERNS || index.hasStatefulInputs
                 || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
@@ -50,7 +56,7 @@ final class V3SupplyBounds<K> {
             }
         }
         var bounds = new V3SupplyBounds<>(index, terms);
-        var distinct = new HashSet<Map<Integer, Long>>();
+        var distinct = new HashMap<Map<Integer, Long>, Integer>();
         for (int k = 0; k < index.keys.size(); k++) {
             PlanningCancellation.check();
             K key = index.keys.get(k);
@@ -59,11 +65,12 @@ final class V3SupplyBounds<K> {
             bounds.original[k] = stock - (k == 0 ? amount : 0);
             int id = index.patternStarts[k];
             for (var pattern : graph.patternsFor(key)) {
-                if (pattern.outputAmount() >= Sat.SAT || !pattern.executionSlots().isEmpty()) return null;
+                if (!CraftPlannerV3.bounded(pattern.exactOutputAmount(), pattern.outputAmount())
+                        || !pattern.executionSlots().isEmpty()) return null;
                 // Group identical net changes, including rotations of a co-product recipe.
                 // A proportional batch may be relaxed into unit outputs. This enlarges the
                 // search space of the bound without changing any real firing or its cost.
-                long scale = pattern.byproducts().isEmpty() ? pattern.outputAmount() : 1;
+                long scale = !exactBatches && pattern.byproducts().isEmpty() ? pattern.outputAmount() : 1;
                 if (scale > 1) {
                     for (var input : pattern.inputs()) {
                         if (input.amount() % scale != 0) {
@@ -86,14 +93,34 @@ final class V3SupplyBounds<K> {
                     if (!CraftPlannerV3.bounded(side.exactAmount(), side.amount())) return null;
                     if (column.merge(item, side.amount(), Long::sum) >= Sat.SAT) return null;
                 }
-                if (distinct.add(column)) {
-                    for (var term : column.entrySet())
-                        if (term.getValue() != 0) bounds.link(id, term.getKey(), term.getValue());
+                if (exactBatches) {
+                    // Keep each original recipe, even if another route has the same balance
+                    // at a different cost. Pair opposite columns one for one.
+                    Integer partner = distinct.remove(column);
+                    if (partner != null) {
+                        if (bounds.reverse == null) {
+                            bounds.reverse = new int[index.patternCount];
+                            Arrays.fill(bounds.reverse, -1);
+                        }
+                        bounds.reverse[partner] = id;
+                        bounds.reverse[id] = partner;
+                        id++;
+                        continue;
+                    }
+                } else if (distinct.put(column, id) != null) {
+                    id++;
+                    continue;
+                }
+                for (var term : column.entrySet())
+                    if (term.getValue() != 0) bounds.link(id, term.getKey(), term.getValue());
+                if (exactBatches) {
+                    column.replaceAll((item, value) -> -value);
+                    distinct.put(column, id);
                 }
                 id++;
             }
         }
-        return bounds;
+        return exactBatches && bounds.reverse == null ? null : bounds;
     }
 
     private void link(int pattern, int item, long coefficient) {
@@ -104,7 +131,21 @@ final class V3SupplyBounds<K> {
     }
 
     boolean impossible(Map<K, Long> extra) {
+        return propagate(extra, null);
+    }
+
+    // Each row's maximum slack bounds how much of this supplement can be removed.
+    // Later probes only decrease the other supplies, so these minima remain valid.
+    Map<K, Long> minimumSupply(Map<K, Long> extra) {
+        var minima = new HashMap<K, Long>();
+        return propagate(extra, minima) ? Map.of() : minima;
+    }
+
+    private boolean propagate(Map<K, Long> extra, Map<K, Long> minima) {
         Arrays.fill(lower, 0L);
+        if (reverse != null) {
+            for (int p = 0; p < reverse.length; p++) if (reverse[p] > p) lower[p] = -Sat.SAT;
+        }
         Arrays.fill(upper, Sat.SAT);
         for (int pass = 0; pass < MAX_PASSES; pass++) {
             PlanningCancellation.check();
@@ -116,12 +157,18 @@ final class V3SupplyBounds<K> {
                 long total = original[k] + supplied;
                 if (total >= Sat.SAT) continue;
                 int infinite = -1;
-                // An unbounded producer can only constrain itself. If there are two,
-                // neither has to contribute anything yet. Never subtract from infinity.
+                // A single unbounded contribution can only constrain its own count.
+                // With two such terms the row cannot tighten either interval yet.
                 for (int e = first[k] - 1; e >= 0; e = next[e] - 1) {
                     long c = coefficients[e];
                     int p = producer[e];
-                    long contribution = c > 0 ? Sat.mul(c, upper[p]) : -Sat.mul(-c, lower[p]);
+                    long count = c > 0 ? upper[p] : -lower[p];
+                    long contribution = Sat.mul(Math.abs(c), Math.abs(count));
+                    if (count < 0 && contribution == Sat.SAT) {
+                        total = Sat.SAT;
+                        break;
+                    }
+                    if (count < 0) contribution = -contribution;
                     if (contribution == Sat.SAT) {
                         if (infinite < 0) {
                             infinite = e;
@@ -135,19 +182,18 @@ final class V3SupplyBounds<K> {
                 }
                 if (total >= Sat.SAT || total <= -Sat.SAT) continue;
                 if (infinite < 0 && total < 0) return true;
+                if (minima != null && infinite < 0 && total < supplied)
+                    minima.put(index.keys.get(k), supplied - total);
                 for (int e = first[k] - 1; e >= 0; e = next[e] - 1) {
                     if (infinite >= 0 && e != infinite) continue;
                     int p = producer[e];
                     long c = coefficients[e];
                     if (c > 0) {
-                        // A finite positive contribution was checked for saturation above.
-                        long shortfall = infinite < 0 ? c * upper[p] - total : -total;
-                        if (shortfall <= 0) continue;
-                        long required = Sat.ceilDiv(shortfall, c);
+                        long required = infinite < 0 ? upper[p] - total / c : Math.ceilDiv(-total, c);
                         if (required <= lower[p]) continue;
                         lower[p] = required;
                     } else {
-                        long available = lower[p] + total / -c;
+                        long available = infinite < 0 ? lower[p] + total / -c : Math.floorDiv(total, -c);
                         if (available >= upper[p]) continue;
                         upper[p] = available;
                     }
@@ -158,5 +204,22 @@ final class V3SupplyBounds<K> {
             if (!changed) break;
         }
         return false;
+    }
+
+    /** Choose the count nearest zero on every interval. If executable, every paid firing
+     * is mandatory: each real pair's forward count minus its reverse lies in this interval. */
+    CraftPlan<K> replayMinimum(CraftGraph<K> graph, K target, long amount) {
+        if (reverse == null) return null;
+        var counts = new IdentityHashMap<CraftPattern<K>, Long>();
+        for (int k = 0; k < first.length; k++) {
+            PlanningCancellation.check();
+            int p = index.patternStarts[k];
+            for (var pattern : graph.patternsFor(index.keys.get(k))) {
+                long times = reverse[p] >= 0 && reverse[p] < p ? -upper[reverse[p]] : lower[p];
+                if (times > 0) counts.put(pattern, times);
+                p++;
+            }
+        }
+        return CraftPlannerV3.replay(graph, counts, target, amount);
     }
 }

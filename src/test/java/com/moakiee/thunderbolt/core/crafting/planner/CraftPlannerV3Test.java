@@ -240,7 +240,7 @@ class CraftPlannerV3Test {
                 .pattern("block", 1, List.of(of("A", 9)))
                 .stock("A", 1).stock("block", 1).build();
         var result = CraftPlannerV3.solve(conversion, "X", 1);
-        assertTrue(result.attempts().contains(CraftPlannerV3.Path.PRICED));
+        assertEquals(Set.of(CraftPlannerV3.Path.MATERIAL_BALANCE), result.attempts());
         assertEquals(Map.of("A", 1L, "block", 1L), result.planning().plan().usedStock());
         assertEquals(BigInteger.TWO, result.planning().plan().executionCount());
     }

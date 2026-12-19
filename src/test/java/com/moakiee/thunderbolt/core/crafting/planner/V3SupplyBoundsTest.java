@@ -14,6 +14,25 @@ import org.junit.jupiter.api.Test;
 
 class V3SupplyBoundsTest {
     @Test
+    void oppositeBatchesCarrySignedDemandAndStillNeedARealSeed() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("target", 1, List.of(of("a", 2), of("b", 3)))
+                .pattern("b", 3, List.of(of("a", 2)))
+                .pattern("a", 2, List.of(of("b", 3))).build();
+        var bounds = V3SupplyBounds.compile(graph, PrimaryInputIndex.build(graph, "target"), 1, true);
+        assertNotNull(bounds);
+        assertTrue(bounds.impossible(Map.of()));
+        assertTrue(bounds.impossible(Map.of("a", 1L, "b", 5L)));
+        for (var stock : List.of(Map.of("a", 4L), Map.of("b", 6L), Map.of("a", 2L, "b", 3L))) {
+            assertFalse(bounds.impossible(stock));
+            var plan = bounds.replayMinimum(graph.withAdditionalOrdinaryStock(stock), "target", 1);
+            assertNotNull(plan);
+            assertTrue(plan.feasible());
+            assertEquals(stock, plan.usedStock());
+        }
+    }
+
+    @Test
     void coProductsWithTwoPossibleAnchorsCannotHideAnUnavoidableWithdrawal() {
         var g = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("A", 1), of("B", 1)))

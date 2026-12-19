@@ -195,6 +195,7 @@ final class CraftPlannerV3 {
         private boolean cutoff;
         private int probes, improvements;
         private V3Replenishment<K> supply;
+        private V3SupplyBounds<K> reversible;
         private int probeLimit = FeasibleConsumptionOptimizer.MAX_V3_PROBES;
         private int regionCostRemaining = 32_768;
         private long optimizationNanos;
@@ -245,9 +246,10 @@ final class CraftPlannerV3 {
                 }
             }
             boolean ordinary = ordinary();
-            if (ordinary && session.requested == 0 && graph.hasByproducts()
-                    && work > V3MaterialSearch.MAX_GRAPH_WORK && graph.hasSameOrdinaryStock(Map.of())
+            if (ordinary && session.requested == 0 && graph.hasSameOrdinaryStock(Map.of())
+                    && (graph.hasByproducts() || work <= V3MaterialSearch.MAX_GRAPH_WORK)
                     && noInitialProducer()) {
+                prepareReversibleBounds();
                 path = Path.CAPACITY;
                 attempts.add(path);
                 status = Status.PROVEN_INFEASIBLE;
@@ -318,6 +320,13 @@ final class CraftPlannerV3 {
                     }
                 }
             }
+            if (ordinary && best == null && prepareReversibleBounds() && shared.tryConsume(work)) {
+                attempts.add(Path.MATERIAL_BALANCE);
+                if (!reversible.impossible(Map.of())) {
+                    accept(Path.MATERIAL_BALANCE, reversible.replayMinimum(graph, target, amount));
+                    if (best != null) return finish();
+                }
+            }
             // Large co-product networks try whole-order pricing in joint() before restricting cycles.
             if (best == null && ordinary && (!graph.hasByproducts() || work <= V3MaterialSearch.MAX_GRAPH_WORK))
                 tryProducibilityOrder();
@@ -368,7 +377,7 @@ final class CraftPlannerV3 {
         }
 
         // On empty stock the first firing must be input-free. Check the entire admitted
-        // closure, including every alternative, before skipping joint route selection.
+        // closure, including every alternative, before going straight to replenishment.
         private boolean noInitialProducer() {
             int count = cache.scannedPatterns();
             if (count > shared.remaining / 2 || !shared.tryConsume(count)) return false;
@@ -378,6 +387,15 @@ final class CraftPlannerV3 {
                 if (index.inputStarts[p] == index.inputStarts[p + 1]) return false;
             }
             return true;
+        }
+
+        private boolean prepareReversibleBounds() {
+            if (graph.hasByproducts() || graph.hasTagConversions() || work > V3MaterialSearch.MAX_GRAPH_WORK
+                    || shared.remaining < 8 * work) return false;
+            var index = cache.ensurePrimaryInputIndex();
+            if (!V3ProducibilityOrientationSearch.mayContainCycle(index) || !shared.tryConsume(work)) return false;
+            reversible = V3SupplyBounds.compile(graph, index, amount, true);
+            return reversible != null;
         }
 
         private void tryProducibilityOrder() {
@@ -709,7 +727,7 @@ final class CraftPlannerV3 {
                 }
                 supply = new V3Replenishment<>(session.supplyLimits, cache, allocation, work);
                 best = supply.refine(graph, target, amount, preview, policy, this::region,
-                        assemblyBound, session.requested == 0);
+                        assemblyBound, session.requested == 0, reversible);
                 if (ordinary && session.requested == 0 && !best.feasible() && graph.hasTagConversions())
                     best = supply.recheckTags(graph, target, amount, preview, best, status != Status.PROVEN_INFEASIBLE);
             } else best = preview;
