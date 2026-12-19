@@ -1,6 +1,6 @@
-# TB v2 规划器场景与优化基准套件
+# TB V2 / V3 规划器场景与优化基准套件
 
-本套件用于离线验证和评估 **Thunderbolt v2（TB v2）** 规划器（统一调用公共 `CraftPlannerV2.planDetailed`、精确大数 `BigCraftingPlanner.plan` 与游戏端 `FastCraftingPlanner.tryAttempt` 入口），以 [TB v2 后续整体优化方向、玩家场景与验收标准](tbv2-optimization-roadmap-and-acceptance.zh-CN.md) 中的玩家实际合成场景为核心覆盖基准。文中的 **AWR v1 / AWR v3** 表示 `.awr` 配方数据的文件格式版本，与规划器版本分别记录。
+本套件用于离线验证和评估 **Thunderbolt V2 / V3** 规划器（调用 `CraftPlannerV2.planDetailed`、`CraftPlannerV3.solve`、精确大数 `BigCraftingPlanner.plan` 与游戏端 `FastCraftingPlanner.tryAttempt` 入口），以 [TB v2 后续整体优化方向、玩家场景与验收标准](tbv2-optimization-roadmap-and-acceptance.zh-CN.md) 中的玩家实际合成场景为核心覆盖基准。文中的 **AWR v1 / AWR v3** 表示 `.awr` 配方数据的文件格式版本，与规划器版本分别记录。
 
 测试入口位于 `scripts/planner-stress/`，复用 `scripts/awr-benchmark/` 的 AWR 适配器与微测夹具（普通离线请求走 `AwrBench.java`，超 `long` 精确请求走 `AwrBigBench.java`，核心与游戏端交互微测走 `run_micro.py` 驱动 `CommonOrdersBench.java` 与 `GamePlanConversionBench.java`）。
 
@@ -97,7 +97,12 @@ python scripts/planner-stress/modpack.py --output build/planner-modpack-s4-input
 ### 2. 工具链自检、微测与离线基准运行
 
 ```powershell
-# 单元测试自检
+# Gradle 按测试类分配到独立 JVM，默认每 4 个可见处理器分配 1 个进程，最少 1 个、最多 4 个。
+.\gradlew.bat test
+.\gradlew.bat test --rerun -PtestForks=1
+.\gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle
+
+# Python 工具链自检
 python scripts/planner-stress/test_player_scenarios.py --awrlib "$awBench/awrlib.py"
 python scripts/planner-stress/test_workloads.py --awrlib "$awBench/awrlib.py"
 python scripts/planner-stress/test_performance.py
@@ -105,6 +110,8 @@ python scripts/planner-stress/test_profiles.py
 python scripts/planner-stress/test_modpack.py --awrlib "$awBench/awrlib.py"
 python scripts/planner-stress/test_micro.py
 python scripts/awr-benchmark/test_adapter.py --awrlib "$awBench/awrlib.py"
+python scripts/planner-v3/test_solver_tools.py
+python scripts/planner-v3/wormgate/test_model.py
 
 $plannerBenchArgs = @(
     '--suite', 'build/planner-player-scenarios', 'build/planner-stress-suite', 'build/planner-modpack-universal', 'build/planner-modpack-s4-inputs',
@@ -114,41 +121,51 @@ $plannerBenchArgs = @(
     '--java-home', 'C:/JAVA/jdk-21'
 )
 
-# 烟测（开发快速回环可加 --single-jvm，不用于正式计时）
-python scripts/planner-stress/run.py @plannerBenchArgs --profile smoke --single-jvm --output build/planner-compare/smoke
+# 快速正确性检查，按游戏预算与放宽预算各跑 630+6 笔，显式参数也覆盖 S4。
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile smoke --jobs 4 --output build/planner-compare/smoke
+$limits = @('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=65536',
+            '--jvm-arg=-Dthunderbolt.maxCraftSearchWork=262144')
+$expanded = @('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=2000000',
+              '--jvm-arg=-Dthunderbolt.maxCraftSearchWork=2000000')
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @limits --output build/planner-compare/full-default
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @expanded --output build/planner-compare/full-expanded
 
-# 玩家高频与真实图专项对照（34+5，独立 JVM，1 预热 + 3 测量）
-python scripts/planner-stress/run.py @plannerBenchArgs --profile player --output build/planner-compare/player-before
-python scripts/planner-stress/run.py @plannerBenchArgs --profile player --output build/planner-compare/player-after `
-    --compare build/planner-compare/player-before/summary.json
+# 日常普通单交错对照。去掉 --skip-big 即可同时检查共用的大数规划器。
+python scripts/planner-stress/run.py @plannerBenchArgs --profile extended --interleave --skip-big --output build/planner-compare/hot
+python scripts/planner-stress/run.py --project build/planner-compare/hot/v3/summary.json `
+    --compare build/planner-compare/hot/v2/summary.json --output build/planner-compare/hot-reports
 
-# 默认分级核心对照（26+3，P0/P1/P2 自动验收门禁）
-python scripts/planner-stress/run.py @plannerBenchArgs --output build/planner-compare/core-before
-python scripts/planner-stress/run.py @plannerBenchArgs --output build/planner-compare/core-after `
-    --compare build/planner-compare/core-before/summary.json
+# 终版复核，固定 P-core 亲和性后顺序执行。每一侧各保留两组原始采样。
+foreach ($side in @('a1', 'b1', 'b2', 'a2')) {
+    $planner = if ($side.StartsWith('a')) { 'v2' } else { 'v3' }
+    python scripts/planner-stress/run.py @plannerBenchArgs --profile extended --jobs 1 --planner $planner `
+        --output "build/planner-compare/$side"
+    if ($LASTEXITCODE -ne 0) { throw "检查 $side 的原始结果" }
+}
+foreach ($pair in @(1, 2)) {
+    python scripts/planner-stress/run.py --project "build/planner-compare/b$pair/summary.json" `
+        --compare "build/planner-compare/a$pair/summary.json" --output "build/planner-compare/reports-$pair"
+}
 
-# 核心与游戏端交互微测对照（独立 JVM，默认每项 2 轮独立 JVM）
+# 微测，日常快速筛查与标准独立 JVM 对照。
+python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-21 --quick --output build/planner-compare/micro-quick
 python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-21 --output build/planner-compare/micro-before
 python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-21 --output build/planner-compare/micro-after `
     --compare build/planner-compare/micro-before/micro-summary.json
-
-# Extended 86+6 压力确认（可加 --exclude-dataset industrial-pack-s4-seed20261108 跳过 S4）
-python scripts/planner-stress/run.py @plannerBenchArgs --profile extended --output build/planner-compare/ext-before
-python scripts/planner-stress/run.py @plannerBenchArgs --profile extended --output build/planner-compare/ext-after `
-    --compare build/planner-compare/ext-before/summary.json
-
-# Full 630+6 全量正确性与独立回放验收
-python scripts/planner-stress/run.py @plannerBenchArgs --profile full --jobs 4 --output build/planner-compare/full-before
-python scripts/planner-stress/run.py @plannerBenchArgs --profile full --jobs 4 --output build/planner-compare/full-after `
-    --compare build/planner-compare/full-before/summary.json
 ```
+
+- **正确性**。用 `--jobs 4` 让普通单共享请求线程池，按冻结顺序写出每轮结果。相同 JVM 参数的数据集共用进程，配方数达到 10 万的图独占加载和请求执行窗口，S4 单独使用 6 GiB 堆。每笔请求独立创建会话、绑定截止时间、计量线程分配并校验回放。成本或缺料预览有变化时，用相同预算加 `--jobs 1 --dataset <名称>` 复查。可选降本阶段也受墙钟限制。
+- **日常对照**。`--interleave` 在同一 JVM 内加载一次图，每轮每笔各跑一次 V2、V3。相邻请求和同一请求的相邻轮次交换先后，至少预热一轮。`v2/`、`v3/` 各有独立 JSONL 和汇总，`pair_position` 记录顺序，根目录保存对比。大数控制单每轮只执行一次，双方引用同一组回放结果。`--skip-big` 默认关闭，显式开启会在汇总和对比中标明缺少大数覆盖。并行、共享 JVM 和跳过大数的运行均保留正确性门禁，最高结论为 `REVIEW`。
+- **离线切片**。`--project` 读取完整 `extended` 的 `summary.json`，按冻结清单重新选择库存、请求、Tier 和场景，重算分层、图族、V3 路径与状态。输出目录下的 `player/`、`optimization/`、`extended/` 各含 `summary.json` 和 `summary.md`。加 `--compare` 后各自生成 `comparison.json`、`comparison.md`、`acceptance.json`。双方必须具有相同输入、计时设置和覆盖范围。切片保留原测量的预热顺序与样本统计，`projected_from` 标明来源。`smoke` 的六笔 S1 结构单须独立运行。
+- **正式计时**。保留每个数据集独立的 JVM、完整大数单和 A/B/B/A 顺序。两份配对报告分别检查各轮门禁，跨轮统计应逐请求合并原始测量样本后取中位数，再按 Tier 求和。单档复核可以直接使用 `--profile player` 或 `--profile optimization` 和同档 `--compare`。
+- **微测**。`--quick` 保留全部 74 个场景、默认两轮独立 JVM、每轮 15 批统计。每个场景预热至少 500 ms，核心和游戏端分别至少 10、12 批，单批上限分别为 5,000、1,000 次操作。标准模式额外丢弃 10、12 批并使用原批量。快速样本只能与快速样本比较，正式门禁使用标准模式。
 
 ### 3. 资源额度与准备缓存
 
-- 普通数据集默认使用 `-Xmx3g -Xss16m -XX:ActiveProcessorCount=1`，图遍历与搜索预算各 `2,000,000`，单请求协作截止时间 `10` 秒；S4 自动追加 `-Xmx6g` 与 `8,000,000` 图遍历预算。可通过 `--jvm-arg=-Dthunderbolt.<属性>=<值>` 覆盖。
+- 普通数据集默认使用 `-Xmx3g -Xss16m`，串行计时固定 `-XX:ActiveProcessorCount=1`，并行检查按工作线程数加 2 设置可见处理器数（上限为主机逻辑处理器数），图遍历与搜索预算各 `2,000,000`，单请求协作截止时间 `10` 秒；S4 自动追加 `-Xmx6g` 与 `8,000,000` 图遍历预算。可通过 `--jvm-arg=-Dthunderbolt.<属性>=<值>` 覆盖。
 - 超 `long` 执行恢复的模板搜索单独使用 `thunderbolt.maxBigTemplateSearchWork`，默认及上限为 `20,000,000`。[大数执行恢复与验证](big-order-recovery.zh-CN.md)
-- 准备缓存位于 `build/planner-stress-cache/`：按输入与工具指纹（含 `player_scenarios.py`）复用规范化二进制图；外部依赖类路径与 `javac --release 21 -proc:none` 编译结果同样按源码/依赖/JDK 指纹缓存。
-- 每次离线运行自动输出 `summary.json` / `.md`（含 Tier 与 Family 汇总）、`performance/performance.json` / `.md`、`timing.json`；传入 `--compare` 时额外输出 `comparison.json` / `.md` 与分层验收报告 `acceptance.json`。
+- 准备缓存位于 `build/planner-stress-cache/`：每轮校验输入、见证和规范化文件内容的 SHA-256。验证逻辑独立于调度与报告。外部依赖类路径、主源码及微测和 AWR 夹具分层缓存，夹具随主源码、依赖或 JDK 变化重新编译。
+- 每个规划器实测后输出 `summary.json` / `.md`（含 Tier 与 Family 汇总）、`performance/performance.json` / `.md`。运行根目录的 `timing.json` 记录准备、类路径、普通单、大数单和报告耗时。传入 `--compare` 时额外输出 `comparison.json` / `.md` 与分层验收报告 `acceptance.json`。
 
 ## 分类判定与分层验收口径
 
@@ -160,6 +177,7 @@ python scripts/planner-stress/run.py @plannerBenchArgs --profile full --jobs 4 -
 | `missing` | 真实配方图返回缺料（无外部不可行证明） |
 | `false-positive` / `invalid` | 违背不可行证明，或出现库存、配方、成本、余额、空缺料清单错误（运行器直接报错退出） |
 | `replay-inconclusive` / `replay-failed` | 声称可行但当前独立回放未通过或触及回放上限 |
+| `unverified` | 大数规划器未完成验证，该单单独列出并进入复核 |
 | `timeout` / `error` | 触发协作截止时间或抛出异常 |
 
 **分层验收与比较规则**（完整策略见 [后续整体优化方向与验收标准](tbv2-optimization-roadmap-and-acceptance.zh-CN.md)）：
