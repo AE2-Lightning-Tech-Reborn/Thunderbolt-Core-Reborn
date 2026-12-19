@@ -608,51 +608,178 @@ def write_graph(path, recipes):
     return ({k: i + 1 for k, i in mid.items()}, len(real))
 
 
+def _put_varint(buf, value):
+    if value < 0:
+        raise ValueError("negative varint")
+    while True:
+        chunk = value & 0x7F
+        value >>= 7
+        if value:
+            buf.append(chunk | 0x80)
+        else:
+            buf.append(chunk)
+            return
+
+
+def _format_display_name(key):
+    if key.startswith("tag_"):
+        return key
+    kind, rest = key.split(":", 1)
+    if ":" in rest:
+        namespace, path = rest.split(":", 1)
+    else:
+        namespace, path = "", rest
+    title = path.replace("/", " ").replace("_", " ").title()
+    if kind == "fluid":
+        return f"Fluid: {title} ({namespace})" if namespace else f"Fluid: {title}"
+    if kind == "chem":
+        return f"Chemical: {title} ({namespace})" if namespace else f"Chemical: {title}"
+    return f"{title} ({namespace})" if namespace else title
+
+
+def write_awr_v3(prefix, recipes, virtual_tags):
+    """Write a full deterministic AWR v3 graph (<prefix>.awr and <prefix>.names.tsv)."""
+    prefix = pathlib.Path(prefix)
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    used_tags = sorted(
+        {
+            k
+            for r in recipes
+            for k, _ in r["inputs"]
+            if k.startswith("tag_") and k in virtual_tags
+        }
+    )
+    tag_recipes = [
+        {
+            "id": tag + "::" + member,
+            "type": "tag_conversion",
+            "raw_index": None,
+            "inputs": [(member, 1)],
+            "outputs": [(tag, 1)],
+        }
+        for tag in used_tags
+        for member in sorted(virtual_tags[tag])
+    ]
+    all_recipes = list(recipes) + tag_recipes
+    materials = {k for r in all_recipes for f in ("inputs", "outputs") for k, _ in r[f]}
+    real = sorted((k for k in materials if not k.startswith("tag_")))
+    virtual = sorted((k for k in materials if k.startswith("tag_")))
+    keys = real + virtual
+    handles = {k: i + 1 for i, k in enumerate(keys)}
+    n_real = len(real)
+
+    groups = collections.defaultdict(list)
+    for r in all_recipes:
+        anchor_key, anchor_amt = r["outputs"][0]
+        anchor_handle = handles[anchor_key]
+        is_tag = r["type"] == "tag_conversion"
+        byproducts = [(handles[k], amt) for k, amt in r["outputs"][1:]]
+        inputs = [(handles[k], amt) for k, amt in r["inputs"]]
+        groups[anchor_handle].append(
+            (0 if is_tag else 1, anchor_amt, is_tag, sorted(byproducts), sorted(inputs))
+        )
+
+    data = bytearray(b"AWR\x03")
+    _put_varint(data, n_real)
+    _put_varint(data, len(groups))
+    prev_out = 0
+    for out_handle in sorted(groups):
+        _put_varint(data, out_handle - prev_out)
+        prev_out = out_handle
+        entries = groups[out_handle]
+        _put_varint(data, len(entries))
+        for cost, out_amt, is_tag, byproducts, inputs in entries:
+            _put_varint(data, cost)
+            _put_varint(data, out_amt)
+            if is_tag:
+                _put_varint(data, 0)
+            else:
+                _put_varint(data, 1)
+                _put_varint(data, 1)
+            _put_varint(data, len(byproducts))
+            prev_by = 0
+            for handle, amt in byproducts:
+                _put_varint(data, amt)
+                _put_varint(data, handle - prev_by)
+                prev_by = handle
+            _put_varint(data, len(inputs))
+            prev_in = 0
+            for handle, amt in inputs:
+                _put_varint(data, amt)
+                _put_varint(data, handle - prev_in)
+                prev_in = handle
+
+    awr_path = prefix.with_suffix(".awr")
+    names_path = prefix.with_suffix(".names.tsv")
+    awr_path.write_bytes(bytes(data))
+    with names_path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write("# handle\tresource\tname_en_us\tname_zh_cn\n")
+        for key in real:
+            label = _format_display_name(key)
+            f.write(f"{handles[key]}\t{key}\t{label}\t{label}\n")
+    return {
+        "awr": str(awr_path),
+        "names": str(names_path),
+        "awr_sha256": hashlib.sha256(bytes(data)).hexdigest(),
+        "n_real": n_real,
+        "n_item": len(keys),
+        "n_physical": len(recipes),
+        "n_tag_edges": len(tag_recipes),
+    }
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--source", type=pathlib.Path, required=True)
-    p.add_argument("--out", type=pathlib.Path, required=True)
+    p.add_argument("--out", type=pathlib.Path)
+    p.add_argument("--awr-out", type=pathlib.Path)
     p.add_argument("--target", default="item:mekanism_extras:infinite_control_circuit")
     a = p.parse_args()
-    rows = json.loads((a.source / "tb-recipe-export.json").read_text())
-    tags = json.loads((a.source / "tb-tag-members.json").read_text())
-    reg = json.loads((a.source / "tb-registry-tags.json").read_text())
+    if a.out is None and a.awr_out is None:
+        p.error("at least one of --out or --awr-out is required")
+    rows = json.loads((a.source / "tb-recipe-export.json").read_text(encoding="utf-8"))
+    tags = json.loads((a.source / "tb-tag-members.json").read_text(encoding="utf-8"))
+    reg = json.loads((a.source / "tb-registry-tags.json").read_text(encoding="utf-8"))
     if tags["errors"] or reg["errors"]:
         raise ValueError("registry export errors")
     c = Converter(tags["members"], reg)
     candidates = c.convert(rows)
-    selected = c.closure(candidates, [a.target])
-    a.out.mkdir(exist_ok=True, parents=True)
-    ids, nreal = write_graph(a.out / "graph.bin", selected)
-    meta = {
-        "target": a.target,
-        "materials": ids,
-        "n_real": nreal,
-        "recipes": selected,
-        "counts": {
-            "raw": len(rows),
-            "accepted": len(candidates),
-            "selected_physical": sum((r["type"] != "tag_conversion" for r in selected)),
-            "tag_edges": sum((r["type"] == "tag_conversion" for r in selected)),
-            "real_materials": nreal,
-            "total_materials": len(ids),
-        },
-        "source_sha256": {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in a.source.glob("tb-*.json")
-        },
-        "graph_sha256": hashlib.sha256((a.out / "graph.bin").read_bytes()).hexdigest(),
-        "rejections": c.rejected,
-    }
-    (a.out / "model.json").write_text(
-        json.dumps(meta, indent=2, ensure_ascii=False) + "\n"
-    )
-    print(json.dumps(meta["counts"], indent=2))
-    print(
-        "rejections",
-        collections.Counter((r["reason"] for r in c.rejected)).most_common(25),
-    )
-    print("target", ids[a.target])
+    if a.awr_out is not None:
+        awr_info = write_awr_v3(a.awr_out, candidates, c.virtual)
+        print(json.dumps(awr_info, indent=2))
+    if a.out is not None:
+        selected = c.closure(candidates, [a.target])
+        a.out.mkdir(exist_ok=True, parents=True)
+        ids, nreal = write_graph(a.out / "graph.bin", selected)
+        meta = {
+            "target": a.target,
+            "materials": ids,
+            "n_real": nreal,
+            "recipes": selected,
+            "counts": {
+                "raw": len(rows),
+                "accepted": len(candidates),
+                "selected_physical": sum((r["type"] != "tag_conversion" for r in selected)),
+                "tag_edges": sum((r["type"] == "tag_conversion" for r in selected)),
+                "real_materials": nreal,
+                "total_materials": len(ids),
+            },
+            "source_sha256": {
+                p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in a.source.glob("tb-*.json")
+            },
+            "graph_sha256": hashlib.sha256((a.out / "graph.bin").read_bytes()).hexdigest(),
+            "rejections": c.rejected,
+        }
+        (a.out / "model.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n"
+        )
+        print(json.dumps(meta["counts"], indent=2))
+        print(
+            "rejections",
+            collections.Counter((r["reason"] for r in c.rejected)).most_common(25),
+        )
+        print("target", ids[a.target])
 
 
 if __name__ == "__main__":

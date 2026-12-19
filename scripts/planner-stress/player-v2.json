@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "id": "player-v2",
-  "query_count": 30,
+  "query_count": 34,
   "big_query_count": 5,
   "datasets": [
     {
@@ -268,6 +268,36 @@
           "name": "Crimson Planks Lower Base Roof",
           "tier": "P1",
           "scenarios": ["S6", "S10"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-wormgate",
+      "awr_sha256": "cc1e627e3cb7d658d19fb50193ca2c63555ea3922b7cf34293935bce005d74a2",
+      "queries": [
+        {
+          "key": "leaves/4670/1",
+          "name": "Brown Fan Dyeing Catalyst (create_connected)",
+          "tier": "P0",
+          "scenarios": ["S10"]
+        },
+        {
+          "key": "leaves/4670/100000",
+          "name": "Brown Fan Dyeing Catalyst (create_connected)",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        },
+        {
+          "key": "random20/7580/1",
+          "name": "Light Blue Balloon (mekanismadditions)",
+          "tier": "P1",
+          "scenarios": ["S3", "S10"]
+        },
+        {
+          "key": "none/4670/1",
+          "name": "Brown Fan Dyeing Catalyst (create_connected)",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
         }
       ]
     }

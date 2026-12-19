@@ -24,7 +24,7 @@ import performance
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-BASELINES = ("recipes-vanilla", "recipes-small", "recipes-nast", "recipes-atm")
+BASELINES = ("recipes-vanilla", "recipes-small", "recipes-nast", "recipes-atm", "recipes-wormgate")
 BAD_OUTCOMES = {"invalid", "false-positive", "error", "replay-inconclusive", "replay-failed"}
 
 DEFAULT_ACCEPTANCE_POLICY = {
@@ -634,13 +634,13 @@ def main():
                         help="ordinary planner (default: v2). Exact big requests always use BigCraftingPlanner")
     parser.add_argument("--suite", type=Path, nargs="+", required=True, help="one or more frozen suite directories")
     parser.add_argument("--profile", choices=("smoke", "player", "optimization", "extended", "full"), default="optimization",
-                        help="smoke: 14+1 quick regression; player: 30+5 real-player & corpus focus; optimization: 24+3 tiered core; extended: 78+6 full pressure; full: all cases once")
+                        help="smoke: 15+1 quick regression; player: 34+5 real-player & corpus focus; optimization: 26+3 tiered core; extended: 86+6 full pressure; full: all cases once")
     parser.add_argument("--dataset", action="append", default=[], help="limit profile to this dataset (repeatable)")
     parser.add_argument("--exclude-dataset", action="append", default=[], help="omit this dataset from the profile (repeatable)")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent workers for correctness checks; use 1 for timed comparisons")
     parser.add_argument("--single-jvm", action="store_true", help="run all selected configs sequentially in one JVM (development smoke only; never for formal timing comparisons)")
     parser.add_argument("--awrlib", type=Path, required=True, help="trusted AW bench/awrlib.py")
-    parser.add_argument("--corpus-dir", type=Path, help="directory with all four recipes-*.awr files")
+    parser.add_argument("--corpus-dir", type=Path, help="directory with all five recipes-*.awr files")
     parser.add_argument("--baseline-plans", type=Path, help="frozen matching AW manifests")
     parser.add_argument("--synthetic-only", action="store_true", help="development smoke check; omits real regression corpora")
     parser.add_argument("--output", type=Path, help="new results directory")

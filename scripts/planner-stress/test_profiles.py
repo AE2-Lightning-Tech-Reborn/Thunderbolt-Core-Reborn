@@ -15,7 +15,7 @@ import run
 class ProfileChecks(unittest.TestCase):
     def test_smoke_selects_player_real_and_small_graphs_with_one_big_order(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["smoke"])
-        self.assertEqual(selection["query_count"], 14)
+        self.assertEqual(selection["query_count"], 15)
         self.assertEqual(selection["big_query_count"], 1)
         self.assertEqual({n for n in entries if n.startswith("player-")},
                          {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
@@ -27,7 +27,7 @@ class ProfileChecks(unittest.TestCase):
 
     def test_player_profile_focuses_on_player_scenarios_and_real_corpora(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["player"])
-        self.assertEqual(selection["query_count"], 30)
+        self.assertEqual(selection["query_count"], 34)
         self.assertEqual(selection["big_query_count"], 5)
         self.assertEqual({n for n in entries if n.startswith("player-")},
                          {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
@@ -59,12 +59,13 @@ class ProfileChecks(unittest.TestCase):
     def test_core_is_tiered_subset_of_extended_covering_player_real_structural_and_industrial(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["optimization"])
         _, extended = profiles.load_selection(profiles.SELECTIONS["extended"])
-        self.assertEqual(selection["query_count"], 24)
+        self.assertEqual(selection["query_count"], 26)
         self.assertEqual(selection["big_query_count"], 3)
         self.assertEqual(len([name for name in entries if name.startswith("player-")]), 4)
         self.assertEqual(len([name for name in entries if name.startswith("stress-")]), 6)
         self.assertEqual(len(entries["recipes-atm"]["queries"]), 3)
         self.assertEqual(len(entries["recipes-nast"]["queries"]), 1)
+        self.assertEqual(len(entries["recipes-wormgate"]["queries"]), 2)
         industrial = entries["industrial-pack-s3-seed20261108"]["queries"]
         self.assertEqual({q["key"].split("/")[0] for q in industrial}, {"frontier", "cold-start", "power-cut"})
         for name, entry in entries.items():
@@ -88,10 +89,10 @@ class ProfileChecks(unittest.TestCase):
 
     def test_frozen_extended_covers_player_corpora_structures_industrial_and_six_big_orders(self):
         selection, entries = profiles.load_selection()
-        self.assertEqual(selection["query_count"], 78)
+        self.assertEqual(selection["query_count"], 86)
         self.assertEqual(selection["big_query_count"], 6)
         self.assertEqual(sum(len(entries[n]["queries"]) for n in entries if n.startswith("player-")), 26)
-        self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8])
+        self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8, 8])
         structures = [n for n in entries if n.startswith("stress-")]
         self.assertEqual(len(structures), 6)
         self.assertTrue(all(len(entries[n]["queries"]) == 2 for n in structures))

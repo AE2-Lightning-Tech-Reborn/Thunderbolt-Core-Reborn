@@ -4,9 +4,9 @@
 
 测试入口位于 `scripts/planner-stress/`，复用 `scripts/awr-benchmark/` 的 AWR 适配器与微测夹具（普通离线请求走 `AwrBench.java`，超 `long` 精确请求走 `AwrBigBench.java`，核心与游戏端交互微测走 `run_micro.py` 驱动 `CommonOrdersBench.java` 与 `GamePlanConversionBench.java`）。
 
-完整离线输入由以下四部分组成，共 **582 笔普通请求 + 6 笔大数请求**：
+完整离线输入由以下四部分组成，共 **630 笔普通请求 + 6 笔大数请求**：
 1. **4 类玩家常见场景图（26 普通 + 5 大数请求）**：直接映射 [玩家实际合成场景](tbv2-optimization-roadmap-and-acceptance.zh-CN.md#2-玩家实际游玩中的合成场景) 第 2.1–2.12 节，作为 `P0` 核心优化门禁；
-2. **`vanilla / small / nast / atm` 四套真实整合包配方图（192 普通请求）**；
+2. **`vanilla / small / nast / atm / wormgate` 五套真实整合包配方图（240 普通请求）**：其中 `recipes-wormgate`（星门归途 1.1.1）为 AWR v3 格式，保留真实多产物副产物、流体与 Mekanism 化学品（11,454 实物材料、11,965 含标签节点、22,343 条规范配方、1,473 个大 SCC 节点）；
 3. **S1–S4 大型工业整合包模拟图（256 普通 + 1 笔 S3 大数请求）**；
 4. **6 类结构化压力图（108 普通请求）**。
 
@@ -14,11 +14,11 @@
 
 | 档位 | 请求数 | 默认预热 / 测量 | 覆盖范围与用途 |
 | --- | ---: | --- | --- |
-| `smoke` | 14 + 1 大数 | 0 / 1 | 4 类玩家场景、四套中小型真实图、6 类 S1 结构图、工业 S1 与 1 笔大数普通 DAG，快速回归 |
-| `player` | 30 + 5 大数 | 1 / 3 | 聚焦纯玩家高频场景（`player-*` 16+5）与四套真实图代表（14），日常玩家向专项调优 |
-| `optimization`（默认） | 24 + 3 大数 | 1 / 3 | 冻结分级核心集：**P0**（12 普通 + 2 大数）、**P1**（7 普通 + 1 大数）、**P2**（5 护栏），正式受控对照 |
-| `extended` | 78 + 6 大数 | 1 / 3 | 覆盖全部 4 类玩家场景（26+5）、四套真实图（24）、6 类 S3 结构图（12）、工业 S1/S3/S4（16+1） |
-| `full` | 582 + 6 大数 | 0 / 1 | 全量正确性、成本、库存、余额与独立物理回放验收；性能曲线显式传 `--warmup 1 --repeats 3` |
+| `smoke` | 15 + 1 大数 | 0 / 1 | 4 类玩家场景、四套真实图（含 `wormgate`）、6 类 S1 结构图、工业 S1 与 1 笔大数普通 DAG，快速回归 |
+| `player` | 34 + 5 大数 | 1 / 3 | 聚焦纯玩家高频场景（`player-*` 16+5）与五套真实图代表（18），日常玩家向专项调优 |
+| `optimization`（默认） | 26 + 3 大数 | 1 / 3 | 冻结分级核心集：**P0**（13 普通 + 2 大数）、**P1**（8 普通 + 1 大数）、**P2**（5 护栏），正式受控对照 |
+| `extended` | 86 + 6 大数 | 1 / 3 | 覆盖全部 4 类玩家场景（26+5）、五套真实图（32）、6 类 S3 结构图（12）、工业 S1/S3/S4（16+1） |
+| `full` | 630 + 6 大数 | 0 / 1 | 全量正确性、成本、库存、余额与独立物理回放验收；性能曲线显式传 `--warmup 1 --repeats 3` |
 
 冻结清单位于 `scripts/planner-stress/smoke-v2.json`、`player-v2.json`、`optimization-core-v2.json` 与 `optimization-v2.json`（保留 `*-v1.json` 供历史基线对照），固定 AWR 指纹、目标 ID、数量、库存、执行顺序与 `tier`（`P0 / P1 / P2`）标注。已知存在 FCO 墙钟双峰波动的 `industrial-pack-s3/warehouse/25963/1` 移出日常 `optimization` 核心计时集，保留在 `extended`（`P2`）与 `full` 中追踪。
 
@@ -78,12 +78,15 @@
 $awrCorpus = 'recipes'
 $awBench = 'build/planner-stress-reader'
 
-foreach ($dataset in @('recipes-vanilla', 'recipes-small', 'recipes-nast', 'recipes-atm')) {
+foreach ($dataset in @('recipes-vanilla', 'recipes-small', 'recipes-nast', 'recipes-atm', 'recipes-wormgate')) {
     python "$awBench/make_plan.py" --dataset $dataset `
         --awr "$awrCorpus/$dataset.awr" --names "$awrCorpus/$dataset.names.tsv" `
         --out-dir build/planner-stress-baseline-plans `
         --seed 20260101 --targets 8 --amounts 1,100000
 }
+
+# 如需从星门归途 1.1.1 KubeJS 运行时导出重新生成 recipes-wormgate.{awr,names.tsv}：
+# python scripts/planner-v3/wormgate/convert.py --source <kubejs-exported-dir> --awr-out recipes/recipes-wormgate
 
 python scripts/planner-stress/player_scenarios.py --output build/planner-player-scenarios
 python scripts/planner-stress/generate.py --output build/planner-stress-suite
@@ -114,12 +117,12 @@ $plannerBenchArgs = @(
 # 烟测（开发快速回环可加 --single-jvm，不用于正式计时）
 python scripts/planner-stress/run.py @plannerBenchArgs --profile smoke --single-jvm --output build/planner-compare/smoke
 
-# 玩家高频与真实图专项对照（30+5，独立 JVM，1 预热 + 3 测量）
+# 玩家高频与真实图专项对照（34+5，独立 JVM，1 预热 + 3 测量）
 python scripts/planner-stress/run.py @plannerBenchArgs --profile player --output build/planner-compare/player-before
 python scripts/planner-stress/run.py @plannerBenchArgs --profile player --output build/planner-compare/player-after `
     --compare build/planner-compare/player-before/summary.json
 
-# 默认分级核心对照（24+3，P0/P1/P2 自动验收门禁）
+# 默认分级核心对照（26+3，P0/P1/P2 自动验收门禁）
 python scripts/planner-stress/run.py @plannerBenchArgs --output build/planner-compare/core-before
 python scripts/planner-stress/run.py @plannerBenchArgs --output build/planner-compare/core-after `
     --compare build/planner-compare/core-before/summary.json
@@ -129,12 +132,12 @@ python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-2
 python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-21 --output build/planner-compare/micro-after `
     --compare build/planner-compare/micro-before/micro-summary.json
 
-# Extended 78+6 压力确认（可加 --exclude-dataset industrial-pack-s4-seed20261108 跳过 S4）
+# Extended 86+6 压力确认（可加 --exclude-dataset industrial-pack-s4-seed20261108 跳过 S4）
 python scripts/planner-stress/run.py @plannerBenchArgs --profile extended --output build/planner-compare/ext-before
 python scripts/planner-stress/run.py @plannerBenchArgs --profile extended --output build/planner-compare/ext-after `
     --compare build/planner-compare/ext-before/summary.json
 
-# Full 582+6 全量正确性与独立回放验收
+# Full 630+6 全量正确性与独立回放验收
 python scripts/planner-stress/run.py @plannerBenchArgs --profile full --jobs 4 --output build/planner-compare/full-before
 python scripts/planner-stress/run.py @plannerBenchArgs --profile full --jobs 4 --output build/planner-compare/full-after `
     --compare build/planner-compare/full-before/summary.json
