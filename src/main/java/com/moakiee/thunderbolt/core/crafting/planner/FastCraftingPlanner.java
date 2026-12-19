@@ -171,6 +171,7 @@ public final class FastCraftingPlanner {
 
         private ICraftingService craftingService;
         private CraftingSimulationState networkInv;
+        private ChildCraftingSimulationState snapshot;
         private Level level;
         private AEKey output;
         private CraftingStockPolicy reservedStock;
@@ -385,10 +386,14 @@ public final class FastCraftingPlanner {
         Objects.requireNonNull(session, "session");
         session.bind(craftingService, networkInv, level, output, reservedStock);
 
-        // Snapshot inventory the same way AE2 does: a child view that ignores the requested output
-        // (existing output stock is never consumed; the full amount is always crafted).
-        ChildCraftingSimulationState snapshot = new ChildCraftingSimulationState(networkInv);
-        snapshot.ignore(output);
+        // bind fixes the parent inventory and output for this calculation. All probes only
+        // simulate extractions, so they can share AE2's filtered view and its fuzzy cache.
+        if (session.snapshot == null) {
+            var view = new ChildCraftingSimulationState(networkInv);
+            view.ignore(output);
+            session.snapshot = view;
+        }
+        var snapshot = session.snapshot;
 
         CompiledGraph compiled = session.compiledGraph;
         if (compiled == null) {
@@ -396,7 +401,6 @@ public final class FastCraftingPlanner {
             compiled = compileGraph(
                     craftingService,
                     snapshot,
-                    new ChildCraftingSimulationState(networkInv),
                     level,
                     output,
                     reservedStock, session);
@@ -514,7 +518,6 @@ public final class FastCraftingPlanner {
     private static CompiledGraph compileGraph(
             ICraftingService craftingService,
             ChildCraftingSimulationState snapshot,
-            ChildCraftingSimulationState reusableSeedSnapshot,
             Level level,
             AEKey output,
             @Nullable CraftingStockPolicy reservedStock,
@@ -535,7 +538,7 @@ public final class FastCraftingPlanner {
                 graphBuild = new GraphBuild();
                 if (forcedInputs != null) forcedInputs.clear();
                 GraphBuildDiscovery discovery = buildGraph(
-                        craftingService, snapshot, reusableSeedSnapshot, level, output,
+                        craftingService, snapshot, session.networkInv, level, output,
                         graphBuild.builder, graphBuild.pathFlags, graphBuild.durability,
                         graphBuild.patternSources, graphBuild.emittable, conservativeDurabilityItems,
                         forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock, session.extraPatterns,
@@ -651,7 +654,7 @@ public final class FastCraftingPlanner {
      */
     private static GraphBuildDiscovery buildGraph(ICraftingService craftingService,
                                       ChildCraftingSimulationState snapshot,
-                                      ChildCraftingSimulationState reusableSeedSnapshot,
+                                      CraftingSimulationState networkInv,
                                       Level level,
                                       AEKey root,
                                       CraftGraph.Builder<AEKey> builder,
@@ -666,6 +669,7 @@ public final class FastCraftingPlanner {
                                       @Nullable CraftingStockPolicy reservedStock,
                                       Map<AEKey, List<IPatternDetails>> extraPatterns,
                                       boolean mixedTagUnits, @Nullable Map<IPatternDetails, BitSet> forcedInputs) {
+        ChildCraftingSimulationState reusableSeedSnapshot = null;
         Set<AEKey> seen = new HashSet<>();
         Deque<AEKey> queue = new ArrayDeque<>();
         // Memoized "how much is already in the network" per key (SIMULATE probe), used to rank fuzzy
@@ -824,6 +828,9 @@ public final class FastCraftingPlanner {
                     long selfSeedRequired = seeded.reusableStockRequirements()
                             .getOrDefault(key, 0L);
                     if (selfSeedRequired > 0) {
+                        if (reusableSeedSnapshot == null) {
+                            reusableSeedSnapshot = new ChildCraftingSimulationState(networkInv);
+                        }
                         long supplemental = ReusableStockFallback.supplementalSelfSeedStock(
                                 selfSeedRequired,
                                 usableStock(reusableSeedSnapshot, key, reservedStock),

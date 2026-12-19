@@ -99,6 +99,131 @@ python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile ex
 
 两档 full 的分类和相对 V2 的降本笔数与第二轮相同，batch-frontier 各 12 笔共同可解均达精确最优。串行复核 6 / 79 笔，分类一致。放宽并行有两笔 S1 成本高于第二轮，串行均未复现，默认 / 放宽各有 2 / 4 笔补料与本轮并行值不同。Gradle、独立性、TestAwrBench 以及第二轮所列全部 Oracle 和两档补料复算通过。计价探测存在墙钟波动，停止细调策略顺序，下一轮检查游戏端重复创建的 AE2 库存视图。
 
+### 第四轮 · 游戏端探测的库存视图
+
+对 GamePlanConversionBench 的 game-chain 组单独开启 JFR，tryAttempt 调用树分配采样权重 14.86 GB，其中约 2.85 GB 经 ChildCraftingSimulationState 构造。每次探测都创建过滤视图，首次导图还总是创建一个未过滤视图。现在由已绑定线程、网络、目标和库存策略的 CalculationSession 持有过滤视图。探测只执行 SIMULATE，沿用 AE2 忽略目标库存和查找模糊变体的语义。只有导图发现正量自种子需求时才读取第二个视图。两版的游戏入口都应用这项优化，缓存活到计算会话结束。
+
+日常 quick 对第二轮 P0 / P1 分配 −15.26% / −5.31%，时间 +84.65% / +129.43%，单独转换基准也慢 90.38%。下表改为逐项相邻运行 00df163 和本轮，V3、固定单核、关闭 JFR、独立 JVM、标准预热及每项 15 批中位数。
+
+| 游戏端场景 | ns/操作 | B/操作 |
+|---|---:|---:|
+| 七次二分探测 | 7,902 → 6,820 | 55,040 → 36,944 |
+| 八级链八次探测 | 18,273 → 16,418 | 80,392 → 59,552 |
+| 4,096 项目录复用 | 1,117 → 606 | 5,112 → 2,424 |
+| 模糊槽两次探测 | 5,232 → 4,840 | 26,144 → 21,856 |
+
+```powershell
+# 各版本先用 run_micro.py --suite all --quick 生成 classpath.txt。$before 和 $after 指向对应输出目录。
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+foreach ($scenario in 'game-craftless-bisect','game-chain8-probes8','game-catalog-4096-probe','game-fuzzy-probes2') {
+    foreach ($dir in $before,$after) {
+        $cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+        java -Xms3g -Xmx3g -Xbatch '-XX:ActiveProcessorCount=1' -cp $cp com.moakiee.thunderbolt.core.crafting.planner.GamePlanConversionBench $scenario
+    }
+}
+```
+
+默认和自适应调度各 2,150 通过、5 跳过。build、TestAwrBench、9 个 Python 脚本的 87 项检查、两档独立性与第二轮全部 Oracle 通过。数量 5,312/5,312，补料 246/246 和 253/253。两档 full 普通各解出 416，较起点 V2 降本 48 / 127，涨价 0 / 0。串行复核 48 / 79 单，分类一致，默认 1 笔、放宽 5 笔补料变化，放宽 2 笔 S1 成本更低。
+
+### 正式对照复现
+
+下列命令按数据集隔离 JVM，使用 extended 自带的预算（普通 2,000,000 / 2,000,000，S4 图上限 8,000,000）。每侧两轮，单轮预热一次、计时三次。关闭 JFR。微测使用标准双 JVM，每个场景每侧共 30 批。测试自检命令见[套件指南第 2 节](planner-complex-workloads.zh-CN.md)，独立校验另执行上文两档 verify_independence.py 和[准入复现中的 Oracle 命令](planner-v3-admission.zh-CN.md#复现)。
+
+```powershell
+./gradlew.bat build
+./gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$bench='scripts/planner-stress'
+$run='build/v3-acceptance'
+$enable='-Dthunderbolt.experimentalPlannerV3=true'
+foreach ($name in 'a1','b1','b2','a2') {
+    $planner=if ($name.StartsWith('a')) {'v2'} else {'v3'}
+    $env:JAVA_TOOL_OPTIONS=if ($planner -eq 'v3') {$enable} else {$null}
+    python "$bench/run.py" @plannerBenchArgs --profile extended --jobs 1 --planner $planner --output "$run/$name"
+}
+$env:JAVA_TOOL_OPTIONS=$null
+python "$bench/run_micro.py" --suite all --java-home $env:JAVA_HOME --output "$run/ma"
+$env:JAVA_TOOL_OPTIONS=$enable
+python "$bench/run_micro.py" --suite all --java-home $env:JAVA_HOME --output "$run/mb" --compare "$run/ma/micro-summary.json"
+$env:JAVA_TOOL_OPTIONS=$null
+```
+
+合并时只去掉 Java 版本字符串开头的开关提示。对每个请求先合并六个原始样本取中位数，再按层求和。下表门禁列使用脚本的等价请求口径，行为、预算或成本变化进入复核，跨引擎大数作对照。单项噪声与总量门槛使用仓库默认策略。
+
+```powershell
+$env:PYTHONPATH=$bench
+@'
+from collections import Counter, defaultdict
+from pathlib import Path
+import json, statistics, sys, run
+root = Path(sys.argv[1])
+for side in 'ab':
+    dirs = [root / f'{side}{i}' for i in (1, 2)]
+    a, b = [json.loads((d / 'summary.json').read_text()) for d in dirs]
+    assert all(a[k] == b[k] for k in ('configuration', 'inputs', 'planner'))
+    cfg = a['configuration']
+    assert cfg['repeats'] == 3 and cfg['warmup'] == 1
+    cfg['repeats'] = 6
+    cfg['java_version'] = cfg['java_version'].removeprefix(
+        'Picked up JAVA_TOOL_OPTIONS: -Dthunderbolt.experimentalPlannerV3=true' + chr(10))
+    samples = defaultdict(list)
+    for d in dirs:
+        for f in d.glob('*.jsonl'):
+            for line in f.read_text(encoding='utf-8').splitlines():
+                r = json.loads(line)
+                if r['type'] == 'query':
+                    samples['/'.join(str(r[k]) for k in ('dataset','stock','target','amount'))].append(r)
+    for kind in ('queries','big_queries'):
+        assert a[kind].keys() == b[kind].keys()
+        for key, row in a[kind].items():
+            other = b[kind][key]
+            assert len(samples[key]) == 6
+            for field in ('classification','v3_paths','v3_statuses'):
+                if field in row:
+                    row[field] = dict(Counter(row[field]) + Counter(other[field]))
+            for field in ('samples','budget_exhausted','behavior_sha256','verified_samples','executable_samples'):
+                if field in row:
+                    row[field] += other[field]
+            for op in (min,max):
+                for prefix in ('cost_', 'exceeds_long_stock_items_'):
+                    field = prefix + op.__name__
+                    if field in row:
+                        v = op((int(x[field]) for x in (row,other) if x[field] is not None), default=None)
+                        row[field] = str(v) if kind == 'big_queries' and prefix == 'cost_' and v is not None else v
+            for metric in row['metrics'].keys() | other['metrics'].keys():
+                values = [r.get(metric,r.get('diagnostics',{}).get(metric)) for r in samples[key]]
+                values = [v for v in values if v is not None]
+                if values:
+                    row['metrics'][metric] = dict(median=statistics.median(values),p95=run.percentile(values,.95))
+    dest = root / ('pool' + side)
+    dest.mkdir()
+    run.write_summary(dest,a['planner'],cfg,a['inputs'],a['queries'],a['big_queries'])
+'@ | python - $run
+python "$bench/run.py" --project "$run/poolb/summary.json" --compare "$run/poola/summary.json" --output "$run/reports"
+```
+
+### 第四轮正式结果
+
+与同一源码上的 V2 相比，下表“全量”含变化项和大数，“可比”按脚本过滤。时间单位 ms，分配单位 MiB。各层逐单合并 6 次样本。总判定 player FAIL、optimization REVIEW、extended FAIL。
+
+| 切片 | 层 | 可比/总数 | 全量耗时 V2 → V3 | 全量分配 V2 → V3 | 可比耗时 / 分配变化 | 门禁 |
+|---|---|---:|---:|---:|---:|---|
+| player | P0 | 10/27 | 5,156 → 1,192 | 414 → 76 | −92.09% / −84.97% | PASS |
+| player | P1 | 6/12 | 3,776 → 1,785 | 443 → 81 | −90.14% / −68.54% | FAIL |
+| optimization | P0 | 7/15 | 4,133 → 1,096 | 374 → 67 | −93.18% / −86.73% | PASS |
+| optimization | P1 | 2/9 | 14,359 → 6,772 | 1,777 → 737 | −88.10% / −73.36% | REVIEW |
+| optimization | P2 | 3/5 | 5,565 → 1,098 | 229 → 17 | −96.73% / −98.51% | REVIEW |
+| extended | P0 | 17/38 | 6,638 → 1,373 | 519 → 103 | −94.36% / −89.33% | PASS |
+| extended | P1 | 15/38 | 31,672 → 20,795 | 3,672 → 1,809 | −44.28% / −62.22% | FAIL |
+| extended | P2 | 6/16 | 19,902 → 9,773 | 1,798 → 1,140 | −96.66% / −97.90% | FAIL |
+
+extended 普通 516 次，V2 解出 336 次，V3 解出 372 次。共同可解的 58 单按 cost_max 降本 24、持平 34。两次 V2 进程在 recipes-small/none/376/1 首个正式样本报 OptionalWorkLimit，程序在输出 summary 后返回非零，原样计入对照。V3 大数工业 S3 六次均通过，耗时中位数 7,130 → 764 ms，分配 929.54 → 71.71 MiB。S4 仓储 38927 的成本随可选优化完成度变化。
+
+player 和 extended 的 vanilla/none/97/1 耗时多 1.687 ms。extended 另有星门 leaves/5642/1 多 265 ms、工业 S1 warehouse/1031/1 多 146 ms、batch-frontier S3 buffered 多 1.044 ms。星门首组 V3 每次做 4 个成本探测，三次成本均保持 21。
+
+标准微测 74 项每项 30 批，P0 69 项耗时 −25.09%、分配 −17.52%，P1 5 项 −56.27%、−32.24%，均 PASS。下一轮转向无库存闭包和可逆转换的补料探测。
+
 ## 早期验收
 
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。
