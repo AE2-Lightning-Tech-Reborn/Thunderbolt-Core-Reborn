@@ -247,6 +247,40 @@ python "$bench/run.py" @plannerBenchArgs --profile extended --jobs 1 --planner v
 
 Gradle 2,151 通过、5 跳过。两档 full 的分类、降本计数和独立回放与第四轮相同。串行复核 52 / 22 单，分类与成本一致，补料仍有 1 / 6 笔变化。独立性、TestAwrBench、执行、标签、装配、联合组件、大图、5,312 个精确数量上界及 246 / 253 次补料复算通过。下一轮转向星门和工业图的局部成本搜索。
 
+### 第六轮 · 局部改道的供给上界
+
+第五轮的星门两单各预热 1 次、采样 5 次。JFR 中有 144.21 MB 分配采样权重落在成本探测的局部规划，72.74 MB 经过循环定向，68.73 MB 经过固定分配。一次撤去路线的投影含 126 个样板，布尔可达性仍成立，物料供给上界已低于订单量。已有可行方案、存在单批量目标路线且小投影带副产物时，先按原预算检查投影上界。FeasibleConsumptionOptimizer 跳过该次改道，继续其他候选。上界只用于拒绝局部路线，整单仍保留原图回放通过的方案。
+
+复用定向内的索引只把单件分配从 23.35 降至 23.19 MiB。扩大到全部改道后工业 S1 从 2 次探测变为 4 次，分配从 39.03 升至 46.16 MiB。两种尝试均撤销。
+
+日常专项沿用第四轮的单核和 extended 参数。星门和工业 S1 分别以第五轮 / 本轮 / 本轮 / 第五轮的顺序各运行一个 JVM。每次预热 1 遍、测量 5 遍，表中取每侧全部样本的中位数。
+
+| 订单 | 每侧样本 | 耗时 ms | 分配 MiB | 成本 |
+|---|---:|---:|---:|---:|
+| 星门 leaves/5642/1 | 10 | 366.62 → 328.41 | 23.35 → 9.84 | 21 |
+| 星门 leaves/5642/100000 | 10 | 266.03 → 275.38 | 7.66 → 7.69 | 220,576 |
+| 工业 S1 warehouse/1031/1 | 10 | 1,480.50 → 1,620.25 | 39.03 → 39.03 | 3,742 |
+
+星门单件节约 13.51 MiB，另两项耗时超出噪声带。工业 S1 两次对照的耗时中位数分别多 256.57 和 22.91 ms。两次的探测次数序列均为 2、2、2、4、4，前 3 次工作量从 439,203 增到 440,364。保留单件的分配收益，计时回退留待正式对照复核。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS=$enable
+# $dir 指向相应版本的 full 输出，$ext 指向第四轮的 b1，$id 为每次运行的新文件名前缀。
+$cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$ext/recipes-wormgate/config.json" -Raw | ConvertFrom-Json
+$cfg.query_selection=@('leaves/5642/1','leaves/5642/100000')
+# 工业对照改读 industrial-pack-s1-seed20261108/config.json，改用 @('warehouse/1031/1')。
+$cfg.warmup_passes=1
+$cfg.repeats=5
+$cfg.output_path="$id.jsonl"
+$flags=$cfg.jvm_arguments
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$id.json" -Encoding utf8NoBOM
+java @flags -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBench "$id.json"
+```
+
+Gradle 2,151 通过、5 跳过。试验中有一次监控线程时序断言失败，单独复跑和默认并行全测通过。两档 full 各解出 416 单，416 单独立回放通过。对第五轮，分类与成本一致。串行复核 48 / 18 单，补料有 1 / 5 笔随截止变化。默认档独立性、TestAwrBench、执行、标签、装配、联合组件、大图、5,312 个数量上界及两档 246 / 253 次补料复算通过。真实语料还有 22 单缺料缺少整图证明，下一轮检查已有的闭包信息。
+
 ## 早期验收
 
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。

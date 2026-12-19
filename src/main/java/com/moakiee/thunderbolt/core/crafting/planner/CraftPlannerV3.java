@@ -1185,6 +1185,14 @@ final class CraftPlannerV3 {
             if (local.ordinaryDag() != null && !Boolean.getBoolean("thunderbolt.plannerV3.skipRegionDag"))
                 return OrdinaryDagPlanner.tryPlan(reduced, target, amount, local.ordinaryDag());
             if (reduced.hasByproducts() && size <= V3ProducibilityOrientationSearch.MAX_GRAPH_WORK) {
+                // Whole-batch rounding matters most when one target batch suffices. Reject
+                // only this withdrawal, keeping the incumbent and subsequent cost probes.
+                if (supplied == null && best != null && size <= V3MaterialSearch.MAX_GRAPH_WORK
+                        && size <= shared.remaining / 2 && singleBatchTarget() && shared.tryConsume(size)) {
+                    var bounds = V3SupplyBounds.compile(reduced, local.ensurePrimaryInputIndex(), amount);
+                    if (bounds != null && bounds.impossible(Map.of()))
+                        return new CraftPlan<>(false, false, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, false);
+                }
                 int available = Math.max(0, shared.remaining - reserve);
                 int allowance = Math.min(16_384, available / 2);
                 if (allowance > 0) {

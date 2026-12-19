@@ -1884,6 +1884,10 @@ final class FeasibleConsumptionOptimizer {
                 exhausted = true;
                 return false;
             }
+            if (!candidate.supported()) {
+                if (TRACE) traceProbes.add("declined");
+                return false;
+            }
             for (var entry : candidate.usedStock().entrySet())
                 if (entry.getValue() < 0 || entry.getValue() > candidateGraph.stock(entry.getKey())) {
                     if (TRACE) traceProbes.add("invalid-stock/" + candidateSummary(candidate));
