@@ -22,17 +22,10 @@ public final class V3BigTemplate {
                 || !V3LargeFrontier.admits(graph, target, 1)) return Optional.empty();
         int limit = Math.min(CraftPlannerV2.bigTemplateSearchBudget(), CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
         var budget = new CraftPlannerV3.Budget(Math.min(262_144, limit));
-        // Limit speculative route selection. Once it has a replayed witness, exact verification
-        // uses the remaining work counter and the caller's deadline.
-        long slice = PlanningCancellation.remainingNanos(4_000_000_000L) / 4;
-        if (slice < 1_000_000L) return Optional.empty();
-        CraftPlan<K> plan;
-        try (var ignored = PlanningCancellation.limitOptionalWork(slice)) {
-            plan = search(graph, target, amount, stock, budget);
-        } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
-            PlanningCancellation.check();
-            return Optional.empty();
-        }
+        // The bounded frontier is the first solver for a large closure. Interrupting its
+        // replay on a private timer forces a much larger full-closure diagnostic on cold JVMs.
+        PlanningCancellation.check();
+        var plan = search(graph, target, amount, stock, budget);
         return plan == null ? Optional.empty() : certify.apply(plan, budget::spend);
     }
 

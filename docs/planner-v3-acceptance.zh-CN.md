@@ -1,5 +1,55 @@
 # V3 分层验收记录
 
+## 从 089e261 开始的本地复测
+
+使用 JDK 21、i7-13650HX 和[冻结语料及门禁](planner-complex-workloads.zh-CN.md)。以下各轮按同一方法筛查。默认 / 放宽分别为 65,536 / 262,144 和 2,000,000 / 2,000,000，显式覆盖 S4。每档 630 普通 + 6 大数，0 预热、1 次采样。并行结果用于正确性和定位，差异集另用单 worker 复核。普通单由 `--planner` 选择，大数和微测由实验属性选择。
+
+```powershell
+# 复用套件指南中的 $plannerBenchArgs、$limits 和 $expanded。每版使用新输出目录。
+$env:JAVA_HOME='C:/JAVA/jdk-21'
+$env:PATH="$env:JAVA_HOME/bin;$env:PATH"
+$env:PYTHONUTF8='1'
+$env:JAVA_TOOL_OPTIONS=$null
+./gradlew.bat test
+$run='build/check-r1'
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile smoke --jobs 4 --output "$run/smoke"
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @limits --output "$run/d"
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @expanded --output "$run/e"
+python scripts/planner-v3/verify_independence.py "$run/d" --jobs 4
+# 对照 V2 时清空 JAVA_TOOL_OPTIONS 并改用 --planner v2。串行复核可重复传 --dataset。
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 1 @expanded --dataset industrial-pack-s1-seed20261108 --output "$run/serial-s1"
+```
+
+### 第一轮 · 大数模板和种子回程
+
+固定单核的工业 S3 大数 JFR 中，338 个带规划栈的执行样本有 187 个进入整图诊断，119 个进入旧模板恢复。冷 JVM 的单位构造或回放越过私有 1 秒截止，丢弃已有进度。现在首选前沿与精确重计数共用原有 262,144 工作上限和调用方截止。回程补齐和调度按原始样板身份共用单次认证的物理弧，直接累加净变化，返还工具仍计入前缀需求。发布时从原始步骤独立重建物理弧和库存证明。
+
+下表为单核专项筛查，关闭 JFR，每版独立 JVM，0 预热、6 次测量。耗时中位数包含截止，分配取成功样本中位数。成功样本成本均为 81,910,100,114,643,193,644,841,142，429 种库存用量超过 long。
+
+| 工业 S3 大数 | 回放通过 | 超时 | 耗时 ms | 分配 MiB |
+|---|---:|---:|---:|---:|
+| 起点放宽 | 4/6 | 2 | 1,493 | 83.67 |
+| 本轮放宽 | 6/6 | 0 | 911 | 72.42 |
+| 本轮默认 | 6/6 | 0 | 797 | 72.44 |
+
+```powershell
+# 在每个版本的 full 输出上执行。切换 d / e 选择预算，JFR 定位另加 -XX:StartFlightRecording=filename=big.jfr,settings=profile。
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$dir="$run/e"
+$cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$dir/industrial-pack-s3-seed20261108/big-config.json" -Raw | ConvertFrom-Json
+$cfg.repeats=6
+$cfg.output_path=[IO.Path]::GetFullPath("$dir/big-six.jsonl")
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$dir/big-six.json" -Encoding utf8
+$flags=$cfg.jvm_arguments
+java @flags '-XX:ActiveProcessorCount=1' -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBigBench "$dir/big-six.json"
+```
+
+两档普通均解出 416，V2 为 203 / 298。共同可解降本 48 / 127，涨价 0 / 0。大数各 5 笔解出，1 笔列出 8 种缺料。串行复核默认 51、放宽 73 笔，分类与并行一致，补料或成本仍有 2 / 4 笔不同。Gradle 2,149 通过、5 跳过。按[准入报告](planner-v3-admission.zh-CN.md#复现)编译运行 TestAwrBench 和 LargeOrderOracle，7,168 个会话、11,464 次探测和 2,282 次补料均无漏解。封锁 V2 整单入口后 416 可行、214 缺料。大数首单的重复诊断已消除，下一轮检查缺料预览。
+
+## 早期验收
+
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。
 
 起点为 `f2fe3f6`，JDK 21.0.11，i7-13650HX。离线输入及工作量上限见[冻结清单与门禁](planner-complex-workloads.zh-CN.md)。本机 `recipes` 为 AWR v1。

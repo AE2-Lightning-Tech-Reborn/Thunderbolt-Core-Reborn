@@ -164,8 +164,7 @@ final class BigExecutionRecovery {
             counts.put(entry.getKey(), BigInteger.valueOf(entry.getValue()));
         }
         var supplied = suppliedStock(stock, target);
-        if (!closeSeeds(counts, graph, supplied, amount, spend)) return Optional.empty();
-        return BigExecutionProgram.certify(counts, supplied);
+        return certifyWithSeeds(counts, graph, supplied, amount, spend);
     }
 
     private static <K> Map<K, BigInteger> suppliedStock(Map<K, BigInteger> stock, K target) {
@@ -207,8 +206,7 @@ final class BigExecutionRecovery {
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
             Map<CraftPattern<K>, BigInteger> counts, IntPredicate spend) {
         var supplied = suppliedStock(stock, target);
-        if (!closeSeeds(counts, graph, supplied, ONE, spend)) return Optional.empty();
-        return BigExecutionProgram.certify(counts, supplied)
+        return certifyWithSeeds(counts, graph, supplied, ONE, spend)
                 .flatMap(program -> finish(program, target, amount, supplied));
     }
 
@@ -243,13 +241,16 @@ final class BigExecutionRecovery {
         return Optional.of(new BigCraftingPlanner.Result<>(program, Map.of(), true, diagnostic));
     }
 
-    private static <K> boolean closeSeeds(
+    private static <K> Optional<BigExecutionProgram<K>> certifyWithSeeds(
             Map<CraftPattern<K>, BigInteger> counts, CraftGraph<K> graph,
             Map<K, BigInteger> stock, BigInteger repetitions, IntPredicate spend) {
+        var arcs = new IdentityHashMap<CraftPattern<K>, BigExecutionProgram.Summary<K>>(counts.size());
         var delta = new LinkedHashMap<K, BigInteger>();
         counts.forEach((pattern, times) -> {
             PlanningCancellation.check();
-            BigExecutionProgram.arcs(pattern).delta().forEach((key, value) ->
+            var physical = BigExecutionProgram.arcs(pattern);
+            arcs.put(pattern, physical);
+            physical.delta().forEach((key, value) ->
                     delta.merge(key, value.multiply(times), BigInteger::add));
         });
         for (var deficit : new ArrayList<>(delta.entrySet())) {
@@ -272,7 +273,7 @@ final class BigExecutionRecovery {
                     break;
                 }
                 for (var pattern : graph.patternsFor(key)) {
-                    if (!spend.test(1)) return false;
+                    if (!spend.test(1)) return Optional.empty();
                     PlanningCancellation.check();
                     if (pattern.inputs().size() != 1 || !pattern.byproducts().isEmpty()) continue;
                     var input = pattern.inputs().getFirst();
@@ -296,6 +297,6 @@ final class BigExecutionRecovery {
             delta.merge(source, demand.negate(), BigInteger::add);
             delta.merge(deficit.getKey(), demand, BigInteger::add);
         }
-        return true;
+        return BigExecutionProgram.certify(counts, stock, arcs);
     }
 }
