@@ -245,6 +245,16 @@ final class CraftPlannerV3 {
                 }
             }
             boolean ordinary = ordinary();
+            if (ordinary && session.requested == 0 && graph.hasByproducts()
+                    && work > V3MaterialSearch.MAX_GRAPH_WORK && graph.hasSameOrdinaryStock(Map.of())
+                    && noInitialProducer()) {
+                path = Path.CAPACITY;
+                attempts.add(path);
+                status = Status.PROVEN_INFEASIBLE;
+                allocate();
+                if (best == null) finishPreview(true);
+                return finish();
+            }
             CraftPlan<K> pricedAlternative = null;
             if (ordinary && !graph.hasByproducts() && graph.hasTagConversions()
                     && work > V3MaterialSearch.MAX_GRAPH_WORK && shared.remaining >= work / 2) {
@@ -355,6 +365,19 @@ final class CraftPlannerV3 {
                 recoverExactQuantity();
             }
             return finish();
+        }
+
+        // On empty stock the first firing must be input-free. Check the entire admitted
+        // closure, including every alternative, before skipping joint route selection.
+        private boolean noInitialProducer() {
+            int count = cache.scannedPatterns();
+            if (count > shared.remaining / 2 || !shared.tryConsume(count)) return false;
+            var index = cache.ensurePrimaryInputIndex();
+            for (int p = 0; p < index.patternCount; p++) {
+                if ((p & 1023) == 0) PlanningCancellation.check();
+                if (index.inputStarts[p] == index.inputStarts[p + 1]) return false;
+            }
+            return true;
         }
 
         private void tryProducibilityOrder() {

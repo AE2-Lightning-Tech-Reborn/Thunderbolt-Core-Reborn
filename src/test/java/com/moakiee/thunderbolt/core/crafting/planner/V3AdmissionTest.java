@@ -8,6 +8,22 @@ import org.junit.jupiter.api.Test;
 
 class V3AdmissionTest {
     @Test
+    void emptyStockProofChecksTheLastInputFreeAlternative() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("target", 1, List.of(CraftInput.of("part", 1)), List.of(CraftOutput.of("scrap", 1)));
+        var blocked = new CraftPattern<>("part", 1, List.of(CraftInput.of("raw", 1)), null);
+        for (int i = 0; i <= V3MaterialSearch.MAX_GRAPH_WORK / 2; i++) graph.pattern(blocked);
+        var shortage = CraftPlannerV3.solve(graph.build(), "target", 1);
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, shortage.status());
+        assertFalse(shortage.planning().plan().missing().isEmpty());
+
+        var supplied = graph.pattern("part", 1, List.of()).build();
+        var ready = CraftPlannerV3.solve(supplied, "target", 1);
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, ready.status());
+        assertNotNull(CraftPlannerV3.replay(supplied, ready.planning().plan().firings(), "target", 1));
+    }
+
+    @Test
     void aProvenShortageCanUseOneRawMaterialForBothBranches() {
         var graph = CraftGraph.<String>builder()
                 .pattern("target", 1, List.of(CraftInput.of("part", 1), CraftInput.of("iron", 1)))

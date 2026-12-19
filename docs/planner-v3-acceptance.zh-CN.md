@@ -48,6 +48,34 @@ java @flags '-XX:ActiveProcessorCount=1' -cp $cp com.moakiee.thunderbolt.core.cr
 
 两档普通均解出 416，V2 为 203 / 298。共同可解降本 48 / 127，涨价 0 / 0。大数各 5 笔解出，1 笔列出 8 种缺料。串行复核默认 51、放宽 73 笔，分类与并行一致，补料或成本仍有 2 / 4 笔不同。Gradle 2,149 通过、5 跳过。按[准入报告](planner-v3-admission.zh-CN.md#复现)编译运行 TestAwrBench 和 LargeOrderOracle，7,168 个会话、11,464 次探测和 2,282 次补料均无漏解。封锁 V2 整单入口后 416 可行、214 缺料。大数首单的重复诊断已消除，下一轮检查缺料预览。
 
+### 第二轮 · 空库存证明和补料分区复用
+
+按[组件探针](../scripts/planner-v3/README.md#component-screen-and-independence-check)对五个 recipes-* 的 config.json 增加 `-Dbench.budgets=262144`。8 个组件单独回放并集 114/240，PRICED 命中 112、独有 42、最低或并列最低 109。FIXED 在计价失败后补回 2 单，保留这条路径。星门 JFR 的 121 个规划栈样本有 29 个进入 LowWidthPartition.analyze。空库存时，只要完整普通输入闭包的每条配方都需要正量输入，就没有可执行的第一步。大联合图据此跳过找可行向量的阶段，继续固定分配和补料细化。任何零输入路线都使该证明退出。仅增加原料叶、无自返种子、含有效副产物的探测可复用静态分区，按当次库存和批次重算外部供需。普通模板含库存相关上界，仍需重建。
+
+星门全部 48 单，放宽档、固定单核，独立 JVM 各 0 预热、3 次计时。下表汇总其中 10 笔大型空库存单，按请求取中位数再求和。整组 144 次均为 60 次可行、84 次缺料，48 单分配合计从 525.09 降至 474.90 MiB。补料细化受 100 ms 截止影响。
+
+| 实现 | 耗时 ms | 分配 MiB | 工作量 | 30 次中的补料改进次数 |
+|---|---:|---:|---:|---:|
+| fbc11f5 | 2,535.57 | 218.82 | 1,727,167 | 6 |
+| 加入空库存证明 | 2,235.75 | 204.24 | 1,566,202 | 7 |
+| 再复用分区 | 2,034.34 | 178.72 | 1,526,729 | 8 |
+
+```powershell
+# 各版复用上文的 $run/e，显式覆盖 JVM 可见处理器数和请求并发。
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$cp=(Get-Content "$run/e/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$run/e/recipes-wormgate/config.json" -Raw | ConvertFrom-Json
+$cfg.request_workers=1
+$cfg.repeats=3
+$cfg.output_path=[IO.Path]::GetFullPath("$run/wg.jsonl")
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$run/wg.json" -Encoding utf8
+$flags=$cfg.jvm_arguments
+java @flags '-XX:ActiveProcessorCount=1' -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBench "$run/wg.json"
+python scripts/planner-v3/run_oracles.py --java-home C:/JAVA/jdk-21 --jvm-arg=-Doracle.failOnMiss=true
+```
+
+两档 full 的分类和共同可解成本计数与第一轮一致。串行复核 51 / 57 笔，2 / 3 笔补料差异，分类与成本一致。[补料复算](../scripts/planner-v3/README.md#replenishment-check)用 4 个 worker，默认 182+32+32、放宽 175+39+39 次全部通过原向量回放和新会话复算。Gradle、独立性、TestAwrBench、执行 1,284、标签 1,792、联合组件 15,600、装配数量 400、大图 7,168 个会话通过。按[独立数量校验](../scripts/planner-v3/quantity-oracle.md)的两个区间生成 5,312 张图，report 加 --strict，71,448 次探测全部选到 Z3 上界，未核实证明为零。下一轮转向工业图计价的整图缓冲区。
+
 ## 早期验收
 
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。
