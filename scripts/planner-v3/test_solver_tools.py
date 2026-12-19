@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 def module(name):
@@ -21,6 +22,8 @@ def module(name):
 
 profile = module("solver_profile")
 screen = module("screen")
+independence = module("verify_independence")
+oracles = module("run_oracles")
 
 
 class SolverToolsTest(unittest.TestCase):
@@ -28,6 +31,49 @@ class SolverToolsTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
+
+    def test_oracle_launch_preserves_limits_and_arguments(self):
+        for suite, args in (("execution", ["IDENTITY"]), ("tag", ["WIDE"]), ("quantity", ["emit", "0", "8"])):
+            with self.subTest(suite=suite), patch("subprocess.run") as launch:
+                launch.return_value.stdout = b"output"
+                flags = ["-Doracle.failOnMiss=true"]
+                self.assertEqual(oracles.launch("java", {}, "cp", suite, flags, args), b"output")
+                command = launch.call_args.args[0]
+                self.assertEqual(command[-len(args):], args)
+                self.assertIn(flags[0], command)
+                self.assertIn("-Xmx512m", command)
+                self.assertEqual("-XX:ActiveProcessorCount=1" in command, suite == "quantity")
+                self.assertTrue(launch.call_args.kwargs["check"])
+
+    def test_independence_keeps_guard_and_rejects_wrong_request_or_failed_replay(self):
+        (self.root / "classpath.txt").write_text("cp")
+        folder = self.root / "graph"
+        folder.mkdir()
+        config = {"config": "tb-v3", "jvm_arguments": ["-Xmx6g"], "query_selection": ["s/1/2"]}
+        (folder / "config.json").write_text(json.dumps(config))
+        row = {"stock": "s", "target": 1, "amount": 2, "status": "ok", "feasible": True, "v3_path": "DAG",
+               "replay": "pass", "stock_within_inventory": True, "balance_ok": True, "cost_consistent": True}
+
+        def launch(command, check):
+            self.assertTrue(check)
+            if command[0] == "javac":
+                self.assertEqual(Path(command[-1]).read_text(encoding="utf-8").count("unexpected V2 entry:"), 8)
+                return
+            self.assertIn("-Dreject.v2=true", command)
+            self.assertIn("-Xmx6g", command)
+            self.assertEqual(command[-3:-1], ["--workers", "4"])
+            command[-1].with_suffix(".jsonl").write_text(json.dumps({"query_count_per_pass": 1}) + "\n" + json.dumps(row))
+
+        with patch("subprocess.run", side_effect=launch), contextlib.redirect_stdout(io.StringIO()):
+            independence.verify(self.root, 4)
+            row["replay"] = "invalid_plan"
+            with self.assertRaises(AssertionError):
+                independence.verify(self.root, 4)
+            row.update(replay="pass", target=2)
+            with self.assertRaisesRegex(AssertionError, "unexpected request"):
+                independence.verify(self.root, 4)
+        with self.assertRaises(ValueError):
+            independence.verify(self.root, 0)
 
     def write(self, rows):
         path = self.root / "observations.csv"

@@ -32,6 +32,24 @@ Each pair runs V2 and V3 against the same immutable graph. The order alternates 
 
 Any invalid feasible result or false proof raises an error. Validation checks original pattern identities, positive counts, actual stock, gross demand, primary batch support and exact material balances. These suffice on the generated acyclic graphs without secondary outputs. V2's NO_PLAN describes a failed attempt. V3 reports its own proof or uncertainty. A miss means no plan on a known feasible request. Execution costs compare only requests solved by both engines. The JUnit `V3OracleTest` separately enumerates reachable inventories and executes returned plans one firing at a time.
 
+## Cached execution, tag and quantity checks
+
+Set `JAVA_HOME` to JDK 21 or pass `--java-home`. The first invocation resolves the Gradle dependency classpath and compiles the project and three oracle classes into separate layers under `build/planner-stress-cache`. Later invocations reuse those layers and always execute the requested checks. The default command runs ExecutionOracle and TagOracle in independent JVMs and prints their results in that order. Each tag graph keeps its complete probe sequence in one session.
+
+```sh
+python3 -B scripts/planner-v3/run_oracles.py
+python3 -B scripts/planner-v3/run_oracles.py --jvm-arg=-Doracle.failOnMiss=true tag WIDE
+python3 -B scripts/planner-v3/run_oracles.py --jvm-arg=-Doracle.case=1 execution IDENTITY
+
+# Use new output paths. The quantity reference step requires the Z3 Python bindings.
+python3 -B scripts/planner-v3/run_oracles.py --output graphs.g quantity emit 0 8
+python3 -B scripts/planner-v3/verify_quantities.py solve graphs.g --strict > bounds.tsv
+python3 -B scripts/planner-v3/run_oracles.py --output orders.tsv quantity check bounds.tsv
+python3 -B scripts/planner-v3/verify_quantities.py report graphs.g bounds.tsv orders.tsv --strict
+```
+
+See [execution](execution-oracle.md), [tag allocation](tag-oracle.md) and [quantity checks](quantity-oracle.md) for seed ranges, case selection and verdicts. The quantity JVM uses one visible processor. Use `--output` for data files so Gradle console output stays separate.
+
 ## Component screen and independence check
 
 Use a completed ordinary V3 output directory from the [stress runner](../planner-stress/README.md) and its original cached classes and normalized data. For example, with the expanded full profile in `build/v3-bench/chosen-b` run the following from this checkout.
@@ -45,12 +63,12 @@ java -Xmx5g -Xss16m -XX:ActiveProcessorCount=2 -Dthunderbolt.maxReachablePlannin
   -cp "$classes:$cpref" com.moakiee.thunderbolt.core.crafting.planner.ComponentProbe \
   "$run"/*/config.json >"$classes/components.csv"
 python3 -B scripts/planner-v3/screen.py "$classes/components.csv"
-python3 -B scripts/planner-v3/verify_independence.py "$run"
+python3 -B scripts/planner-v3/verify_independence.py "$run" --jobs 6
 ```
 
 Each method starts with the same original graph and inventory. Each optional attempt has a cooperative 500 ms cap and up to one million search units. A successful result must replay against the physical recipes. The optional JVM argument `-Dbench.methods='PRICED|JOINT'` limits the screen to matching components. The summed hit counts overlap. A unique hit is one executable answer where every other measured method failed to produce one. The cheapest column includes ties. The screen measures candidate coverage. Methods build different indexes, and cold starts and time cutoffs affect the timings.
 
-The independence check recompiles just the V2 class into a temporary directory with assertions at all eight whole-order overloads. It places that directory first on the classpath, preserves the run's graph and search limits, and replays the ordinary configs once with one worker. Run this against the source revision that produced the cached classes. The shared exact big-order engine is outside this check.
+The independence check recompiles just the V2 class into a temporary directory with assertions at all eight whole-order overloads. It places that directory first on the classpath, preserves the original JVM arguments, graph and search limits, and replays the ordinary configs once. The default is one worker. `--jobs N` uses the shared AwrBench pool for parallel correctness checks. The script checks the request count and selected order and requires every feasible plan to pass physical replay, inventory, balance and cost checks. Run this against the source revision that produced the cached classes.
 
 ## Replenishment check
 
@@ -68,10 +86,12 @@ groups = collections.defaultdict(list)
 for config in sorted(Path(sys.argv[1]).glob("*/config.json")):
     groups[tuple(json.loads(config.read_text())["jvm_arguments"])].append(config)
 for flags, configs in groups.items():
-    subprocess.run(["java", *flags, "-cp", sys.argv[2],
+    subprocess.run(["java", *flags, "-Dreplenishment.workers=4", "-cp", sys.argv[2],
                     "com.moakiee.thunderbolt.core.crafting.planner.ReplenishmentProbe", *configs], check=True)
 PY
 ```
+
+The default is one worker. `-Dreplenishment.workers=4` checks four independent requests at a time within one graph. Each worker runs all supply choices for its request. CSV output follows the original request order and the next dataset loads after all checks finish.
 
 Each output row contains the request ID, supply choice, original physical replay result and fresh V3 status. A direct supply adds the missing quantity to existing inventory. For a tag the probe chooses the first or last real member in normalized recipe order, excluding the goal, adds that member and includes its conversion in the original vector. Choices can coincide. A missing suggestion that would supply the goal itself or has no physical member is marked `unavailable`.
 
