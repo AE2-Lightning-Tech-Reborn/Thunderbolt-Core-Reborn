@@ -130,6 +130,16 @@ $expanded = @('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=2000000',
 python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @limits --output build/planner-compare/full-default
 python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @expanded --output build/planner-compare/full-expanded
 
+# 严格逐笔核对。放宽档使用 @expanded 和对应的两个结果目录。
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 1 @limits --output build/planner-compare/serial-default
+python scripts/planner-stress/verify_serial.py build/planner-compare/serial-default build/planner-compare/full-default
+
+# 只迭代普通 V3 时，冻结一次 V2，后续每轮指定新的 V3 输出目录。
+python scripts/planner-stress/run.py @plannerBenchArgs --profile optimization --planner v2 --skip-big `
+    --freeze-v2 --output build/planner-compare/fixed-v2
+python scripts/planner-stress/run.py @plannerBenchArgs --profile optimization --planner v3 --skip-big `
+    --reuse-v2 build/planner-compare/fixed-v2/summary.json --output build/planner-compare/iteration-1
+
 # 日常普通单交错对照。去掉 --skip-big 即可同时检查共用的大数规划器。
 python scripts/planner-stress/run.py @plannerBenchArgs --profile extended --interleave --skip-big --output build/planner-compare/hot
 python scripts/planner-stress/run.py --project build/planner-compare/hot/v3/summary.json `
@@ -155,10 +165,12 @@ python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-2
 ```
 
 - **正确性**。用 `--jobs 4` 让普通单共享请求线程池，按冻结顺序写出每轮结果。相同 JVM 参数的数据集共用进程，配方数达到 10 万的图独占加载和请求执行窗口，S4 单独使用 6 GiB 堆。每笔请求独立创建会话、绑定截止时间、计量线程分配并校验回放。成本或缺料预览有变化时，用相同预算加 `--jobs 1 --dataset <名称>` 复查。可选降本阶段也受墙钟限制。
+- **逐笔核对**。`verify_serial.py` 读取同一规划器的两份单轮 `full` 结果，核对输入、源码、夹具、预算、请求顺序、分类及普通和大数 JSONL。只排除计时、分配量、诊断计数和尝试轨迹，保留求解路径、执行向量、库存、缺料、成本、认证、回放和程序分块。发现差异时列出请求及字段，返回非零退出码。
+- **固定 V2 基线**。保留同一目录下的 `summary.json` 和成功冻结后生成的 `v2-baseline.json`。复用前校验汇总摘要、请求顺序、图与库存指纹、元数据、校验器、夹具、依赖、JDK、JVM 设置和源码。仅普通单时，源码边界覆盖 Gradle 配置及主 Java 源码中除 `planner/CraftPlannerV3.java` 和 `planner/V3*.java` 以外的文件。带大数时，`BigCraftingPlanner` 会调用 `V3BigTemplate`，因此校验完整源码树。基线出现超时、无效结果或未认证大数时需重新冻结。日常对照在 `comparison.md` 和 `acceptance.json` 标注复用，最高为 `REVIEW`，终版按独立 JVM A/B/B/A 重测。
 - **日常对照**。`--interleave` 在同一 JVM 内加载一次图，每轮每笔各跑一次 V2、V3。相邻请求和同一请求的相邻轮次交换先后，至少预热一轮。`v2/`、`v3/` 各有独立 JSONL 和汇总，`pair_position` 记录顺序，根目录保存对比。大数控制单每轮只执行一次，双方引用同一组回放结果。`--skip-big` 默认关闭，显式开启会在汇总和对比中标明缺少大数覆盖。并行、共享 JVM 和跳过大数的运行均保留正确性门禁，最高结论为 `REVIEW`。
 - **离线切片**。`--project` 读取完整 `extended` 的 `summary.json`，按冻结清单重新选择库存、请求、Tier 和场景，重算分层、图族、V3 路径与状态。输出目录下的 `player/`、`optimization/`、`extended/` 各含 `summary.json` 和 `summary.md`。加 `--compare` 后各自生成 `comparison.json`、`comparison.md`、`acceptance.json`。双方必须具有相同输入、计时设置和覆盖范围。切片保留原测量的预热顺序与样本统计，`projected_from` 标明来源。`smoke` 的六笔 S1 结构单须独立运行。
 - **正式计时**。保留每个数据集独立的 JVM、完整大数单和 A/B/B/A 顺序。两份配对报告分别检查各轮门禁，跨轮统计应逐请求合并原始测量样本后取中位数，再按 Tier 求和。单档复核可以直接使用 `--profile player` 或 `--profile optimization` 和同档 `--compare`。
-- **微测**。`--quick` 保留全部 74 个场景、默认两轮独立 JVM、每轮 15 批统计。每个场景预热至少 500 ms，核心和游戏端分别至少 10、12 批，单批上限分别为 5,000、1,000 次操作。标准模式额外丢弃 10、12 批并使用原批量。快速样本只能与快速样本比较，正式门禁使用标准模式。
+- **微测**。`--quick` 默认每套一个独立 JVM，两套并发，仍测量 74 个场景，每场景 15 批。核心和游戏端预热均至少 500 ms，分别至少 10、12 批，单批上限分别为 5,000、1,000 次操作。可用 `--runs 2` 增加独立重复。快速结果只与同版快速采样协议比较，最高为 `REVIEW`。标准模式串行运行两套，每套默认两轮，使用原批量，预热后分别额外丢弃 10、12 批，统计后续 15 批。
 
 ### 3. 资源额度与准备缓存
 
@@ -166,6 +178,74 @@ python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-2
 - 超 `long` 执行恢复的模板搜索单独使用 `thunderbolt.maxBigTemplateSearchWork`，默认及上限为 `20,000,000`。[大数执行恢复与验证](big-order-recovery.zh-CN.md)
 - 准备缓存位于 `build/planner-stress-cache/`：每轮校验输入、见证和规范化文件内容的 SHA-256。验证逻辑独立于调度与报告。外部依赖类路径、主源码及微测和 AWR 夹具分层缓存，夹具随主源码、依赖或 JDK 变化重新编译。
 - 每个规划器实测后输出 `summary.json` / `.md`（含 Tier 与 Family 汇总）、`performance/performance.json` / `.md`。运行根目录的 `timing.json` 记录准备、类路径、普通单、大数单和报告耗时。传入 `--compare` 时额外输出 `comparison.json` / `.md` 与分层验收报告 `acceptance.json`。
+
+### 4. 第二轮实测
+
+Windows、Core i7-13650HX（20 个逻辑处理器）、16 GiB 内存、Temurin 21.0.11。计时从进程启动到退出，分段取自 `timing.json`。除注明的编译和预热外，使用已命中的依赖、主源码与输入缓存。各组按顺序运行。
+
+#### 快速微测
+
+原始全量 `--quick` 墙钟 175.80 秒，两轮核心合计 35.38 秒、游戏端合计 139.90 秒。按原始 JSONL 的 `ns × operations` 还原测量时间合计 17.40 秒，预热时间下限为 74 秒。两套均使用 `-Xms3g -Xmx3g -Xbatch -XX:ActiveProcessorCount=1`。
+
+将新旧进程限制在逻辑处理器 2、4，逐场景取每个 JVM 的 15 批中位数。跨 JVM 变异系数为两次中位数的样本标准差除以均值，批内波动按每轮 15 批的中位绝对偏差除以中位数计算。下表报告各场景的中位值。
+
+| 方案 | 全部 74 项墙钟 s | 跨 JVM 变异系数 | 批内相对偏差 |
+| --- | ---: | ---: | ---: |
+| 原版两轮串行 | 165.97，含夹具编译 5.46 | 1.90% | 1.38% |
+| 200 ms、至少 6 批，两套并发 | 58.62、57.65 | 9.21% | 7.78% |
+| 保留 500 ms 和原预热批数，两套并发 | 58.34、64.67 | 5.42% | 1.72% |
+
+保留最后一组。两次单轮的平均墙钟为 61.51 秒，与旧版的场景耗时 Spearman 秩相关系数为 0.970，74 项中有 70 项的分配量中位数偏差在 256 B 内。两套 JVM 同时运行时进程工作集合计峰值约 1.86 GiB，串行时约 1.04 GiB。快速档适合定位明显变化，3% 时间门禁使用标准模式复核。
+
+#### 全量回放与并发度
+
+放宽档使用两个 2,000,000 的预算和 10 秒截止时间。进程树 CPU 秒数除以墙钟得到平均占用逻辑核数。工作集峰值取各 JVM 的 Windows PeakWorkingSet 最大值，GC 暂停取 GC 日志最大值。
+
+| jobs | 墙钟 s | 普通单 s | 大数 s | 平均核数 | 峰值 MiB | 最长 GC 暂停 ms | 对串行有差异的请求数 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 83.28 | 73.51 | 7.05 | 5.11 | 2,310 | 101 | 10 |
+| 6 | 83.42 | 71.72 | 8.96 | 7.11 | 2,420 | 72 | 12 |
+| 8 | 76.69 | 63.52 | 10.18 | 8.24 | 3,712 | 117 | 15 |
+| 10 | 71.51 | 56.47 | 11.50 | 9.22 | 3,297 | 71 | 11 |
+
+原版 `full` 默认档、放宽档的 49 个普通 JVM 和 3 个大数 JVM 串行运行分别耗时 68.07、271.27 秒。两档各核对 630+6 笔。默认档原版 4 worker 有 5 笔缺料预览差异及 1 笔大数程序分块差异，S3 大数单在串行和并行均为 `unverified`。放宽档原版 4 worker 有 7 笔缺料预览和 3 笔可行方案差异。例如工业 S1 的 `frontier/1030/4096` 在串行和并行分别完成 32、10 次降本探测，执行成本分别为 1,493,511、1,790,697。补料细化受 100 ms 墙钟限制，降本探测还有 500 ms 停滞限制。逐笔验收以原始结果为准。
+
+放宽档 4 worker 的 S2、S3、S4 加载分别占 0.21、0.51、0.83 秒。大数已合并为一个 JVM，S3 一单求解占 5.76 秒，其余五单合计约 0.1 秒。10 worker 时该单用时 9.97 秒。保留大图排空窗口、S4 独立 6 GiB JVM 和大数串行执行。
+
+沿用原调度的最终 4 worker 复测，默认档墙钟 24.07 → 21.27 秒，放宽档 83.28 → 104.84 秒。与本轮串行基线逐笔核对，两档分类、回放状态和大数认证状态一致。默认档有 5 笔缺料和 1 笔程序分块差异，放宽档有 8 笔缺料、4 笔可行方案成本和 1 笔程序分块差异，严格等价检查未通过。上述时间反映同一调度的运行波动。
+
+#### JUnit 长尾
+
+`gradlew test --rerun` 原版 4、6、8 fork 的墙钟分别为 51.84、46.86、48.03 秒。下表按各自测试报告列出最慢 10 类，单位为秒。
+
+| 顺位 | 4 fork | 6 fork | 8 fork |
+| ---: | --- | --- | --- |
+| 1 | CpSatPetriRefinementTest 28.31 | CpSatPetriRefinementTest 29.29 | CpSatPetriRefinementTest 28.57 |
+| 2 | CraftPlannerV2Test 14.68 | CraftPlannerV2Test 14.85 | CraftPlannerV2Test 15.98 |
+| 3 | IndexedCellConservationStressTest 11.04 | IndexedCellConservationStressTest 8.57 | IndexedCellConservationStressTest 12.03 |
+| 4 | UnitMaterialFlowTest 7.39 | MaterialDagSupplyTest 7.67 | ThunderboltCraftingPlanSummaryTest 8.11 |
+| 5 | ThunderboltCraftingPlanSummaryTest 6.19 | ThunderboltCraftingPlanSummaryTest 6.98 | PlannedInputDispatchTest 7.75 |
+| 6 | MaterialDagSupplyTest 4.61 | UnitMaterialFlowTest 6.56 | UnitMaterialFlowTest 7.37 |
+| 7 | CommonInputFlowTest 3.29 | CommonInputFlowTest 4.07 | CpSatSparseDagTest 5.48 |
+| 8 | WideOrdinaryAllocationTest 2.69 | CpSatSparseDagTest 3.07 | CommonInputFlowTest 4.55 |
+| 9 | ReplenishmentContractTest 1.90 | WideOrdinaryAllocationTest 2.50 | MaterialDagSupplyTest 4.15 |
+| 10 | MaterialDagReplayCancellationTest 1.76 | MaterialDagReplayTest 2.30 | WideOrdinaryAllocationTest 3.08 |
+
+Petri 小网测试按同一随机序列生成 50 个样本，每个样本独立执行原请求和补料请求，再分别进行穷举回放。工作线程上限为每个 fork 可见处理器数与 4 中的较小值。4 fork 热缓存复测整套 46.01 秒，测试类 9.62 秒。保留原 fork 默认值。计时组均跳过 5 项可选契约，另用 ExtendedAE Plus 1.6.4.1、NeoEcoAE 21.2.17 和 Useless Mod 2.4.6.3 补齐后，2,154 项全部通过，墙钟 52.42 秒。
+
+#### 日常对照与独立校验
+
+| 任务 | 原墙钟 s | 新墙钟 s | 本次输入和核对结果 |
+| --- | ---: | ---: | --- |
+| `optimization --skip-big` | 105.96 | 60.93 | 26 笔，预热 1 轮、测量 3 轮。原 V2 55.73 秒、V3 50.23 秒。首次另付冻结 V2 的 55.83 秒，复用时含校验和对比，结论 `REVIEW` |
+| 独立性校验 | 213.67 | 91.76 | 放宽档 630 笔，1 → 6 worker，8 个 V2 入口受阻，416 笔可行、214 笔缺料 |
+| 补料探测 | 92.48 | 31.48 | 同一放宽档串行结果，1 → 4 worker，253 行 CSV 完全一致，表中只计运行，双方单独编译约 1.96 秒 |
+| ExecutionOracle | 20.18 | 3.17 | 1,284 笔，旧命令含 17.39 秒编译 |
+| TagOracle | 12.01 | 4.65 | 1,792 笔，旧命令含 7.46 秒编译 |
+| 上述两套一起运行 | 32.19 | 5.85 | 两套独立 JVM 并行，输出逐字节一致。主源码已缓存、首次编译三套夹具时合计 8.10 秒 |
+| QuantityOracle | 7.65 | 2.64 | `emit 0 8` 和 `check` 共 32 笔，旧命令含 6.06 秒编译。两次图文件及 Z3 报告相同，工作计数和轨迹有差异。独立求界约 2 秒另计 |
+
+[独立校验命令与采样范围](../scripts/planner-v3/README.md)
 
 ## 分类判定与分层验收口径
 
@@ -195,6 +275,7 @@ python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-2
 | `scripts/planner-stress/generate.py` | 6 类结构化压力图、AWR v3、见证、势能证明与精确 DP |
 | `scripts/planner-stress/modpack.py` | S1–S4 工业整合包共享配方库、见证与能源不足证明 |
 | `scripts/planner-stress/run.py` | 多档联合运行、指纹校验、缓存复用、统计、`--compare` 与 P0/P1/P2 分层验收门禁 |
+| `scripts/planner-stress/verify_serial.py` | 对照单轮串行与并行全量 JSONL，列出差异请求和字段 |
 | `scripts/planner-stress/run_micro.py` | `CommonOrdersBench` 与 `GamePlanConversionBench` 统一运行与分层对比门禁 |
 | `scripts/planner-stress/performance.py` | 规模增长、慢查询、线程分配排行与阶段计时报告 |
 | `scripts/planner-stress/profiles.py` | 档位定义、v2 分层冻结清单加载、Tier 推断与准备缓存逻辑 |
