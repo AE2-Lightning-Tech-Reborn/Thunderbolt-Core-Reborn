@@ -349,7 +349,8 @@ def run_label(config):
     else:
         mode = "Independent JVMs"
     big = "skipped (--skip-big), partial coverage" if config.get("skip_big") else "included per selection"
-    return f"{mode}. Big requests {big}."
+    daily = " Fixed V2 baseline for daily comparison (exploratory)." if config.get("fixed_v2") else ""
+    return f"{mode}. Big requests {big}.{daily}"
 
 
 def compare(baseline, current):
@@ -445,6 +446,8 @@ def compare(baseline, current):
             row["review_reasons"].append("interleaved-jvm-run")
         if current["configuration"].get("skip_big"):
             row["skip_big"] = True
+        if current["configuration"].get("fixed_v2"):
+            row["fixed_v2"] = True
     return result
 
 
@@ -454,6 +457,9 @@ def evaluate_acceptance(comparison, policy=None):
     hard_failures = []
     review_items = []
     tiers_report = {}
+    fixed = any(r.get("fixed_v2") for r in comparison.values())
+    if fixed:
+        review_items.append("Daily comparison reusing a fixed V2 baseline. Rerun independent JVM A/B/B/A for acceptance.")
     if any(r.get("skip_big") for r in comparison.values()):
         review_items.append("Big requests skipped (--skip-big), partial coverage")
 
@@ -544,13 +550,16 @@ def evaluate_acceptance(comparison, policy=None):
         verdict = "REVIEW"
     else:
         verdict = "PASS"
-    return {
+    report = {
         "verdict": verdict,
         "policy": policy,
         "tiers": tiers_report,
         "hard_failures": hard_failures,
         "review_items": review_items,
     }
+    if fixed:
+        report["mode"] = "reused-v2-baseline"
+    return report
 
 
 def comparison_markdown(comparison, acceptance=None):
@@ -561,6 +570,8 @@ def comparison_markdown(comparison, acceptance=None):
         title += f" ({ordinary['planner_before']} → {ordinary['planner_after']})"
         if "interleaved-jvm-run" in ordinary["review_reasons"]:
             title += " — exploratory interleaved JVM"
+    if acceptance.get("mode") == "reused-v2-baseline":
+        title += " — daily comparison reusing a fixed V2 baseline"
     lines = [
         title,
         "",
@@ -657,6 +668,8 @@ def collect_entries(suite_dirs, corpus_dir, synthetic_only, profile, datasets=()
 def write_comparison(out, baseline, current):
     comparison = compare(baseline, current)
     acceptance = evaluate_acceptance(comparison)
+    if acceptance.get("mode") == "reused-v2-baseline":
+        acceptance["baseline_sha256"] = profiles.digest_json(baseline)
     for name, data in (("comparison", comparison), ("acceptance", acceptance)):
         (out / f"{name}.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     (out / "comparison.md").write_text(comparison_markdown(comparison, acceptance), encoding="utf-8")
@@ -674,6 +687,57 @@ def check_outcomes(summary):
     for kind in ("queries", "big_queries"):
         if any(BAD_OUTCOMES & row["classification"].keys() for row in summary.get(kind, {}).values()):
             raise RuntimeError("invalid plans or engine errors; see summary.json and raw JSONL")
+
+
+def v2_source_digest(adapter, root, include_big):
+    # BigCraftingPlanner calls V3BigTemplate, so exact controls also depend on the V3 sources.
+    java = root / "src/main/java"
+    planner = java / "com/moakiee/thunderbolt/core/crafting/planner"
+    files = {}
+    for path in java.rglob("*.java"):
+        v3 = path.parent == planner and (path.name == "CraftPlannerV3.java" or path.name.startswith("V3"))
+        if v3 and not include_big:
+            continue
+        files[path.relative_to(root).as_posix()] = adapter.sha256(path)
+    for name in ("build.gradle", "gradle.properties", "settings.gradle"):
+        if (root / name).is_file():
+            files[name] = adapter.sha256(root / name)
+    return profiles.digest_json(files)
+
+
+def fixed_context(adapter, sources, cache, env, include_big):
+    cp, _ = adapter.external_classpath(cache, env)
+    dependencies = []
+    for path in map(Path, cp.split(os.pathsep)):
+        files = sorted(p for p in path.rglob("*") if p.is_file()) if path.is_dir() else [path]
+        dependencies.extend((str(p), adapter.sha256(p)) for p in files)
+    options = ("JAVA_HOME", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS")
+    return {"source_sha256": v2_source_digest(adapter, REPO, include_big),
+            "validators": sources["validators"], "dependencies_sha256": profiles.digest_json(dependencies),
+            "jvm_environment_sha256": profiles.digest_json([env.get(name) for name in options])}
+
+
+def validate_fixed_v2(summary, configuration, inputs):
+    if (summary.get("schema") != 2 or summary.get("planner") != "v2" or summary.get("projected_from")
+            or not configuration.get("fixed_v2") or summary.get("configuration") != configuration
+            or summary.get("inputs") != inputs or not summary.get("queries")):
+        raise ValueError("fixed V2 baseline source, inputs or settings differ; freeze a matching V2 run")
+    for kind in ("queries", "big_queries"):
+        for key, row in summary[kind].items():
+            counts = row["classification"]
+            if (row["samples"] != configuration["repeats"] or sum(counts.values()) != row["samples"]
+                    or counts.keys() & (BAD_OUTCOMES | {"timeout", "unverified"})):
+                raise ValueError(f"{key}: invalid or incomplete fixed V2 baseline")
+
+
+def read_fixed_v2(path, configuration, inputs):
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    stamp = path.with_name("v2-baseline.json")
+    expected = {"summary_sha256": profiles.digest_json(summary)}
+    if not stamp.is_file() or json.loads(stamp.read_text(encoding="utf-8")) != expected:
+        raise ValueError("missing or changed fixed V2 baseline; rerun with --freeze-v2")
+    validate_fixed_v2(summary, configuration, inputs)
+    return summary
 
 
 def run_configs(java, cp, env, flags, configs, main_class, shared, workers=1):
@@ -746,7 +810,12 @@ def project_summary(source, profile, out=None):
 def project_reports(path, baseline_path, out):
     started = time.perf_counter()
     source = read_extended(path)
-    baseline = read_extended(baseline_path) if baseline_path else None
+    baseline = None
+    if baseline_path:
+        if source["configuration"].get("fixed_v2"):
+            baseline = read_fixed_v2(baseline_path, source["configuration"], source["inputs"])
+        else:
+            baseline = read_extended(baseline_path)
     if baseline:
         compare(baseline, source)  # Check the full inputs before dropping any rows.
     out.mkdir(parents=True, exist_ok=False)
@@ -786,9 +855,17 @@ def main():
     parser.add_argument("--repeats", type=int, help="default: 3; smoke/full: 1")
     parser.add_argument("--time-limit", type=float, default=10)
     parser.add_argument("--jvm-arg", action="append", default=[], help="extra JVM argument, e.g. --jvm-arg=-Dthunderbolt.maxCraftSearchWork=2000000")
-    parser.add_argument("--compare", type=Path, help="prior summary.json from an identical run configuration")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--compare", type=Path, help="prior summary.json from an identical run configuration")
+    comparison.add_argument("--freeze-v2", action="store_true", help="save a checked V2 baseline for daily comparisons")
+    comparison.add_argument("--reuse-v2", type=Path, help="compare V3 against a frozen V2 summary.json (exploratory)")
     parser.add_argument("--project", type=Path, help="project an extended summary.json into all three timed profiles")
     args = parser.parse_args()
+    fixed = args.freeze_v2 or args.reuse_v2 is not None
+    if fixed and (args.list or args.interleave or args.project or args.single_jvm):
+        parser.error("fixed V2 comparisons require a live, non-interleaved run")
+    if (args.freeze_v2 and args.planner != "v2") or (args.reuse_v2 and args.planner != "v3"):
+        parser.error("use --planner v2 with --freeze-v2 and --planner v3 with --reuse-v2")
     if args.project:
         if (not args.output or args.list or args.interleave or args.skip_big or args.dataset or args.exclude_dataset
                 or args.single_jvm or args.jobs != 1 or args.warmup is not None or args.repeats is not None
@@ -884,6 +961,9 @@ def main():
     configuration["adapter_sha256"] = sources["adapter_python"]["sha256"]
     configuration["runner_sha256"] = sources["runner"]["sha256"]
     configuration["profiles_sha256"] = sources["validators"]["profiles.py"]
+    if fixed:
+        configuration["fixed_v2"] = fixed_context(adapter, sources, args.cache_dir.resolve(), env, total_big > 0)
+        configuration["fixed_v2"]["requests_sha256"] = profiles.digest_json([list(requests.items()), big_requests])
     configuration["dataset_jvm_args"] = {}
     for case, data_dir in entries:
         dataset = case["dataset"]
@@ -923,6 +1003,8 @@ def main():
         case["input_fingerprint"] = {"awr": manifest["awr"]["sha256"], "targets": manifest["targets"]["sha256"],
                                      "normalized": manifest["normalized"]["sha256"],
                                      "stocks": {name: entry["sha256"] for name, entry in manifest["stocks"].items()}}
+        if fixed:
+            case["input_fingerprint"]["meta"] = preparation["meta_sha256"]
         case["selected_queries"] = requests[dataset]
         case["queries"] = len(requests[dataset])
         case["selected_big_queries"] = big_requests[dataset]
@@ -1004,11 +1086,14 @@ def main():
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         configs.append(config_path)
         cases.append(case)
+    inputs = {c["dataset"]: c["input_fingerprint"] for c in cases}
+    if args.reuse_v2:
+        previous = read_fixed_v2(args.reuse_v2, configuration, inputs)
     if args.compare:
         previous = json.loads(args.compare.read_text(encoding="utf-8"))
         if previous.get("projected_from"):
             raise ValueError("project both extended runs together")
-        if previous["configuration"] != configuration or previous["inputs"] != {c["dataset"]: c["input_fingerprint"] for c in cases}:
+        if previous["configuration"] != configuration or previous["inputs"] != inputs:
             raise ValueError("comparison inputs or settings differ; create a matching baseline")
     if args.single_jvm:
         distinct_jvm_args = {tuple(v) for v in configuration["dataset_jvm_args"].values()}
@@ -1028,6 +1113,8 @@ def main():
     ordinary_done = time.perf_counter()
     big_jvms = run_configs(java, cp, env, flags, big_configs, "AwrBigBench", shared)
     measured = time.perf_counter()
+    if fixed and adapter.tb_source_hash() != sources["tb_source_tree"]:
+        raise ValueError("source changed during the fixed V2 comparison")
     meta = profiles.selection_metadata(selected)
     summary = summarize(raw, cases, configuration, selected_meta=meta, planner=args.planner)
     write_performance(raw)
@@ -1038,7 +1125,7 @@ def main():
         previous = summary
         summary = summarize(out / "v3", cases, configuration, selected_meta=meta, planner="v3")
         write_performance(out / "v3")
-    if args.compare or args.interleave:
+    if args.compare or args.interleave or args.reuse_v2:
         write_comparison(out, previous, summary)
     finished = time.perf_counter()
     timing = {"prepare_seconds": preparation_seconds, "classpath_seconds": compiled - started - preparation_seconds,
@@ -1051,6 +1138,10 @@ def main():
         print((out / "v3" / "summary.md").read_text(encoding="utf-8"))
         check_outcomes(previous)
     check_outcomes(summary)
+    if args.freeze_v2:
+        validate_fixed_v2(summary, configuration, inputs)
+        stamp = {"summary_sha256": profiles.digest_json(summary)}
+        (out / "v2-baseline.json").write_text(json.dumps(stamp) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

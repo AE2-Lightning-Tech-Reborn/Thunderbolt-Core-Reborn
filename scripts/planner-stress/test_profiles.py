@@ -11,9 +11,98 @@ import unittest
 sys.dont_write_bytecode = True
 import profiles
 import run
+import verify_serial
 
 
 class ProfileChecks(unittest.TestCase):
+    def test_serial_check_rejects_changed_limits_and_detects_cost_neutral_firing_and_big_block_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = Path(tmp) / "serial", Path(tmp) / "parallel"
+            selection = {"queries": {"d": ["s/1/1"]}, "big_queries": {"d": ["s/1/2"]}}
+            for directory, jobs in ((serial, 1), (parallel, 4)):
+                directory.mkdir()
+                flags = ["-Xmx3g", "-Xss16m", f"-XX:ActiveProcessorCount={jobs}", "-Dlimit=10"]
+                config = {"profile": "full", "repeats": 1, "warmup": 0, "jobs": jobs,
+                          "jvm_args": flags, "dataset_jvm_args": {"d": flags}}
+                summary = {"planner": "v3", "inputs": {"d": {}}, "configuration": config}
+                for amount, (kind, engine) in enumerate((("queries", "tb-v3"), ("big_queries", "tb-v2-big")), 1):
+                    summary[kind] = {f"d/s/1/{amount}": {"classification": {"solved": 1}}}
+                    header = {"type": "config", "config": engine, "dataset": "d", "query_count_per_pass": 1,
+                              "sources": {"tb_source_tree": "tree"}, "java": "21", "overrides": {}}
+                    row = {"type": "query", "config": engine, "dataset": "d", "stock": "s", "repeat": 0,
+                           "target": 1, "amount": amount, "plan_ms": jobs, "cost": 10, "replay": "pass"}
+                    if amount == 1:
+                        row["firings"] = [[jobs, 1]]
+                    else:
+                        row["program_blocks"] = jobs
+                    (directory / f"d.{engine}.jsonl").write_text(json.dumps(header) + "\n" + json.dumps(row))
+                (directory / "summary.json").write_text(json.dumps(summary))
+                (directory / "selection.json").write_text(json.dumps(selection))
+            self.assertEqual(verify_serial.verify(serial, parallel),
+                             {"d/s/1/1": ["firings"], "d/s/1/2": ["program_blocks"]})
+            flags[-1] = "-Dlimit=20"
+            (parallel / "summary.json").write_text(json.dumps(summary))
+            with self.assertRaisesRegex(ValueError, "settings"):
+                verify_serial.verify(serial, parallel)
+
+    def test_fixed_source_boundary_includes_shared_code_and_exact_template_dependencies(self):
+        adapter = run.load_adapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            planner = root / "src/main/java/com/moakiee/thunderbolt/core/crafting/planner"
+            planner.mkdir(parents=True)
+
+            def digest(big=False):
+                return run.v2_source_digest(adapter, root, big)
+
+            before = digest()
+            for name in ("V3Solver.java", "CraftPlannerV3.java"):
+                (planner / name).write_text("v3")
+                self.assertEqual(before, digest())
+                self.assertNotEqual(before, digest(True))
+            for path in (planner / "CraftPlannerV2.java", planner / "CraftGraph.java", root / "build.gradle"):
+                path.write_text("original")
+                original = digest()
+                path.write_text("modified")
+                self.assertNotEqual(original, digest())
+
+    def test_checked_v2_baseline_rejects_stale_settings_results_and_invalid_controls(self):
+        config = {"repeats": 3, "fixed_v2": {"source_sha256": "v2"}, "java_version": "21",
+                  "harness_sha256": "awr", "jvm_args": ["-Xmx3g"]}
+        inputs = {"graph": {"awr": "hash", "stocks": {"a": "original"}}}
+        row = {"samples": 3, "tier": "P1", "classification": {"solved": 3}, "cost_min": 10, "cost_max": 10,
+               "budget_exhausted": 0, "metrics": {"plan_ms": {"median": 100}}}
+        original = {"schema": 2, "planner": "v2", "configuration": config, "inputs": inputs,
+                    "queries": {"test": row}, "big_queries": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            path = out / "summary.json"
+            path.write_text(json.dumps(original), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--freeze-v2"):
+                run.read_fixed_v2(path, config, inputs)
+            (out / "v2-baseline.json").write_text(json.dumps({"summary_sha256": profiles.digest_json(original)}))
+            saved = run.read_fixed_v2(path, config, inputs)
+            for key in ("fixed_v2", "java_version", "harness_sha256", "jvm_args", "repeats"):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    run.read_fixed_v2(path, {**config, key: "changed"}, inputs)
+            with self.assertRaises(ValueError):
+                run.read_fixed_v2(path, config, {"graph": {"stocks": {"a": "changed"}}})
+            for change in ({"planner": "v3"}, {"projected_from": "extended"}, {"queries": {}},
+                           {"big_queries": {"exact": {**row, "classification": {"unverified": 3}}}}):
+                with self.assertRaises(ValueError):
+                    run.validate_fixed_v2({**original, **change}, config, inputs)
+            current = {**original, "planner": "v3"}
+            run.write_comparison(out, saved, current)
+            report = json.loads((out / "acceptance.json").read_text())
+            self.assertEqual(report["verdict"], "REVIEW")
+            self.assertEqual(report["mode"], "reused-v2-baseline")
+            self.assertIn("fixed V2 baseline", (out / "comparison.md").read_text(encoding="utf-8"))
+            row["cost_max"] = 11
+            self.assertEqual(run.evaluate_acceptance(run.compare(saved, current))["verdict"], "FAIL")
+            path.write_text(json.dumps(original), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                run.read_fixed_v2(path, config, inputs)
+
     def test_smoke_selects_player_real_and_small_graphs_with_one_big_order(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["smoke"])
         self.assertEqual(selection["query_count"], 15)
