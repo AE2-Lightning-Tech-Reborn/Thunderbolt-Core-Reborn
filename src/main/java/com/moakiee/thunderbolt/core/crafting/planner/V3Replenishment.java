@@ -47,7 +47,7 @@ final class V3Replenishment<K> {
     CraftPlan<K> refine(CraftGraph<K> graph, K target, long amount, CraftPlan<K> preview,
             ConservativeReplenishment<K> policy, Probe<K> probe,
             InfeasibilityCertificate.AssemblyBound<K> assemblyBound, boolean directRequest,
-            V3SupplyBounds<K> reversible) {
+            V3SupplyBounds<K> reversible, V3CycleSupply<K> cycleSupply) {
         var shared = cache.searchWorkBudget;
         if (preview.missing().isEmpty() || work > MAX_WORK || !compact && !graph.hasByproducts()
                 || !graph.seedOnlyKeys().isEmpty() || graph.hasHostFeedbackSeeds()
@@ -67,7 +67,8 @@ final class V3Replenishment<K> {
                 var covered = coverAtBound(graph, target, amount, preview, assemblyBound, shared.remaining - reserve);
                 if (covered != null) return covered;
             }
-            var cycles = allocation.cycleCuts() == 0 || reversible != null ? null : V3CycleSupply.compile(graph, index);
+            var cycles = cycleSupply != null || allocation.cycleCuts() == 0 || reversible != null
+                    ? cycleSupply : V3CycleSupply.compile(graph, index);
             var bounds = reversible != null ? reversible
                     : cycles == null ? V3SupplyBounds.compile(graph, index, amount) : null;
             Map<K, Long> minima = reversible != null && shared.remaining - reserve >= 3 * work

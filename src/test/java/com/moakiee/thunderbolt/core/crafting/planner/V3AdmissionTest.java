@@ -8,6 +8,36 @@ import org.junit.jupiter.api.Test;
 
 class V3AdmissionTest {
     @Test
+    void aSharedRawDeficitAccountsForWholeBatchesAndStock() {
+        var recipes = CraftGraph.<String>builder()
+                .pattern("target", 1, List.of(CraftInput.of("part", 3), CraftInput.of("ore", 1)))
+                .pattern("part", 2, List.of(CraftInput.of("ore", 2)), List.of(CraftOutput.of("slag", 1)))
+                .stock("ore", 4);
+        var shortage = CraftPlannerV3.solve(recipes.build(), "target", 1);
+        assertEquals(CraftPlannerV3.Path.DAG, shortage.path());
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, shortage.status());
+        assertEquals(Map.of("ore", 1L), shortage.planning().plan().missing());
+
+        var supplied = recipes.stock("part", 1).build();
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, CraftPlannerV3.solve(supplied, "target", 1).status());
+    }
+
+    @Test
+    void tagConversionsCanMoveButCannotMultiplyTheSeedStock() {
+        var graph = CraftGraph.<String>builder()
+                .pattern(CraftPattern.tagConversion("part", "group", null))
+                .pattern("part", 1, List.of(CraftInput.of("group", 1), CraftInput.of("dye", 1)))
+                .pattern("target", 1, List.of(CraftInput.of("group", 1)))
+                .stock("part", 2).stock("dye", 10).build();
+        var result = CraftPlannerV3.solve(graph, "target", 3);
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, result.status());
+        assertFalse(result.planning().plan().missing().isEmpty());
+        var ready = CraftPlannerV3.solve(graph, "target", 2);
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, ready.status());
+        assertNotNull(CraftPlannerV3.replay(graph, ready.planning().plan().firings(), "target", 2));
+    }
+
+    @Test
     void emptyStockProofChecksTheLastInputFreeAlternative() {
         var graph = CraftGraph.<String>builder()
                 .pattern("target", 1, List.of(CraftInput.of("part", 1)), List.of(CraftOutput.of("scrap", 1)));

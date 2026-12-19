@@ -196,6 +196,7 @@ final class CraftPlannerV3 {
         private int probes, improvements;
         private V3Replenishment<K> supply;
         private V3SupplyBounds<K> reversible;
+        private V3CycleSupply<K> cycleSupply;
         private int probeLimit = FeasibleConsumptionOptimizer.MAX_V3_PROBES;
         private int regionCostRemaining = 32_768;
         private long optimizationNanos;
@@ -242,13 +243,15 @@ final class CraftPlannerV3 {
                 best = OrdinaryDagPlanner.tryPlan(graph, target, amount, cache.ordinaryDag());
                 if (best != null) {
                     path = Path.DAG;
+                    // The entry scan admits one route per output and no reusable side output.
+                    // After stock, each ceil-div is mandatory. A raw deficit is a lower bound.
+                    if (!best.feasible() && !best.missing().isEmpty() && ordinary())
+                        status = Status.PROVEN_INFEASIBLE;
                     return finish();
                 }
             }
             boolean ordinary = ordinary();
-            if (ordinary && session.requested == 0 && graph.hasSameOrdinaryStock(Map.of())
-                    && (graph.hasByproducts() || work <= V3MaterialSearch.MAX_GRAPH_WORK)
-                    && noInitialProducer()) {
+            if (ordinary && session.requested == 0 && shortageBeforeSearch()) {
                 prepareReversibleBounds();
                 path = Path.CAPACITY;
                 attempts.add(path);
@@ -374,6 +377,21 @@ final class CraftPlannerV3 {
                 recoverExactQuantity();
             }
             return finish();
+        }
+
+        private boolean shortageBeforeSearch() {
+            boolean compact = work <= V3MaterialSearch.MAX_GRAPH_WORK;
+            if (graph.hasSameOrdinaryStock(Map.of()))
+                return (graph.hasByproducts() || compact) && noInitialProducer();
+            // Even with a seed, recolouring and other conversions cannot necessarily
+            // replenish every consumed unit. Use only the full, uncut inventory here.
+            if (!compact || amount <= 1 || graph.hasByproducts() || !graph.hasTagConversions()
+                    || shared.remaining < 8 * work) return false;
+            var index = cache.ensurePrimaryInputIndex();
+            if (!V3ProducibilityOrientationSearch.mayContainCycle(index) || !shared.tryConsume(work)) return false;
+            attempts.add(Path.CAPACITY);
+            cycleSupply = V3CycleSupply.compile(graph, index);
+            return cycleSupply != null && cycleSupply.provesShortage(target, amount);
         }
 
         // On empty stock the first firing must be input-free. Check the entire admitted
@@ -727,7 +745,7 @@ final class CraftPlannerV3 {
                 }
                 supply = new V3Replenishment<>(session.supplyLimits, cache, allocation, work);
                 best = supply.refine(graph, target, amount, preview, policy, this::region,
-                        assemblyBound, session.requested == 0, reversible);
+                        assemblyBound, session.requested == 0, reversible, cycleSupply);
                 if (ordinary && session.requested == 0 && !best.feasible() && graph.hasTagConversions())
                     best = supply.recheckTags(graph, target, amount, preview, best, status != Status.PROVEN_INFEASIBLE);
             } else best = preview;
