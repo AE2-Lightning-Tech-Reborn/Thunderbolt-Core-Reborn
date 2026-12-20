@@ -18,6 +18,10 @@ final class BigExecutionRecovery {
     static <K> Optional<BigCraftingPlanner.Result<K>> recover(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
         long started = System.nanoTime();
+        // The same stock bound rules out both single-recipe and mixed templates.
+        boolean mixedRoutes = hasSmallChoice(graph);
+        if (mixedRoutes && insufficientRawStock(graph, target, amount, stock)) return Optional.empty();
+
         var direct = CraftPlannerV2.findExactExecutionTemplate(graph, target, amount, stock)
                 .flatMap(template -> fromTemplate(graph, target, amount, stock, template));
         if (direct.isPresent()) return direct;
@@ -43,7 +47,7 @@ final class BigExecutionRecovery {
         }
         // Output LCM misses stock ratios (e.g. two one-output recipes must alternate).
         // Bound retries by graph size as well as elapsed time, independently of order magnitude.
-        if (hasSmallChoice(graph)) {
+        if (mixedRoutes) {
             for (int batch : MIXED_BATCHES) {
                 if (batch == inferredBatch) continue;
                 if (System.nanoTime() - started >= 2_000_000_000L
@@ -53,6 +57,35 @@ final class BigExecutionRecovery {
             }
         }
         return Optional.empty();
+    }
+
+    /**
+     * Pool the raw inputs of all target recipes as if they were interchangeable. Even a
+     * mixture must pay at least the cheapest raw cost per output. Round only after scaling
+     * to the whole order, since different recipes can supply the last partial batch.
+     */
+    static <K> boolean insufficientRawStock(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
+        // Side outputs can replenish a raw input or supply the target itself.
+        if (graph.hasByproducts()) return false;
+        var counted = new HashSet<K>();
+        BigInteger available = ZERO;
+        BigInteger minimum = null;
+        for (var pattern : graph.patternsFor(target)) {
+            BigInteger raw = ZERO;
+            for (var input : pattern.inputs()) {
+                PlanningCancellation.check();
+                if (input.returned() || !graph.patternsFor(input.key()).isEmpty()) continue;
+                raw = raw.add(input.exactAmount());
+                if (counted.add(input.key())) {
+                    available = available.add(stock.getOrDefault(input.key(), ZERO).max(ZERO));
+                }
+            }
+            if (raw.signum() == 0) return false;
+            var required = amount.multiply(raw).subtract(ONE).divide(pattern.exactOutputAmount()).add(ONE);
+            minimum = minimum == null ? required : minimum.min(required);
+        }
+        return minimum != null && available.compareTo(minimum) < 0;
     }
 
     private static <K> boolean hasSmallChoice(CraftGraph<K> graph) {
