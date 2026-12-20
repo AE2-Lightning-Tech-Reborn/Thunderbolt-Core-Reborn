@@ -127,7 +127,8 @@ final class FeasibleConsumptionOptimizer {
             for (int phase = 0; phase < 3; phase++) {
                 if (phase != 0) {
                     // These pricing policies use nested inventories: all stock, raw leaves,
-                    // then none. Remove keys in place and skip identical policies.
+                    // then none. Copy the shared snapshot before the first restriction.
+                    if (phase == 1) state.limits = state.limits.clone();
                     int kept = 0;
                     for (int i = 0; i < state.limited.length; i++) {
                         if ((i & 255) == 0) PlanningCancellation.check();
@@ -138,7 +139,7 @@ final class FeasibleConsumptionOptimizer {
                     }
                     if (kept == state.limited.length) continue;
                     state.limited = Arrays.copyOf(state.limited, kept);
-                    state.global = state.propagate(state.index.fullTopology().patterns(), true);
+                    state.global = state.propagate(state.index.fullTopology().patterns(), true, state.global);
                 }
                 for (boolean cap : new boolean[] {false, true}) {
                     // Spend the second heuristic on requests whose current witness actually
@@ -241,7 +242,7 @@ final class FeasibleConsumptionOptimizer {
                 List.copyOf(state.detourSeeds), state.traceProbes == null ? List.of() : List.copyOf(state.traceProbes));
     }
 
-    /** Calculation-owned recipe index. Stock limits and propagation remain private to each probe. */
+    /** Only the immutable graph's inventory is shared. Probe-specific caps remain private. */
     static final class IndexCache<K> {
         private final boolean primaryOnly;
         private int primaryScanRemaining = PRIMARY_MAX_SCAN_ROWS;
@@ -251,6 +252,7 @@ final class FeasibleConsumptionOptimizer {
         private K target;
         private ConsumptionIndex<K> index;
         private boolean compiled;
+        private long[] inventory;
         private CraftGraph<K> sizedGraph;
         private K sizedTarget;
         private int expectedKeys, expectedPatterns, expectedInputs, expectedSides;
@@ -284,9 +286,22 @@ final class FeasibleConsumptionOptimizer {
                 graph = candidate;
                 target = key;
                 index = prepared;
+                inventory = null;
                 compiled = true;
             }
             return index;
+        }
+
+        private long[] inventory(CraftGraph<K> source, ConsumptionIndex<K> requested) {
+            boolean current = graph == source && index == requested;
+            if (current && inventory != null) return inventory;
+            long[] snapshot = new long[requested.keys.size()];
+            for (int id = 0; id < snapshot.length; id++) {
+                if ((id & 255) == 0) PlanningCancellation.check();
+                snapshot[id] = source.stock(requested.keys.get(id));
+            }
+            if (current) inventory = snapshot;
+            return snapshot;
         }
     }
 
@@ -907,48 +922,14 @@ final class FeasibleConsumptionOptimizer {
 
         private boolean propagateStock() {
             long propagationStarted = TRACE ? System.nanoTime() : 0;
-            int n = index.keys.size();
-            long[] previousLimits = limits;
-            boolean sameLimits = previousLimits != null && previousLimits.length == n && global != null;
-            long[] nextLimits = new long[n];
-            var limitedKeys = new IntBuf();
-            for (int id = 0; id < n; id++) {
-                K key = index.keys.get(id);
-                long value = availableStock ? graph.stock(key) : best.usedStock().getOrDefault(key, 0L);
-                if (value > 0) {
-                    nextLimits[id] = value;
-                    limitedKeys.add(id);
-                }
-                if (sameLimits && value != previousLimits[id]) {
-                    sameLimits = false;
-                }
+            boolean changed = updateStockLimits();
+            if (changed) {
+                global = propagate(index.fullTopology().patterns(), true, global);
+                globalCost = global.cost;
+                globalArgmin = global.argmin;
+                execBound = global.execBound;
+                stockBound = global.stockBound;
             }
-            if (sameLimits) {
-                // Identical stock caps produce the exact same forward fixpoint and dual lower bounds.
-                boolean incumbentCovered = true;
-                for (var pattern : best.firings().keySet()) {
-                    int id = index.patternId(pattern);
-                    if (id < 0 || !global.fired[id]) {
-                        incumbentCovered = false;
-                        break;
-                    }
-                }
-                if (!incumbentCovered) {
-                    execBound = 0;
-                    stockBound = 0;
-                    global.stockBound = 0;
-                    global.stockBoundComputed = true;
-                }
-                if (TRACE) propagationNanos += System.nanoTime() - propagationStarted;
-                return false;
-            }
-            limits = nextLimits;
-            limited = limitedKeys.toArray();
-            global = propagate(index.fullTopology().patterns(), true);
-            globalCost = global.cost;
-            globalArgmin = global.argmin;
-            execBound = global.execBound;
-            stockBound = global.stockBound;
             // The bounds assume every executable plan fires only patterns the fixpoint reaches.
             // The incumbent is executable; if the model disagrees with it, trust no bound.
             for (var pattern : best.firings().keySet()) {
@@ -962,6 +943,35 @@ final class FeasibleConsumptionOptimizer {
                 }
             }
             if (TRACE) propagationNanos += System.nanoTime() - propagationStarted;
+            return changed;
+        }
+
+        private boolean updateStockLimits() {
+            int size = index.keys.size();
+            long[] next;
+            IntBuf stocked;
+            if (availableStock) {
+                next = cache.inventory(graph, index);
+                stocked = new IntBuf();
+            } else {
+                // Map the verified draw once, then visit in index order to preserve route ties.
+                var draw = best.usedStock();
+                next = new long[size];
+                int visited = 0;
+                for (var entry : draw.entrySet()) {
+                    if ((visited++ & 255) == 0) PlanningCancellation.check();
+                    int id = index.keyId(entry.getKey());
+                    if (id >= 0) next[id] = entry.getValue();
+                }
+                stocked = new IntBuf(Math.min(size, draw.size()));
+            }
+            if (global != null && Arrays.equals(limits, next)) return false;
+            for (int id = 0; id < size; id++) {
+                if ((id & 255) == 0) PlanningCancellation.check();
+                if (next[id] > 0) stocked.add(id);
+            }
+            limits = next;
+            limited = stocked.toArray();
             return true;
         }
 
@@ -1107,10 +1117,7 @@ final class FeasibleConsumptionOptimizer {
             int charge = (int) Math.min(Integer.MAX_VALUE, work);
             if (!spendWork.test(charge)) { exhausted = true; stop = "budget"; return; }
             availableStock = true;
-            for (int k = 0; k < limits.length; k++) {
-                if ((k & 255) == 0) PlanningCancellation.check();
-                limits[k] = graph.stock(index.keys.get(k));
-            }
+            limits = cache.inventory(graph, index);
             int[] choice = availableChoices.clone();
             var base = select(choice);
             if (base == null) return;
@@ -1951,7 +1958,7 @@ final class FeasibleConsumptionOptimizer {
          * y(out) * out - sum y(in) * in <= executionCost (byproduct keys priced at 0), so amount * y(target)
          * bounds executions; a second potential that also prices limited stock subtracts it.
          */
-        private Prop propagate(int[] patterns, boolean keepChoices) {
+        private Prop propagate(int[] patterns, boolean keepChoices, Prop previous) {
             int n = index.keys.size(), m = patterns.length;
             // The fixed linear scan belongs to admitted graph compilation, like the core's
             // initial DAG pass. Like the existing optimizer, shared search work charges proposed
@@ -1970,15 +1977,32 @@ final class FeasibleConsumptionOptimizer {
                 missing[li] = index.needStart[patterns[li] + 1] - index.needStart[patterns[li]];
             prop.consumerStart = head;
             prop.consumer = consumer;
-            prop.avail = new boolean[n];
-            prop.side = new boolean[n];
-            prop.produced = new boolean[n];
-            prop.rank = new int[n];
-            prop.first = new int[n];
+            // A replacement over the same topology owns the old reachability buffers.
+            // Prices and choices may still be used by the full-inventory policy.
+            if (previous != null && previous.patterns == patterns) {
+                prop.avail = previous.avail;
+                prop.side = previous.side;
+                prop.produced = previous.produced;
+                prop.rank = previous.rank;
+                prop.first = previous.first;
+                prop.fired = previous.fired;
+                prop.order = previous.order;
+                Arrays.fill(prop.avail, false);
+                Arrays.fill(prop.side, false);
+                Arrays.fill(prop.produced, false);
+                Arrays.fill(prop.fired, false);
+                Arrays.fill(prop.order, 0, previous.firedCount, 0);
+            } else {
+                prop.avail = new boolean[n];
+                prop.side = new boolean[n];
+                prop.produced = new boolean[n];
+                prop.rank = new int[n];
+                prop.first = new int[n];
+                prop.fired = new boolean[m];
+                prop.order = new int[m];
+            }
             Arrays.fill(prop.rank, -1);
             Arrays.fill(prop.first, -1);
-            prop.fired = new boolean[m];
-            prop.order = new int[m];
             if (reachabilityQueue == null || reachabilityQueue.length < n) reachabilityQueue = new int[n];
             int[] queue = reachabilityQueue;
             int qh = 0, qt = 0, rank = 0;
