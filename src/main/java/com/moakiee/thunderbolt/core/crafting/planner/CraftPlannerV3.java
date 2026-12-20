@@ -356,8 +356,13 @@ final class CraftPlannerV3 {
                     && work > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK && shared.remaining >= 4L * work) {
                 if (session.requested != amount || !tryJointMaximum()) priceWideClosure();
             }
+            // A short verified policy fits one withdrawal pass. Start that pass on its own
+            // stock instead of spending the reserve on an unrelated full-graph orientation.
+            boolean usePrice = best == null && priced != null && !partialAssemblyStock();
+            if (usePrice && priced.firings().size() <= FeasibleConsumptionOptimizer.MAX_PROBES)
+                accept(Path.PRICED, priced);
             if (ordinary && status != Status.PROVEN_INFEASIBLE) tryRankedOrientation();
-            if (best == null && priced != null && !partialAssemblyStock()) accept(Path.PRICED, priced);
+            if (usePrice && best == null) accept(Path.PRICED, priced);
             // A wide joint graph can spend the whole request budget pricing an
             // infeasible top amount before its quantity projection gets a turn.
             // In CRAFT_LESS mode, reserve the bounded projection first so its
