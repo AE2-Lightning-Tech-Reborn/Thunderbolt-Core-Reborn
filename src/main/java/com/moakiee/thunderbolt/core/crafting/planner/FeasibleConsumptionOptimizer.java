@@ -1160,25 +1160,17 @@ final class FeasibleConsumptionOptimizer {
             // The zero-price first round has already been relaxed for the execution bound.
             int[] choice;
             if (free && Double.isInfinite(policyCap)) {
-                choice = global.freeArgmin.clone();
+                // Selection only reads the policy. A finite raise takes its own copy
+                // on the first invalidation, preserving the baseline for other probes.
+                choice = global.freeArgmin;
                 if (cache != null && global.freeCost != null) {
-                    cache.cost = global.freeCost.clone();
-                    cache.choice = choice.clone();
+                    cache.cost = global.freeCost;
+                    cache.choice = choice;
                     cache.settled = global.freeSettled;
                 }
             } else if (cache != null && cache.cost != null && cache.settled && Double.isInfinite(policyCap)
-                    && raisedKeys != null && finiteRaise) {
-                if (relaxIncrementalPriceRaise(price, cache, raisedKeys)) {
-                    choice = cache.choice.clone();
-                } else {
-                    double[] cost = stockCost(price);
-                    choice = new int[n];
-                    Arrays.fill(choice, -1);
-                    boolean settled = relax(global, 1, cost, choice, policyCap);
-                    cache.cost = cost;
-                    cache.choice = choice.clone();
-                    cache.settled = settled;
-                }
+                    && raisedKeys != null && finiteRaise && relaxIncrementalPriceRaise(price, cache, raisedKeys)) {
+                choice = cache.choice;
             } else {
                 double[] cost = stockCost(price);
                 choice = new int[n];
@@ -1186,7 +1178,7 @@ final class FeasibleConsumptionOptimizer {
                 boolean settled = relax(global, 1, cost, choice, policyCap);
                 if (cache != null) {
                     cache.cost = cost;
-                    cache.choice = choice.clone();
+                    cache.choice = choice;
                     cache.settled = settled;
                 }
             }
@@ -1204,6 +1196,8 @@ final class FeasibleConsumptionOptimizer {
                 count++;
             }
             double[] cost = stockCost(price);
+            // Rank repair is a separate proposal, not the basis for the next price raise.
+            choice = new int[n];
             Arrays.fill(choice, -1);
             for (int r = 0; r < count; r++) {
                 PlanningCancellation.check();
@@ -2179,6 +2173,12 @@ final class FeasibleConsumptionOptimizer {
                             if (invalidCount > invalidLimit) return false;
                         }
                     }
+                }
+                if (cost == global.freeCost) {
+                    cache.cost = cost.clone();
+                    cache.choice = choice.clone();
+                    cost = cache.cost;
+                    choice = cache.choice;
                 }
                 for (int i = 0; i < invalidCount; i++) {
                     int v = invalidList[i];
