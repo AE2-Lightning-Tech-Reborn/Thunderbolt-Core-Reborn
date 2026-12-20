@@ -17,6 +17,8 @@ final class V3CycleSupply<K> {
     private final long[] original, stock, available;
     private final long[] initialMass, mass, nextMass;
     private final long[] produced, required;
+    private SharedFeed feed;
+    private boolean sharedShortage;
     private long targetBatch;
     private long[] prices;
 
@@ -74,7 +76,45 @@ final class V3CycleSupply<K> {
                 }
             }
         }
+        bound.feed = bound.findSharedFeed();
         return bound;
+    }
+
+    private record SharedFeed(int id, long minInput, long maxGain) {}
+
+    /**
+     * Find a component that funds every positive net inflow into the target component.
+     * Count the whole uncut closure, including alternatives currently out of stock.
+     * Unrelated inputs are free in this bound. A missed common input only weakens it.
+     */
+    private SharedFeed findSharedFeed() {
+        int target = component[0];
+        if (target < 0 || mass.length < 2) return null;
+        int common = -1;
+        long minInput = Sat.SAT, maxGain = 0;
+        for (int k = 0; k < component.length; k++) {
+            if (component[k] != target) continue;
+            for (int p = index.patternStarts[k]; p < index.patternStarts[k + 1]; p++) {
+                if ((p & 255) == 0) PlanningCancellation.check();
+                int source = common;
+                long internal = 0, taken = 0;
+                for (int s = index.inputStarts[p]; s < index.inputStarts[p + 1]; s++) {
+                    if ((s & 255) == 255) PlanningCancellation.check();
+                    int other = component[index.inputKeys[s]];
+                    if (other == target) internal = Sat.add(internal, required[s]);
+                    else if (other >= 0) {
+                        if (source < 0) source = other;
+                        if (source == other) taken = Sat.add(taken, required[s]);
+                    }
+                }
+                if (produced[p] <= internal) continue;
+                if (taken == 0) return null;
+                common = source;
+                minInput = Math.min(minInput, taken);
+                maxGain = Math.max(maxGain, produced[p] - internal);
+            }
+        }
+        return common < 0 ? null : new SharedFeed(common, minInput, maxGain);
     }
 
     /** Certify the original inventory using only the converged physical supply bound. */
@@ -82,12 +122,16 @@ final class V3CycleSupply<K> {
         return reject(target, amount, Map.of(), false);
     }
 
+    /** True only when separate per-route limits missed the shared shortage on the last check. */
+    boolean sharedShortage() { return sharedShortage; }
+
     boolean reject(K target, long amount, Map<K, Long> supplied) {
         return reject(target, amount, supplied, true);
     }
 
     private boolean reject(K target, long amount, Map<K, Long> supplied, boolean checkPrices) {
         PlanningCancellation.check();
+        sharedShortage = false;
         if (amount <= 0 || amount >= Sat.SAT || !index.keys.getFirst().equals(target)
                 || supplied.size() > stock.length) return false;
         System.arraycopy(original, 0, stock, 0, stock.length);
@@ -109,14 +153,26 @@ final class V3CycleSupply<K> {
         for (int pass = 0; pass < MAX_PASSES; pass++) {
             boolean changed = propagate();
             if (available[0] >= amount) {
-                if (!checkPrices || amount == 1 || component[0] < 0 || targetBatch <= 1
-                        || amount <= initialMass[component[0]]) return false;
-                if (!changed) return violatesPriceBound(amount);
+                if (component[0] < 0 || amount <= initialMass[component[0]]) return false;
+                boolean price = checkPrices && amount > 1 && targetBatch > 1;
+                if (feed == null && !price) return false;
+                if (changed) continue;
+                sharedShortage = exceedsSharedFeed(amount);
+                return sharedShortage || price && violatesPriceBound(amount);
             } else if (!changed) {
                 return true;
             }
         }
         return false;
+    }
+
+    // Every net inflow spends at least minInput from the same upstream SCC. A return
+    // path would put that SCC in the target SCC. The total over all routes therefore
+    // cannot exceed its converged mass, even when each route can use any member.
+    private boolean exceedsSharedFeed(long amount) {
+        if (feed == null || mass[feed.id] >= Sat.SAT) return false;
+        long batches = mass[feed.id] / feed.minInput;
+        return Sat.mul(batches, feed.maxGain) < amount - initialMass[component[0]];
     }
 
     /**

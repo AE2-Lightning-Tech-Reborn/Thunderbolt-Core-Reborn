@@ -420,6 +420,17 @@ final class CraftPlannerV3 {
             status = Status.PROVEN_INFEASIBLE;
             if (verifiedPreview != null) best = verifiedPreview;
             else allocate();
+            if (best == null && cycleSupply != null && cycleSupply.sharedShortage() && preview != null
+                    && !preview.missing().isEmpty() && !preview.firings().isEmpty()) {
+                // A smaller virtual tag refill may create a physical return path through
+                // one of its members. Keep the direct cut only after checking both views.
+                var budget = new Budget(shared, Math.min(shared.remaining / 2, 16_384));
+                var cut = V3TagPreview.shorten(graph, target, amount, preview,
+                        cache.ensurePrimaryInputIndex().keys, budget, true);
+                if (V3TagPreview.safeBindings(graph, target, amount, cut.firings(), cut.missing(), budget)
+                        && replay(graph.withAdditionalOrdinaryStock(cut.missing()), cut.firings(), target, amount) != null)
+                    best = cut;
+            }
             if (best == null) finishPreview(true);
             return finish();
         }
