@@ -120,6 +120,14 @@ public final class CraftGraph<K> {
         return stock(key) - seedOnlyStock(key);
     }
 
+    /** Only unchanged, returned inputs can borrow the startup reserve. */
+    long stockForDemand(K key, long returnedUnits) {
+        long amount = stock(key);
+        if (seedOnlyStock.isEmpty()) return amount;
+        long reserved = Math.min(amount, seedOnlyStock.getOrDefault(key, 0L));
+        return amount - Math.max(0L, reserved - returnedUnits);
+    }
+
     /** Conservative equality check for an incumbent-limited optimality certificate. */
     boolean hasSameOrdinaryStock(Map<K, Long> limits) {
         return stock.equals(limits);

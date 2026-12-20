@@ -251,7 +251,7 @@ final class CraftPlannerV3 {
             if (cache.ordinaryDag() != null && amount < Sat.SAT) {
                 attempts.add(Path.DAG);
                 var dag = cache.ordinaryDag();
-                best = OrdinaryDagPlanner.tryPlan(dagStock(dag), target, amount, dag);
+                best = OrdinaryDagPlanner.tryPlan(graph, target, amount, dag);
                 if (best != null) {
                     path = Path.DAG;
                     // Entry scanning excludes alternative producers, tag and execution
@@ -437,28 +437,6 @@ final class CraftPlannerV3 {
             if (!V3ProducibilityOrientationSearch.mayContainCycle(index) || !shared.tryConsume(work)) return false;
             reversible = V3SupplyBounds.compile(graph, index, amount, true);
             return reversible != null;
-        }
-
-        // A DAG has no feedback. A reserved seed can be borrowed by a returned
-        // slot, but cannot be delivered as output or consumed. Admission guarantees
-        // that a catalyst key is never also a normal input or the target.
-        private CraftGraph<K> dagStock(PrimaryInputIndex.DeterministicOrdinaryDag<K> dag) {
-            if (graph.seedOnlyKeys().isEmpty()) return graph;
-            var reserved = new HashMap<K, Long>();
-            for (K key : graph.seedOnlyKeys()) {
-                PlanningCancellation.check();
-                reserved.put(key, graph.seedOnlyStock(key));
-            }
-            if (dag.hasSimpleCatalysts()) {
-                for (var route : dag.patterns) {
-                    if (route == null) continue;
-                    PlanningCancellation.check();
-                    for (var input : route.inputs()) {
-                        if (input.returned()) reserved.remove(input.key());
-                    }
-                }
-            }
-            return reserved.isEmpty() ? graph : graph.withoutStock(reserved);
         }
 
         // A joint expansion can succeed with an expensive bulk route. Keep that
