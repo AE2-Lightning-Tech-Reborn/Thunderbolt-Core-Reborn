@@ -1167,9 +1167,10 @@ final class CraftPlannerV3 {
             attempts.add(Path.PRICED);
             var pricing = new Budget(shared, Math.min(FeasibleConsumptionOptimizer.PRIMARY_MAX_WORK,
                     shared.remaining / 2));
-            // Ordinary graphs without side outputs have the same primary and full input closure.
-            var index = graph.hasByproducts() ? cache.primaryIndex() : cache.consumptionIndex;
-            var primary = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, index, pricing::spend);
+            // Admission excluded stateful routes, so both passes visit the same primary
+            // producers. Keep one topology and enable side supply only during improvement.
+            var primary = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount,
+                    cache.consumptionIndex, pricing::spend);
             cutoff |= pricing.refused;
             if (primary != null) {
                 if (primary.plan() != null) accept(Path.PRICED, primary.plan());

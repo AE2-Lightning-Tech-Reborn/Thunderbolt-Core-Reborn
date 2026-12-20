@@ -361,6 +361,33 @@ $env:JAVA_TOOL_OPTIONS=$null
 
 终版并行与串行 full 及四组 extended 样本中，超时、错误、假阳性、无效结果、回放失败及回放未决均为零。保留 V2 默认入口，V3 用实验开关启用。实机复核优先在同一存档和库存快照上对照 ATM 大目录首单、NAST 连续 CRAFT_LESS 与星门大型联合样板，记录规划线程耗时、分配和 GC 停顿，核对 AE2 CPU 实际提取、返还与订单完成量。
 
+## 从 171a445 开始的追加五轮
+
+沿用前七轮的 JDK、语料、两档 full、单 worker 复核、独立性及 Oracle 命令。日常专项从各版本默认 full 的配置读原始图和 JVM 参数，固定单核，独立 JVM 按前版 / 本轮 / 本轮 / 前版执行。每个 JVM 预热 1 遍、测量 5 遍，逐请求合并每侧 10 个样本取中位数再求和。定位用的 JFR 单独运行。下列 PowerShell 中的 $dir 指向各版默认 full 输出，$id 使用各次测量独立的绝对路径前缀。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+$cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$dir/recipes-wormgate/config.json" -Raw | ConvertFrom-Json
+$cfg.query_selection=@('leaves/5205/100000','leaves/5453/100000','leaves/7580/100000','leaves/4670/1')
+$cfg.request_workers=1
+$cfg.warmup_passes=1
+$cfg.repeats=5
+$cfg.output_path="$id.jsonl"
+$flags=$cfg.jvm_arguments
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$id.json" -Encoding utf8NoBOM
+java @flags -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBench "$id.json"
+```
+
+### 第八轮 · 主产物计价与局部改道共用索引
+
+第七轮超线的星门 5205 涉及 9,690 个样板。四笔星门订单各计时 12 次的 JFR 中，规划栈累计分配采样权重 191.59 MB，ConsumptionIndex.build 占 79.09 MB。V3 在普通闭包中两次遍历相同生产者。首选路线和局部降本现在使用同一份生产者及消费邻接表。主产物策略传播时跳过副产物供给，实际方案仍按原样板检查。带状态的入口另行处理。
+
+上述四笔专项分配 14,400.89 → 11,886.70 KiB（−17.46%），耗时 162.48 → 91.76 ms，工作量均为 110。5205 耗时 21.61 → 18.53 ms，4670 耗时 35.95 → 48.70 ms。四笔样本的执行成本逐笔相同。计时受 7580 的两组高值影响，保留依据为四笔各减少约 628 KiB。
+
+Gradle 2,153 通过、5 跳过。两档各 416 笔可行、134 笔内部缺料证明、80 笔待定。默认 / 放宽串行复核 96 / 136 单，分类及证明逐笔相同，补料明细变化 1 / 8 笔，放宽档 S1 有 1 笔成本降低。默认独立性、TestAwrBench、执行、标签、联合组件、装配、大图、5,312 个数量上界和两档 246 / 253 次补料复算通过。下一轮检查价格更新时复制整张代价表的开销。
+
 ## 早期验收
 
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。

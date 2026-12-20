@@ -2012,6 +2012,8 @@ final class FeasibleConsumptionOptimizer {
                         prop.first[out] = p;
                         queue[qt++] = out;
                     }
+                    // A primary policy must supply each input from stock or its own producer.
+                    if (primaryWork) continue;
                     for (int j = index.sideStart[p]; j < index.sideStart[p + 1]; j++) {
                         int side = index.sideKey[j];
                         prop.side[side] = true;
