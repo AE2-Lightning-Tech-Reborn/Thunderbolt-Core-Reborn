@@ -4,6 +4,7 @@ import java.util.concurrent.CancellationException;
 
 import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
+import com.moakiee.thunderbolt.api.crafting.PlanningExitException;
 
 /** Cooperative cancellation checkpoint shared by adapter and pure planner hot loops. */
 public final class PlanningCancellation {
@@ -80,6 +81,11 @@ public final class PlanningCancellation {
                 CURRENT.set(previous);
             }
         };
+    }
+
+    /** A monitor may allow a completed plan to be returned during its cooperative timeout grace. */
+    public interface CooperativeBudget extends PlanningAttemptContext {
+        boolean canReturnAfter(PlanningExitException exit);
     }
 
     @FunctionalInterface
