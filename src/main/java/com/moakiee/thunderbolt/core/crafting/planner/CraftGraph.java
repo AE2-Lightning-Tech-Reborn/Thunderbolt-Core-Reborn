@@ -200,7 +200,6 @@ public final class CraftGraph<K> {
                 }
                 selectedHostFeedbackSeeds |= hasHostFeedbackSeed(pattern);
                 selectedTagConversions |= pattern.executionCost() == 0;
-                if (selectedByproducts && selectedHostFeedbackSeeds && selectedTagConversions) break;
             }
         }
         return new CraftGraph<>(Map.copyOf(frozen), stock, seedOnlyStock, reusableStock, reusableStockRoutes, exactStock,

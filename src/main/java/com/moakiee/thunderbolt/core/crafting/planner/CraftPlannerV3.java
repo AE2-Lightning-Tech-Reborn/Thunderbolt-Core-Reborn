@@ -251,9 +251,19 @@ final class CraftPlannerV3 {
                 }
             }
             boolean ordinary = ordinary();
+            if (ordinary && session.requested == 0 && work > MAX_DUAL_ALLOCATION_WORK
+                    && V3LargeFrontier.admits(graph, target, amount) && mandatoryShortage()) {
+                attempts.add(Path.FRONTIER);
+                var candidate = V3LargeFrontier.planOrPreview(graph, target, amount,
+                        new Budget(shared, shared.remaining / 2), ignored -> null);
+                accept(Path.FRONTIER, candidate);
+                if (best != null) return finish();
+                // An intermediate may itself be craftable. Keep the full preview search.
+                return provenShortage(leafPreview(candidate) ? candidate : null);
+            }
             if (ordinary && session.requested == 0 && shortageBeforeSearch()) {
                 prepareReversibleBounds();
-                return provenShortage();
+                return provenShortage(null);
             }
             CraftPlan<K> pricedAlternative = null;
             if (ordinary && !graph.hasByproducts() && graph.hasTagConversions()
@@ -321,7 +331,7 @@ final class CraftPlannerV3 {
             if (ordinary && best == null && prepareReversibleBounds() && shared.tryConsume(work)) {
                 attempts.add(Path.MATERIAL_BALANCE);
                 if (reversible.impossible(Map.of())) {
-                    if (session.requested == 0) return provenShortage();
+                    if (session.requested == 0) return provenShortage(null);
                 } else {
                     accept(Path.MATERIAL_BALANCE, reversible.replayMinimum(graph, target, amount));
                     if (best != null) return finish();
@@ -376,11 +386,12 @@ final class CraftPlannerV3 {
             return finish();
         }
 
-        private CraftPlan<K> provenShortage() {
+        private CraftPlan<K> provenShortage(CraftPlan<K> leafPreview) {
             path = Path.CAPACITY;
             attempts.add(path);
             status = Status.PROVEN_INFEASIBLE;
-            allocate();
+            if (leafPreview != null) best = leafPreview;
+            else allocate();
             if (best == null) finishPreview(true);
             return finish();
         }
@@ -552,6 +563,24 @@ final class CraftPlannerV3 {
             return true;
         }
 
+        private boolean mandatoryShortage() {
+            // Even when the entry scan stopped early, the original graph still contains
+            // every target route and the complete side-output index.
+            if (shared.remaining < 16_384) return false;
+            attempts.add(Path.CAPACITY);
+            var bound = new Budget(shared, 2_048);
+            return V3FrontierLimit.upper(graph, target, amount, bound) < amount && !bound.refused;
+        }
+
+        private boolean leafPreview(CraftPlan<K> candidate) {
+            if (candidate == null || candidate.firings().isEmpty() || candidate.missing().isEmpty()) return false;
+            for (K key : candidate.missing().keySet()) {
+                PlanningCancellation.check();
+                if (!graph.patternsFor(key).isEmpty()) return false;
+            }
+            return true;
+        }
+
         private CraftPlan<K> largeGraph() {
             // A partial scan cannot support negative conclusions. Only accept a bounded,
             // independently replayed selection of routes from the original graph.
@@ -632,6 +661,8 @@ final class CraftPlannerV3 {
         }
 
         private CraftPlan<K> shortFrontier() {
+            if (!reused && ordinary() && !attempts.contains(Path.CAPACITY)
+                    && leafPreview(preview) && mandatoryShortage()) return provenShortage(preview);
             cutoff = true;
             long drawn = amount < Sat.SAT ? graph.ordinaryStock(target) : 0;
             best = preview != null ? preview : new CraftPlan<>(true, false, Map.of(),
