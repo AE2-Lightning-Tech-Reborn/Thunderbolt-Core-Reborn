@@ -518,19 +518,20 @@ final class CraftPlannerV3 {
             boolean trim = large && graph.hasByproducts();
             var frontier = large ? largeCandidate(this::frontierCandidate) : null;
             var reduced = trim ? largeCandidate(this::trimPaidBatches) : null;
-            // If even one probe per active pattern would exceed a pass, improve the
-            // cheaper policy in small regions. Shorter plans retain their distinct
-            // orientation, which can uncover a better combination than the price alone.
-            if (priced != null && priced != best && !preferFixedRegions
-                    && best.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES
-                    && priced.executionCount().compareTo(best.executionCount()) < 0) {
-                accept(Path.PRICED, priced);
-                preferFixedRegions = best == priced;
+            if (priced != null) {
+                boolean compactPrice = priced.firings().size() <= FeasibleConsumptionOptimizer.MAX_PROBES;
+                // A compact regional price can replace the fixed seed. For a long
+                // orientation keep its distinct withdrawals as a second starting point.
+                boolean switchSeed = preferFixedRegions ? compactPrice
+                        : best.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES;
+                if (switchSeed && priced != best
+                        && priced.executionCount().compareTo(best.executionCount()) < 0) {
+                    accept(Path.PRICED, priced);
+                    if (preferFixedRegions) seed = best;
+                    else preferFixedRegions = best == priced;
+                }
+                if (best == priced && compactPrice) preferFixedRegions = true;
             }
-            // For short priced plans, first try substitutions with limited fan-out.
-            if (priced != null && best == priced
-                    && priced.firings().size() <= FeasibleConsumptionOptimizer.REGION_ALTERNATIVES)
-                preferFixedRegions = true;
             if (shared.remaining > 0 && shouldImprove()) improve(seed);
             accept(Path.PRICED, priced);
             if (alternative != null) accept(alternative.path(), alternative.plan());
