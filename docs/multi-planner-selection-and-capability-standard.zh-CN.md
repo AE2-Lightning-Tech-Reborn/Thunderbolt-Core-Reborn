@@ -115,15 +115,16 @@ Vanilla 在没有显式节点选择时，算法优先级为最低，因此自然
 
 | 算法 | 公开 | 算法优先级 | 在线提供器优先级 | 有效玩家优先级 |
 | --- | --- | ---: | --- | ---: |
-| Thunderbolt V2 | 否 | 1000 | 闪电 CPU-A: 20 | 20 |
-| Third Party | 否 | 800 | CPU-B: 30 | 30 |
+| TB v3 | 否 | 1001 | 天枢 A（20） | 20 |
+| TB v2 | 否 | 1000 | 天枢 B（20） | 20 |
+| Third Party | 否 | 800 | CPU-C（30） | 30 |
 | Other Public | 是 | 500 | 无 | 0 |
 | Vanilla | 是 | 最低 | 无 | 0 |
 
 结果：
 
 ```text
-Third Party -> Thunderbolt V2 -> Other Public -> Vanilla
+Third Party -> TB v3 -> TB v2 -> Other Public -> Vanilla
 ```
 
 ## 5. 网络变化与区块加载
@@ -150,10 +151,8 @@ Thunderbolt 提供可直接复用的状态对象：
 ```java
 private final DefaultCraftingAlgorithmProviderState algorithmProvider =
         new DefaultCraftingAlgorithmProviderState(
-                ThunderboltV2PlanningEngine.ID,
-                List.of(
-                        ThunderboltV2PlanningEngine.ID,
-                        CpSatPlanningEngine.ID),
+                ThunderboltV3PlanningEngine.ID,
+                List.of(ThunderboltV3PlanningEngine.ID, ThunderboltV2PlanningEngine.ID),
                 0,
                 this::setChanged);
 ```
@@ -175,13 +174,12 @@ algorithmProvider.readFromNBT(
         tag.getCompound("ThunderboltAlgorithmProvider"));
 ```
 
-`thunderbolt:v2` 与 `thunderbolt:cp_sat` 是两个完整候选，不是同一规划器的两个整数后端。
-V2 session 只运行 V2；CP-SAT session 直接导出 `CraftGraph`、建立 OR-Tools 模型并独立回放，
-不会创建或调用 `CraftPlannerV2`。CP-SAT 已直接编码普通副产物以及经加权非增益证明的反馈
-SCC；容器 remainder 规范化为普通副产物，耐久损坏由图导出层折成 carrier use 链。对未
-证明的活动反馈或重叠 host 匹配返回 `DECLINE`。路由器随后从头尝试
-下一个候选，不能把 CP-SAT 的 firing 向量交给 V2 继续补全，也不能把 V2 的成功结果记为
-CP-SAT。
+`thunderbolt:v3` 和 `thunderbolt:v2` 各自注册为非公开算法。上例让新设备默认选中 TB v3。
+已有设备读取 NBT 中的 `Algorithm`，保存为 `thunderbolt:v2` 的设备继续使用 TB v2。
+更改选择后，Grid 在下一笔请求开始时重新解析候选。当前会话的数量试探和闭环重算沿用原版本。
+
+启用 `thunderbolt:cp_sat` 后，宿主也可以把它列为独立候选。它通过 OR-Tools 建模并独立回放，
+遇到无法证明的活动反馈或重叠的宿主匹配时返回 `DECLINE`。路由器为下一候选新建会话。
 
 编码字段只有：
 
@@ -252,10 +250,10 @@ default Object capture(IGrid grid, PlanningRequest request) {
 间接访问或修改 live Grid。这两个入口在候选隔离线程创建之前执行，因此故意不承担后台超时
 兜底；注册实现必须把它们当作 Grid 线程上的轻量快照阶段。
 `createSession` 在隔离的候选线程执行，只接收公共请求、对应抓取结果和通用生命周期
-context；返回 `null` 等价于该候选 `DECLINE`。V2 当前所需输入已包含在公共请求中，因此
-使用默认空抓取。
+context。返回 `null` 等价于该候选 `DECLINE`。TB v2 和 TB v3 都会捕获当前订单的自动闭环回调。
+TB v3 还在 Grid 线程判断是否存在原生 AE2 CPU，后台只读取判断结果。
 
-内置 V2 与 CP-SAT 在 core 内复用包内可见的 `FastPlannerEngineSession`，各自选择对应的
+TB v2、TB v3 和 CP-SAT 在 core 内复用包内可见的 `FastPlannerEngineSession`，各自选择对应的
 图计算会话。共享部分负责 probe 调用、退出信号转换，以及按计划对象身份暂存可复用库存
 元数据；只在 `finish` 时为最终选中的计划登记元数据，`close` 清理会话内的暂存引用。
 这些行为依赖内置图规划器及其元数据协议，因此不作为公共 API 的默认实现。

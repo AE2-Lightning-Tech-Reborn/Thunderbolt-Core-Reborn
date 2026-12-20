@@ -1,16 +1,16 @@
-# V2 实验性自动闭环与按订单重算
+# TB v2 和 TB v3 的自动闭环与按订单重算
 
-本文记录 Thunderbolt V2 规划器为实验性自动闭环提供的按订单重算、缺料收缩诊断、启动种子库存隔离与宿主配置边界。完整环求解与普通派发的通用边界仍见 [完整环求解与执行顺序的边界](v2-cycle-execution-boundary.zh-CN.md)。
+两版规划器共用宿主配置，切换版本会保留闭环开关、模式和种子倍率。完整环求解与普通派发的通用边界仍见 [完整环求解与执行顺序的边界](v2-cycle-execution-boundary.zh-CN.md)。
 
 ## 宿主配置与接口契约
 
 - **宿主设置（`AutoLoopSettings`）**：自动闭环配置归属单个执行宿主（实现 `AutoLoopSettings.Host`），包含开关 `enabled`、种子倍率 `multiplier`（范围 `1..32767`，默认 `64`）以及智能/手动模式 `smart`（默认 `true`），通过 `AutoLoop`、`AutoLoopManual`、`AutoLoopMultiplier` 持久化到 NBT。
-- **界面交互（`CraftingAlgorithmProviderScreen` / `CraftingAlgorithmProviderMenu`）**：宿主实现 `AutoLoopSettings.Host` 并选中雷电规划器时显示自动闭环设置。开启前需确认风险。手动模式下可输入倍率，智能模式下隐藏输入框并保留上次的手动值。
-- **按订单回调（`V2LoopFallback`）**：扩展侧通过 `ThunderboltV2PlanningEngine.registerLoopFallback(V2LoopFallback.Factory)` 注册工厂。引擎在 `capture(IGrid, PlanningRequest)` 捕获当次订单的 `V2LoopFallback`，每个候选 `Alternative` 绑定到单个执行宿主，携带该宿主可用的局部闭环样板表 `recipes`、计划校验谓词 `accepts` 以及可用字节容量 `availableBytes`。
+- **界面交互（`CraftingAlgorithmProviderScreen` / `CraftingAlgorithmProviderMenu`）**：宿主实现 `AutoLoopSettings.Host` 并选中雷电规划器时显示自动闭环设置。开启前需经风险确认弹窗；未启用或处于智能模式时收起闲置倍率输入区域，避免遮挡操作按钮，并保留上次的手动值。
+- **按订单回调（`V2LoopFallback`）**：扩展侧通过 `ThunderboltPlanningEngine.registerLoopFallback(V2LoopFallback.Factory)` 注册工厂。引擎在 `capture(IGrid, PlanningRequest)` 捕获当次订单的 `V2LoopFallback`，每个候选 `Alternative` 绑定到单个执行宿主，携带该宿主可用的局部闭环样板表 `recipes`、计划校验谓词 `accepts` 以及可用字节容量 `availableBytes`。
 
 ## 规划与缺料收缩流程
 
-`FastPlannerEngineSession` 仅在普通 V2 规划出现缺料时才触发闭环回退：
+普通规划出现缺料后，`FastPlannerEngineSession` 使用本次请求选定的规划器执行闭环重算。
 
 1. **宿主候选发现与复用**：首次遇到缺料计划时调用 `fallback.discover(graph, incomplete)` 获取有序宿主列表，并为每个宿主建立独立 `CalculationSession`。在 `CalculationStrategy.CRAFT_LESS` 二分试探阶段直接复用整单已发现的宿主会话，不再重复发现。
 2. **宿主准入与容量选择**：按宿主顺序尝试重算。仅接受通过 `alternative.accepts()` 的计划；若计划无缺料且 `plan.bytes() <= alternative.availableBytes()` 立即采用，否则暂存超容计划以便在所有宿主容量均不足时保留 AE2 的 CPU 容量诊断。

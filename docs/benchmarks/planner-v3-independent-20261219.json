@@ -1,0 +1,5101 @@
+{
+  "date": "2026-12-19",
+  "candidate": {
+    "commit": "63f68c099e69dda752bcf46df9804853de94eb99",
+    "source": {
+      "sha256": "a07655c70206524f95eec2ba1effc5693c6468ad43b263d4e7881260656df0c4",
+      "files": 352,
+      "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+      "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256"
+    }
+  },
+  "java": "Oracle GraalVM JDK 21.0.12+7.1",
+  "adapter": {
+    "file": "scripts/awr-benchmark/AwrBench.java",
+    "sha256": "629d1edec8a09b12f46de318541411390bb86d8c6249209e525c2933f7956a9d"
+  },
+  "settings": {
+    "target_stock_policy": "additional",
+    "output_anchors": "all",
+    "workers": 1,
+    "warmup": 0,
+    "repeats": 1,
+    "time_limit_seconds": 12,
+    "jvm": [
+      "-Xmx3g",
+      "-Xss16m",
+      "-Dthunderbolt.maxReachablePlanningWork=65536",
+      "-Dthunderbolt.maxCraftSearchWork=262144"
+    ],
+    "reachable": 65536,
+    "search": 262144,
+    "metric": "Per-dataset A/B/B/A, one JVM per pass. Mean of two plan_ms sums, nearest-rank percentiles of pooled timings, mean total bytes on the planning thread.",
+    "cost": "weighted recipe executions on common feasible requests only"
+  },
+  "sample_stocks": [
+    "none",
+    "leaves",
+    "random20"
+  ],
+  "sample_amounts": {
+    "extra": [
+      3,
+      64,
+      4096,
+      1000000
+    ],
+    "validation": [
+      7,
+      125,
+      16384,
+      1000000
+    ],
+    "blind": [
+      5,
+      512,
+      65536,
+      1234567
+    ],
+    "nast": [
+      1,
+      16,
+      1000,
+      100000
+    ]
+  },
+  "inputs": {
+    "recipes-atm": {
+      "sha256": {
+        "none": "a0057ac280a2833b30f26cf7c53b6880ce38fa57c0e44537befcd61de18d28df",
+        "leaves": "a94c7bd2c92afa5ce81ec12e9d88383c9c0bd718859f392b251ac990211f9c00",
+        "random20": "ff9b9d1b42fb820c5c5a6aa7cb54a1c4625f205567599974a10607fd841f57a4",
+        "input": "ed93bc11bbcb6b57fc57de94b88f7ed054412118b66c2585565dcfc87e74ff09",
+        "extra_original_tsv": "e04fceb122a5789e08ffb00a2114fd8a815e114caab53edceac2430ac7fca4ed",
+        "extra_replay_tsv": "e04fceb122a5789e08ffb00a2114fd8a815e114caab53edceac2430ac7fca4ed",
+        "validation_original_tsv": "c42f7ec4bf656ff718bd4f0164d9ec893c347c9db9d6d01178a78445aeb5243c",
+        "validation_replay_tsv": "c42f7ec4bf656ff718bd4f0164d9ec893c347c9db9d6d01178a78445aeb5243c",
+        "blind_original_tsv": "516b7ea19e73d70dfb0f601c7a17a6428ddced73a16a2a62093dd9677b2bc03c",
+        "blind_replay_tsv": "516b7ea19e73d70dfb0f601c7a17a6428ddced73a16a2a62093dd9677b2bc03c"
+      },
+      "counts": {
+        "n_real": 65115,
+        "n_item": 67232,
+        "n_recipe": 276991,
+        "n_recipe_raw": 396096,
+        "n_tag_recipe": 191328,
+        "n_produced": 46043,
+        "n_leaf": 19072,
+        "r2i_edges": 339885,
+        "r2o_edges": 287132,
+        "ws_edges": 1010354
+      },
+      "extra_handles": [
+        62713,
+        19180,
+        3953,
+        14822,
+        47366,
+        4418,
+        45258,
+        4925,
+        56662,
+        29908,
+        369,
+        11225,
+        17516,
+        36035,
+        61606,
+        15240,
+        1207,
+        55388,
+        36670,
+        23608,
+        7090,
+        53890,
+        20909,
+        39976,
+        1202,
+        36968,
+        25023,
+        1201,
+        1210,
+        7930,
+        29235,
+        29251,
+        63951,
+        12994,
+        20044,
+        25358,
+        28361,
+        55398,
+        6680,
+        39384,
+        43483,
+        64438,
+        16243,
+        57094,
+        55045,
+        52337,
+        14050,
+        55050,
+        16197,
+        24080,
+        22289,
+        42540,
+        35427,
+        19598,
+        10258,
+        56135,
+        54189,
+        6943,
+        16824,
+        1137,
+        29567,
+        8320,
+        29365,
+        48436
+      ],
+      "validation_handles": [
+        54606,
+        32609,
+        53719,
+        60551,
+        48226,
+        2071,
+        24993,
+        58018,
+        52490,
+        12721,
+        43124,
+        53778,
+        18593,
+        20582,
+        59614,
+        52491,
+        37997,
+        25017,
+        36975,
+        24124,
+        54016,
+        64513,
+        27501,
+        5544,
+        14186,
+        1200,
+        43223,
+        29300,
+        13570,
+        52099,
+        25481,
+        64538,
+        20150,
+        64833,
+        64479,
+        3965,
+        50178,
+        28978,
+        60911,
+        32537,
+        43864,
+        52350,
+        13625,
+        1247,
+        56760,
+        24252,
+        43523,
+        25488,
+        26683,
+        39838,
+        29782,
+        35194,
+        49784,
+        16459,
+        25707,
+        45614,
+        42737,
+        39387,
+        19291,
+        31187,
+        27161,
+        56186,
+        5601,
+        53979
+      ],
+      "blind_handles": [
+        20090,
+        3556,
+        40737,
+        38677,
+        3855,
+        7109,
+        11965,
+        17211,
+        20072,
+        22469,
+        22823,
+        26764,
+        28095,
+        29395,
+        29552,
+        35754,
+        21105,
+        57552,
+        14210,
+        10605,
+        54033,
+        29289,
+        6164,
+        2844,
+        31319,
+        16663,
+        9156,
+        27516,
+        39315,
+        10265,
+        64527,
+        31405,
+        60895,
+        53355,
+        44852,
+        43722,
+        20797,
+        2926,
+        17486,
+        23000,
+        37206,
+        29529,
+        8341,
+        53997,
+        29405,
+        19687,
+        12658,
+        30208,
+        61583,
+        55912,
+        16427,
+        43305,
+        41640,
+        16882,
+        60171,
+        11886,
+        3784,
+        31594,
+        34764,
+        33369,
+        9253,
+        61846,
+        54431,
+        31864
+      ]
+    },
+    "recipes-nast": {
+      "sha256": {
+        "none": "a0057ac280a2833b30f26cf7c53b6880ce38fa57c0e44537befcd61de18d28df",
+        "leaves": "793b802ddfe8a4530dbc1277eabcec01d95b1bf527a1bcd2e45cd4ef659fb6c3",
+        "random20": "d572080ade2f546e99755edcd8bae3d8faadf6bfa48433af062949dbd01d93a5",
+        "input": "8a879103a488bc7db75711a781ba185065e640a9d6172732f7a067837de908b3",
+        "extra_original_tsv": "ab1044b9052c212d4d12d3cbfd94d38d85dd26d3aa3ca6be079fb71b2832dc18",
+        "extra_replay_tsv": "ab1044b9052c212d4d12d3cbfd94d38d85dd26d3aa3ca6be079fb71b2832dc18",
+        "validation_original_tsv": "3731a07f63652595ac46399a2eebc8a506b3d9fbca1ca1fd99c419fa23009722",
+        "validation_replay_tsv": "3731a07f63652595ac46399a2eebc8a506b3d9fbca1ca1fd99c419fa23009722",
+        "blind_original_tsv": "2b55cf1a4e2c623abfc74bdf123dcfa0cef5bfb5f3a6a1368235b84f95346f75",
+        "blind_replay_tsv": "2b55cf1a4e2c623abfc74bdf123dcfa0cef5bfb5f3a6a1368235b84f95346f75",
+        "nast_original_tsv": "b7155da10c16aa1cb6a8466540faf70d4db47c093ed868e46c281788124af1ca",
+        "nast_replay_tsv": "228f255624d3c91a1f0eaa361f4938cbd197447a39a81c51cea435429e58b518"
+      },
+      "counts": {
+        "n_real": 12027,
+        "n_item": 12717,
+        "n_recipe": 25880,
+        "n_recipe_raw": 41338,
+        "n_tag_recipe": 8907,
+        "n_produced": 10005,
+        "n_leaf": 2022,
+        "r2i_edges": 43113,
+        "r2o_edges": 28283,
+        "ws_edges": 183483
+      },
+      "extra_handles": [
+        6171,
+        7998,
+        3523,
+        6498,
+        3533,
+        9541,
+        2480,
+        3753,
+        11215,
+        11973,
+        1254,
+        4421,
+        11706,
+        3527,
+        5381,
+        2708,
+        4304,
+        7275,
+        11932,
+        11970,
+        11976,
+        11977,
+        11987,
+        4312,
+        12003,
+        12027,
+        11969,
+        11995,
+        7462,
+        11901,
+        11902,
+        11904,
+        9632,
+        7440,
+        919,
+        7220,
+        6445,
+        11669,
+        10795,
+        3539,
+        11135,
+        5007,
+        5955,
+        3368,
+        4129,
+        9696,
+        6122,
+        11936,
+        9341,
+        6513,
+        8142,
+        10965,
+        10411,
+        1955,
+        10234,
+        6963,
+        6200,
+        5156,
+        8862,
+        4700,
+        6465,
+        3361,
+        6361,
+        10948
+      ],
+      "validation_handles": [
+        969,
+        7390,
+        8102,
+        3532,
+        7586,
+        9263,
+        4513,
+        5720,
+        2709,
+        2710,
+        9333,
+        11628,
+        11635,
+        4536,
+        7900,
+        9241,
+        4296,
+        11935,
+        3116,
+        9681,
+        4308,
+        7412,
+        1241,
+        293,
+        3535,
+        5656,
+        5648,
+        5654,
+        1674,
+        5723,
+        5758,
+        446,
+        4178,
+        9460,
+        11745,
+        8157,
+        662,
+        11712,
+        2807,
+        2903,
+        4735,
+        10062,
+        10798,
+        945,
+        1522,
+        706,
+        7337,
+        9571,
+        4052,
+        9839,
+        1535,
+        9306,
+        2284,
+        981,
+        5480,
+        11282,
+        2418,
+        1095,
+        10890,
+        5812,
+        10735,
+        10034,
+        10891,
+        4883
+      ],
+      "blind_handles": [
+        11488,
+        9270,
+        8331,
+        4212,
+        11193,
+        1299,
+        9302,
+        3172,
+        2685,
+        11090,
+        10293,
+        1412,
+        8939,
+        8787,
+        8805,
+        8811,
+        636,
+        8873,
+        5057,
+        4300,
+        3328,
+        5845,
+        4246,
+        294,
+        7420,
+        9546,
+        5653,
+        11598,
+        5645,
+        2409,
+        3665,
+        5698,
+        10392,
+        10116,
+        5106,
+        5695,
+        4414,
+        9506,
+        2999,
+        7558,
+        9044,
+        11206,
+        1138,
+        11131,
+        3887,
+        1291,
+        7636,
+        11418,
+        12018,
+        10616,
+        6603,
+        5378,
+        2407,
+        1352,
+        8935,
+        7742,
+        6107,
+        3592,
+        6466,
+        7847,
+        912,
+        8900,
+        4592,
+        2880
+      ],
+      "nast_handles": [
+        1,
+        2,
+        3,
+        2689,
+        11095,
+        715,
+        8682,
+        440,
+        5,
+        5083,
+        11555,
+        2201,
+        11251,
+        3267,
+        8913,
+        5951,
+        11980,
+        5756,
+        5240,
+        11978,
+        1633,
+        5082,
+        11990,
+        5318,
+        11368,
+        8099,
+        3511,
+        3514,
+        3517,
+        3505,
+        5314,
+        8394,
+        8689,
+        346,
+        10060,
+        8956,
+        9447,
+        10029,
+        11159,
+        10799,
+        3220,
+        3034,
+        3556,
+        11600,
+        2719,
+        9860,
+        6869,
+        309,
+        7680,
+        1216,
+        2396,
+        4733,
+        7668,
+        8630,
+        9856,
+        2857,
+        10544,
+        11303,
+        6279,
+        5753,
+        8115,
+        5284,
+        5685,
+        9036
+      ]
+    },
+    "recipes-small": {
+      "sha256": {
+        "none": "a0057ac280a2833b30f26cf7c53b6880ce38fa57c0e44537befcd61de18d28df",
+        "leaves": "d6977b50d13b4455bee191a94d67130b6ce9cfb63aeb32a88dde6682a1cd92ae",
+        "random20": "318ec8529b3eed7ec30b97cd07fc8c8f43c602e2b068ac24495901ff7562ba1a",
+        "input": "b0c07d786fe2fc7491c5d548ea688b2847fa613b2ba8bc5b9fd302a9a6854f20",
+        "extra_original_tsv": "4dfa7883e62696e5dd1cb95df87c6bd4002039bc93d0d635b799e3b044a886ba",
+        "extra_replay_tsv": "4dfa7883e62696e5dd1cb95df87c6bd4002039bc93d0d635b799e3b044a886ba",
+        "validation_original_tsv": "17a1b67f6b84a1f81a0bf5fa14171463a37f99c985cef9bd59c2c3bcd0496e08",
+        "validation_replay_tsv": "17a1b67f6b84a1f81a0bf5fa14171463a37f99c985cef9bd59c2c3bcd0496e08",
+        "blind_original_tsv": "15542a501d8aa7968c3fc21a051b0aaf1af69eb0cb278565d39da23c5ab63572",
+        "blind_replay_tsv": "15542a501d8aa7968c3fc21a051b0aaf1af69eb0cb278565d39da23c5ab63572"
+      },
+      "counts": {
+        "n_real": 2260,
+        "n_item": 2522,
+        "n_recipe": 6626,
+        "n_recipe_raw": 6890,
+        "n_tag_recipe": 3102,
+        "n_produced": 1862,
+        "n_leaf": 398,
+        "r2i_edges": 9240,
+        "r2o_edges": 6826,
+        "ws_edges": 19323
+      },
+      "extra_handles": [
+        1668,
+        620,
+        621,
+        622,
+        639,
+        1941,
+        2129,
+        1404,
+        2101,
+        246,
+        288,
+        340,
+        576,
+        923,
+        936,
+        1137,
+        813,
+        2077,
+        1406,
+        546,
+        1564,
+        659,
+        1258,
+        1505,
+        403,
+        694,
+        698,
+        699,
+        703,
+        706,
+        712,
+        713,
+        1192,
+        570,
+        2060,
+        1902,
+        1380,
+        1035,
+        885,
+        232,
+        1270,
+        1063,
+        328,
+        1759,
+        894,
+        558,
+        2186,
+        1569,
+        1985,
+        299,
+        1246,
+        1757,
+        1972,
+        730,
+        1021,
+        111,
+        1329,
+        478,
+        785,
+        1639,
+        708,
+        1913,
+        828,
+        1055
+      ],
+      "validation_handles": [
+        1028,
+        1029,
+        1030,
+        1034,
+        1085,
+        2180,
+        817,
+        1411,
+        1150,
+        1168,
+        1188,
+        1388,
+        1453,
+        1535,
+        2135,
+        1365,
+        1412,
+        2079,
+        2081,
+        1131,
+        1162,
+        280,
+        420,
+        421,
+        1472,
+        1491,
+        1800,
+        422,
+        423,
+        424,
+        425,
+        426,
+        1586,
+        903,
+        263,
+        1367,
+        2165,
+        515,
+        361,
+        427,
+        631,
+        2124,
+        1179,
+        1271,
+        42,
+        292,
+        2250,
+        1181,
+        2185,
+        1821,
+        500,
+        1550,
+        1969,
+        1214,
+        68,
+        1220,
+        1391,
+        937,
+        2251,
+        670,
+        132,
+        1877,
+        1866,
+        561
+      ],
+      "blind_handles": [
+        1027,
+        1555,
+        1686,
+        1687,
+        1688,
+        1689,
+        1690,
+        1692,
+        2203,
+        1920,
+        39,
+        155,
+        380,
+        580,
+        1116,
+        1352,
+        1693,
+        2038,
+        2047,
+        2056,
+        2065,
+        235,
+        244,
+        275,
+        256,
+        404,
+        406,
+        412,
+        2228,
+        1408,
+        1410,
+        2046,
+        1195,
+        1129,
+        270,
+        1488,
+        634,
+        1942,
+        2064,
+        2023,
+        2219,
+        1266,
+        517,
+        1147,
+        910,
+        405,
+        2258,
+        219,
+        1848,
+        795,
+        1760,
+        1530,
+        55,
+        344,
+        1785,
+        320,
+        760,
+        1015,
+        1959,
+        1980,
+        1630,
+        1045,
+        1545,
+        1835
+      ]
+    },
+    "recipes-vanilla": {
+      "sha256": {
+        "none": "a0057ac280a2833b30f26cf7c53b6880ce38fa57c0e44537befcd61de18d28df",
+        "leaves": "47bfec7de46f9ad4bfb06252b2a14dc50699c884db9f86b399d9bd96c1553d81",
+        "random20": "ba0f39d81d3ccf87c99576bb69aa4a89daaccbd64ecc92a6b8eac9f559598a2e",
+        "input": "94829a7a3d0a61167d2f73a53d58068d3ad5181eeac741a4a07c67a35b710401",
+        "extra_original_tsv": "801709d698706f2c0b4d37cbde352be1f95ddeab03426c0a7d1747fb902a68be",
+        "extra_replay_tsv": "801709d698706f2c0b4d37cbde352be1f95ddeab03426c0a7d1747fb902a68be",
+        "validation_original_tsv": "34fe8218a43d7b837f6c6d10d09e90ba13a3947027cbdd33ab73ae0aefa53f72",
+        "validation_replay_tsv": "34fe8218a43d7b837f6c6d10d09e90ba13a3947027cbdd33ab73ae0aefa53f72",
+        "blind_original_tsv": "5b9e98550ea842aab7345a90f46534e382c1fbd25f076f358567c1f3f3e54404",
+        "blind_replay_tsv": "5b9e98550ea842aab7345a90f46534e382c1fbd25f076f358567c1f3f3e54404"
+      },
+      "counts": {
+        "n_real": 1335,
+        "n_item": 1418,
+        "n_recipe": 2236,
+        "n_recipe_raw": 2282,
+        "n_tag_recipe": 998,
+        "n_produced": 840,
+        "n_leaf": 495,
+        "r2i_edges": 2816,
+        "r2o_edges": 2236,
+        "ws_edges": 1289
+      },
+      "extra_handles": [
+        453,
+        850,
+        894,
+        895,
+        904,
+        906,
+        910,
+        912,
+        913,
+        915,
+        918,
+        920,
+        1122,
+        1197,
+        1280,
+        105,
+        120,
+        129,
+        157,
+        166,
+        316,
+        323,
+        525,
+        532,
+        538,
+        545,
+        645,
+        648,
+        652,
+        676,
+        679,
+        683,
+        1059,
+        413,
+        1094,
+        977,
+        1051,
+        1039,
+        1058,
+        802,
+        1299,
+        388,
+        975,
+        595,
+        978,
+        423,
+        470,
+        1172,
+        344,
+        1327,
+        962,
+        605,
+        847,
+        1003,
+        591,
+        102,
+        399,
+        131,
+        10,
+        26,
+        1318,
+        815,
+        101,
+        1114
+      ],
+      "validation_handles": [
+        694,
+        701,
+        737,
+        744,
+        872,
+        880,
+        947,
+        954,
+        985,
+        1288,
+        1295,
+        1298,
+        222,
+        223,
+        226,
+        227,
+        18,
+        38,
+        67,
+        113,
+        122,
+        159,
+        169,
+        182,
+        229,
+        959,
+        960,
+        965,
+        966,
+        998,
+        999,
+        1026,
+        1214,
+        1208,
+        269,
+        979,
+        554,
+        280,
+        154,
+        1274,
+        856,
+        5,
+        504,
+        548,
+        845,
+        1036,
+        624,
+        537,
+        934,
+        53,
+        97,
+        1217,
+        125,
+        342,
+        1,
+        82,
+        1073,
+        1247,
+        1149,
+        586,
+        693,
+        708,
+        79,
+        486
+      ],
+      "blind_handles": [
+        1027,
+        1160,
+        1321,
+        28,
+        109,
+        110,
+        111,
+        151,
+        152,
+        243,
+        244,
+        245,
+        247,
+        249,
+        309,
+        347,
+        270,
+        385,
+        406,
+        428,
+        457,
+        527,
+        540,
+        660,
+        348,
+        400,
+        402,
+        435,
+        449,
+        451,
+        518,
+        738,
+        818,
+        1107,
+        797,
+        1324,
+        1000,
+        91,
+        897,
+        1322,
+        88,
+        93,
+        828,
+        814,
+        1156,
+        705,
+        1221,
+        25,
+        139,
+        392,
+        258,
+        513,
+        727,
+        1222,
+        1153,
+        303,
+        682,
+        981,
+        1011,
+        61,
+        997,
+        1133,
+        598,
+        1100
+      ]
+    }
+  },
+  "revisions": {
+    "f4d198b": {
+      "commit": "f4d198b9870dacaac45769f818d7130109e01cfb",
+      "source": {
+        "sha256": "b1af5fb00f06bf45a6d485bfee27493aced450cfcca0b3b1785109884ee0d3e3",
+        "files": 350,
+        "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+        "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256"
+      }
+    },
+    "9acc893": {
+      "commit": "9acc8931e44005aa05a5614223809bf7ab9668cd",
+      "source": {
+        "sha256": "c186d0029f2cc8bc36fe06f9380e9493fb2c46ea58be903b6837fb22c9bd6e06",
+        "files": 352,
+        "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+        "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256"
+      }
+    },
+    "520ba9b": {
+      "commit": "520ba9b654ad3e4b82feb637cf580c1853dc14f7",
+      "source": {
+        "sha256": "b0558597d20a3df37a43efee5b7e16e53bc0b78e73f3ee80fd061c07a8920792",
+        "files": 352,
+        "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+        "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256"
+      }
+    },
+    "3939a05": {
+      "commit": "3939a05220731fee6bfe7340f8b992400951a270",
+      "source": {
+        "sha256": "e9f95fa09ce6b0ab9f07fe9ce30dbe0cf423163f69241540cbac1acb6c364bec",
+        "files": 352,
+        "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+        "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256"
+      }
+    }
+  },
+  "as_of": "2026-12-20",
+  "machine": "Apple M4 Max (16 CPU cores)",
+  "comparisons": [
+    {
+      "A": {
+        "revision": "63f68c0",
+        "engine": "V2"
+      },
+      "B": {
+        "revision": "63f68c0",
+        "engine": "V3"
+      },
+      "results": {
+        "requests": 9984,
+        "baseline": {
+          "NO_PLAN": 6586,
+          "FEASIBLE": 3398
+        },
+        "candidate": {
+          "FEASIBLE": 5128,
+          "PROVEN_INFEASIBLE": 4461,
+          "UNRESOLVED": 395
+        },
+        "common": 3398,
+        "gained": 1730,
+        "lost": 0,
+        "gain_paths": {
+          "SUPPLY": 39,
+          "FRONTIER": 1527,
+          "OPTIMIZED": 159,
+          "REGION": 2,
+          "JOINT_OUTPUT": 2,
+          "PRODUCIBILITY_ORIENTATION": 1
+        },
+        "cheaper": 301,
+        "same": 3097,
+        "costlier": 0,
+        "cost_before": 3967788603,
+        "cost_after": 3521381173,
+        "repeat_changes": {
+          "baseline": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          },
+          "candidate": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          }
+        },
+        "timing": {
+          "A": {
+            "samples": 19968,
+            "mean_total_ms": 158191.536,
+            "mean_allocated_bytes": 113992094892,
+            "p50_ms": 3.32117,
+            "p95_ms": 69.23883,
+            "p99_ms": 106.49579
+          },
+          "B": {
+            "samples": 19968,
+            "mean_total_ms": 119312.966,
+            "mean_allocated_bytes": 78954249304,
+            "p50_ms": 8.12888,
+            "p95_ms": 39.67983,
+            "p99_ms": 77.64117
+          }
+        },
+        "timing_by_outcome": {
+          "common": {
+            "A": {
+              "samples": 6796,
+              "mean_total_ms": 61248.819,
+              "mean_allocated_bytes": 56094899208,
+              "p50_ms": 5.157,
+              "p95_ms": 80.32517,
+              "p99_ms": 123.71692
+            },
+            "B": {
+              "samples": 6796,
+              "mean_total_ms": 51363.869,
+              "mean_allocated_bytes": 41771221052,
+              "p50_ms": 6.59337,
+              "p95_ms": 57.01783,
+              "p99_ms": 88.82992
+            }
+          },
+          "gained": {
+            "A": {
+              "samples": 3460,
+              "mean_total_ms": 3528.29,
+              "mean_allocated_bytes": 3203213244,
+              "p50_ms": 0.97742,
+              "p95_ms": 2.17908,
+              "p99_ms": 56.50433
+            },
+            "B": {
+              "samples": 3460,
+              "mean_total_ms": 23143.939,
+              "mean_allocated_bytes": 11947458556,
+              "p50_ms": 12.47975,
+              "p95_ms": 24.72608,
+              "p99_ms": 73.81363
+            }
+          },
+          "neither": {
+            "A": {
+              "samples": 9712,
+              "mean_total_ms": 93414.427,
+              "mean_allocated_bytes": 54693982440,
+              "p50_ms": 5.17192,
+              "p95_ms": 70.10954,
+              "p99_ms": 100.12767
+            },
+            "B": {
+              "samples": 9712,
+              "mean_total_ms": 44805.158,
+              "mean_allocated_bytes": 25235569696,
+              "p50_ms": 6.0785,
+              "p95_ms": 26.75142,
+              "p99_ms": 51.90421
+            }
+          }
+        },
+        "datasets": {
+          "recipes-atm": {
+            "requests": 2304,
+            "baseline": {
+              "NO_PLAN": 2281,
+              "FEASIBLE": 23
+            },
+            "candidate": {
+              "FEASIBLE": 1720,
+              "PROVEN_INFEASIBLE": 455,
+              "UNRESOLVED": 129
+            },
+            "common": 23,
+            "gained": 1697,
+            "lost": 0,
+            "gain_paths": {
+              "FRONTIER": 1527,
+              "OPTIMIZED": 155,
+              "SUPPLY": 15
+            },
+            "cheaper": 10,
+            "same": 13,
+            "costlier": 0,
+            "cost_before": 40666,
+            "cost_after": 18118,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 4608,
+                "mean_total_ms": 4073.266,
+                "mean_allocated_bytes": 3686862140,
+                "p50_ms": 0.99854,
+                "p95_ms": 2.22967,
+                "p99_ms": 8.64342
+              },
+              "B": {
+                "samples": 4608,
+                "mean_total_ms": 27094.92,
+                "mean_allocated_bytes": 14045340876,
+                "p50_ms": 11.60371,
+                "p95_ms": 23.89046,
+                "p99_ms": 41.52725
+              }
+            },
+            "timing_by_outcome": {
+              "common": {
+                "A": {
+                  "samples": 46,
+                  "mean_total_ms": 145.564,
+                  "mean_allocated_bytes": 85986876,
+                  "p50_ms": 1.45988,
+                  "p95_ms": 9.89646,
+                  "p99_ms": 97.34042
+                },
+                "B": {
+                  "samples": 46,
+                  "mean_total_ms": 114.202,
+                  "mean_allocated_bytes": 63132984,
+                  "p50_ms": 2.2865,
+                  "p95_ms": 12.59483,
+                  "p99_ms": 13.56475
+                }
+              },
+              "gained": {
+                "A": {
+                  "samples": 3394,
+                  "mean_total_ms": 1800.979,
+                  "mean_allocated_bytes": 1984981448,
+                  "p50_ms": 0.967,
+                  "p95_ms": 2.00225,
+                  "p99_ms": 2.58712
+                },
+                "B": {
+                  "samples": 3394,
+                  "mean_total_ms": 20863.028,
+                  "mean_allocated_bytes": 10526851436,
+                  "p50_ms": 12.39025,
+                  "p95_ms": 22.03946,
+                  "p99_ms": 35.91529
+                }
+              },
+              "neither": {
+                "A": {
+                  "samples": 1168,
+                  "mean_total_ms": 2126.722,
+                  "mean_allocated_bytes": 1615893816,
+                  "p50_ms": 1.08358,
+                  "p95_ms": 4.31042,
+                  "p99_ms": 101.56708
+                },
+                "B": {
+                  "samples": 1168,
+                  "mean_total_ms": 6117.69,
+                  "mean_allocated_bytes": 3455356456,
+                  "p50_ms": 1.47754,
+                  "p95_ms": 31.21696,
+                  "p99_ms": 198.27062
+                }
+              }
+            }
+          },
+          "recipes-nast": {
+            "requests": 3072,
+            "baseline": {
+              "FEASIBLE": 2100,
+              "NO_PLAN": 972
+            },
+            "candidate": {
+              "FEASIBLE": 2131,
+              "PROVEN_INFEASIBLE": 873,
+              "UNRESOLVED": 68
+            },
+            "common": 2100,
+            "gained": 31,
+            "lost": 0,
+            "gain_paths": {
+              "SUPPLY": 23,
+              "OPTIMIZED": 4,
+              "JOINT_OUTPUT": 2,
+              "REGION": 1,
+              "PRODUCIBILITY_ORIENTATION": 1
+            },
+            "cheaper": 214,
+            "same": 1886,
+            "costlier": 0,
+            "cost_before": 3356863541,
+            "cost_after": 2956716163,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 6144,
+                "mean_total_ms": 106199.873,
+                "mean_allocated_bytes": 79909038232,
+                "p50_ms": 24.756,
+                "p95_ms": 87.52033,
+                "p99_ms": 130.13304
+              },
+              "B": {
+                "samples": 6144,
+                "mean_total_ms": 63189.907,
+                "mean_allocated_bytes": 47636604844,
+                "p50_ms": 15.0915,
+                "p95_ms": 61.34842,
+                "p99_ms": 90.22888
+              }
+            },
+            "timing_by_outcome": {
+              "common": {
+                "A": {
+                  "samples": 4200,
+                  "mean_total_ms": 51824.53,
+                  "mean_allocated_bytes": 47806720892,
+                  "p50_ms": 11.88558,
+                  "p95_ms": 87.79246,
+                  "p99_ms": 136.61988
+                },
+                "B": {
+                  "samples": 4200,
+                  "mean_total_ms": 43309.662,
+                  "mean_allocated_bytes": 35455807584,
+                  "p50_ms": 12.03042,
+                  "p95_ms": 63.91975,
+                  "p99_ms": 92.41771
+                }
+              },
+              "gained": {
+                "A": {
+                  "samples": 62,
+                  "mean_total_ms": 1629.621,
+                  "mean_allocated_bytes": 1150417888,
+                  "p50_ms": 56.93667,
+                  "p95_ms": 67.21075,
+                  "p99_ms": 77.52329
+                },
+                "B": {
+                  "samples": 62,
+                  "mean_total_ms": 2224.251,
+                  "mean_allocated_bytes": 1363912968,
+                  "p50_ms": 73.26512,
+                  "p95_ms": 109.29358,
+                  "p99_ms": 115.86375
+                }
+              },
+              "neither": {
+                "A": {
+                  "samples": 1882,
+                  "mean_total_ms": 52745.722,
+                  "mean_allocated_bytes": 30951899452,
+                  "p50_ms": 56.47504,
+                  "p95_ms": 87.52033,
+                  "p99_ms": 114.01225
+                },
+                "B": {
+                  "samples": 1882,
+                  "mean_total_ms": 17655.994,
+                  "mean_allocated_bytes": 10816884292,
+                  "p50_ms": 15.9375,
+                  "p95_ms": 43.11267,
+                  "p99_ms": 64.91179
+                }
+              }
+            }
+          },
+          "recipes-small": {
+            "requests": 2304,
+            "baseline": {
+              "NO_PLAN": 1792,
+              "FEASIBLE": 512
+            },
+            "candidate": {
+              "PROVEN_INFEASIBLE": 1631,
+              "FEASIBLE": 514,
+              "UNRESOLVED": 159
+            },
+            "common": 512,
+            "gained": 2,
+            "lost": 0,
+            "gain_paths": {
+              "SUPPLY": 1,
+              "REGION": 1
+            },
+            "cheaper": 31,
+            "same": 481,
+            "costlier": 0,
+            "cost_before": 491047021,
+            "cost_after": 444918056,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 4608,
+                "mean_total_ms": 45802.574,
+                "mean_allocated_bytes": 29020239264,
+                "p50_ms": 7.51975,
+                "p95_ms": 70.57079,
+                "p99_ms": 107.4265
+              },
+              "B": {
+                "samples": 4608,
+                "mean_total_ms": 26700.601,
+                "mean_allocated_bytes": 16164300036,
+                "p50_ms": 7.71596,
+                "p95_ms": 34.98163,
+                "p99_ms": 59.04558
+              }
+            },
+            "timing_by_outcome": {
+              "common": {
+                "A": {
+                  "samples": 1024,
+                  "mean_total_ms": 8920.451,
+                  "mean_allocated_bytes": 8076608352,
+                  "p50_ms": 3.90971,
+                  "p95_ms": 80.34804,
+                  "p99_ms": 119.8885
+                },
+                "B": {
+                  "samples": 1024,
+                  "mean_total_ms": 7548.256,
+                  "mean_allocated_bytes": 6143765244,
+                  "p50_ms": 3.44729,
+                  "p95_ms": 53.68912,
+                  "p99_ms": 96.43979
+                }
+              },
+              "gained": {
+                "A": {
+                  "samples": 4,
+                  "mean_total_ms": 97.69,
+                  "mean_allocated_bytes": 67813908,
+                  "p50_ms": 44.22808,
+                  "p95_ms": 57.27708,
+                  "p99_ms": 57.27708
+                },
+                "B": {
+                  "samples": 4,
+                  "mean_total_ms": 56.66,
+                  "mean_allocated_bytes": 56694152,
+                  "p50_ms": 19.15604,
+                  "p95_ms": 38.56708,
+                  "p99_ms": 38.56708
+                }
+              },
+              "neither": {
+                "A": {
+                  "samples": 3580,
+                  "mean_total_ms": 36784.434,
+                  "mean_allocated_bytes": 20875817004,
+                  "p50_ms": 8.10308,
+                  "p95_ms": 68.24933,
+                  "p99_ms": 101.54433
+                },
+                "B": {
+                  "samples": 3580,
+                  "mean_total_ms": 19095.685,
+                  "mean_allocated_bytes": 9963840640,
+                  "p50_ms": 8.05558,
+                  "p95_ms": 27.37358,
+                  "p99_ms": 42.59583
+                }
+              }
+            }
+          },
+          "recipes-vanilla": {
+            "requests": 2304,
+            "baseline": {
+              "NO_PLAN": 1541,
+              "FEASIBLE": 763
+            },
+            "candidate": {
+              "PROVEN_INFEASIBLE": 1502,
+              "FEASIBLE": 763,
+              "UNRESOLVED": 39
+            },
+            "common": 763,
+            "gained": 0,
+            "lost": 0,
+            "gain_paths": {},
+            "cheaper": 46,
+            "same": 717,
+            "costlier": 0,
+            "cost_before": 119837375,
+            "cost_after": 119728836,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 4608,
+                "mean_total_ms": 2115.822,
+                "mean_allocated_bytes": 1375955256,
+                "p50_ms": 0.22108,
+                "p95_ms": 4.07275,
+                "p99_ms": 10.10587
+              },
+              "B": {
+                "samples": 4608,
+                "mean_total_ms": 2327.538,
+                "mean_allocated_bytes": 1108003548,
+                "p50_ms": 0.16921,
+                "p95_ms": 3.36858,
+                "p99_ms": 20.72658
+              }
+            },
+            "timing_by_outcome": {
+              "common": {
+                "A": {
+                  "samples": 1526,
+                  "mean_total_ms": 358.274,
+                  "mean_allocated_bytes": 125583088,
+                  "p50_ms": 0.21442,
+                  "p95_ms": 1.36742,
+                  "p99_ms": 5.719
+                },
+                "B": {
+                  "samples": 1526,
+                  "mean_total_ms": 391.749,
+                  "mean_allocated_bytes": 108515240,
+                  "p50_ms": 0.08754,
+                  "p95_ms": 2.15104,
+                  "p99_ms": 5.63804
+                }
+              },
+              "neither": {
+                "A": {
+                  "samples": 3082,
+                  "mean_total_ms": 1757.548,
+                  "mean_allocated_bytes": 1250372168,
+                  "p50_ms": 0.22308,
+                  "p95_ms": 4.93525,
+                  "p99_ms": 13.943
+                },
+                "B": {
+                  "samples": 3082,
+                  "mean_total_ms": 1935.789,
+                  "mean_allocated_bytes": 999488308,
+                  "p50_ms": 0.1965,
+                  "p95_ms": 4.49321,
+                  "p99_ms": 24.879
+                }
+              }
+            }
+          }
+        },
+        "sources": {
+          "A": {
+            "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256",
+            "files": 352,
+            "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+            "sha256": "a07655c70206524f95eec2ba1effc5693c6468ad43b263d4e7881260656df0c4"
+          },
+          "B": {
+            "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256",
+            "files": 352,
+            "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+            "sha256": "a07655c70206524f95eec2ba1effc5693c6468ad43b263d4e7881260656df0c4"
+          }
+        }
+      }
+    },
+    {
+      "A": {
+        "revision": "520ba9b",
+        "engine": "V3"
+      },
+      "B": {
+        "revision": "3939a05",
+        "engine": "V3"
+      },
+      "results": {
+        "requests": 9984,
+        "baseline": {
+          "FEASIBLE": 5127,
+          "PROVEN_INFEASIBLE": 4449,
+          "UNRESOLVED": 408
+        },
+        "candidate": {
+          "FEASIBLE": 5128,
+          "PROVEN_INFEASIBLE": 4449,
+          "UNRESOLVED": 407
+        },
+        "common": 5127,
+        "gained": 1,
+        "lost": 0,
+        "gain_paths": {
+          "SUPPLY": 1
+        },
+        "cheaper": 1,
+        "same": 5126,
+        "costlier": 0,
+        "cost_before": 28010695787659931,
+        "cost_after": 28010695762603605,
+        "repeat_changes": {
+          "baseline": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          },
+          "candidate": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          }
+        },
+        "timing": {
+          "A": {
+            "samples": 19968,
+            "mean_total_ms": 120342.248,
+            "mean_allocated_bytes": 78906146388,
+            "p50_ms": 8.14446,
+            "p95_ms": 39.73633,
+            "p99_ms": 76.81288
+          },
+          "B": {
+            "samples": 19968,
+            "mean_total_ms": 119722.899,
+            "mean_allocated_bytes": 78868068724,
+            "p50_ms": 8.16583,
+            "p95_ms": 39.23633,
+            "p99_ms": 76.32858
+          }
+        },
+        "datasets": {
+          "recipes-atm": {
+            "requests": 2304,
+            "baseline": {
+              "FEASIBLE": 1720,
+              "PROVEN_INFEASIBLE": 443,
+              "UNRESOLVED": 141
+            },
+            "candidate": {
+              "FEASIBLE": 1720,
+              "PROVEN_INFEASIBLE": 443,
+              "UNRESOLVED": 141
+            },
+            "common": 1720,
+            "gained": 0,
+            "lost": 0,
+            "gain_paths": {},
+            "cheaper": 0,
+            "same": 1720,
+            "costlier": 0,
+            "cost_before": 28010688853610544,
+            "cost_after": 28010688853610544,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 4608,
+                "mean_total_ms": 28239.292,
+                "mean_allocated_bytes": 14014795068,
+                "p50_ms": 12.27229,
+                "p95_ms": 24.37142,
+                "p99_ms": 40.32617
+              },
+              "B": {
+                "samples": 4608,
+                "mean_total_ms": 28008.976,
+                "mean_allocated_bytes": 14004624240,
+                "p50_ms": 12.16667,
+                "p95_ms": 24.46621,
+                "p99_ms": 40.83354
+              }
+            }
+          },
+          "recipes-nast": {
+            "requests": 3072,
+            "baseline": {
+              "FEASIBLE": 2130,
+              "PROVEN_INFEASIBLE": 873,
+              "UNRESOLVED": 69
+            },
+            "candidate": {
+              "FEASIBLE": 2131,
+              "PROVEN_INFEASIBLE": 873,
+              "UNRESOLVED": 68
+            },
+            "common": 2130,
+            "gained": 1,
+            "lost": 0,
+            "gain_paths": {
+              "SUPPLY": 1
+            },
+            "cheaper": 1,
+            "same": 2129,
+            "costlier": 0,
+            "cost_before": 6369071229,
+            "cost_after": 6344014903,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 6144,
+                "mean_total_ms": 63104.268,
+                "mean_allocated_bytes": 47631622648,
+                "p50_ms": 15.03233,
+                "p95_ms": 61.58821,
+                "p99_ms": 90.49325
+              },
+              "B": {
+                "samples": 6144,
+                "mean_total_ms": 62497.35,
+                "mean_allocated_bytes": 47631433956,
+                "p50_ms": 14.89796,
+                "p95_ms": 61.48375,
+                "p99_ms": 91.10404
+              }
+            }
+          },
+          "recipes-small": {
+            "requests": 2304,
+            "baseline": {
+              "PROVEN_INFEASIBLE": 1631,
+              "FEASIBLE": 514,
+              "UNRESOLVED": 159
+            },
+            "candidate": {
+              "PROVEN_INFEASIBLE": 1631,
+              "FEASIBLE": 514,
+              "UNRESOLVED": 159
+            },
+            "common": 514,
+            "gained": 0,
+            "lost": 0,
+            "gain_paths": {},
+            "cheaper": 0,
+            "same": 514,
+            "costlier": 0,
+            "cost_before": 445249322,
+            "cost_after": 445249322,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 4608,
+                "mean_total_ms": 26693.202,
+                "mean_allocated_bytes": 16151477788,
+                "p50_ms": 7.79267,
+                "p95_ms": 35.24471,
+                "p99_ms": 55.47342
+              },
+              "B": {
+                "samples": 4608,
+                "mean_total_ms": 26916.45,
+                "mean_allocated_bytes": 16123059984,
+                "p50_ms": 7.85679,
+                "p95_ms": 35.10104,
+                "p99_ms": 58.01971
+              }
+            }
+          },
+          "recipes-vanilla": {
+            "requests": 2304,
+            "baseline": {
+              "PROVEN_INFEASIBLE": 1502,
+              "FEASIBLE": 763,
+              "UNRESOLVED": 39
+            },
+            "candidate": {
+              "PROVEN_INFEASIBLE": 1502,
+              "FEASIBLE": 763,
+              "UNRESOLVED": 39
+            },
+            "common": 763,
+            "gained": 0,
+            "lost": 0,
+            "gain_paths": {},
+            "cheaper": 0,
+            "same": 763,
+            "costlier": 0,
+            "cost_before": 119728836,
+            "cost_after": 119728836,
+            "repeat_changes": {
+              "baseline": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              },
+              "candidate": {
+                "feasible": 0,
+                "cost": 0,
+                "firings": 0,
+                "missing": 0,
+                "used_stock": 0,
+                "v3_status": 0,
+                "v3_path": 0
+              }
+            },
+            "timing": {
+              "A": {
+                "samples": 4608,
+                "mean_total_ms": 2305.486,
+                "mean_allocated_bytes": 1108250884,
+                "p50_ms": 0.16967,
+                "p95_ms": 3.35754,
+                "p99_ms": 21.1805
+              },
+              "B": {
+                "samples": 4608,
+                "mean_total_ms": 2300.122,
+                "mean_allocated_bytes": 1108950544,
+                "p50_ms": 0.16675,
+                "p95_ms": 3.27942,
+                "p99_ms": 20.17963
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "A": {
+        "revision": "3939a05",
+        "engine": "V2"
+      },
+      "B": {
+        "revision": "3939a05",
+        "engine": "V3"
+      },
+      "results": {
+        "requests": 9984,
+        "baseline": {
+          "NO_PLAN": 6586,
+          "FEASIBLE": 3398
+        },
+        "candidate": {
+          "FEASIBLE": 5128,
+          "PROVEN_INFEASIBLE": 4449,
+          "UNRESOLVED": 407
+        },
+        "common": 3398,
+        "gained": 1730,
+        "lost": 0,
+        "gain_paths": {
+          "FRONTIER": 1527,
+          "OPTIMIZED": 159,
+          "SUPPLY": 39,
+          "JOINT_OUTPUT": 2,
+          "REGION": 2,
+          "PRODUCIBILITY_ORIENTATION": 1
+        },
+        "cheaper": 301,
+        "same": 3097,
+        "costlier": 0,
+        "cost_before": 3967788603,
+        "cost_after": 3521381173,
+        "repeat_changes": {
+          "baseline": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          },
+          "candidate": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          }
+        },
+        "timing": {
+          "A": {
+            "samples": 19968,
+            "mean_total_ms": 158120.869,
+            "mean_allocated_bytes": 113920671872,
+            "p50_ms": 3.31854,
+            "p95_ms": 68.85112,
+            "p99_ms": 106.21929
+          },
+          "B": {
+            "samples": 19968,
+            "mean_total_ms": 119477.454,
+            "mean_allocated_bytes": 78959657892,
+            "p50_ms": 8.2025,
+            "p95_ms": 39.514,
+            "p99_ms": 77.10879
+          }
+        }
+      }
+    },
+    {
+      "A": {
+        "revision": "f4d198b",
+        "engine": "V3"
+      },
+      "B": {
+        "revision": "9acc893",
+        "engine": "V3"
+      },
+      "results": {
+        "requests": 9984,
+        "baseline": {
+          "FEASIBLE": 5086,
+          "UNRESOLVED": 455,
+          "PROVEN_INFEASIBLE": 4443
+        },
+        "candidate": {
+          "FEASIBLE": 5127,
+          "PROVEN_INFEASIBLE": 4449,
+          "UNRESOLVED": 408
+        },
+        "common": 5086,
+        "gained": 41,
+        "lost": 0,
+        "gain_paths": {
+          "SUPPLY": 39,
+          "OPTIMIZED": 2
+        },
+        "cheaper": 177,
+        "same": 4909,
+        "costlier": 0,
+        "cost_before": 28010692480056788,
+        "cost_after": 28010692451387315,
+        "repeat_changes": {
+          "baseline": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          },
+          "candidate": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          }
+        },
+        "timing": {
+          "A": {
+            "samples": 19968,
+            "mean_total_ms": 97034.95,
+            "mean_allocated_bytes": 64476662724,
+            "p50_ms": 6.14058,
+            "p95_ms": 30.07525,
+            "p99_ms": 67.35746
+          },
+          "B": {
+            "samples": 19968,
+            "mean_total_ms": 113600.801,
+            "mean_allocated_bytes": 78950747248,
+            "p50_ms": 7.78054,
+            "p95_ms": 38.02379,
+            "p99_ms": 73.39125
+          }
+        }
+      }
+    },
+    {
+      "A": {
+        "revision": "9acc893",
+        "engine": "V2"
+      },
+      "B": {
+        "revision": "9acc893",
+        "engine": "V3"
+      },
+      "results": {
+        "requests": 9984,
+        "baseline": {
+          "NO_PLAN": 6586,
+          "FEASIBLE": 3398
+        },
+        "candidate": {
+          "FEASIBLE": 5127,
+          "PROVEN_INFEASIBLE": 4449,
+          "UNRESOLVED": 408
+        },
+        "common": 3398,
+        "gained": 1729,
+        "lost": 0,
+        "gain_paths": {
+          "FRONTIER": 1527,
+          "OPTIMIZED": 158,
+          "SUPPLY": 39,
+          "PRODUCIBILITY_ORIENTATION": 1,
+          "JOINT_OUTPUT": 2,
+          "REGION": 2
+        },
+        "cheaper": 301,
+        "same": 3097,
+        "costlier": 0,
+        "cost_before": 3967788603,
+        "cost_after": 3521381173,
+        "repeat_changes": {
+          "baseline": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          },
+          "candidate": {
+            "feasible": 0,
+            "cost": 0,
+            "firings": 0,
+            "missing": 0,
+            "used_stock": 0,
+            "v3_status": 0,
+            "v3_path": 0
+          }
+        },
+        "timing": {
+          "A": {
+            "samples": 19968,
+            "mean_total_ms": 151557.753,
+            "mean_allocated_bytes": 114076854876,
+            "p50_ms": 3.18829,
+            "p95_ms": 65.66346,
+            "p99_ms": 102.70433
+          },
+          "B": {
+            "samples": 19968,
+            "mean_total_ms": 113708.126,
+            "mean_allocated_bytes": 78893026892,
+            "p50_ms": 7.80496,
+            "p95_ms": 37.81121,
+            "p99_ms": 73.02117
+          }
+        }
+      }
+    }
+  ],
+  "partial": {
+    "A": "520ba9b",
+    "B": "63f68c0",
+    "engine": "V3",
+    "results": {
+      "before": {
+        "requests": 9984,
+        "full": 5081,
+        "additional": 5649,
+        "below_stock": 0,
+        "work": 1404986322,
+        "probes": 65490,
+        "replays": 8109,
+        "peak": 262144
+      },
+      "after": {
+        "requests": 9984,
+        "full": 5128,
+        "additional": 5727,
+        "below_stock": 0,
+        "work": 1395070747,
+        "probes": 64623,
+        "replays": 8320,
+        "peak": 262144
+      },
+      "gained": 105,
+      "lost": 0,
+      "standalone_misses": 0,
+      "only_partial_full": 0,
+      "datasets": {
+        "recipes-atm": {
+          "before": {
+            "requests": 2304,
+            "full": 1704,
+            "additional": 1724,
+            "below_stock": 0,
+            "work": 277463741,
+            "probes": 9690,
+            "replays": 1870,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 2304,
+            "full": 1720,
+            "additional": 1790,
+            "below_stock": 0,
+            "work": 273722658,
+            "probes": 9397,
+            "replays": 2095,
+            "peak": 262144
+          },
+          "gained": 71,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        },
+        "recipes-nast": {
+          "before": {
+            "requests": 3072,
+            "full": 2103,
+            "additional": 2167,
+            "below_stock": 0,
+            "work": 623973136,
+            "probes": 13902,
+            "replays": 2471,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 3072,
+            "full": 2131,
+            "additional": 2179,
+            "below_stock": 0,
+            "work": 620651202,
+            "probes": 13370,
+            "replays": 2466,
+            "peak": 262144
+          },
+          "gained": 28,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        },
+        "recipes-small": {
+          "before": {
+            "requests": 2304,
+            "full": 511,
+            "additional": 762,
+            "below_stock": 0,
+            "work": 465878696,
+            "probes": 23365,
+            "replays": 1890,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 2304,
+            "full": 514,
+            "additional": 762,
+            "below_stock": 0,
+            "work": 463025986,
+            "probes": 23323,
+            "replays": 1881,
+            "peak": 262144
+          },
+          "gained": 6,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        },
+        "recipes-vanilla": {
+          "before": {
+            "requests": 2304,
+            "full": 763,
+            "additional": 996,
+            "below_stock": 0,
+            "work": 37670749,
+            "probes": 18533,
+            "replays": 1878,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 2304,
+            "full": 763,
+            "additional": 996,
+            "below_stock": 0,
+            "work": 37670901,
+            "probes": 18533,
+            "replays": 1878,
+            "peak": 262144
+          },
+          "gained": 0,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        }
+      }
+    }
+  },
+  "startup_check": {
+    "A": "3939a05",
+    "B": "63f68c0",
+    "engine": "V3",
+    "work_before": 927766559,
+    "work_after": 925319459,
+    "unresolved_to_proven_infeasible": 12,
+    "changed_feasibility": 0,
+    "changed_cost": 0,
+    "changed_firings": 0,
+    "changed_used_stock": 0,
+    "changed_missing": 0,
+    "optimistic_closure": {
+      "vanilla": {
+        "PROVEN_INFEASIBLE-unreachable": 1292,
+        "FEASIBLE-possible": 763,
+        "UNRESOLVED-possible": 39,
+        "PROVEN_INFEASIBLE-possible": 210
+      },
+      "small": {
+        "PROVEN_INFEASIBLE-unreachable": 1472,
+        "FEASIBLE-possible": 514,
+        "UNRESOLVED-possible": 159,
+        "PROVEN_INFEASIBLE-possible": 159
+      },
+      "nast": {
+        "FEASIBLE-possible": 2131,
+        "PROVEN_INFEASIBLE-unreachable": 852,
+        "UNRESOLVED-possible": 68,
+        "PROVEN_INFEASIBLE-possible": 21
+      },
+      "atm": {
+        "FEASIBLE-possible": 1720,
+        "PROVEN_INFEASIBLE-unreachable": 448,
+        "UNRESOLVED-possible": 129,
+        "PROVEN_INFEASIBLE-possible": 7
+      }
+    }
+  },
+  "full": {
+    "revision": "63f68c0",
+    "settings": {
+      "workers": 3,
+      "warmup": 0,
+      "repeats": 1,
+      "time_limit_seconds": 12,
+      "anchors": "all",
+      "target_stock_policy": "additional"
+    },
+    "awr_v1_and_wormgate_1_1_0": {
+      "baseline": "V2",
+      "candidate": "V3",
+      "default": {
+        "requests": 630,
+        "baseline": {
+          "FEASIBLE": 204,
+          "NO_PLAN": 426
+        },
+        "candidate": {
+          "FEASIBLE": 417,
+          "PROVEN_INFEASIBLE": 207,
+          "UNRESOLVED": 6
+        },
+        "lost": 0,
+        "gained": 213,
+        "gain_paths": {
+          "FRONTIER": 188,
+          "JOINT_OUTPUT": 21,
+          "OPTIMIZED": 4
+        },
+        "common": 204,
+        "cheaper": 48,
+        "same": 156,
+        "costlier": 0,
+        "cost_before": 98038563373,
+        "cost_after": 98033888151,
+        "previews_changed": 129,
+        "real_packs": {
+          "requests": 240,
+          "baseline": {
+            "FEASIBLE": 91,
+            "NO_PLAN": 149
+          },
+          "candidate": {
+            "FEASIBLE": 139,
+            "PROVEN_INFEASIBLE": 95,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 48,
+          "gain_paths": {
+            "FRONTIER": 48
+          },
+          "common": 91,
+          "cheaper": 23,
+          "same": 68,
+          "costlier": 0,
+          "cost_before": 15768215,
+          "cost_after": 11231194,
+          "previews_changed": 46
+        }
+      },
+      "expanded": {
+        "requests": 630,
+        "baseline": {
+          "FEASIBLE": 306,
+          "NO_PLAN": 324
+        },
+        "candidate": {
+          "FEASIBLE": 417,
+          "PROVEN_INFEASIBLE": 207,
+          "UNRESOLVED": 6
+        },
+        "lost": 0,
+        "gained": 111,
+        "gain_paths": {
+          "FRONTIER": 79,
+          "JOINT_OUTPUT": 14,
+          "OPTIMIZED": 10,
+          "PRICED": 1,
+          "PRODUCIBILITY_ORIENTATION": 7
+        },
+        "common": 306,
+        "cheaper": 136,
+        "same": 170,
+        "costlier": 0,
+        "cost_before": 110623966049,
+        "cost_after": 98489548571,
+        "previews_changed": 122,
+        "real_packs": {
+          "requests": 240,
+          "baseline": {
+            "FEASIBLE": 139,
+            "NO_PLAN": 101
+          },
+          "candidate": {
+            "FEASIBLE": 139,
+            "PROVEN_INFEASIBLE": 95,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 0,
+          "gain_paths": {},
+          "common": 139,
+          "cheaper": 53,
+          "same": 86,
+          "costlier": 0,
+          "cost_before": 31300431,
+          "cost_after": 24502360,
+          "previews_changed": 47
+        }
+      },
+      "expanded_work": {
+        "reachable": 2000000,
+        "search": 2000000
+      }
+    },
+    "awr_v3_and_wormgate_1_1_0": {
+      "engine": "V3",
+      "default": {
+        "FEASIBLE": 398,
+        "PROVEN_INFEASIBLE": 226,
+        "UNRESOLVED": 6
+      },
+      "independent_shortage_checks": {
+        "unreachable": 180,
+        "conservation": 51,
+        "conditional_non_growing": 1
+      }
+    },
+    "ordinary_orders": 630,
+    "extra_big_orders": 6
+  },
+  "components": {
+    "revision": "63f68c0",
+    "inputs": "Five recipe datasets of the full AWR v3 + Wormgate 1.1.0 run",
+    "scan_work": 65536,
+    "timeout_ms": 500,
+    "fresh_budget_per_method": true,
+    "complete_v3": 120,
+    "per_work_limit": {
+      "65536": {
+        "requests": 240,
+        "union": 103,
+        "methods": {
+          "DAG": {
+            "successes": 0,
+            "unique": 0,
+            "cheapest": 0,
+            "statuses": {
+              "unsupported": 240
+            }
+          },
+          "FIXED": {
+            "successes": 59,
+            "unique": 0,
+            "cheapest": 19,
+            "statuses": {
+              "unsupported": 48,
+              "none": 113,
+              "cutoff": 20,
+              "pass": 59
+            }
+          },
+          "FRONTIER": {
+            "successes": 76,
+            "unique": 0,
+            "cheapest": 54,
+            "statuses": {
+              "cutoff": 50,
+              "none": 114,
+              "pass": 76
+            }
+          },
+          "FRONTIER_SUPPLY": {
+            "successes": 98,
+            "unique": 3,
+            "cheapest": 61,
+            "statuses": {
+              "none": 142,
+              "pass": 98
+            }
+          },
+          "JOINT": {
+            "successes": 25,
+            "unique": 0,
+            "cheapest": 20,
+            "statuses": {
+              "unsupported": 48,
+              "cutoff": 37,
+              "none": 82,
+              "pass": 25,
+              "declined": 48
+            }
+          },
+          "PRICED": {
+            "successes": 80,
+            "unique": 0,
+            "cheapest": 73,
+            "statuses": {
+              "unsupported": 48,
+              "none": 112,
+              "pass": 80
+            }
+          },
+          "SUPPLY": {
+            "successes": 96,
+            "unique": 1,
+            "cheapest": 58,
+            "statuses": {
+              "none": 144,
+              "pass": 96
+            }
+          }
+        },
+        "additional_after_failure": {
+          "DAG": {
+            "FRONTIER_SUPPLY": 98,
+            "SUPPLY": 96,
+            "PRICED": 80,
+            "FIXED": 59,
+            "FRONTIER": 76,
+            "JOINT": 25
+          },
+          "FIXED": {
+            "FRONTIER_SUPPLY": 39,
+            "SUPPLY": 39,
+            "PRICED": 21,
+            "FRONTIER": 19,
+            "JOINT": 3
+          },
+          "FRONTIER": {
+            "FRONTIER_SUPPLY": 25,
+            "SUPPLY": 24,
+            "PRICED": 4,
+            "FIXED": 2
+          },
+          "FRONTIER_SUPPLY": {
+            "SUPPLY": 4,
+            "PRICED": 4,
+            "FRONTIER": 3
+          },
+          "JOINT": {
+            "FRONTIER_SUPPLY": 73,
+            "SUPPLY": 72,
+            "PRICED": 55,
+            "FIXED": 37,
+            "FRONTIER": 51
+          },
+          "PRICED": {
+            "FRONTIER_SUPPLY": 22,
+            "SUPPLY": 20
+          },
+          "SUPPLY": {
+            "FRONTIER_SUPPLY": 6,
+            "PRICED": 4,
+            "FRONTIER": 4,
+            "FIXED": 2,
+            "JOINT": 1
+          }
+        },
+        "by_dataset": {
+          "recipes-atm": {
+            "requests": 48,
+            "union": 23,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 0,
+              "FRONTIER": 0,
+              "FRONTIER_SUPPLY": 22,
+              "JOINT": 0,
+              "PRICED": 0,
+              "SUPPLY": 20
+            }
+          },
+          "recipes-nast": {
+            "requests": 48,
+            "union": 34,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 20,
+              "FRONTIER": 30,
+              "FRONTIER_SUPPLY": 30,
+              "JOINT": 5,
+              "PRICED": 34,
+              "SUPPLY": 32
+            }
+          },
+          "recipes-small": {
+            "requests": 48,
+            "union": 5,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 5,
+              "FRONTIER": 5,
+              "FRONTIER_SUPPLY": 5,
+              "JOINT": 3,
+              "PRICED": 5,
+              "SUPPLY": 4
+            }
+          },
+          "recipes-vanilla": {
+            "requests": 48,
+            "union": 20,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 20,
+              "FRONTIER": 20,
+              "FRONTIER_SUPPLY": 20,
+              "JOINT": 0,
+              "PRICED": 20,
+              "SUPPLY": 20
+            }
+          },
+          "recipes-wormgate": {
+            "requests": 48,
+            "union": 21,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 14,
+              "FRONTIER": 21,
+              "FRONTIER_SUPPLY": 21,
+              "JOINT": 17,
+              "PRICED": 21,
+              "SUPPLY": 20
+            }
+          }
+        },
+        "by_graph_group": {
+          "ordinary/small/few-alternative-items": {
+            "requests": 12,
+            "union": 6,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 6,
+              "FRONTIER": 6,
+              "FRONTIER_SUPPLY": 6,
+              "JOINT": 0,
+              "PRICED": 6,
+              "SUPPLY": 6
+            }
+          },
+          "ordinary/small/single-route": {
+            "requests": 6,
+            "union": 1,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 1,
+              "FRONTIER": 1,
+              "FRONTIER_SUPPLY": 1,
+              "JOINT": 1,
+              "PRICED": 1,
+              "SUPPLY": 1
+            }
+          },
+          "tag/large/many-alternative-items": {
+            "requests": 168,
+            "union": 73,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 52,
+              "FRONTIER": 69,
+              "FRONTIER_SUPPLY": 69,
+              "JOINT": 24,
+              "PRICED": 73,
+              "SUPPLY": 69
+            }
+          },
+          "tag/small/few-alternative-items": {
+            "requests": 6,
+            "union": 0,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 0,
+              "FRONTIER": 0,
+              "FRONTIER_SUPPLY": 0,
+              "JOINT": 0,
+              "PRICED": 0,
+              "SUPPLY": 0
+            }
+          },
+          "unindexed": {
+            "requests": 48,
+            "union": 23,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 0,
+              "FRONTIER": 0,
+              "FRONTIER_SUPPLY": 22,
+              "JOINT": 0,
+              "PRICED": 0,
+              "SUPPLY": 20
+            }
+          }
+        }
+      },
+      "262144": {
+        "requests": 240,
+        "union": 119,
+        "methods": {
+          "DAG": {
+            "successes": 0,
+            "unique": 0,
+            "cheapest": 0,
+            "statuses": {
+              "unsupported": 240
+            }
+          },
+          "FIXED": {
+            "successes": 59,
+            "unique": 0,
+            "cheapest": 19,
+            "statuses": {
+              "unsupported": 48,
+              "none": 118,
+              "cutoff": 15,
+              "pass": 59
+            }
+          },
+          "FRONTIER": {
+            "successes": 117,
+            "unique": 16,
+            "cheapest": 94,
+            "statuses": {
+              "pass": 117,
+              "none": 123
+            }
+          },
+          "FRONTIER_SUPPLY": {
+            "successes": 98,
+            "unique": 0,
+            "cheapest": 45,
+            "statuses": {
+              "none": 142,
+              "pass": 98
+            }
+          },
+          "JOINT": {
+            "successes": 39,
+            "unique": 0,
+            "cheapest": 26,
+            "statuses": {
+              "unsupported": 48,
+              "none": 103,
+              "pass": 39,
+              "cutoff": 2,
+              "declined": 48
+            }
+          },
+          "PRICED": {
+            "successes": 80,
+            "unique": 0,
+            "cheapest": 72,
+            "statuses": {
+              "unsupported": 48,
+              "none": 112,
+              "pass": 80
+            }
+          },
+          "SUPPLY": {
+            "successes": 96,
+            "unique": 0,
+            "cheapest": 47,
+            "statuses": {
+              "none": 144,
+              "pass": 96
+            }
+          }
+        },
+        "additional_after_failure": {
+          "DAG": {
+            "FRONTIER": 117,
+            "FRONTIER_SUPPLY": 98,
+            "SUPPLY": 96,
+            "JOINT": 39,
+            "PRICED": 80,
+            "FIXED": 59
+          },
+          "FIXED": {
+            "FRONTIER": 59,
+            "FRONTIER_SUPPLY": 39,
+            "SUPPLY": 39,
+            "PRICED": 21,
+            "JOINT": 8
+          },
+          "FRONTIER": {
+            "PRICED": 2,
+            "SUPPLY": 2,
+            "FIXED": 1,
+            "FRONTIER_SUPPLY": 1
+          },
+          "FRONTIER_SUPPLY": {
+            "FRONTIER": 20,
+            "SUPPLY": 4,
+            "PRICED": 4
+          },
+          "JOINT": {
+            "FRONTIER": 78,
+            "FRONTIER_SUPPLY": 59,
+            "SUPPLY": 58,
+            "PRICED": 41,
+            "FIXED": 28
+          },
+          "PRICED": {
+            "FRONTIER": 39,
+            "FRONTIER_SUPPLY": 22,
+            "SUPPLY": 20
+          },
+          "SUPPLY": {
+            "FRONTIER": 23,
+            "FRONTIER_SUPPLY": 6,
+            "PRICED": 4,
+            "FIXED": 2,
+            "JOINT": 1
+          }
+        },
+        "by_dataset": {
+          "recipes-atm": {
+            "requests": 48,
+            "union": 39,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 0,
+              "FRONTIER": 39,
+              "FRONTIER_SUPPLY": 22,
+              "JOINT": 0,
+              "PRICED": 0,
+              "SUPPLY": 20
+            }
+          },
+          "recipes-nast": {
+            "requests": 48,
+            "union": 34,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 20,
+              "FRONTIER": 32,
+              "FRONTIER_SUPPLY": 30,
+              "JOINT": 17,
+              "PRICED": 34,
+              "SUPPLY": 32
+            }
+          },
+          "recipes-small": {
+            "requests": 48,
+            "union": 5,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 5,
+              "FRONTIER": 5,
+              "FRONTIER_SUPPLY": 5,
+              "JOINT": 3,
+              "PRICED": 5,
+              "SUPPLY": 4
+            }
+          },
+          "recipes-vanilla": {
+            "requests": 48,
+            "union": 20,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 20,
+              "FRONTIER": 20,
+              "FRONTIER_SUPPLY": 20,
+              "JOINT": 0,
+              "PRICED": 20,
+              "SUPPLY": 20
+            }
+          },
+          "recipes-wormgate": {
+            "requests": 48,
+            "union": 21,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 14,
+              "FRONTIER": 21,
+              "FRONTIER_SUPPLY": 21,
+              "JOINT": 19,
+              "PRICED": 21,
+              "SUPPLY": 20
+            }
+          }
+        },
+        "by_graph_group": {
+          "ordinary/small/few-alternative-items": {
+            "requests": 12,
+            "union": 6,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 6,
+              "FRONTIER": 6,
+              "FRONTIER_SUPPLY": 6,
+              "JOINT": 0,
+              "PRICED": 6,
+              "SUPPLY": 6
+            }
+          },
+          "ordinary/small/single-route": {
+            "requests": 6,
+            "union": 1,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 1,
+              "FRONTIER": 1,
+              "FRONTIER_SUPPLY": 1,
+              "JOINT": 1,
+              "PRICED": 1,
+              "SUPPLY": 1
+            }
+          },
+          "tag/large/many-alternative-items": {
+            "requests": 168,
+            "union": 73,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 52,
+              "FRONTIER": 71,
+              "FRONTIER_SUPPLY": 69,
+              "JOINT": 38,
+              "PRICED": 73,
+              "SUPPLY": 69
+            }
+          },
+          "tag/small/few-alternative-items": {
+            "requests": 6,
+            "union": 0,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 0,
+              "FRONTIER": 0,
+              "FRONTIER_SUPPLY": 0,
+              "JOINT": 0,
+              "PRICED": 0,
+              "SUPPLY": 0
+            }
+          },
+          "unindexed": {
+            "requests": 48,
+            "union": 39,
+            "successes": {
+              "DAG": 0,
+              "FIXED": 0,
+              "FRONTIER": 39,
+              "FRONTIER_SUPPLY": 22,
+              "JOINT": 0,
+              "PRICED": 0,
+              "SUPPLY": 20
+            }
+          }
+        }
+      }
+    }
+  },
+  "micro": {
+    "revision": "63f68c0",
+    "suite": "all",
+    "samples_per_scenario": 30,
+    "baseline": "V2",
+    "candidate": "V3",
+    "P0": {
+      "scenarios": 69,
+      "time_pct": -22.31,
+      "allocation_pct": -18.32,
+      "regressions": 0
+    },
+    "P1": {
+      "scenarios": 5,
+      "time_pct": -53.64,
+      "allocation_pct": -31.0,
+      "regressions": 0
+    }
+  },
+  "independent_bounds": {
+    "revision": "63f68c0",
+    "certificates": "scripts/planner-v3/sample-bounds-20261219.json",
+    "sha256": "485317d8de31dd77e0215f6a4285eb8831ccb69cb2baf3f81512a66e31b1245a",
+    "unreachable": 4064,
+    "conservation": 628,
+    "unresolved_certified_short": 231,
+    "uncertified_proof": 0,
+    "open": 164,
+    "partial_at_bound": 9600
+  },
+  "frontier_retry": {
+    "revision": {
+      "commit": "87b390ce14ce45be0a3f543a29050b226888f201",
+      "source": {
+        "sha256": "fa7d65a2610930c3eedc0596956100d696d9102beafdd39dcb8788630f677bd9",
+        "files": 352,
+        "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+        "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256"
+      }
+    },
+    "vs_previous_v3": {
+      "requests": 9984,
+      "baseline": {
+        "FEASIBLE": 5128,
+        "PROVEN_INFEASIBLE": 4461,
+        "UNRESOLVED": 395
+      },
+      "candidate": {
+        "FEASIBLE": 5140,
+        "PROVEN_INFEASIBLE": 4461,
+        "UNRESOLVED": 383
+      },
+      "lost": 0,
+      "gained": 12,
+      "gain_paths": {
+        "FRONTIER": 6,
+        "OPTIMIZED": 6
+      },
+      "common": 5128,
+      "cheaper": 21,
+      "same": 5107,
+      "costlier": 0,
+      "cost_before": 28010695806403149,
+      "cost_after": 28010159530781092,
+      "previews_changed": 0,
+      "work_before": 925319459,
+      "work_after": 927687793,
+      "additional_supply_attempts": 87,
+      "fewer_supply_attempts": 11,
+      "lower_cost_paths": {
+        "SUPPLY": 20,
+        "OPTIMIZED": 1
+      },
+      "datasets": {
+        "recipes-atm": {
+          "requests": 2304,
+          "baseline": {
+            "FEASIBLE": 1720,
+            "PROVEN_INFEASIBLE": 455,
+            "UNRESOLVED": 129
+          },
+          "candidate": {
+            "FEASIBLE": 1732,
+            "PROVEN_INFEASIBLE": 455,
+            "UNRESOLVED": 117
+          },
+          "lost": 0,
+          "gained": 12,
+          "gain_paths": {
+            "FRONTIER": 6,
+            "OPTIMIZED": 6
+          },
+          "common": 1720,
+          "cheaper": 21,
+          "same": 1699,
+          "costlier": 0,
+          "cost_before": 28010688853610544,
+          "cost_after": 28010152577988487,
+          "previews_changed": 0,
+          "work_before": 267184469,
+          "work_after": 269552775,
+          "additional_supply_attempts": 87,
+          "fewer_supply_attempts": 11,
+          "lower_cost_paths": {
+            "SUPPLY": 20,
+            "OPTIMIZED": 1
+          }
+        },
+        "recipes-nast": {
+          "requests": 3072,
+          "baseline": {
+            "FEASIBLE": 2131,
+            "PROVEN_INFEASIBLE": 873,
+            "UNRESOLVED": 68
+          },
+          "candidate": {
+            "FEASIBLE": 2131,
+            "PROVEN_INFEASIBLE": 873,
+            "UNRESOLVED": 68
+          },
+          "lost": 0,
+          "gained": 0,
+          "gain_paths": {},
+          "common": 2131,
+          "cheaper": 0,
+          "same": 2131,
+          "costlier": 0,
+          "cost_before": 6387814447,
+          "cost_after": 6387814447,
+          "previews_changed": 0,
+          "work_before": 446223858,
+          "work_after": 446223852,
+          "additional_supply_attempts": 0,
+          "fewer_supply_attempts": 0,
+          "lower_cost_paths": {}
+        },
+        "recipes-small": {
+          "requests": 2304,
+          "baseline": {
+            "FEASIBLE": 514,
+            "PROVEN_INFEASIBLE": 1631,
+            "UNRESOLVED": 159
+          },
+          "candidate": {
+            "FEASIBLE": 514,
+            "PROVEN_INFEASIBLE": 1631,
+            "UNRESOLVED": 159
+          },
+          "lost": 0,
+          "gained": 0,
+          "gain_paths": {},
+          "common": 514,
+          "cheaper": 0,
+          "same": 514,
+          "costlier": 0,
+          "cost_before": 445249322,
+          "cost_after": 445249322,
+          "previews_changed": 0,
+          "work_before": 198755267,
+          "work_after": 198755266,
+          "additional_supply_attempts": 0,
+          "fewer_supply_attempts": 0,
+          "lower_cost_paths": {}
+        },
+        "recipes-vanilla": {
+          "requests": 2304,
+          "baseline": {
+            "FEASIBLE": 763,
+            "PROVEN_INFEASIBLE": 1502,
+            "UNRESOLVED": 39
+          },
+          "candidate": {
+            "FEASIBLE": 763,
+            "PROVEN_INFEASIBLE": 1502,
+            "UNRESOLVED": 39
+          },
+          "lost": 0,
+          "gained": 0,
+          "gain_paths": {},
+          "common": 763,
+          "cheaper": 0,
+          "same": 763,
+          "costlier": 0,
+          "cost_before": 119728836,
+          "cost_after": 119728836,
+          "previews_changed": 0,
+          "work_before": 13155865,
+          "work_after": 13155900,
+          "additional_supply_attempts": 0,
+          "fewer_supply_attempts": 0,
+          "lower_cost_paths": {}
+        }
+      },
+      "changes": [
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 1137,
+          "amount": 1000000,
+          "before": 3000000,
+          "after": 2994447,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 14050,
+          "amount": 1000000,
+          "before": 1028285730,
+          "after": 1027002836,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 14186,
+          "amount": 7,
+          "before": 8,
+          "after": 7,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 14210,
+          "amount": 65536,
+          "before": 51502,
+          "after": 48369,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 14210,
+          "amount": 1234567,
+          "before": 970024,
+          "after": 966891,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 20044,
+          "amount": 1000000,
+          "before": 365098493,
+          "after": 87943744,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 22289,
+          "amount": 1000000,
+          "before": 25388590,
+          "after": 8336100,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 24124,
+          "amount": 1000000,
+          "before": 7512801779,
+          "after": 4422758,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 25358,
+          "amount": 3,
+          "before": 4,
+          "after": 3,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 25488,
+          "amount": 7,
+          "before": 37665887,
+          "after": 4708242,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 29365,
+          "amount": 1000000,
+          "before": 9153057205,
+          "after": 5863104,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 32537,
+          "amount": 16384,
+          "before": 31350784,
+          "after": 3730432,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 34764,
+          "amount": 1234567,
+          "before": 1104955370,
+          "after": 48638556,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 35194,
+          "amount": 1000000,
+          "before": 11078705,
+          "after": 4333335,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 37206,
+          "amount": 1234567,
+          "before": 233068379,
+          "after": 4938268,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 43722,
+          "amount": 1234567,
+          "before": 5464618,
+          "after": 3344521,
+          "path": "OPTIMIZED"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 53355,
+          "amount": 512,
+          "before": 578207744,
+          "after": 527128512,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 53355,
+          "amount": 65536,
+          "before": 74010591232,
+          "after": 48042197314,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 53355,
+          "amount": 1234567,
+          "before": 1394211327904,
+          "after": 902289681239,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 56760,
+          "amount": 1000000,
+          "before": null,
+          "after": 3839504955,
+          "path": "OPTIMIZED"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "leaves",
+          "target": 64438,
+          "amount": 1000000,
+          "before": 19495744,
+          "after": 8045523,
+          "path": "SUPPLY"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 43305,
+          "amount": 5,
+          "before": null,
+          "after": 259,
+          "path": "OPTIMIZED"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 43305,
+          "amount": 512,
+          "before": null,
+          "after": 10975,
+          "path": "OPTIMIZED"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 43305,
+          "amount": 65536,
+          "before": null,
+          "after": 1392739,
+          "path": "OPTIMIZED"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 43305,
+          "amount": 1234567,
+          "before": null,
+          "after": 26234194,
+          "path": "OPTIMIZED"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 44852,
+          "amount": 5,
+          "before": null,
+          "after": 627,
+          "path": "FRONTIER"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 44852,
+          "amount": 512,
+          "before": null,
+          "after": 30297,
+          "path": "FRONTIER"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 44852,
+          "amount": 65536,
+          "before": null,
+          "after": 3871526,
+          "path": "FRONTIER"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "none",
+          "target": 44852,
+          "amount": 1234567,
+          "before": null,
+          "after": 72931487,
+          "path": "FRONTIER"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "random20",
+          "target": 43305,
+          "amount": 1234567,
+          "before": null,
+          "after": 23778905,
+          "path": "OPTIMIZED"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "random20",
+          "target": 44852,
+          "amount": 65536,
+          "before": null,
+          "after": 3363948,
+          "path": "FRONTIER"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "random20",
+          "target": 44852,
+          "amount": 1234567,
+          "before": null,
+          "after": 72297445,
+          "path": "FRONTIER"
+        },
+        {
+          "dataset": "recipes-atm",
+          "stock": "random20",
+          "target": 61846,
+          "amount": 1234567,
+          "before": 20182319,
+          "after": 2095763,
+          "path": "SUPPLY"
+        }
+      ]
+    },
+    "vs_same_build_v2": {
+      "baseline": {
+        "FEASIBLE": 3398,
+        "NO_PLAN": 6586
+      },
+      "candidate": {
+        "FEASIBLE": 5140,
+        "PROVEN_INFEASIBLE": 4461,
+        "UNRESOLVED": 383
+      },
+      "cheaper": 301,
+      "common": 3398,
+      "cost_after": 3521381173,
+      "cost_before": 3967788603,
+      "costlier": 0,
+      "datasets": {
+        "recipes-atm": {
+          "baseline": {
+            "FEASIBLE": 23,
+            "NO_PLAN": 2281
+          },
+          "candidate": {
+            "FEASIBLE": 1732,
+            "PROVEN_INFEASIBLE": 455,
+            "UNRESOLVED": 117
+          },
+          "cheaper": 10,
+          "common": 23,
+          "cost_after": 18118,
+          "cost_before": 40666,
+          "costlier": 0,
+          "gain_paths": {
+            "FRONTIER": 1514,
+            "OPTIMIZED": 160,
+            "SUPPLY": 35
+          },
+          "gained": 1709,
+          "lost": 0,
+          "repeat_changes": {
+            "baseline": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            },
+            "candidate": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            }
+          },
+          "requests": 2304,
+          "same": 13,
+          "timing": {
+            "A": {
+              "mean_allocated_bytes": 3692551296,
+              "mean_total_ms": 4060.046,
+              "p50_ms": 0.99625,
+              "p95_ms": 2.20308,
+              "p99_ms": 8.91004,
+              "samples": 4608
+            },
+            "B": {
+              "mean_allocated_bytes": 14197647636,
+              "mean_total_ms": 27138.291,
+              "p50_ms": 11.64733,
+              "p95_ms": 23.03004,
+              "p99_ms": 40.03792,
+              "samples": 4608
+            }
+          },
+          "timing_by_outcome": {
+            "common": {
+              "A": {
+                "mean_allocated_bytes": 85988488,
+                "mean_total_ms": 143.968,
+                "p50_ms": 1.39058,
+                "p95_ms": 9.99837,
+                "p99_ms": 96.43333,
+                "samples": 46
+              },
+              "B": {
+                "mean_allocated_bytes": 63682440,
+                "mean_total_ms": 113.336,
+                "p50_ms": 2.07142,
+                "p95_ms": 12.58104,
+                "p99_ms": 12.92971,
+                "samples": 46
+              }
+            },
+            "gained": {
+              "A": {
+                "mean_allocated_bytes": 1996904840,
+                "mean_total_ms": 1814.717,
+                "p50_ms": 0.97437,
+                "p95_ms": 1.96583,
+                "p99_ms": 2.58358,
+                "samples": 3418
+              },
+              "B": {
+                "mean_allocated_bytes": 10844435748,
+                "mean_total_ms": 21287.878,
+                "p50_ms": 12.5125,
+                "p95_ms": 22.56042,
+                "p99_ms": 33.91471,
+                "samples": 3418
+              }
+            },
+            "neither": {
+              "A": {
+                "mean_allocated_bytes": 1609657968,
+                "mean_total_ms": 2101.361,
+                "p50_ms": 1.08692,
+                "p95_ms": 4.22837,
+                "p99_ms": 102.36054,
+                "samples": 1144
+              },
+              "B": {
+                "mean_allocated_bytes": 3289529448,
+                "mean_total_ms": 5737.077,
+                "p50_ms": 1.43362,
+                "p95_ms": 29.34746,
+                "p99_ms": 198.02738,
+                "samples": 1144
+              }
+            }
+          }
+        },
+        "recipes-nast": {
+          "baseline": {
+            "FEASIBLE": 2100,
+            "NO_PLAN": 972
+          },
+          "candidate": {
+            "FEASIBLE": 2131,
+            "PROVEN_INFEASIBLE": 873,
+            "UNRESOLVED": 68
+          },
+          "cheaper": 214,
+          "common": 2100,
+          "cost_after": 2956716163,
+          "cost_before": 3356863541,
+          "costlier": 0,
+          "gain_paths": {
+            "JOINT_OUTPUT": 2,
+            "OPTIMIZED": 4,
+            "PRODUCIBILITY_ORIENTATION": 1,
+            "REGION": 1,
+            "SUPPLY": 23
+          },
+          "gained": 31,
+          "lost": 0,
+          "repeat_changes": {
+            "baseline": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            },
+            "candidate": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            }
+          },
+          "requests": 3072,
+          "same": 1886,
+          "timing": {
+            "A": {
+              "mean_allocated_bytes": 79866544964,
+              "mean_total_ms": 104999.809,
+              "p50_ms": 24.32733,
+              "p95_ms": 85.22117,
+              "p99_ms": 131.05058,
+              "samples": 6144
+            },
+            "B": {
+              "mean_allocated_bytes": 47699390640,
+              "mean_total_ms": 63129.361,
+              "p50_ms": 15.12487,
+              "p95_ms": 61.75129,
+              "p99_ms": 90.39054,
+              "samples": 6144
+            }
+          },
+          "timing_by_outcome": {
+            "common": {
+              "A": {
+                "mean_allocated_bytes": 47790498468,
+                "mean_total_ms": 51862.71,
+                "p50_ms": 12.01337,
+                "p95_ms": 87.60579,
+                "p99_ms": 136.33667,
+                "samples": 4200
+              },
+              "B": {
+                "mean_allocated_bytes": 35480767552,
+                "mean_total_ms": 43236.915,
+                "p50_ms": 12.02883,
+                "p95_ms": 64.12475,
+                "p99_ms": 94.00562,
+                "samples": 4200
+              }
+            },
+            "gained": {
+              "A": {
+                "mean_allocated_bytes": 1148048852,
+                "mean_total_ms": 1622.605,
+                "p50_ms": 56.97442,
+                "p95_ms": 68.05108,
+                "p99_ms": 74.001,
+                "samples": 62
+              },
+              "B": {
+                "mean_allocated_bytes": 1366521116,
+                "mean_total_ms": 2218.688,
+                "p50_ms": 71.82058,
+                "p95_ms": 110.85292,
+                "p99_ms": 114.48958,
+                "samples": 62
+              }
+            },
+            "neither": {
+              "A": {
+                "mean_allocated_bytes": 30927997644,
+                "mean_total_ms": 51514.494,
+                "p50_ms": 55.89083,
+                "p95_ms": 81.57883,
+                "p99_ms": 112.69971,
+                "samples": 1882
+              },
+              "B": {
+                "mean_allocated_bytes": 10852101972,
+                "mean_total_ms": 17673.758,
+                "p50_ms": 15.98929,
+                "p95_ms": 42.83629,
+                "p99_ms": 65.45242,
+                "samples": 1882
+              }
+            }
+          }
+        },
+        "recipes-small": {
+          "baseline": {
+            "FEASIBLE": 512,
+            "NO_PLAN": 1792
+          },
+          "candidate": {
+            "FEASIBLE": 514,
+            "PROVEN_INFEASIBLE": 1631,
+            "UNRESOLVED": 159
+          },
+          "cheaper": 31,
+          "common": 512,
+          "cost_after": 444918056,
+          "cost_before": 491047021,
+          "costlier": 0,
+          "gain_paths": {
+            "REGION": 1,
+            "SUPPLY": 1
+          },
+          "gained": 2,
+          "lost": 0,
+          "repeat_changes": {
+            "baseline": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            },
+            "candidate": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            }
+          },
+          "requests": 2304,
+          "same": 481,
+          "timing": {
+            "A": {
+              "mean_allocated_bytes": 29017819112,
+              "mean_total_ms": 45839.874,
+              "p50_ms": 7.37517,
+              "p95_ms": 70.8065,
+              "p99_ms": 105.41062,
+              "samples": 4608
+            },
+            "B": {
+              "mean_allocated_bytes": 16133685832,
+              "mean_total_ms": 26981.549,
+              "p50_ms": 7.91079,
+              "p95_ms": 34.89892,
+              "p99_ms": 58.98338,
+              "samples": 4608
+            }
+          },
+          "timing_by_outcome": {
+            "common": {
+              "A": {
+                "mean_allocated_bytes": 8078044680,
+                "mean_total_ms": 8898.812,
+                "p50_ms": 3.894,
+                "p95_ms": 83.13475,
+                "p99_ms": 112.55137,
+                "samples": 1024
+              },
+              "B": {
+                "mean_allocated_bytes": 6136143920,
+                "mean_total_ms": 7462.657,
+                "p50_ms": 3.38592,
+                "p95_ms": 53.78992,
+                "p99_ms": 89.00775,
+                "samples": 1024
+              }
+            },
+            "gained": {
+              "A": {
+                "mean_allocated_bytes": 67454284,
+                "mean_total_ms": 95.599,
+                "p50_ms": 45.61671,
+                "p95_ms": 52.31696,
+                "p99_ms": 52.31696,
+                "samples": 4
+              },
+              "B": {
+                "mean_allocated_bytes": 56658468,
+                "mean_total_ms": 57.587,
+                "p50_ms": 20.76754,
+                "p95_ms": 38.04742,
+                "p99_ms": 38.04742,
+                "samples": 4
+              }
+            },
+            "neither": {
+              "A": {
+                "mean_allocated_bytes": 20872320148,
+                "mean_total_ms": 36845.463,
+                "p50_ms": 8.07196,
+                "p95_ms": 68.28867,
+                "p99_ms": 101.78492,
+                "samples": 3580
+              },
+              "B": {
+                "mean_allocated_bytes": 9940883444,
+                "mean_total_ms": 19461.305,
+                "p50_ms": 8.24683,
+                "p95_ms": 27.7525,
+                "p99_ms": 44.82825,
+                "samples": 3580
+              }
+            }
+          }
+        },
+        "recipes-vanilla": {
+          "baseline": {
+            "FEASIBLE": 763,
+            "NO_PLAN": 1541
+          },
+          "candidate": {
+            "FEASIBLE": 763,
+            "PROVEN_INFEASIBLE": 1502,
+            "UNRESOLVED": 39
+          },
+          "cheaper": 46,
+          "common": 763,
+          "cost_after": 119728836,
+          "cost_before": 119837375,
+          "costlier": 0,
+          "gain_paths": {},
+          "gained": 0,
+          "lost": 0,
+          "repeat_changes": {
+            "baseline": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            },
+            "candidate": {
+              "cost": 0,
+              "feasible": 0,
+              "firings": 0,
+              "missing": 0,
+              "used_stock": 0,
+              "v3_path": 0,
+              "v3_status": 0
+            }
+          },
+          "requests": 2304,
+          "same": 717,
+          "timing": {
+            "A": {
+              "mean_allocated_bytes": 1381960344,
+              "mean_total_ms": 2081.017,
+              "p50_ms": 0.216,
+              "p95_ms": 3.99179,
+              "p99_ms": 9.9965,
+              "samples": 4608
+            },
+            "B": {
+              "mean_allocated_bytes": 1109266140,
+              "mean_total_ms": 2333.296,
+              "p50_ms": 0.17654,
+              "p95_ms": 3.31533,
+              "p99_ms": 20.87712,
+              "samples": 4608
+            }
+          },
+          "timing_by_outcome": {
+            "common": {
+              "A": {
+                "mean_allocated_bytes": 125460456,
+                "mean_total_ms": 352.141,
+                "p50_ms": 0.22229,
+                "p95_ms": 1.36425,
+                "p99_ms": 5.50829,
+                "samples": 1526
+              },
+              "B": {
+                "mean_allocated_bytes": 109629536,
+                "mean_total_ms": 402.141,
+                "p50_ms": 0.09008,
+                "p95_ms": 2.17717,
+                "p99_ms": 5.72375,
+                "samples": 1526
+              }
+            },
+            "neither": {
+              "A": {
+                "mean_allocated_bytes": 1256499888,
+                "mean_total_ms": 1728.876,
+                "p50_ms": 0.21325,
+                "p95_ms": 4.80992,
+                "p99_ms": 14.01396,
+                "samples": 3082
+              },
+              "B": {
+                "mean_allocated_bytes": 999636604,
+                "mean_total_ms": 1931.155,
+                "p50_ms": 0.20379,
+                "p95_ms": 4.59917,
+                "p99_ms": 24.76992,
+                "samples": 3082
+              }
+            }
+          }
+        }
+      },
+      "gain_paths": {
+        "FRONTIER": 1514,
+        "JOINT_OUTPUT": 2,
+        "OPTIMIZED": 164,
+        "PRODUCIBILITY_ORIENTATION": 1,
+        "REGION": 2,
+        "SUPPLY": 59
+      },
+      "gained": 1742,
+      "lost": 0,
+      "repeat_changes": {
+        "baseline": {
+          "cost": 0,
+          "feasible": 0,
+          "firings": 0,
+          "missing": 0,
+          "used_stock": 0,
+          "v3_path": 0,
+          "v3_status": 0
+        },
+        "candidate": {
+          "cost": 0,
+          "feasible": 0,
+          "firings": 0,
+          "missing": 0,
+          "used_stock": 0,
+          "v3_path": 0,
+          "v3_status": 0
+        }
+      },
+      "requests": 9984,
+      "same": 3097,
+      "sources": {
+        "A": {
+          "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256",
+          "files": 352,
+          "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+          "sha256": "fa7d65a2610930c3eedc0596956100d696d9102beafdd39dcb8788630f677bd9"
+        },
+        "B": {
+          "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256",
+          "files": 352,
+          "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+          "sha256": "fa7d65a2610930c3eedc0596956100d696d9102beafdd39dcb8788630f677bd9"
+        }
+      },
+      "timing": {
+        "A": {
+          "mean_allocated_bytes": 113958875716,
+          "mean_total_ms": 156980.745,
+          "p50_ms": 3.24863,
+          "p95_ms": 67.81583,
+          "p99_ms": 105.14025,
+          "samples": 19968
+        },
+        "B": {
+          "mean_allocated_bytes": 79139990248,
+          "mean_total_ms": 119582.497,
+          "p50_ms": 8.1735,
+          "p95_ms": 39.50113,
+          "p99_ms": 77.19237,
+          "samples": 19968
+        }
+      },
+      "timing_by_outcome": {
+        "common": {
+          "A": {
+            "mean_allocated_bytes": 56079992092,
+            "mean_total_ms": 61257.631,
+            "p50_ms": 5.12908,
+            "p95_ms": 80.52746,
+            "p99_ms": 125.04054,
+            "samples": 6796
+          },
+          "B": {
+            "mean_allocated_bytes": 41790223448,
+            "mean_total_ms": 51215.049,
+            "p50_ms": 6.58058,
+            "p95_ms": 56.935,
+            "p99_ms": 88.67104,
+            "samples": 6796
+          }
+        },
+        "gained": {
+          "A": {
+            "mean_allocated_bytes": 3212407976,
+            "mean_total_ms": 3532.92,
+            "p50_ms": 0.98133,
+            "p95_ms": 2.1545,
+            "p99_ms": 56.15496,
+            "samples": 3484
+          },
+          "B": {
+            "mean_allocated_bytes": 12267615332,
+            "mean_total_ms": 23564.153,
+            "p50_ms": 12.58662,
+            "p95_ms": 24.40533,
+            "p99_ms": 72.16733,
+            "samples": 3484
+          }
+        },
+        "neither": {
+          "A": {
+            "mean_allocated_bytes": 54666475648,
+            "mean_total_ms": 92190.194,
+            "p50_ms": 5.26092,
+            "p95_ms": 68.06121,
+            "p99_ms": 99.50046,
+            "samples": 9688
+          },
+          "B": {
+            "mean_allocated_bytes": 25082151468,
+            "mean_total_ms": 44803.296,
+            "p50_ms": 6.24567,
+            "p95_ms": 26.44037,
+            "p99_ms": 52.09208,
+            "samples": 9688
+          }
+        }
+      }
+    },
+    "holdout_vs_previous_v3": {
+      "baseline": {
+        "FEASIBLE": 1382,
+        "PROVEN_INFEASIBLE": 667,
+        "UNRESOLVED": 255
+      },
+      "candidate": {
+        "FEASIBLE": 1393,
+        "PROVEN_INFEASIBLE": 667,
+        "UNRESOLVED": 244
+      },
+      "cheaper": 23,
+      "common": 1382,
+      "cost_after": 40599733494306370,
+      "cost_before": 40599744655147965,
+      "costlier": 0,
+      "gain_paths": {
+        "FRONTIER": 7,
+        "OPTIMIZED": 4
+      },
+      "gained": 11,
+      "holdout": {
+        "recipes-atm": {
+          "blind_handles": [
+            25900,
+            63444,
+            29703,
+            61066,
+            15755,
+            41806,
+            47510,
+            23319,
+            6319,
+            27800,
+            26236,
+            25536,
+            7126,
+            32089,
+            21085,
+            25864,
+            26358,
+            1616,
+            5431,
+            46886,
+            64686,
+            356,
+            16657,
+            31869,
+            21148,
+            11771,
+            36941,
+            61850,
+            61903,
+            23028,
+            49108,
+            12236,
+            2014,
+            47229,
+            501,
+            38364,
+            58942,
+            19212,
+            26001,
+            54793,
+            50950,
+            5827,
+            9312,
+            13536,
+            23389,
+            48404,
+            36633,
+            2594,
+            52760,
+            26499,
+            4628,
+            62526,
+            11651,
+            32823,
+            56560,
+            63676,
+            3473,
+            3464,
+            63845,
+            55823,
+            64986,
+            14068,
+            36887,
+            30182
+          ],
+          "counts": {
+            "n_item": 67232,
+            "n_leaf": 19072,
+            "n_produced": 46043,
+            "n_real": 65115,
+            "n_recipe": 276991,
+            "n_recipe_raw": 396096,
+            "n_tag_recipe": 191328,
+            "r2i_edges": 339885,
+            "r2o_edges": 287132,
+            "ws_edges": 1010354
+          },
+          "extra_handles": [
+            36032,
+            64616,
+            12644,
+            50018,
+            58903,
+            43338,
+            2295,
+            9547,
+            4708,
+            60224,
+            35876,
+            59636,
+            35361,
+            16844,
+            1513,
+            41067,
+            28064,
+            47195,
+            63066,
+            5602,
+            29092,
+            65008,
+            24771,
+            30813,
+            39719,
+            34334,
+            45519,
+            52756,
+            60116,
+            55907,
+            47508,
+            47135,
+            38126,
+            6549,
+            48358,
+            28110,
+            15366,
+            8899,
+            21258,
+            49392,
+            17436,
+            44583,
+            55621,
+            35073,
+            29818,
+            8105,
+            3827,
+            62373,
+            28201,
+            31786,
+            8447,
+            27691,
+            8206,
+            58338,
+            44876,
+            4127,
+            54677,
+            2093,
+            35611,
+            26165,
+            49728,
+            45080,
+            52251,
+            10076
+          ],
+          "sha256": {
+            "blind_replay_tsv": "c030db82a71fac78b4aec0bf65f2b950a04caeb77764b39ec1bc1694c454703d",
+            "extra_replay_tsv": "e9dbf76592ed13e17719015b5ede961cf4909190100c1b5bc50384e12af837e2",
+            "input": "ed93bc11bbcb6b57fc57de94b88f7ed054412118b66c2585565dcfc87e74ff09",
+            "leaves": "a94c7bd2c92afa5ce81ec12e9d88383c9c0bd718859f392b251ac990211f9c00",
+            "none": "a0057ac280a2833b30f26cf7c53b6880ce38fa57c0e44537befcd61de18d28df",
+            "random20": "ff9b9d1b42fb820c5c5a6aa7cb54a1c4625f205567599974a10607fd841f57a4",
+            "validation_replay_tsv": "fb7daf7c85ba678432c1aa3bbc6f7ea6aeeecb849eb35f74aa7869b79cf06d56"
+          },
+          "validation_handles": [
+            63512,
+            34969,
+            11662,
+            29705,
+            49733,
+            18938,
+            28068,
+            53726,
+            3032,
+            46895,
+            25679,
+            43243,
+            55385,
+            2060,
+            44625,
+            22680,
+            21157,
+            41574,
+            56355,
+            23240,
+            33524,
+            46516,
+            12139,
+            54026,
+            35664,
+            38999,
+            52420,
+            19516,
+            59377,
+            64094,
+            24031,
+            57349,
+            44790,
+            62902,
+            41522,
+            45631,
+            57602,
+            40539,
+            41583,
+            12237,
+            19547,
+            48879,
+            6333,
+            56744,
+            41564,
+            10740,
+            42599,
+            4807,
+            61167,
+            38801,
+            54495,
+            47942,
+            3180,
+            282,
+            13636,
+            20449,
+            40131,
+            2700,
+            31231,
+            13427,
+            29103,
+            24418,
+            50020,
+            6688
+          ]
+        }
+      },
+      "lost": 0,
+      "repeat_changes": {
+        "baseline": {
+          "cost": 0,
+          "feasible": 0,
+          "firings": 0,
+          "missing": 0,
+          "used_stock": 0,
+          "v3_path": 0,
+          "v3_status": 0
+        },
+        "candidate": {
+          "cost": 0,
+          "feasible": 0,
+          "firings": 0,
+          "missing": 0,
+          "used_stock": 0,
+          "v3_path": 0,
+          "v3_status": 0
+        }
+      },
+      "requests": 2304,
+      "same": 1359,
+      "sources": {
+        "A": {
+          "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256",
+          "files": 352,
+          "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+          "sha256": "a07655c70206524f95eec2ba1effc5693c6468ad43b263d4e7881260656df0c4"
+        },
+        "B": {
+          "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256",
+          "files": 352,
+          "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+          "sha256": "fa7d65a2610930c3eedc0596956100d696d9102beafdd39dcb8788630f677bd9"
+        }
+      },
+      "timing": {
+        "A": {
+          "mean_allocated_bytes": 19242216196,
+          "mean_total_ms": 33266.033,
+          "p50_ms": 10.57283,
+          "p95_ms": 26.74075,
+          "p99_ms": 195.06633,
+          "samples": 4608
+        },
+        "B": {
+          "mean_allocated_bytes": 19719905100,
+          "mean_total_ms": 34251.032,
+          "p50_ms": 10.81246,
+          "p95_ms": 28.49079,
+          "p99_ms": 196.26767,
+          "samples": 4608
+        }
+      },
+      "timing_by_outcome": {
+        "common": {
+          "A": {
+            "mean_allocated_bytes": 8831464188,
+            "mean_total_ms": 15971.618,
+            "p50_ms": 11.424,
+            "p95_ms": 20.13283,
+            "p99_ms": 30.60225,
+            "samples": 2764
+          },
+          "B": {
+            "mean_allocated_bytes": 9253944476,
+            "mean_total_ms": 16890.92,
+            "p50_ms": 11.827,
+            "p95_ms": 22.3285,
+            "p99_ms": 34.85879,
+            "samples": 2764
+          }
+        },
+        "gained": {
+          "A": {
+            "mean_allocated_bytes": 146095076,
+            "mean_total_ms": 281.439,
+            "p50_ms": 23.83933,
+            "p95_ms": 32.73479,
+            "p99_ms": 33.06225,
+            "samples": 22
+          },
+          "B": {
+            "mean_allocated_bytes": 128681584,
+            "mean_total_ms": 249.164,
+            "p50_ms": 19.36596,
+            "p95_ms": 34.02767,
+            "p99_ms": 35.79096,
+            "samples": 22
+          }
+        },
+        "neither": {
+          "A": {
+            "mean_allocated_bytes": 10264656932,
+            "mean_total_ms": 17012.975,
+            "p50_ms": 1.71454,
+            "p95_ms": 190.23842,
+            "p99_ms": 203.84062,
+            "samples": 1822
+          },
+          "B": {
+            "mean_allocated_bytes": 10337279040,
+            "mean_total_ms": 17110.947,
+            "p50_ms": 1.85579,
+            "p95_ms": 190.52787,
+            "p99_ms": 201.84792,
+            "samples": 1822
+          }
+        }
+      }
+    },
+    "partial_vs_520ba9b": {
+      "before": {
+        "requests": 9984,
+        "full": 5081,
+        "additional": 5649,
+        "below_stock": 0,
+        "work": 1404986322,
+        "probes": 65490,
+        "replays": 8109,
+        "peak": 262144
+      },
+      "after": {
+        "requests": 9984,
+        "full": 5140,
+        "additional": 5739,
+        "below_stock": 0,
+        "work": 1397365251,
+        "probes": 64447,
+        "replays": 8329,
+        "peak": 262144
+      },
+      "gained": 117,
+      "lost": 0,
+      "standalone_misses": 0,
+      "only_partial_full": 0,
+      "datasets": {
+        "recipes-atm": {
+          "before": {
+            "requests": 2304,
+            "full": 1704,
+            "additional": 1724,
+            "below_stock": 0,
+            "work": 277463741,
+            "probes": 9690,
+            "replays": 1870,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 2304,
+            "full": 1732,
+            "additional": 1802,
+            "below_stock": 0,
+            "work": 276023609,
+            "probes": 9221,
+            "replays": 2104,
+            "peak": 262144
+          },
+          "gained": 83,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        },
+        "recipes-nast": {
+          "before": {
+            "requests": 3072,
+            "full": 2103,
+            "additional": 2167,
+            "below_stock": 0,
+            "work": 623973136,
+            "probes": 13902,
+            "replays": 2471,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 3072,
+            "full": 2131,
+            "additional": 2179,
+            "below_stock": 0,
+            "work": 620651184,
+            "probes": 13370,
+            "replays": 2466,
+            "peak": 262144
+          },
+          "gained": 28,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        },
+        "recipes-small": {
+          "before": {
+            "requests": 2304,
+            "full": 511,
+            "additional": 762,
+            "below_stock": 0,
+            "work": 465878696,
+            "probes": 23365,
+            "replays": 1890,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 2304,
+            "full": 514,
+            "additional": 762,
+            "below_stock": 0,
+            "work": 463019684,
+            "probes": 23323,
+            "replays": 1881,
+            "peak": 262144
+          },
+          "gained": 6,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        },
+        "recipes-vanilla": {
+          "before": {
+            "requests": 2304,
+            "full": 763,
+            "additional": 996,
+            "below_stock": 0,
+            "work": 37670749,
+            "probes": 18533,
+            "replays": 1878,
+            "peak": 262144
+          },
+          "after": {
+            "requests": 2304,
+            "full": 763,
+            "additional": 996,
+            "below_stock": 0,
+            "work": 37670774,
+            "probes": 18533,
+            "replays": 1878,
+            "peak": 262144
+          },
+          "gained": 0,
+          "lost": 0,
+          "standalone_misses": 0,
+          "only_partial_full": 0
+        }
+      }
+    },
+    "first_probe_and_bounds": {
+      "B1": {
+        "feasible": 5140,
+        "partial_at_bound": 9612,
+        "unreachable": 4064,
+        "open": 152,
+        "conservation": 628,
+        "unresolved_certified_short": 231,
+        "first_checked": 9984,
+        "first_missed": 0,
+        "first_only": 0,
+        "first_status_changed": 208,
+        "first_path_changed": 213,
+        "first_work_changed": 6591,
+        "first_cheaper": 4,
+        "first_costlier": 3
+      },
+      "B2": {
+        "feasible": 5140,
+        "partial_at_bound": 9612,
+        "unreachable": 4064,
+        "open": 152,
+        "conservation": 628,
+        "unresolved_certified_short": 231,
+        "first_checked": 9984,
+        "first_missed": 0,
+        "first_only": 0,
+        "first_status_changed": 208,
+        "first_path_changed": 213,
+        "first_work_changed": 6589,
+        "first_cheaper": 4,
+        "first_costlier": 3
+      }
+    },
+    "full": {
+      "awr_v1_default": {
+        "v2_vs_v3": {
+          "requests": 630,
+          "baseline": {
+            "FEASIBLE": 204,
+            "NO_PLAN": 426
+          },
+          "candidate": {
+            "FEASIBLE": 417,
+            "PROVEN_INFEASIBLE": 207,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 213,
+          "gain_paths": {
+            "FRONTIER": 188,
+            "JOINT_OUTPUT": 21,
+            "OPTIMIZED": 4
+          },
+          "common": 204,
+          "cheaper": 48,
+          "same": 156,
+          "costlier": 0,
+          "cost_before": 98038518055,
+          "cost_after": 98033888151,
+          "previews_changed": 129,
+          "real_packs": {
+            "requests": 240,
+            "baseline": {
+              "FEASIBLE": 91,
+              "NO_PLAN": 149
+            },
+            "candidate": {
+              "FEASIBLE": 139,
+              "PROVEN_INFEASIBLE": 95,
+              "UNRESOLVED": 6
+            },
+            "lost": 0,
+            "gained": 48,
+            "gain_paths": {
+              "FRONTIER": 48
+            },
+            "common": 91,
+            "cheaper": 23,
+            "same": 68,
+            "costlier": 0,
+            "cost_before": 15768215,
+            "cost_after": 11231194,
+            "previews_changed": 46
+          }
+        },
+        "v3_vs_previous": {
+          "requests": 630,
+          "baseline": {
+            "FEASIBLE": 417,
+            "PROVEN_INFEASIBLE": 207,
+            "UNRESOLVED": 6
+          },
+          "candidate": {
+            "FEASIBLE": 417,
+            "PROVEN_INFEASIBLE": 207,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 0,
+          "gain_paths": {},
+          "common": 417,
+          "cheaper": 0,
+          "same": 417,
+          "costlier": 0,
+          "cost_before": 40657503558122,
+          "cost_after": 40657503558122,
+          "previews_changed": 0
+        }
+      },
+      "awr_v1_expanded": {
+        "v2_vs_v3": {
+          "requests": 630,
+          "baseline": {
+            "FEASIBLE": 309,
+            "NO_PLAN": 321
+          },
+          "candidate": {
+            "FEASIBLE": 417,
+            "PROVEN_INFEASIBLE": 207,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 108,
+          "gain_paths": {
+            "FRONTIER": 77,
+            "JOINT_OUTPUT": 14,
+            "OPTIMIZED": 8,
+            "PRICED": 2,
+            "PRODUCIBILITY_ORIENTATION": 7
+          },
+          "common": 309,
+          "cheaper": 137,
+          "same": 172,
+          "costlier": 0,
+          "cost_before": 98157613653,
+          "cost_after": 98128348145,
+          "previews_changed": 122,
+          "real_packs": {
+            "requests": 240,
+            "baseline": {
+              "FEASIBLE": 139,
+              "NO_PLAN": 101
+            },
+            "candidate": {
+              "FEASIBLE": 139,
+              "PROVEN_INFEASIBLE": 95,
+              "UNRESOLVED": 6
+            },
+            "lost": 0,
+            "gained": 0,
+            "gain_paths": {},
+            "common": 139,
+            "cheaper": 53,
+            "same": 86,
+            "costlier": 0,
+            "cost_before": 31300431,
+            "cost_after": 24502360,
+            "previews_changed": 47
+          }
+        },
+        "v3_vs_previous": {
+          "requests": 630,
+          "baseline": {
+            "FEASIBLE": 417,
+            "PROVEN_INFEASIBLE": 207,
+            "UNRESOLVED": 6
+          },
+          "candidate": {
+            "FEASIBLE": 417,
+            "PROVEN_INFEASIBLE": 207,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 0,
+          "gain_paths": {},
+          "common": 417,
+          "cheaper": 0,
+          "same": 414,
+          "costlier": 3,
+          "cost_before": 40656899932228,
+          "cost_after": 40656905389121,
+          "previews_changed": 0
+        },
+        "serial_abba_1_warmup_3_repeats": [
+          {
+            "dataset": "industrial-pack-s1-seed20261108",
+            "stock": "cold-start",
+            "target": 1032,
+            "amount": 4096,
+            "parallel_before": 1480786,
+            "parallel_after": 1775579,
+            "serial_cost": 1480786,
+            "serial_work": 1381161,
+            "serial_path": "OPTIMIZED",
+            "parallel_path": "PRICED"
+          },
+          {
+            "dataset": "industrial-pack-s1-seed20261108",
+            "stock": "frontier",
+            "target": 1030,
+            "amount": 4096,
+            "parallel_before": 1493511,
+            "parallel_after": 1790697,
+            "serial_cost": 1493511,
+            "serial_work": 1490540,
+            "serial_path": "OPTIMIZED",
+            "parallel_path": "PRICED"
+          },
+          {
+            "dataset": "industrial-pack-s3-seed20261108",
+            "stock": "frontier",
+            "target": 25968,
+            "amount": 4096,
+            "parallel_before": 29523873,
+            "parallel_after": 34388787,
+            "serial_cost": 29523873,
+            "serial_work": 54493,
+            "serial_path": "OPTIMIZED",
+            "parallel_path": "PRICED"
+          }
+        ]
+      },
+      "awr_v3_default": {
+        "v2_vs_v3": {
+          "requests": 630,
+          "baseline": {
+            "FEASIBLE": 193,
+            "NO_PLAN": 437
+          },
+          "candidate": {
+            "FEASIBLE": 398,
+            "PROVEN_INFEASIBLE": 226,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 205,
+          "gain_paths": {
+            "FRONTIER": 176,
+            "JOINT_OUTPUT": 21,
+            "OPTIMIZED": 8
+          },
+          "common": 193,
+          "cheaper": 28,
+          "same": 165,
+          "costlier": 0,
+          "cost_before": 98040835037,
+          "cost_after": 98040718188,
+          "previews_changed": 132,
+          "real_packs": {
+            "requests": 240,
+            "baseline": {
+              "FEASIBLE": 80,
+              "NO_PLAN": 160
+            },
+            "candidate": {
+              "FEASIBLE": 120,
+              "PROVEN_INFEASIBLE": 114,
+              "UNRESOLVED": 6
+            },
+            "lost": 0,
+            "gained": 40,
+            "gain_paths": {
+              "FRONTIER": 36,
+              "OPTIMIZED": 4
+            },
+            "common": 80,
+            "cheaper": 3,
+            "same": 77,
+            "costlier": 0,
+            "cost_before": 18062538,
+            "cost_after": 18061231,
+            "previews_changed": 49
+          }
+        },
+        "v3_vs_previous": {
+          "requests": 630,
+          "baseline": {
+            "FEASIBLE": 398,
+            "PROVEN_INFEASIBLE": 226,
+            "UNRESOLVED": 6
+          },
+          "candidate": {
+            "FEASIBLE": 398,
+            "PROVEN_INFEASIBLE": 226,
+            "UNRESOLVED": 6
+          },
+          "lost": 0,
+          "gained": 0,
+          "gain_paths": {},
+          "common": 398,
+          "cheaper": 0,
+          "same": 398,
+          "costlier": 0,
+          "cost_before": 40657575963157,
+          "cost_after": 40657575963157,
+          "previews_changed": 0
+        }
+      }
+    },
+    "micro": {
+      "P0": {
+        "ns_percent": -22.301262830568202,
+        "bytes_percent": -18.13979686671906,
+        "regressions": [],
+        "scenarios": 69,
+        "status": "PASS"
+      },
+      "P1": {
+        "ns_percent": -53.295859515960984,
+        "bytes_percent": -30.843912098679883,
+        "regressions": [],
+        "scenarios": 5,
+        "status": "PASS"
+      }
+    },
+    "verification": {
+      "guarded_v2_entries": 8,
+      "identical_guarded_results": 10895,
+      "successful_refills": 5068,
+      "target_only_excluded": 192,
+      "gradle_pass": 2245,
+      "gradle_skip": 5
+    }
+  },
+  "shared_feed": {
+    "revision": {
+      "commit": "266bd1ae1fa061d8047c0e85645d39a7cb912625",
+      "source": {
+        "sha256": "ce3a23cf524dcbf06dcc7c403f44a39144840c8042cb924de3e673408d425444",
+        "files": 352,
+        "scope": "src/main/java/**/*.java and Gradle build/property/settings files",
+        "encoding": "sorted relative UTF-8 path + NUL + binary file SHA-256"
+      }
+    },
+    "vs_87b390c": {
+      "requests": 9984,
+      "baseline": {
+        "FEASIBLE": 5140,
+        "PROVEN_INFEASIBLE": 4461,
+        "UNRESOLVED": 383
+      },
+      "candidate": {
+        "FEASIBLE": 5140,
+        "PROVEN_INFEASIBLE": 4474,
+        "UNRESOLVED": 370
+      },
+      "lost": 0,
+      "gained": 0,
+      "gain_paths": {},
+      "common": 5140,
+      "cheaper": 0,
+      "same": 5140,
+      "costlier": 0,
+      "cost_before": 28010163574198449,
+      "cost_after": 28010163574198449,
+      "previews_changed": 0,
+      "work_before": 927699928,
+      "work_after": 924305258,
+      "additional_supply_attempts": 0,
+      "fewer_supply_attempts": 0,
+      "lower_cost_paths": {}
+    },
+    "changed_orders": [
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 120,
+        "amount": 1000000,
+        "before_work": 260805,
+        "after_work": 2868
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 157,
+        "amount": 1000000,
+        "before_work": 260713,
+        "after_work": 2864
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 316,
+        "amount": 1000000,
+        "before_work": 260828,
+        "after_work": 2869
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 525,
+        "amount": 1000000,
+        "before_work": 262142,
+        "after_work": 2960
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 538,
+        "amount": 1000000,
+        "before_work": 261817,
+        "after_work": 2893
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 645,
+        "amount": 1000000,
+        "before_work": 260930,
+        "after_work": 2873
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 676,
+        "amount": 1000000,
+        "before_work": 262086,
+        "after_work": 2939
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 1318,
+        "amount": 1000000,
+        "before_work": 262143,
+        "after_work": 2811
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 694,
+        "amount": 1000000,
+        "before_work": 262143,
+        "after_work": 2972
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 872,
+        "amount": 1000000,
+        "before_work": 262144,
+        "after_work": 2949
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 947,
+        "amount": 1000000,
+        "before_work": 262144,
+        "after_work": 2931
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 985,
+        "amount": 1000000,
+        "before_work": 260918,
+        "after_work": 2881
+      },
+      {
+        "dataset": "recipes-vanilla",
+        "stock": "leaves",
+        "target": 1288,
+        "amount": 1000000,
+        "before_work": 261976,
+        "after_work": 2938
+      }
+    ],
+    "random_dp": {
+      "graphs": 10000,
+      "checks": 200000,
+      "feasible": 77356,
+      "proven_short": 94099,
+      "unknown": 28545,
+      "false_proofs": 0
+    },
+    "all_tag_members_replayed": 195
+  }
+}

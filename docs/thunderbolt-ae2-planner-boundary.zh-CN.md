@@ -97,10 +97,10 @@ Thunderbolt 不依赖 AE2LT
 - 有界搜索失败时最小化 missing 诊断；
 - planner capability reference suite 和 `referenceCapabilityTest` Gradle 任务。
 
-`CraftPlannerV2` 只计算图上的库存、样板 firing、缺失和可行性，不负责真实机器下发。
-`FastCraftingPlanner` 负责把 AE2 快照转换为通用图，再把结果转换回 AE2 `CraftingPlan`。
-`ThunderboltV2PlanningEngine` 与它适配的 planner 同处 `core.crafting.planner`，算法路由包不再
-反向拥有具体 planner 的引擎包装。
+`ThunderboltV2PlanningEngine` 和 `ThunderboltV3PlanningEngine` 通过 `ThunderboltPlanningEngine`
+共用订单检查和闭环设置捕获。两个引擎分别创建固定版本的会话，交给 `CraftPlannerV2` 或
+`CraftPlannerV3` 计算库存、样板执行次数、缺料与可行性。`FastCraftingPlanner` 在 AE2 快照、
+通用图与 `CraftingPlan` 之间转换数据。CPU 负责实际下发。
 
 ## 核心样板契约
 

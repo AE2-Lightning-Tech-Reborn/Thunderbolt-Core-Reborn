@@ -2,7 +2,7 @@
 
 ## 生产路径
 
-本实现位于独立的 `CpSatPlanningEngine` 路径。整数内核仍是 OR-Tools CP-SAT，没有引入 Python、Z3 或外部 Petri 工具。默认 V2 保持独立，也没有把 CP-SAT 的中间结果交给 V2 补全。
+`CpSatPlanningEngine` 使用 OR-Tools CP-SAT 独立求解和回放。TB v2 和 TB v3 各自从原始请求开始规划。
 
 借鉴的是 [SMPT](https://github.com/nicolasAmat/SMPT) 与 [Petri 状态方程 CEGAR](https://arxiv.org/abs/1208.2159) 的分层思路：物料余额提出候选，执行顺序验证候选，再用有证明的约束继续搜索。代码为独立实现，不是移植 SMPT 的 PDR、量词推理或完整可达性算法。
 

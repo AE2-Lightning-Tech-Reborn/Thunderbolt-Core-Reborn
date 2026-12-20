@@ -23,12 +23,17 @@
 - 为兼容的高容量网络提供基于最大流的频道分配
 - 包含 Advanced AE、NeoECO、AE2 Crafting Tree 和 ExtendedAE Plus 的可选兼容钩子；仅在对应模组存在时加载
 
+## 规划器选择
+
+在 AE2 闪电科技的天枢控制器侧栏打开“CPU 算法选择”，用左右箭头切换 **TB v2** 和 **TB v3**。选择会自动保存，从下一笔合成请求生效。新设备默认使用 TB v3，已有设备沿用存档中的选择。
+
+TB v3 会在搜索预算内比较库存和配方路线，优先减少配方执行次数。选择“尽量合成”时，同一笔订单会复用已验证的可合成数量。
+
+两版都支持自动闭环和精确大数订单。多个提供器同时在线时，玩家设置的优先级决定尝试顺序，优先级相同时先尝试 TB v3。详见[规划器与执行后端](docs/README.md)。
+
 ## 配置
 
-V2 会在预算内继续优化可行方案，优先减少配方执行次数，并允许为此使用其他已有库存。
-执行次数相同时，只接受不增加其他材料用量的节省方案。这是有预算限制的优化，不保证全局最优。
-
-通用配置位于 `config/thunderbolt-common.toml`：
+常用选项保存在 `config/thunderbolt-common.toml`。
 
 - `planning.enableCpSatPlanner`：启用实验性的 OR-Tools CP-SAT 规划器（默认：`false`）。启用后，Thunderbolt 会在启动时下载并校验匹配的原生运行库；加载失败不会影响其他规划器。
 - `channel.mode`：控制最大流频道分配（默认：`MOD`）。`MOD` 在已加载的集成明确请求时启用，`DEVICE` 也会为主动接入的设备启用，`ON` 则在存在控制器时始终启用。
@@ -51,26 +56,23 @@ V2 会在预算内继续优化可行方案，优先减少配方执行次数，�
 
 ## 开发构建
 
+使用 JDK 17 构建模组并发布到本地 Maven 仓库。只需要 JAR 时运行第一条命令即可。
+
 [AWR 基准适配器](scripts/awr-benchmark/README.md) 在 Java 17 上支持 v1–v3 数据集、
 加权多产物配方与显式零成本 tag 转换。
 
-构建可分发 JAR：
-
 ```powershell
 .\gradlew.bat build
-```
-
-发布到本地 Maven 仓库：
-
-```powershell
 .\gradlew.bat publishToMavenLocal
 ```
 
-- 版本：`2.0.3-beta4`
-- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt-reborn-forge-1.20.1:2.0.3-beta4`
-- 可分发 JAR：`build/libs/thunderbolt-forge-1.20.1-2.0.3-beta4.jar`
+版本由 [gradle.properties](gradle.properties) 中的 `mod_version` 指定。
+- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt-reborn-forge-1.20.1:<版本>`
+- 可分发 JAR：`build/libs/thunderbolt-forge-1.20.1-<版本>.jar`
 
 带 `-slim.jar` 后缀的 JAR 不含运行时必需的 MixinExtras 内嵌依赖，只作为开发过程的中间产物。
+
+[开发文档](docs/README.md) · [规划器测试套件](docs/planner-complex-workloads.zh-CN.md) · [变更日志](CHANGELOG.md)
 
 问题反馈：[GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 许可证：[GNU LGPL 3.0](LICENSE)
