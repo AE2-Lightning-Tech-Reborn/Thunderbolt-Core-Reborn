@@ -506,6 +506,14 @@ Temurin 21.0.11、i7-13650HX。日常用本文开头的 smoke 和两档 full 命
 
 第十三轮 Gradle 命令追加 `--tests '*Infeasibility*' --tests '*JointProductExact*'`，353 项通过。smoke 分类同上轮。两档 full 均为 416 可行、208 证明、6 待定，大数 5 可行、1 缺料。共同可行成本逐笔同上轮，相对 V2 降本 48 / 128，零涨价。单 worker 复核 108 / 69 笔，分类、证明及可行成本一致，补料变化 0 / 2 笔。上轮 Oracle 组合通过，随后对分层图前置检查增加普通槽位准入，重跑了定向测试、smoke、双档 full 和串行复核。
 
+### 第十七轮 · 用整批取整余量筛选同原料路线
+
+放宽档 batch-frontier S3 种子 20261106，JFR 预热 1 遍测 12 遍。分配采样集中在单位成本交叉乘和余数边权的 BigInteger 运算。V3 在校验同一原料等量消耗时同步选出单位成本最低的批次。用其整批成本设置试探上限，筛掉单次超出全部取整余量的路线。保留等成本低消耗的机会。紧库存下候选超过试探上限时恢复全路线求解，新组合必须回到原图回放。整数交叉乘只在库存不超过 Integer.MAX_VALUE 时启用。
+
+同图 witness 和 buffered 两单，独立 JVM 预热 2 遍测 12 遍，V2 / 第十六轮 / 本轮耗时合计 7.754 / 5.696 / 5.324 ms，分配 0.598 / 0.564 / 0.115 MiB，成本均为 792。buffered 的工作量 849 → 633。另用 `--profile extended --dataset stress-batch-frontier-s3-seed20261106 --skip-big --jobs 1`，预热 1 遍测 3 遍。`--freeze-v2` 与 `--reuse-v2` 合计 14.951 → 8.031 ms，`--interleave` 为 16.950 → 5.477 ms。
+
+第十三轮 Gradle 命令追加 `--tests '*WeightedSingleLeaf*' --tests '*BatchOptimization*'`，341 项通过。smoke 及双档 full 分类、证明与上轮一致，12 笔 batch-frontier 可行单均为精确最优。相对 V2 降本 48 / 130，零涨价。单 worker 复核 6 / 118 笔，分类和证明一致，放宽档有 3 笔工业 S1 成本降低和 1 笔补料变化。
+
 ## 早期验收
 
 最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。

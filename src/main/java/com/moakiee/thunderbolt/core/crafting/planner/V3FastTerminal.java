@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -24,6 +26,7 @@ final class V3FastTerminal {
         if (!graph.patternsFor(leaf).isEmpty() || stock < amount || stock >= Sat.SAT
                 || !budget.spend(routes.size())) return null;
         var base = first;
+        CraftPattern<K> cheapest = null;
         CraftPattern<K> single = null;
         for (var pattern : routes) {
             PlanningCancellation.check();
@@ -42,15 +45,57 @@ final class V3FastTerminal {
                 draw = Sat.add(draw, input.amount());
             }
             if (draw != size) return null;
+            if (size > stock) continue;
+            // With int-sized stock, all size, count and price products below fit in long.
+            if (stock <= Integer.MAX_VALUE && (cheapest == null || pattern.executionCost() * cheapest.outputAmount()
+                    < cheapest.executionCost() * size)) cheapest = pattern;
             if (size < base.outputAmount()) base = pattern;
             if (single == null && Sat.ceilDiv(amount, size) <= stock / size) single = pattern;
         }
         if (!budget.spend(3)) return null;
         if (single == null) return mix(graph, target, amount, stock, routes, base, budget);
+        if (cheapest != null && Sat.ceilDiv(amount, cheapest.outputAmount()) <= stock / cheapest.outputAmount())
+            single = cheapest;
         var counts = Map.of(single, Sat.ceilDiv(amount, single.outputAmount()));
         var seed = CraftPlannerV3.replay(graph, counts, target, amount);
         if (seed == null) return null;
+        if (cheapest != null) {
+            var result = solveWithinRoundingCost(graph, target, amount, stock, cheapest, single, seed, budget);
+            if (result != null) return result;
+        }
         return WeightedSingleLeafBatchOptimizer.solve(graph, target, amount, seed, budget::spend);
+    }
+
+    // A rounded run of the best unit-price batch sets a trial cost ceiling. Even if
+    // it overdraws tight stock, any witness at or below it excludes all routes
+    // whose individual reduced cost exceeds the entire rounding allowance.
+    private static <K> BatchOptimizationResult<K> solveWithinRoundingCost(CraftGraph<K> graph, K target,
+            long demand, long stock, CraftPattern<K> cheapest, CraftPattern<K> single,
+            CraftPlan<K> seed, CraftPlannerV3.Budget budget) {
+        var routes = graph.patternsFor(target);
+        long unit = cheapest.outputAmount();
+        long price = cheapest.executionCost();
+        long count = Sat.ceilDiv(demand, unit);
+        long slack = (count * unit - demand) * price;
+        if (slack == 0) return BatchOptimizationResult.complete(seed);
+        if (!budget.spend(routes.size())) return BatchOptimizationResult.exhausted(seed);
+        var candidates = new ArrayList<CraftPattern<K>>();
+        for (var pattern : routes) {
+            PlanningCancellation.check();
+            if (pattern == single || pattern.outputAmount() <= stock
+                    && pattern.executionCost() * unit - pattern.outputAmount() * price <= slack)
+                candidates.add(pattern);
+        }
+        if (candidates.size() == 1) return BatchOptimizationResult.complete(seed);
+        if (candidates.size() > routes.size() / 2) return null;
+        var reduced = graph.withSinglePatternOverride(target, candidates, false, false, graph.hasTagConversions());
+        var result = WeightedSingleLeafBatchOptimizer.solve(reduced, target, demand, seed, budget::spend);
+        if (result.status() != BatchOptimizationResult.Status.COMPLETE
+                || result.plan().executionCount().compareTo(BigInteger.valueOf(count * price)) > 0) return null;
+        if (result.plan() == seed) return result;
+        if (!budget.spend(1 + 2 * result.plan().firings().size())) return BatchOptimizationResult.exhausted(seed);
+        var verified = CraftPlannerV3.replay(graph, result.plan().firings(), target, demand);
+        return verified == null ? null : BatchOptimizationResult.complete(verified);
     }
 
     private record Step<K>(long amount, long cost, CraftPattern<K> route, Step<K> previous) {}
