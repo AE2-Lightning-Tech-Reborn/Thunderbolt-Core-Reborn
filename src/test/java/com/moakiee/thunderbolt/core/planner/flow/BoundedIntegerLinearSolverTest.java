@@ -7,12 +7,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.moakiee.thunderbolt.core.crafting.planner.Sat;
 
+import java.math.BigInteger;
 import java.util.List;
 import java.util.Random;
 
 import org.junit.jupiter.api.Test;
 
 class BoundedIntegerLinearSolverTest {
+
+    @Test
+    void presolveHandlesUnsignedMagnitudeAndActivityBeyondLongRange() {
+        var result = SparseIntegerBounds.reduce(2,
+                List.of(row(0, Long.MIN_VALUE, 1), row(1, 0, 1)), Long.MAX_VALUE,
+                BoundedIntegerLinearSolver.WorkBudget.unlimited());
+        assertEquals(SparseIntegerBounds.Status.REDUCED, result.status());
+        assertArrayEquals(new long[] {0, Long.MAX_VALUE}, result.upper());
+        assertArrayEquals(new long[] {0, 1}, result.lower());
+
+        var wide = SparseIntegerBounds.reduce(2, List.of(row(Long.MAX_VALUE, 2, 3)), Long.MAX_VALUE,
+                BoundedIntegerLinearSolver.WorkBudget.unlimited());
+        assertEquals(SparseIntegerBounds.Status.REDUCED, wide.status());
+        assertArrayEquals(new long[] {0, 0}, wide.lower());
+        assertArrayEquals(new long[] {Long.MAX_VALUE, Long.MAX_VALUE}, wide.upper());
+    }
 
     @Test
     void sparseRowsPreserveTheSolutionOrderAndLogicalWorkCharge() {
@@ -192,6 +209,46 @@ class BoundedIntegerLinearSolverTest {
         assertEquals(BoundedIntegerLinearSolver.Status.BUDGET_EXHAUSTED, result.status());
         assertEquals(0, result.visitedNodes(),
                 "tableau-shape admission must run before branch-and-bound");
+    }
+
+    @Test
+    void signedLongBoundarySystemsAgreeWithExactEnumeration() {
+        long[] boundary = { Long.MIN_VALUE, Long.MIN_VALUE + 1, -4_294_967_295L, -3_037_000_500L,
+                -3, -1, 0, 1, 3, 3_037_000_499L, 4_294_967_295L, Long.MAX_VALUE - 1, Long.MAX_VALUE };
+        var random = new Random(0x51a7eL);
+        int solved = 0;
+        for (int sample = 0; sample < 512; sample++) {
+            var constraints = new java.util.ArrayList<BoundedIntegerLinearSolver.Constraint>();
+            int count = 2 + random.nextInt(4);
+            for (int i = 0; i < count; i++) {
+                long left = boundary[random.nextInt(boundary.length)];
+                long right = boundary[random.nextInt(boundary.length)];
+                constraints.add(row(boundary[random.nextInt(boundary.length)], left, right, random.nextInt(9) - 4));
+            }
+            boolean possible = false;
+            for (int n = 0; n < 64 && !possible; n++)
+                possible = exactFeasible(new long[] {n & 3, (n >> 2) & 3, n >> 4}, constraints);
+            var result = BoundedIntegerLinearSolver.solve(3, constraints, 3, 1024);
+            assertEquals(possible ? BoundedIntegerLinearSolver.Status.SOLVED
+                    : BoundedIntegerLinearSolver.Status.INFEASIBLE, result.status(), "sample " + sample);
+            if (possible) {
+                assertTrue(exactFeasible(result.values(), constraints));
+                solved++;
+            }
+        }
+        assertTrue(solved > 0 && solved < 512);
+    }
+
+    private static boolean exactFeasible(long[] values, List<BoundedIntegerLinearSolver.Constraint> constraints) {
+        for (long value : values) if (value < 0 || value > 3) return false;
+        for (var constraint : constraints) {
+            var total = BigInteger.ZERO;
+            var coefficients = constraint.coefficients();
+            for (int i = 0; i < values.length; i++)
+                total = total.add(BigInteger.valueOf(coefficients[i]).multiply(BigInteger.valueOf(values[i])));
+            if (total.compareTo(BigInteger.valueOf(constraint.minimum())) < 0) return false;
+        }
+        return true;
     }
 
     @Test

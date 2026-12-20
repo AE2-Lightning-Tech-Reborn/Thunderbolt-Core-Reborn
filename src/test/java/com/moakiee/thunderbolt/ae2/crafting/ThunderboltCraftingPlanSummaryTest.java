@@ -3,7 +3,10 @@ package com.moakiee.thunderbolt.ae2.crafting;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.math.BigInteger;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -148,6 +151,42 @@ class ThunderboltCraftingPlanSummaryTest {
         @Override public IInput[] getInputs() { return new IInput[0]; }
         @Override public List<GenericStack> getOutputs() {
             return List.of(new GenericStack(output, amount));
+        }
+    }
+
+    @Test
+    void reportPreflightMatchesCountAndEncodedBodyLimits() {
+        com.moakiee.thunderbolt.ae2.TestKeyRegistry.ensureInitialized(TestKey.TYPE);
+        var registries = net.minecraft.core.RegistryAccess.EMPTY;
+        var buffer = new RegistryFriendlyByteBuf(io.netty.buffer.Unpooled.buffer(), registries);
+        try {
+            var rows = new HashMap<AEKey, ExactPlanReport.Amounts>();
+            // One byte for this key's type, two each for zero stored and missing,
+            // then a one-byte length and 58 amount bytes. 8192 * 64 == 512 KiB.
+            var fitting = new ExactPlanReport.Amounts(BigInteger.ZERO, BigInteger.ZERO, BigInteger.ONE.shiftLeft(456));
+            for (int i = 0; i < 8192; i++) rows.put(new TestKey("part" + i), fitting);
+            var exact = new ExactPlanReport(BigInteger.ONE, rows, false, false);
+            assertTrue(exact.fitsPacket(registries));
+            exact.write(buffer);
+            assertEquals(512 * 1024 + 6, buffer.writerIndex());
+            buffer.clear();
+
+            rows.put(new TestKey("part1"), new ExactPlanReport.Amounts(
+                    BigInteger.ZERO, BigInteger.ZERO, BigInteger.ONE.shiftLeft(464)));
+            var overBytes = new ExactPlanReport(BigInteger.ONE, rows, false);
+            assertFalse(overBytes.fitsPacket(registries));
+            assertThrows(IllegalArgumentException.class, () -> overBytes.write(buffer));
+            buffer.clear();
+
+            var small = new ExactPlanReport.Amounts(BigInteger.ZERO, BigInteger.ZERO, BigInteger.ONE);
+            rows.replaceAll((key, value) -> small);
+            rows.put(PRODUCT, small);
+            var overCount = new ExactPlanReport(BigInteger.ONE, rows, false, false);
+            assertFalse(overCount.fitsPacket(registries));
+            assertThrows(IllegalArgumentException.class, () -> overCount.write(buffer));
+            assertEquals(0, buffer.writerIndex());
+        } finally {
+            buffer.release();
         }
     }
 

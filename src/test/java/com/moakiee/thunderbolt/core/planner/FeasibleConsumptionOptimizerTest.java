@@ -16,6 +16,30 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class FeasibleConsumptionOptimizerTest {
+    @Test
+    void alternativeLimitIsLocalToOnePassEvenWithASharedIndex() {
+        var builder = CraftGraph.<String>builder().stock("raw", 100)
+                .pattern("T", 1, List.of(CraftInput.of("part", 1)));
+        for (int cost = 12; cost > 0; cost--)
+            builder.pattern(CraftPattern.weighted("part", 1, List.of(CraftInput.of("raw", 1)),
+                    List.of(), "part-" + cost, cost));
+        var graph = builder.build();
+        var initial = MaterialDagReplay.tryPlan(graph, Map.of(graph.patternsFor("T").getFirst(), 10L,
+                graph.patternsFor("part").getFirst(), 10L), "T", 10);
+        assertNotNull(initial);
+        var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        for (int width : new int[] {2, 4, 8, 2}) {
+            var alternatives = new AtomicInteger();
+            var result = FeasibleConsumptionOptimizer.optimize(graph, "T", 10, initial, 8, projected -> {
+                alternatives.accumulateAndGet(projected.patternsFor("part").size(), Math::max);
+                return initial;
+            }, cache, work -> true, width);
+            assertSame(initial, result.plan());
+            assertEquals(width, alternatives.get());
+            assertTrue(result.probes() <= 8);
+        }
+    }
+
     private static CraftGraph<String> jointGraph(long mainStock, long oreStock, boolean alternateAnchor) {
         var inputs = List.of(CraftInput.of("ore", 3));
         Object source = new Object();
@@ -30,6 +54,38 @@ class FeasibleConsumptionOptimizerTest {
         if (alternateAnchor)
             graph.pattern(CraftPattern.weighted("side", 1, inputs, List.of(CraftOutput.of("main", 1)), source, 3));
         return graph.build();
+    }
+
+    @Test
+    void sharedPropagationMatchesColdSearchAcrossDifferentCapsQuantitiesAndSnapshots() {
+        var shared = new FeasibleConsumptionOptimizer.PropagationCache();
+        var index = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        var graph = jointGraph(8, 24, false);
+        var restricted = graph.withStockLimits(Map.of("main", 2L, "ore", 24L, "exact", 8L, "alternate", 8L));
+        int total = 0;
+        for (var snapshot : List.of(graph, restricted, graph)) {
+            for (int amount : new int[] {8, 6, 8}) {
+                for (int main : new int[] {0, 2, 1, 2}) {
+                    var stock = Map.of("main", (long) main, "ore", 24L, "exact", 8L, "alternate", 8L);
+                    var seed = baseline(snapshot.withStockLimits(stock), "target", amount);
+                    assertTrue(seed.feasible());
+                    for (boolean detours : new boolean[] {false, true}) {
+                        var cold = FeasibleConsumptionOptimizer.optimizeRegions(snapshot, "target", amount, seed,
+                                8, reduced -> baseline(reduced, "target", amount),
+                                new FeasibleConsumptionOptimizer.IndexCache<>(), work -> true, 8, detours, null);
+                        var warm = FeasibleConsumptionOptimizer.optimizeRegions(snapshot, "target", amount, seed,
+                                8, reduced -> baseline(reduced, "target", amount), index, work -> true, 8, detours, shared);
+                        assertEquals(cold.probes(), warm.probes());
+                        assertEquals(cold.plan().firings(), warm.plan().firings());
+                        assertEquals(cold.plan().usedStock(), warm.plan().usedStock());
+                        assertEquals(cold.plan().executionCount(), warm.plan().executionCount());
+                        assertBalance(snapshot, warm.plan(), "target", amount);
+                        total += warm.probes();
+                    }
+                }
+            }
+        }
+        assertTrue(total > 0);
     }
 
     @Test
@@ -439,6 +495,25 @@ class FeasibleConsumptionOptimizerTest {
         assertEquals(2, executions(result.plan()));
         assertEquals(0, result.diagnostics().consumptionOptimizationImprovements());
         assertBalance(graph, result.plan(), "T", 1);
+    }
+
+    @Test
+    void priceInputsRoundOnceAfterDuplicateSlotsAreMerged() {
+        long unit = 1L << 53;
+        var builder = CraftGraph.<String>builder();
+        for (int width : new int[]{2, 17, 33, 1, 3, 257, 2}) {
+            var inputs = new ArrayList<CraftInput<String>>();
+            inputs.add(CraftInput.of("ore", unit + 1L));
+            for (int i = 1; i < width; i++) inputs.add(CraftInput.of("ore", 1));
+            builder.pattern("T", 1, inputs);
+        }
+        var graph = builder.build();
+        var primary = PrimaryInputIndex.build(graph, "T");
+        for (boolean shared : new boolean[]{false, true}) {
+            var index = ConsumptionIndex.build(graph, "T", 2, 7, 315, 0, shared, shared ? primary : null);
+            assertArrayEquals(new double[]{unit + 2, unit + 17, unit + 33, unit + 1, unit + 3, unit + 257, unit + 2},
+                    index.useAmount);
+        }
     }
 
     @Test

@@ -2,12 +2,92 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
+import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
+
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+
 import org.junit.jupiter.api.Test;
 
 class Wave5InfeasibilityAndRefinementTest {
+
+    @Test
+    void wideDirectProofIntersectsDeficientKeysAndRemovesEverySideSource() {
+        var slots = new ArrayList<>(Collections.nCopies(32, CraftInput.of("R", 1)));
+        slots.add(CraftInput.of("S", 1));
+        slots.add(CraftInput.of("frame", 1));
+        var graph = CraftGraph.<String>builder().stock("ore", 2)
+                .pattern("X", 1, slots)
+                .pattern("X", 2, List.of(CraftInput.of("R", 64), CraftInput.of("S", 2)))
+                .pattern("frame", 1, List.of(CraftInput.of("ore", 1)), List.of(CraftOutput.of("R", 32)))
+                .build();
+        var index = PrimaryInputIndex.build(graph, "X");
+        assertTrue(InfeasibilityCertificate.isDirectTargetPureRawInfeasible(graph, "X", 2, index, null));
+        var filled = graph.withAdditionalStock(Map.of("S", 2L));
+        assertFalse(InfeasibilityCertificate.isDirectTargetPureRawInfeasible(filled, "X", 2, index, null));
+        assertTrue(CraftPlannerV2.plan(filled, "X", 2).feasible());
+
+        // A returned slot or an unrepresentable total disqualifies the whole key.
+        for (var last : List.of(CraftInput.returned("R", 1), CraftInput.of("R", Sat.SAT - 1))) {
+            slots.set(0, last);
+            var special = CraftGraph.<String>builder().pattern("X", 1, slots)
+                    .stock("S", 1).stock("frame", 1).build();
+            assertFalse(InfeasibilityCertificate.isDirectTargetPureRawInfeasible(special, "X", 1,
+                    PrimaryInputIndex.build(special, "X"), null));
+        }
+    }
+
+    @Test
+    void widePotentialRefreshesAllRepeatedSlotsAfterACheaperRouteAppears() {
+        var slots = new ArrayList<>(Collections.nCopies(64, CraftInput.of("M", 1)));
+        slots.add(CraftInput.of("P", 1));
+        // R first prices M at four. A lowers it to one, either before or after
+        // P's price becomes available. Each M slot must be updated exactly once.
+        for (String source : List.of("R", "B")) {
+            var graph = CraftGraph.<String>builder().stock("R", 64)
+                    .pattern("X", 1, slots)
+                    .pattern("M", 1, List.of(CraftInput.of("R", 4)))
+                    .pattern("M", 1, List.of(CraftInput.of("A", 1)))
+                    .pattern("A", 1, List.of(CraftInput.of("R", 1)))
+                    .pattern("P", 1, List.of(CraftInput.of(source, 1)))
+                    .pattern("B", 1, List.of(CraftInput.of("R", 1))).build();
+            var index = PrimaryInputIndex.build(graph, "X");
+            assertTrue(InfeasibilityCertificate.proveIndexedShortage(graph, "X", 1, null, index));
+            var filled = graph.withAdditionalStock(Map.of("R", 1L));
+            assertFalse(InfeasibilityCertificate.proveIndexedShortage(filled, "X", 1, null, index));
+            assertTrue(CraftPlannerV2.plan(filled, "X", 1).feasible());
+        }
+    }
+
+    @Test
+    void wideSingleRecipePollsCancellationInsideItsSlots() {
+        var graph = CraftGraph.<String>builder().stock("R", 8192)
+                .pattern("X", 1, Collections.nCopies(8192, CraftInput.of("R", 1))).build();
+        var index = PrimaryInputIndex.build(graph, "X");
+        for (boolean direct : List.of(true, false)) {
+            var stop = new PlanningAttemptContext() {
+                int checks;
+                public long deadlineNanos() { return Long.MAX_VALUE; }
+                public void report(PlanningDiagnosticSnapshot snapshot) {}
+                public void checkpoint() {
+                    if (++checks == 16) throw new CancellationException();
+                }
+            };
+            try (var ignored = PlanningCancellation.bind(stop)) {
+                assertThrows(CancellationException.class, () -> {
+                    if (direct) InfeasibilityCertificate.isDirectTargetPureRawInfeasible(graph, "X", 1, index, null);
+                    else InfeasibilityCertificate.proveIndexedShortage(graph, "X", 2, null, index);
+                });
+            }
+        }
+    }
 
     @Test
     void directTargetPureRawBottleneckCertifiesShortageAndNeverRejectsExactBoundary() {
