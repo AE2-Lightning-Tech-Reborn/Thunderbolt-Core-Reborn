@@ -93,26 +93,36 @@ final class V3StockSupport<K> {
     CraftPlan<K> repair(V3TokenCycles<K> cycles, K target, long amount, CraftPlannerV3.Budget budget) {
         var macros = cycles.macros();
         if (macros == null) return null;
-        var projected = new LinkedHashMap<K, List<CraftPattern<K>>>();
-        for (var entry : routes.entrySet()) {
-            var choices = new ArrayList<CraftPattern<K>>();
-            for (var p : entry.getValue()) {
-                if (!budget.spend(1 + p.inputs().size())) return null;
-                if (!cycles.consumesState(p)) choices.add(p);
+        // Without token cycles the original support already describes exactly these routes.
+        var quotas = cycles.quotas();
+        var support = this;
+        if (!quotas.isEmpty()) {
+            var projected = new LinkedHashMap<K, List<CraftPattern<K>>>();
+            for (var entry : routes.entrySet()) {
+                var choices = new ArrayList<CraftPattern<K>>();
+                for (var p : entry.getValue()) {
+                    if (!budget.spend(1 + p.inputs().size())) return null;
+                    if (!cycles.consumesState(p)) choices.add(p);
+                }
+                if (!choices.isEmpty()) projected.put(entry.getKey(), choices);
             }
-            if (!choices.isEmpty()) projected.put(entry.getKey(), choices);
+            for (var macro : macros)
+                projected.computeIfAbsent(macro.output(), ignored -> new ArrayList<>()).add(macro);
+            support = build(graph.withPatterns(projected), target, budget);
         }
-        for (var macro : macros)
-            projected.computeIfAbsent(macro.output(), ignored -> new ArrayList<>()).add(macro);
-        var reduced = graph.withPatterns(projected);
-        var support = build(reduced, target, budget);
         if (support == null || !support.depth.containsKey(target)) return null;
         // Keep all equally short alternatives variable. Shared inventory must be allocated
         // jointly instead of fixing the greedy policy's ordinary co-product counts.
-        for (int pass = 0; pass < 4 && !budget.refused; pass++) {
-            var selected = support.projection(target, pass % 2, pass >= 2, budget);
+        // If the short routes compete for one raw item, a substantially longer chain can be
+        // the only way around it. Widen to all supported producers within the same model limits.
+        var tried = new ArrayList<List<CraftPattern<K>>>();
+        for (int pass = 0; pass < 5 && !budget.refused; pass++) {
+            int extraDepth = pass == 4 ? Integer.MAX_VALUE : pass % 2;
+            var selected = support.projection(target, extraDepth, pass >= 2, budget);
             if (selected == null) return null;
-            var plan = V3CandidateBalance.tryPlan(reduced, selected, target, amount, cycles.quotas(), budget,
+            if (tried.contains(selected)) continue;
+            tried.add(selected);
+            var plan = V3CandidateBalance.tryPlan(support.graph, selected, target, amount, quotas, budget,
                     counts -> cycles.expand(CraftPlannerV3.replay(graph, counts, target, amount), target, amount));
             if (plan != null) return plan;
         }
@@ -144,7 +154,8 @@ final class V3StockSupport<K> {
             }
             for (var p : routes.getOrDefault(key, List.of())) {
                 if (!budget.spend(1 + p.inputs().size())) return null;
-                if (depth(p) > limit + extraDepth) continue;
+                int routeDepth = depth(p);
+                if (routeDepth == Integer.MAX_VALUE || routeDepth - limit > extraDepth) continue;
                 if (patterns.size() == V3CandidateBalance.MAX_PATTERNS) return null;
                 patterns.add(p);
                 for (var input : p.inputs()) if (seen.add(input.key())) pending.addLast(input.key());
@@ -154,7 +165,7 @@ final class V3StockSupport<K> {
     }
 
     @SuppressWarnings("deprecation")
-    private static boolean ordinary(CraftPattern<?> pattern) {
+    static boolean ordinary(CraftPattern<?> pattern) {
         if (pattern.hasStatefulInputs() || !pattern.executionSlots().isEmpty()
                 || !CraftPlannerV3.bounded(pattern.exactOutputAmount(), pattern.outputAmount())) return false;
         for (var input : pattern.inputs())

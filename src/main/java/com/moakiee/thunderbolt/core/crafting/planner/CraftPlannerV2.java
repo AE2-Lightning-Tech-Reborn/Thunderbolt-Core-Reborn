@@ -25,6 +25,7 @@ import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -219,8 +220,12 @@ public final class CraftPlannerV2<K> {
             this.structuralIndex = source.structuralIndex;
         }
 
+        PreparedGraph<K> defaultPreparation() {
+            return preparedByOrientation.get(new Orientation<K>(List.of(), false));
+        }
+
         boolean canRebindSupply() {
-            var prepared = preparedByOrientation.get(new Orientation<K>(List.of(), false));
+            var prepared = defaultPreparation();
             return prepared != null && prepared.canRebindStock();
         }
 
@@ -229,7 +234,7 @@ public final class CraftPlannerV2<K> {
             shareTopologyFrom(source, overlay, source.target);
             refinementProbe = new RefinementProbeState<>(source.replenishment, null, supplied);
             var key = new Orientation<K>(List.of(), false);
-            var prepared = source.preparedByOrientation.get(key);
+            var prepared = source.defaultPreparation();
             if (prepared != null && prepared.canRebindStock())
                 preparedByOrientation.put(key, prepared.rebindStock(overlay, supplied));
         }
@@ -443,6 +448,7 @@ public final class CraftPlannerV2<K> {
     /** Idle demand buffers; nested aggregate boundaries borrow separate buffers. */
     private AggregateDemands aggregateDemands;
     private final Set<K> cutOutputs = new LinkedHashSet<>();
+    private boolean preserveCutOrder;
     private final Map<CraftPattern<K>, Set<K>> suppressedPositiveFeedbackOutputs =
             new IdentityHashMap<>(0);
     /** A fact of the original graph/target, independent of stock, quantity and cut orientation. */
@@ -792,7 +798,7 @@ public final class CraftPlannerV2<K> {
         return PlanSelection.finish(result, session.primaryFallback);
     }
 
-    enum AllocationOrder { DEFAULT, STOCK_FIRST }
+    enum AllocationOrder { DEFAULT, STOCK_FIRST, PRODUCIBLE }
 
     /** Shared fixed-order allocator. This factory neither picks retries nor invokes a planner entry point. */
     private static <K> CraftPlannerV2<K> allocator(PlanningSession<K> session, Orientation<K> key, int visitCap,
@@ -818,20 +824,32 @@ public final class CraftPlannerV2<K> {
     /** One orientation only. Never refine a preview by recursively planning a supplemented order. */
     static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
             AllocationOrder order) {
-        return allocateFixed(session, amount, limit, order, null);
+        return allocateFixed(session, amount, limit, order, false, null, null);
     }
 
-    // Expose both failed candidates only to the calling allocation. Never retain an amount-specific
-    // plan on the session or alter the preview selected by the existing replenishment rules.
+    @FunctionalInterface
+    interface FailedAllocation<K> {
+        void accept(CraftPlan<K> attempted, CraftPlan<K> baseline, ConservativeReplenishment<K> policy);
+    }
+
+    // Keep the rejected recipes available to the caller without storing an amount-specific
+    // plan on the session or changing the replenishment preview.
     static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
-            AllocationOrder order, java.util.function.BiConsumer<CraftPlan<K>, ConservativeReplenishment<K>> onBaseline) {
+            AllocationOrder order, boolean certifiedShortage, FailedAllocation<K> onFailure,
+            UnaryOperator<CraftPlan<K>> verifyLinear) {
         if (session.refineMissing) throw new IllegalStateException("fixed allocator cannot replan previews");
         long started = System.nanoTime();
         var diagnostics = new DiagnosticsCollector(session.reachableWorkEstimate, session.searchWorkBudget.initial, session);
         var budget = new SearchBudget(limit, session.searchWorkBudget, diagnostics);
-        var key = new Orientation<K>(List.of(), false, order == AllocationOrder.STOCK_FIRST ? 1 : 0);
+        var key = new Orientation<K>(List.of(), false, switch (order) {
+            case DEFAULT -> 0;
+            case STOCK_FIRST -> 1;
+            case PRODUCIBLE -> 2;
+        });
         var planner = allocator(session, key, DEFAULT_VISIT_CAP, budget, diagnostics);
-        var raw = planner.run(session.target, amount, List.of(), session.admittedDagIndex());
+        planner.certifiedGlobalInfeasible = certifiedShortage;
+        planner.preserveCutOrder = order == AllocationOrder.DEFAULT;
+        var raw = planner.run(session.target, amount, List.of(), session.admittedDagIndex(), verifyLinear);
         var plan = UnorderedByproductSafety.protect(session.graph, raw, session.target, amount);
         session.preparedByOrientation.put(key, planner.preparedGraph);
         if (!plan.feasible() && order == AllocationOrder.DEFAULT && session.isFeasibilityProbeOnly()) {
@@ -842,14 +860,45 @@ public final class CraftPlannerV2<K> {
                 if (ready != null && ready.feasible()) plan = ready;
             }
         } else if (!plan.feasible() && order == AllocationOrder.DEFAULT) {
+            var attempted = plan;
             plan = planner.guaranteeReplenishment(plan, session.target, amount);
-            if (onBaseline != null && !plan.feasible())
-                onBaseline.accept(planner.replenishmentBaseline, planner.replenishment);
+            if (onFailure != null && !plan.feasible())
+                onFailure.accept(attempted, planner.replenishmentBaseline, planner.replenishment);
             session.replenishment = planner.replenishment;
             session.replenishmentCompiled = planner.replenishmentCompiled;
             session.cutPolicies = planner.cutPolicies;
         }
         return new PlanningResult<>(plan, diagnostics.finish(started, budget));
+    }
+
+    /**
+     * Try just the first DFS orientation suggested by a failed allocation. The
+     * compiled default and its replenishment policy must survive a failed retry.
+     * Charge analysis and recompilation separately, then use the same work pool
+     * for the fixed allocation. No recursive retries or shortage refinement.
+     */
+    static <K> CraftPlan<K> allocateFirstCut(PlanningSession<K> session, long amount, CraftPlan<K> failed, int limit) {
+        if (session.refineMissing) throw new IllegalStateException("cut retry cannot replan previews");
+        var prepared = session.defaultPreparation();
+        var shared = session.searchWorkBudget;
+        int work = session.reachableWorkEstimate;
+        if (prepared == null || prepared.graph != session.graph || prepared.cutOutputs.isEmpty()
+                || failed == null || failed.missing().isEmpty() || limit <= 0
+                || shared.remaining <= 2L * work || !shared.tryConsume(work)) return null;
+        var frontier = new CycleOrientationFrontier<>(session.graph, session.target, session.inputDistances(),
+                session.cycleAnalysis(), false);
+        frontier.expand(List.of(), failed, prepared, prepared.cutOutputs);
+        if (frontier.size() == 0 || !shared.tryConsume(work)) return null;
+
+        var diagnostics = new DiagnosticsCollector(work, shared.initial, session);
+        var budget = new SearchBudget(Math.min(limit, shared.remaining), shared, diagnostics);
+        var allocator = new CraftPlannerV2<>(session.graph, DEFAULT_VISIT_CAP, budget,
+                session.lowWidthWorkBudget, diagnostics);
+        allocator.objectiveDistances = session.inputDistances();
+        allocator.uncutPositiveFeedbackOutputs = prepared.uncutPositiveFeedbackOutputs;
+        var raw = allocator.run(session.target, amount, frontier.removeFirst(), session.admittedDagIndex());
+        if (!raw.feasible()) return null;
+        return UnorderedByproductSafety.protect(session.graph, raw, session.target, amount);
     }
 
     static <K> PlanningResult<K> planCore(
@@ -1620,6 +1669,11 @@ public final class CraftPlannerV2<K> {
     }
 
     private CraftPlan<K> run(K target, long amount, List<K> priorityRoots, PrimaryInputIndex<K> dagIndex) {
+        return run(target, amount, priorityRoots, dagIndex, null);
+    }
+
+    private CraftPlan<K> run(K target, long amount, List<K> priorityRoots, PrimaryInputIndex<K> dagIndex,
+            UnaryOperator<CraftPlan<K>> verifyLinear) {
         PlanningCancellation.check();
         diagnostics.recordPlanRun();
         if (amount <= 0) {
@@ -1658,6 +1712,12 @@ public final class CraftPlannerV2<K> {
         var pass = new LinearPass<>(preparedGraph, bootstrapReserveScratch, capacityOrderScratch);
         CraftPlan<K> linear = pass.plan(replayOrder, target, amount);
         diagnostics.addLinearPassNanos(System.nanoTime() - linearStarted);
+        // An unused alternative can put the closure into ordered-seed mode. Let the
+        // caller certify the selected vector alone before attempting a different allocation.
+        if (linear.feasible() && requiresSeedOrderedPlanning && verifyLinear != null) {
+            var verified = verifyLinear.apply(linear);
+            if (verified != null) return verified;
+        }
         if (linear.feasible() && !requiresSeedOrderedPlanning) {
             return enforceCycleBootstrap(linear, target, amount);
         }
@@ -2285,7 +2345,9 @@ public final class CraftPlannerV2<K> {
                 graph,
                 List.copyOf(order),
                 Set.copyOf(items),
-                Set.copyOf(cutOutputs),
+                // The first deficit-directed retry uses DFS discovery order to break ties.
+                preserveCutOrder && !cutOutputs.isEmpty()
+                        ? Collections.unmodifiableSet(new LinkedHashSet<>(cutOutputs)) : Set.copyOf(cutOutputs),
                 patternsByOutput,
                 orderItems,
                 orderItemToId,

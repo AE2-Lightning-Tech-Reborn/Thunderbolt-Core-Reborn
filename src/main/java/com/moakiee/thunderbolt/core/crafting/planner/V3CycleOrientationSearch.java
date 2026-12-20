@@ -1,11 +1,9 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -25,17 +23,6 @@ final class V3CycleOrientationSearch {
     private record Root<K>(K key, int component, long missing, long usedStock, long stock, int distance,
             int stableOrder) {}
 
-    private static final class Frame<K> {
-        final K key;
-        final List<K> children;
-        int next;
-
-        Frame(K key, List<K> children) {
-            this.key = key;
-            this.children = children;
-        }
-    }
-
     private V3CycleOrientationSearch() {}
 
     static <K> Result<K> search(CraftGraph<K> graph, K target, long amount, CraftPlan<K> guidance,
@@ -47,8 +34,16 @@ final class V3CycleOrientationSearch {
         PrimaryInputIndex<K> index = entry.index() != null
                 ? entry.index()
                 : PrimaryInputIndex.build(graph, target);
-        if (index.hasStatefulInputs) return new Result<>(null, false, 0);
-        if (!budget.spend(entry.work())) return new Result<>(null, true, 0);
+        return searchAdmitted(graph, target, amount, guidance, budget, orientationLimit, index, entry.work());
+    }
+
+    // The caller already scanned this exact graph or a stock overlay of it.
+    // Keep the same admission charge as the stand-alone path.
+    static <K> Result<K> searchAdmitted(CraftGraph<K> graph, K target, long amount, CraftPlan<K> guidance,
+            CraftPlannerV3.Budget budget, int orientationLimit, PrimaryInputIndex<K> index, int work) {
+        if (amount <= 0 || amount >= Sat.SAT || work > MAX_GRAPH_WORK || index.hasStatefulInputs
+                || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()) return new Result<>(null, false, 0);
+        if (!budget.spend(work)) return new Result<>(null, true, 0);
 
         int[] componentIds = index.cyclicComponentIds();
         boolean hasCycle = false;
@@ -59,10 +54,11 @@ final class V3CycleOrientationSearch {
         var orientations = orientations(roots, Math.min(MAX_ORIENTATIONS, Math.max(1, orientationLimit)));
         CraftPlan<K> best = null;
         int tried = 0;
+        var traversal = new Traversal<>(graph, index, budget);
         for (List<K> priorityRoots : orientations) {
             PlanningCancellation.check();
             if (budget.remaining() <= 0) return new Result<>(best, true, tried);
-            CraftGraph<K> oriented = orient(graph, target, priorityRoots, budget);
+            CraftGraph<K> oriented = traversal.orient(priorityRoots);
             if (oriented == null) return new Result<>(best, budget.refused, tried);
             if (Boolean.getBoolean("thunderbolt.plannerV3.traceCycleSearch"))
                 System.err.println("V3 cycle orientation roots=" + priorityRoots);
@@ -121,71 +117,105 @@ final class V3CycleOrientationSearch {
 
     static <K> CraftGraph<K> orient(CraftGraph<K> graph, K target, List<K> priorityRoots,
             CraftPlannerV3.Budget budget) {
-        var colors = new HashMap<K, Byte>();
-        var selected = new LinkedHashMap<K, List<CraftPattern<K>>>();
-        for (K root : priorityRoots) {
-            if (!buildRoot(graph, root, colors, selected, budget)) return null;
-        }
-        if (!buildRoot(graph, target, colors, selected, budget)) return null;
-        return graph.withPatterns(selected);
+        var entry = PrimaryInputIndex.scanReachable(graph, target, MAX_GRAPH_WORK);
+        if (entry.work() > MAX_GRAPH_WORK) return null;
+        var index = entry.index() == null ? PrimaryInputIndex.build(graph, target) : entry.index();
+        return new Traversal<>(graph, index, budget).orient(priorityRoots);
     }
 
-    /** Iterative copy of the acyclic-view rule: reject a whole route when any input is a DFS back edge. */
-    private static <K> boolean buildRoot(CraftGraph<K> graph, K root, Map<K, Byte> colors,
-            Map<K, List<CraftPattern<K>>> selected, CraftPlannerV3.Budget budget) {
-        if (colors.containsKey(root)) return true;
-        colors.put(root, (byte) 1);
-        var stack = new ArrayDeque<Frame<K>>();
-        stack.push(frame(graph, root, colors, selected, budget));
-        if (budget.refused) return false;
-        while (!stack.isEmpty()) {
-            PlanningCancellation.check();
-            Frame<K> frame = stack.peek();
-            if (frame.next >= frame.children.size()) {
-                colors.put(frame.key, (byte) 2);
-                stack.pop();
-                continue;
-            }
-            K child = frame.children.get(frame.next++);
-            if (!colors.containsKey(child)) {
-                colors.put(child, (byte) 1);
-                stack.push(frame(graph, child, colors, selected, budget));
-                if (budget.refused) return false;
-            }
-        }
-        return true;
-    }
+    /**
+     * One DFS workspace per request. Each output key owns its original range of input slots,
+     * so retained slots can be compacted there without changing any sibling's cursor.
+     * Repeated children are skipped by color when popped, preserving first-visit order.
+     */
+    private static final class Traversal<K> {
+        private final CraftGraph<K> graph;
+        private final PrimaryInputIndex<K> index;
+        private final CraftPlannerV3.Budget budget;
+        private final byte[] color;
+        private final int[] stack, children, cursor, end;
+        private final Map<K, List<CraftPattern<K>>> selected;
 
-    private static <K> Frame<K> frame(CraftGraph<K> graph, K output, Map<K, Byte> colors,
-            Map<K, List<CraftPattern<K>>> selected, CraftPlannerV3.Budget budget) {
-        List<CraftPattern<K>> routes = graph.patternsFor(output);
-        if (routes.isEmpty()) {
-            selected.put(output, List.of());
-            return new Frame<>(output, List.of());
+        Traversal(CraftGraph<K> graph, PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget) {
+            this.graph = graph;
+            this.index = index;
+            this.budget = budget;
+            int n = index.keys.size();
+            color = new byte[n];
+            stack = new int[n];
+            cursor = new int[n];
+            end = new int[n];
+            children = new int[index.inputCount];
+            selected = LinkedHashMap.newLinkedHashMap(n);
         }
-        var retained = new ArrayList<CraftPattern<K>>(routes.size());
-        var children = new ArrayList<K>();
-        var childSet = new LinkedHashSet<K>();
-        for (CraftPattern<K> pattern : routes) {
-            if (!budget.spend()) return new Frame<>(output, List.of());
-            if (!pattern.executionSlots().isEmpty() || pattern.hasStatefulInputs()) {
-                budget.refused = true;
-                return new Frame<>(output, List.of());
+
+        CraftGraph<K> orient(List<K> priorityRoots) {
+            Arrays.fill(color, (byte) 0);
+            selected.clear();
+            for (K key : priorityRoots) {
+                int root = index.keyId(key);
+                if (root < 0 || !visit(root)) return null;
             }
-            boolean backEdge = false;
-            for (CraftInput<K> input : pattern.inputs()) {
-                if (!budget.spend()) return new Frame<>(output, List.of());
-                if (colors.get(input.key()) != null && colors.get(input.key()) == 1) backEdge = true;
-            }
-            if (backEdge) continue;
-            retained.add(pattern);
-            for (CraftInput<K> input : pattern.inputs()) {
-                K key = input.key();
-                if (childSet.add(key)) children.add(key);
-            }
+            // The primary-input BFS always starts with the target at index zero.
+            return visit(0) ? graph.withPatterns(selected) : null;
         }
-        selected.put(output, retained.isEmpty() ? List.of() : List.copyOf(retained));
-        return new Frame<>(output, children.isEmpty() ? List.of() : List.copyOf(children));
+
+        private boolean visit(int root) {
+            if (color[root] != 0) return true;
+            if (!open(root)) return false;
+            int depth = 0;
+            stack[depth++] = root;
+            while (depth > 0) {
+                PlanningCancellation.check();
+                int node = stack[depth - 1];
+                if (cursor[node] == end[node]) {
+                    color[node] = 2;
+                    depth--;
+                } else {
+                    int child = children[cursor[node]++];
+                    if (color[child] != 0) continue;
+                    if (!open(child)) return false;
+                    stack[depth++] = child;
+                }
+            }
+            return true;
+        }
+
+        private boolean open(int node) {
+            color[node] = 1;
+            K output = index.keys.get(node);
+            var routes = graph.patternsFor(output);
+            int first = index.patternStarts[node];
+            int next = index.inputStarts[first];
+            cursor[node] = next;
+            List<CraftPattern<K>> retained = null;
+            for (int i = 0; i < routes.size(); i++) {
+                if (!budget.spend()) return false;
+                var pattern = routes.get(i);
+                if (!pattern.executionSlots().isEmpty() || pattern.hasStatefulInputs()) {
+                    budget.refused = true;
+                    return false;
+                }
+                boolean cut = false;
+                int start = index.inputStarts[first + i], stop = index.inputStarts[first + i + 1];
+                for (int slot = start; slot < stop; slot++) {
+                    if ((slot & 1023) == 0) PlanningCancellation.check();
+                    if (!budget.spend()) return false;
+                    if (color[index.inputKeys[slot]] == 1) cut = true;
+                }
+                if (cut) {
+                    // Drop the entire recipe on a back edge, including its other slots.
+                    if (retained == null) retained = new ArrayList<>(routes.subList(0, i));
+                } else {
+                    if (retained != null) retained.add(pattern);
+                    System.arraycopy(index.inputKeys, start, children, next, stop - start);
+                    next += stop - start;
+                }
+            }
+            end[node] = next;
+            selected.put(output, retained == null ? routes : retained);
+            return true;
+        }
     }
 
     private static <K> CraftPlan<K> solveOriented(CraftGraph<K> original, CraftGraph<K> oriented,

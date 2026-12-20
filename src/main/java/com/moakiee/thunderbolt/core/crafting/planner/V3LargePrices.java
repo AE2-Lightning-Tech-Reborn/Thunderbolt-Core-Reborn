@@ -23,6 +23,7 @@ final class V3LargePrices<K> {
     private final CraftGraph<K> graph;
     private final CraftPlannerV3.Budget budget;
     private final long amount;
+    private final int limit;
     private final IdentityHashMap<CraftPattern<K>, CraftPattern<K>> originals = new IdentityHashMap<>();
     private final HashMap<K, List<CraftPattern<K>>> retained = new HashMap<>();
     private int width = 1, patterns, slots;
@@ -31,9 +32,44 @@ final class V3LargePrices<K> {
     private record Choice<K>(CraftPattern<K> route, double price, int sequence) {}
 
     V3LargePrices(CraftGraph<K> graph, long amount, CraftPlannerV3.Budget budget) {
+        this(graph, amount, budget, LIMIT);
+    }
+
+    private V3LargePrices(CraftGraph<K> graph, long amount, CraftPlannerV3.Budget budget, int limit) {
+        this.limit = Math.min(limit, LIMIT);
         this.graph = graph;
         this.budget = budget;
         this.amount = amount;
+    }
+
+    /**
+     * Direct stock or a stocked tag can stop expansion before a cheaper bulk route
+     * gets priced. Compare only if a competing final batch could beat the paid route,
+     * even before accounting for its ingredients. A single binding needs only a small
+     * projection. Split bindings can benefit from following a longer production chain.
+     */
+    static <K> CraftPlan<K> cheaperStockedBatch(CraftGraph<K> graph, K target, long amount, CraftPlan<K> plan,
+            CraftPlannerV3.Budget budget, Function<CraftGraph<K>, CraftPlan<K>> region) {
+        var routes = graph.patternsFor(target);
+        if (routes.size() < 2 || routes.size() > MAX_CHOICES
+                || !budget.spend(2 * routes.size())) return null;
+        long need = amount - graph.ordinaryStock(target);
+        if (need <= 0) return null;
+        for (var route : routes) {
+            Long times = plan.firings().get(route);
+            if (times == null || route.inputs().size() != 1) continue;
+            var members = graph.patternsFor(route.inputs().getFirst().key());
+            if (plan.firings().size() > 1 && (members.isEmpty() || members.size() > MAX_CHOICES
+                    || members.getFirst().executionCost() != 0)) continue;
+            long cost = Sat.mul(times, route.executionCost());
+            for (var other : routes) {
+                if (Sat.mul(other.executionCost(), Sat.ceilDiv(need, other.outputAmount())) >= cost) continue;
+                int width = plan.firings().size() <= 2 ? V3MaterialSearch.MAX_GRAPH_WORK : LIMIT;
+                return new V3LargePrices<>(graph, amount, budget, width).tryPlan(target, region);
+            }
+            return null;
+        }
+        return null;
     }
 
     CraftPlan<K> tryPlan(K target, Function<CraftGraph<K>, CraftPlan<K>> region) {
@@ -43,7 +79,7 @@ final class V3LargePrices<K> {
         var seen = new HashSet<K>();
         queue.add(new Key<>(target, 0, 0));
         seen.add(target);
-        while (!queue.isEmpty() && width < LIMIT) {
+        while (!queue.isEmpty() && width < limit) {
             if (!budget.spend()) return null;
             var current = queue.remove();
             var options = candidates(current.key, false);
@@ -54,7 +90,7 @@ final class V3LargePrices<K> {
             for (var option : options) {
                 int inputs = option.inputs().size();
                 long size = 1L + inputs + option.byproducts().size();
-                if (size + inputs > LIMIT - width) continue;
+                if (size + inputs > limit - width) continue;
                 width += (int) size;
                 patterns++;
                 slots += inputs;
@@ -108,7 +144,7 @@ final class V3LargePrices<K> {
     private CraftGraph<K> stockedRegion(CraftGraph<K> reduced) {
         var replacement = new HashMap<K, List<CraftPattern<K>>>();
         boolean changed = false;
-        int remaining = LIMIT / 2;
+        int remaining = limit / 2;
         for (K key : reduced.outputKeys()) {
             List<CraftPattern<K>> direct = graph.patternsFor(key).size() > MAX_CHOICES
                     ? candidates(key, true) : List.of();
@@ -198,7 +234,7 @@ final class V3LargePrices<K> {
             if (p.hasStatefulInputs() || !p.executionSlots().isEmpty() || p.byproducts().size() > MAX_SIDES
                     || p.outputAmount() >= Sat.SAT || !key.equals(p.output())) continue;
             long size = 1L + p.inputs().size() + p.byproducts().size();
-            if (directOnly ? size > LIMIT / 2 : size + p.inputs().size() > LIMIT - width) continue;
+            if (directOnly ? size > limit / 2 : size + p.inputs().size() > limit - width) continue;
             double price = p.executionCost();
             for (var slot : p.inputs()) {
                 if (!budget.spend()) return List.of();

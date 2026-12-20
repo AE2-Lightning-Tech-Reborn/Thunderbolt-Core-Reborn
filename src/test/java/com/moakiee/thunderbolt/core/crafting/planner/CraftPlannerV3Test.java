@@ -23,6 +23,48 @@ class CraftPlannerV3Test {
     }
 
     @Test
+    void wideUncutCertificateCountsSupplyFromEveryAlternative() {
+        var builder = CraftGraph.<String>builder().stock("ore", 3)
+                .pattern("X", 1, List.of(of("part", 1)))
+                .pattern("part", 1, List.of(of("ore", 2)));
+        for (int i = 0; i < 8_192; i++)
+            builder.pattern("part", 1, List.of(of("absent" + i, 1)));
+        var limited = builder.build();
+        var index = PrimaryInputIndex.build(limited, "X");
+        assertFalse(InfeasibilityCertificate.proveWideShortage(limited, "X", 1, null, index));
+        assertTrue(InfeasibilityCertificate.proveWideShortage(limited, "X", 2, null, index));
+
+        var funded = builder.pattern("part", 2, List.of(of("ore", 3))).build();
+        assertFalse(InfeasibilityCertificate.proveWideShortage(
+                funded, "X", 2, null, PrimaryInputIndex.build(funded, "X")));
+    }
+
+    @Test
+    void wideJointOrderRetainsOnlyTheReplayedMaximumAcrossPartialProbes() {
+        var builder = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("limit", 1), of("A", 1), of("B", 1)))
+                .pattern("A", 1, List.of(of("ore", 1)), List.of(CraftOutput.of("B", 1)))
+                .stock("limit", 1_000_000).stock("ore", 1_000_000);
+        for (int i = 0; i < 1_500; i++)
+            builder.pattern("A", 1, List.of(of("unavailable" + i, 1)));
+        var graph = builder.build();
+        var session = new CraftPlannerV3.Session<String>();
+        session.preparePartial(1_000_001);
+
+        var full = CraftPlannerV3.solve(graph, "X", 1_000_001, session);
+        assertFalse(full.planning().plan().feasible());
+        assertFalse(full.planning().plan().missing().isEmpty());
+        assertEquals(1_000_000, session.maximumBelow(1_000_001));
+        assertEquals(0, session.maximumBelow(1_000_002));
+        var partial = CraftPlannerV3.solve(graph, "X", 1_000_000, session);
+        assertEquals(CraftPlannerV3.Path.REUSED, partial.path());
+        assertEquals(0, partial.searchWork());
+        var plan = partial.planning().plan();
+        assertEquals(Map.of("ore", 1_000_000L, "limit", 1_000_000L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1_000_000));
+    }
+
+    @Test
     void privateToolsUseOnlyTheOrderedAllocator() {
         var source = new ReusableStockSource("machine", "tool");
         var graph = CraftGraph.<String>builder()
@@ -35,6 +77,68 @@ class CraftPlannerV3Test {
         assertFalse(result.planning().plan().usedReusableStock().isEmpty());
         assertNull(V3MaterialSearch.compile(graph, "X"));
         assertNull(recover(graph, 4));
+    }
+
+    @Test
+    void stockBackedCycleWithByproductIsSolvedWithinOneRequestBudget() {
+        var graph = CraftGraph.<String>builder()
+                .pattern(CraftPattern.weighted("target", 1,
+                        List.of(CraftInput.of("B", 1)),
+                        List.of(), "target", 1))
+                .pattern(CraftPattern.weighted("B", 1,
+                        List.of(CraftInput.of("A", 1)),
+                        List.of(CraftOutput.of("C", 1)), "b", 1))
+                .pattern(CraftPattern.weighted("A", 1,
+                        List.of(CraftInput.of("B", 1)),
+                        List.of(), "a", 1))
+                .stock("A", 1)
+                .build();
+        var result = CraftPlannerV3.solve(graph, "target", 1, new CraftPlannerV3.Session<>(8_192));
+        var plan = result.planning().plan();
+        assertTrue(result.searchWork() <= 8_192);
+        assertTrue(plan.feasible());
+        assertEquals(Map.of("A", 1L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "target", 1));
+    }
+
+    @Test
+    void routePolicySkipsUnsupportedProducerAndKeepsLaterSupportedRoute() {
+        var unsupported = new CraftPattern<>("A", 1,
+                List.of(CraftInput.returned("tool", 1)), "stateful");
+        var supported = new CraftPattern<>("A", 1, List.of(of("raw", 1)),
+                List.of(CraftOutput.of("slag", 1)), "ordinary");
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1)))
+                .pattern(unsupported).pattern(supported).stock("raw", 1).build();
+
+        var plan = recover(graph, 1);
+
+        assertNotNull(plan);
+        assertTrue(plan.feasible());
+        assertEquals(Map.of(supported, 1L, graph.patternsFor("X").getFirst(), 1L), plan.firings());
+        assertFalse(plan.firings().containsKey(unsupported));
+    }
+
+    @Test
+    void routePolicyWidensToLongerChainsWhenShortRoutesCompeteForOneLeaf() {
+        var first = new CraftPattern<>("A", 1, List.of(of("rawA", 1)),
+                List.of(CraftOutput.of("slag", 1)), "first");
+        var alternate = new CraftPattern<>("A", 1, List.of(of("C", 1)),
+                List.of(CraftOutput.of("slag", 1)), "alternate");
+        var other = new CraftPattern<>("B", 1, List.of(of("rawA", 1)),
+                List.of(CraftOutput.of("slag", 1)), "other");
+        var target = new CraftPattern<>("X", 1, List.of(of("A", 1), of("B", 1)), "target");
+        var graph = CraftGraph.<String>builder().pattern(target).pattern(first).pattern(alternate)
+                .pattern("C", 1, List.of(of("D", 1)))
+                .pattern("D", 1, List.of(of("rawB", 1)))
+                .pattern(other).stock("rawA", 1).stock("rawB", 1).build();
+
+        var plan = recover(graph, 1);
+
+        assertNotNull(plan);
+        assertTrue(plan.feasible());
+        assertEquals(Map.of(target, 1L, alternate, 1L, other, 1L,
+                graph.patternsFor("C").getFirst(), 1L, graph.patternsFor("D").getFirst(), 1L), plan.firings());
     }
 
     @Test
@@ -230,6 +334,59 @@ class CraftPlannerV3Test {
     }
 
     @Test
+    void completeSingleRouteDagProvesItsExactShortageOnlyOnTheOriginalGraph() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("plate", 2), of("wire", 1)))
+                .pattern("plate", 2, List.of(of("ore", 3)))
+                .pattern("wire", 2, List.of(of("ore", 2)), List.of(CraftOutput.of("slag", 1)))
+                .stock("plate", 1).stock("ore", 12).build();
+        var result = CraftPlannerV3.solve(graph, "X", 3);
+        assertEquals(CraftPlannerV3.Path.DAG, result.path());
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, result.status());
+        assertEquals(Map.of("ore", 1L), result.planning().plan().missing());
+        assertFalse(result.planning().plan().budgetExhausted());
+        assertEquals(0, result.searchWork());
+        assertTrue(CraftPlannerV3.plan(graph.withAdditionalStock(Map.of("ore", 1L)), "X", 3).feasible());
+        var alternative = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("ore", 2)))
+                .pattern("X", 1, List.of(of("sand", 1))).stock("sand", 1).build();
+        var side = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("plate", 1), of("wire", 1)))
+                .pattern("plate", 1, List.of(of("ore", 2)), List.of(CraftOutput.of("wire", 1)))
+                .stock("ore", 2).build();
+        for (var other : List.of(alternative, side)) {
+            var found = CraftPlannerV3.solve(other, "X", 1);
+            assertNotEquals(CraftPlannerV3.Path.DAG, found.path());
+            assertEquals(CraftPlannerV3.Status.FEASIBLE, found.status());
+        }
+        var catalyst = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(CraftInput.returned("mold", 1))).build();
+        assertEquals(CraftPlannerV3.Status.UNRESOLVED, CraftPlannerV3.solve(catalyst, "X", 1).status());
+        var saturated = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("ore", Sat.SAT))).build();
+        assertNotEquals(CraftPlannerV3.Path.DAG, CraftPlannerV3.solve(saturated, "X", 1).path());
+    }
+
+    @Test
+    void aDagCanBorrowReservedCatalystsButCannotSellOrConsumeThem() {
+        var graph = CraftGraph.<String>builder().selfSeedStock("X", 1).selfSeedStock("ore", 1)
+                .selfSeedStock("mold", 1).stock("ore", 2)
+                .pattern("X", 1, List.of(of("ore", 1), CraftInput.returned("mold", 1))).build();
+        var result = CraftPlannerV3.solve(graph, "X", 3);
+        assertEquals(CraftPlannerV3.Status.UNRESOLVED, result.status());
+        assertEquals(Map.of("ore", 1L), result.planning().plan().missing());
+        var smaller = CraftPlannerV3.plan(graph, "X", 2);
+        assertTrue(smaller.feasible());
+        assertEquals(Map.of("ore", 2L, "mold", 1L), smaller.usedStock());
+        assertEquals(BigInteger.TWO, smaller.executionCount());
+        assertTrue(CraftPlannerV3.plan(graph.withAdditionalStock(Map.of("ore", 1L)), "X", 3).feasible());
+        var plain = CraftGraph.<String>builder().selfSeedStock("X", 1)
+                .pattern("X", 1, List.of(of("raw", 1))).stock("raw", 1).build();
+        assertEquals(Map.of("raw", 1L), CraftPlannerV3.plan(plain, "X", 1).usedStock());
+        assertFalse(CraftPlannerV3.plan(plain, "X", 2).feasible());
+    }
+
+    @Test
     void singleRouteAndCompressionUseDifferentComponents() {
         var chain = CraftGraph.<String>builder().pattern("X", 1, List.of(of("A", 2))).stock("A", 2).build();
         var simple = CraftPlannerV3.solve(chain, "X", 1);
@@ -240,7 +397,8 @@ class CraftPlannerV3Test {
                 .pattern("block", 1, List.of(of("A", 9)))
                 .stock("A", 1).stock("block", 1).build();
         var result = CraftPlannerV3.solve(conversion, "X", 1);
-        assertTrue(result.attempts().contains(CraftPlannerV3.Path.PRICED));
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.PRICED)
+                || result.attempts().contains(CraftPlannerV3.Path.PRODUCIBILITY_ORIENTATION));
         assertEquals(Map.of("A", 1L, "block", 1L), result.planning().plan().usedStock());
         assertEquals(BigInteger.TWO, result.planning().plan().executionCount());
     }

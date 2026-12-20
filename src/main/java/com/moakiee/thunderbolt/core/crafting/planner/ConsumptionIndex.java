@@ -277,9 +277,10 @@ final class ConsumptionIndex<K> {
         private final BitSet enqueued;
         private final int[] entryToIndex;
         private final IntBuf outs, executionCosts, needStart, needKey, useStart, useKey, sideStart, sideKey;
-        private final DoubleBuf outAmounts;
+        private final DoubleBuf outAmounts, useAmount;
         private final BoolBuf states;
-        private final LongBuf useAmount;
+        // Only one recipe needs exact duplicate-slot aggregation at a time.
+        private long[] merged = new long[8];
 
         IndexBuilder(PrimaryInputIndex<K> entry, boolean primary, int keys, int patterns, int inputs, int sides) {
             this.entry = entry;
@@ -298,7 +299,7 @@ final class ConsumptionIndex<K> {
             states = new BoolBuf(patterns);
             useStart = new IntBuf(patterns + 1);
             useKey = new IntBuf(inputs);
-            useAmount = new LongBuf(inputs);
+            useAmount = new DoubleBuf(inputs);
             needStart = ordinaryInputs ? useStart : new IntBuf(patterns + 1);
             needKey = ordinaryInputs ? useKey : new IntBuf(inputs);
             sideStart = new IntBuf(patterns + 1);
@@ -387,6 +388,7 @@ final class ConsumptionIndex<K> {
             var inputs = pattern.inputs();
             int start = entry == null ? 0 : entry.inputStarts[routePosition];
             int needFrom = needKey.size, useFrom = useKey.size;
+            if (inputs.size() > merged.length) merged = new long[inputs.size()];
             boolean wide = inputs.size() > ConsumptionIndex.LINEAR_SLOT_LIMIT;
             var wideNeed = wide && !ordinaryInputs ? new HashSet<Integer>() : null;
             var wideUse = wide ? new HashMap<Integer, Integer>() : null;
@@ -401,6 +403,11 @@ final class ConsumptionIndex<K> {
                     needKey.add(inputId);
                 // CraftPattern includes consumed-container remainders in the side outputs.
                 if (ordinaryInputs || !input.returned()) appendUse(inputId, value, useFrom, wideUse);
+            }
+            // Widen to double once, after the last saturating addition for this key.
+            for (int i = 0; i < useKey.size - useFrom; i++) {
+                if ((i & 1023) == 1023) PlanningCancellation.check();
+                useAmount.add(merged[i]);
             }
             return true;
         }
@@ -427,11 +434,11 @@ final class ConsumptionIndex<K> {
         private void appendUse(int id, long value, int from, HashMap<Integer, Integer> wide) {
             int at = wide == null ? useKey.indexOf(id, from) : wide.getOrDefault(id, -1);
             if (at >= 0) {
-                useAmount.data[at] = Sat.add(useAmount.data[at], value);
+                merged[at - from] = Sat.add(merged[at - from], value);
             } else {
                 if (wide != null) wide.put(id, useKey.size);
+                merged[useKey.size - from] = value;
                 useKey.add(id);
-                useAmount.add(value);
             }
         }
 
@@ -442,7 +449,7 @@ final class ConsumptionIndex<K> {
             index.stateful = states.toArray();
             index.useStart = useStart.toArray();
             index.useKey = useKey.toArray();
-            index.useAmount = useAmount.toDoubles();
+            index.useAmount = useAmount.toArray();
             index.needStart = ordinaryInputs ? index.useStart : needStart.toArray();
             index.needKey = ordinaryInputs ? index.useKey : needKey.toArray();
             index.sideStart = sideStart.toArray();
@@ -506,24 +513,4 @@ final class ConsumptionIndex<K> {
             return size == data.length ? data : Arrays.copyOf(data, size);
         }
     }
-
-    private static final class LongBuf {
-        long[] data;
-        int size;
-
-        LongBuf(int capacity) { data = new long[Math.max(16, capacity)]; }
-
-        void add(long value) {
-            if (size == data.length) data = Arrays.copyOf(data, size * 2);
-            data[size++] = value;
-        }
-
-        /** Cost passes used this same widening conversion at every multiply and divide. */
-        double[] toDoubles() {
-            double[] result = new double[size];
-            for (int i = 0; i < size; i++) result[i] = data[i];
-            return result;
-        }
-    }
-
 }

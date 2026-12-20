@@ -12,11 +12,73 @@ final class V3TagPreview {
 
     static <K> CraftPlan<K> choose(CraftGraph<K> graph, K target, long amount, CraftPlan<K> original,
             CraftPlan<K> reduced, List<K> order, CraftPlannerV3.Budget budget) {
-        if (reduced.feasible() || safeBindings(graph, target, amount, reduced.firings(), reduced.missing(), budget))
-            return reduced;
+        if (reduced.feasible()) return reduced;
+        if (safeBindings(graph, target, amount, reduced.firings(), reduced.missing(), budget))
+            return useSpareMembers(graph, target, amount, reduced, order, budget);
         if (original != reduced && safeBindings(graph, target, amount, original.firings(), original.missing(), budget))
             return original;
         return shorten(graph, target, amount, original, order, budget, false);
+    }
+
+    // A full rebind may fail on an unrelated shortage. Swap only the missing part of
+    // a conversion for spare whole bundles, preserving direct draws and all paid batches.
+    private static <K> CraftPlan<K> useSpareMembers(CraftGraph<K> graph, K target, long amount,
+            CraftPlan<K> plan, List<K> order, CraftPlannerV3.Budget budget) {
+        if (plan.missing().isEmpty() || !plan.usedReusableStock().isEmpty()
+                || !budget.spend(plan.firings().size())) return plan;
+        var tags = new HashSet<K>();
+        int visits = 0;
+        for (var p : plan.firings().keySet()) {
+            if ((++visits & 255) == 0) PlanningCancellation.check();
+            if (p.executionCost() == 0 && plan.missing().containsKey(p.inputs().getFirst().key()))
+                tags.add(p.output());
+        }
+        if (tags.isEmpty() || !budget.spend(plan.missing().size() + plan.firings().size())) return plan;
+        var counts = new IdentityHashMap<>(plan.firings());
+        var supplied = new HashMap<>(plan.missing());
+        var extra = new HashMap<K, Long>();
+        // Iterate in graph order so competing tags always see the same residual stock.
+        for (K tag : order) {
+            if ((++visits & 255) == 0) PlanningCancellation.check();
+            if (!budget.spend()) return plan;
+            if (!tags.remove(tag)) continue;
+            var routes = graph.patternsFor(tag);
+            for (var old : routes) {
+                PlanningCancellation.check();
+                if (!budget.spend()) return plan;
+                if (old.executionCost() != 0 || !counts.containsKey(old)) continue;
+                var slot = old.inputs().getFirst();
+                long missing = supplied.getOrDefault(slot.key(), 0L);
+                if (missing < slot.amount() || missing >= Sat.SAT) continue;
+                long left = counts.get(old);
+                for (var alt : routes) {
+                    if ((++visits & 255) == 0) PlanningCancellation.check();
+                    if (!budget.spend()) return plan;
+                    if (alt.executionCost() != 0) continue;
+                    var other = alt.inputs().getFirst();
+                    K key = other.key();
+                    if (plan.missing().containsKey(key) || key.equals(target)) continue;
+                    long free = graph.ordinaryStock(key) - plan.usedStock().getOrDefault(key, 0L)
+                            - extra.getOrDefault(key, 0L);
+                    long n = Math.min(Math.min(left, missing / slot.amount()), free / other.amount());
+                    if (n <= 0) continue;
+                    extra.merge(key, n * other.amount(), Sat::add);
+                    if (counts.merge(alt, n, Sat::add) >= Sat.SAT) return plan;
+                    left -= n;
+                    missing -= n * slot.amount();
+                    if (left == 0 || missing < slot.amount()) break;
+                }
+                if (left == 0) counts.remove(old);
+                else counts.put(old, left);
+                if (missing == 0) supplied.remove(slot.key());
+                else supplied.put(slot.key(), missing);
+            }
+            if (tags.isEmpty()) break;
+        }
+        if (extra.isEmpty() || !budget.spend(counts.size() + supplied.size())
+                || !safeBindings(graph, target, amount, counts, supplied, budget)) return plan;
+        var ready = CraftPlannerV3.replay(graph.withAdditionalOrdinaryStock(supplied), counts, target, amount);
+        return ready == null ? plan : MissingRefinement.suppliedPlan(graph, plan, supplied, ready);
     }
 
     // A binding from an unproduced member only adds a source to the material DAG. Include
@@ -77,7 +139,8 @@ final class V3TagPreview {
             List<K> order, CraftPlannerV3.Budget budget, boolean compact) {
         if (plan.firings().isEmpty() || plan.missing().isEmpty() || plan.missing().containsKey(target)
                 || !plan.usedReusableStock().isEmpty() || !budget.spend(plan.grossDemand().size())) return plan;
-        var bound = new HashSet<K>();
+        var ambiguous = new HashSet<K>();
+        var bindings = new HashMap<K, CraftPattern<K>>();
         var paid = new HashMap<K, CraftPattern<K>>();
         var credits = new HashMap<>(plan.grossDemand());
         int before = budget.used;
@@ -86,8 +149,10 @@ final class V3TagPreview {
             var p = entry.getKey();
             if (!budget.spend(1 + p.inputs().size() + p.byproducts().size()) || p.hasStatefulInputs()
                     || !p.executionSlots().isEmpty()) return plan;
-            if (p.executionCost() == 0) bound.add(p.inputs().getFirst().key());
-            else if (paid.put(p.output(), p) != null) bound.add(p.output());
+            if (p.executionCost() == 0) {
+                K key = p.inputs().getFirst().key();
+                if (bindings.put(key, p) != null) ambiguous.add(key);
+            } else if (paid.put(p.output(), p) != null) ambiguous.add(p.output());
             // Only credit the portion of demand covered outside primary production. One
             // co-product may also be a primary in a second projection of the same recipe.
             long primary = Sat.mul(p.outputAmount(), entry.getValue());
@@ -105,12 +170,18 @@ final class V3TagPreview {
                 if (!budget.spend()) return plan;
                 K member = binding.inputs().getFirst().key();
                 var head = paid.get(member);
-                if (head == null || bound.contains(member) || head.outputAmount() != 1
+                if (head == null || ambiguous.contains(member) || head.outputAmount() != 1
                         || plan.firings().get(head) < n) continue;
-                if (!budget.spend(head.inputs().size())) return plan;
-                for (var slot : head.inputs()) {
-                    K tag = slot.key();
-                    if (slot.amount() != 1 || plan.missing().containsKey(tag)
+                // On a split conversion chain, the member itself can feed a later tag.
+                // Move the shortage there and keep the other branch's source intact.
+                var downstream = bindings.get(member);
+                if (downstream != null && (!compact || plan.firings().get(downstream) < n)) continue;
+                int choices = downstream == null ? head.inputs().size() : 1;
+                if (!budget.spend(choices)) return plan;
+                for (int i = 0; i < choices; i++) {
+                    if (downstream == null && head.inputs().get(i).amount() != 1) continue;
+                    K tag = downstream == null ? head.inputs().get(i).key() : downstream.output();
+                    if (plan.missing().containsKey(tag)
                             || plan.grossDemand().getOrDefault(tag, 0L) < n
                             || !unitTag(graph, tag, budget)) continue;
                     if (!budget.spend(2 * units + plan.missing().size())) return plan;
@@ -123,6 +194,13 @@ final class V3TagPreview {
                     long remainder = plan.grossDemand().get(tag) - caps.get(tag);
                     var proposed = directMembers(graph.patternsFor(tag), plan, remainder, budget);
                     if (budget.refused) return plan;
+                    if (downstream != null) {
+                        // All demand for old was missing. Trimming in registration order
+                        // could otherwise discard the only producer that needs no old tag.
+                        if (!budget.spend(units)) return plan;
+                        proposed = new IdentityHashMap<>(proposed);
+                        proposed.keySet().removeIf(p -> p.inputs().stream().anyMatch(s -> s.key().equals(old)));
+                    }
                     var counts = OrdinaryBatchOptimizer.trim(proposed, caps, target, amount, graph);
                     if (counts == null || counts.size() >= plan.firings().size()) continue;
                     if (compact && supplied.size() > 1) {

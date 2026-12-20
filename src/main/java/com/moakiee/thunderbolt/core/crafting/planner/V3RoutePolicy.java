@@ -32,9 +32,19 @@ final class V3RoutePolicy<K> {
     }
 
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        var candidate = tryGreedy(graph, target, amount, budget);
+        if (candidate != null || budget.refused) return candidate;
+        return trySupported(graph, target, amount, budget);
+    }
+
+    private static boolean admitted(CraftGraph<?> graph, long amount) {
         PlanningCancellation.check();
-        if (amount <= 0 || amount >= Sat.SAT || !graph.hasByproducts() || graph.hasHostFeedbackSeeds()
-                || !graph.seedOnlyKeys().isEmpty()) return null;
+        return amount > 0 && amount < Sat.SAT && graph.hasByproducts()
+                && !graph.hasHostFeedbackSeeds() && graph.seedOnlyKeys().isEmpty();
+    }
+
+    static <K> CraftPlan<K> tryGreedy(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        if (!admitted(graph, amount)) return null;
         var attempt = new V3RoutePolicy<>(graph, budget);
         var first = attempt.run(target, amount);
         if (first != null || budget.refused) return first;
@@ -44,8 +54,11 @@ final class V3RoutePolicy<K> {
         attempt.selected.clear();
         attempt.loops.clear();
         attempt.preferReady = true;
-        var second = attempt.run(target, amount);
-        if (second != null || budget.refused) return second;
+        return attempt.run(target, amount);
+    }
+
+    static <K> CraftPlan<K> trySupported(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        if (!admitted(graph, amount)) return null;
         // Keep the two inexpensive policies unchanged. The wider candidate model is used
         // only after both failed, and it must pass the same exact material certificate.
         var support = V3StockSupport.build(graph, target, budget);
@@ -198,13 +211,15 @@ final class V3RoutePolicy<K> {
         CraftPattern<K> best = null;
         Rank rank = null;
         Map<K, Long> draws = null;
+        candidate:
         for (var route : graph.patternsFor(key)) {
             if (!budget.spend()) return null;
             if (support != null && (cycles.internalSeedRoute(route)
                     || support.depth(route) == Integer.MAX_VALUE || closesCycle(key, route))) continue;
             if (budget.refused) return null;
             if (route.hasStatefulInputs() || !route.executionSlots().isEmpty()
-                    || route.outputAmount() >= Sat.SAT || !route.output().equals(key)) return null;
+                    || !CraftPlannerV3.bounded(route.exactOutputAmount(), route.outputAmount())
+                    || !route.output().equals(key)) continue;
             long times = Sat.ceilDiv(need, route.outputAmount());
             int joint = 0;
             double pressure = 0;
@@ -213,12 +228,12 @@ final class V3RoutePolicy<K> {
             if (draws != null) draws.clear();
             for (var by : route.byproducts()) {
                 if (!budget.spend()) return null;
-                if (!CraftPlannerV3.bounded(by.exactAmount(), by.amount())) return null;
+                if (!CraftPlannerV3.bounded(by.exactAmount(), by.amount())) continue candidate;
                 if (pending.containsKey(by.key())) joint++;
             }
             for (var input : route.inputs()) {
                 if (!budget.spend()) return null;
-                if (!CraftPlannerV3.bounded(input.exactAmount(), input.amount())) return null;
+                if (!CraftPlannerV3.bounded(input.exactAmount(), input.amount())) continue candidate;
                 inputUnits += input.amount();
                 long required = Sat.mul(input.amount(), times);
                 long available = available(input.key());

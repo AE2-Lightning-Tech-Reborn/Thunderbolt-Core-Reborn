@@ -26,6 +26,79 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void directStockCanHideACheaperBulkRouteEvenWithoutATag() {
+        var direct = new CraftPattern<>("X", 1, List.of(of("ingot", 1)), "direct");
+        var batch = new CraftPattern<>("X", 7, List.of(of("plate", 1)), "batch");
+        var plate = new CraftPattern<>("plate", 1, List.of(of("ore", 1)), "plate");
+        var graph = CraftGraph.<String>builder().pattern(direct).pattern(batch).pattern(plate)
+                .stock("ingot", 7).stock("ore", 1).stock("X", 1).build();
+        var initial = CraftPlannerV3.replay(graph, Map.of(direct, 7L), "X", 8);
+        assertNotNull(initial);
+        var improved = V3LargePrices.cheaperStockedBatch(graph, "X", 8, initial,
+                new CraftPlannerV3.Budget(8192), reduced -> solve(reduced, 8));
+        assertNotNull(improved);
+        assertEquals(Map.of(plate, 1L, batch, 1L), improved.firings());
+        assertEquals(Map.of("ore", 1L, "X", 1L), improved.usedStock());
+        assertEquals(BigInteger.TWO, improved.executionCount());
+        assertNotNull(CraftPlannerV3.replay(graph, improved.firings(), "X", 8));
+        assertEquals(Map.of(direct, 7L), initial.firings());
+    }
+
+    @Test
+    void repricesDirectTagDrawWhenTwoPaidStepsCanReplaceSeven() {
+        var direct = new CraftPattern<>("X", 1, List.of(of("metal", 1)), "direct");
+        var member = CraftPattern.tagConversion("ingot", 2, "metal", "bind");
+        var batch = new CraftPattern<>("X", 7, List.of(of("plate", 1)), "batch");
+        var plate = new CraftPattern<>("plate", 1, List.of(of("ore", 1)), "plate");
+        var graph = CraftGraph.<String>builder().pattern(direct).pattern(member).pattern(batch).pattern(plate)
+                .stock("ingot", 14).stock("ore", 1).build();
+        var seed = CraftPlannerV3.replay(graph, Map.of(direct, 7L, member, 7L), "X", 7);
+        assertNotNull(seed);
+        var tiny = new CraftPlannerV3.Budget(1);
+        assertNull(V3LargePrices.cheaperStockedBatch(graph, "X", 7, seed, tiny, ignored -> fail()));
+        assertTrue(tiny.refused);
+        var plan = V3LargePrices.cheaperStockedBatch(graph, "X", 7, seed, new CraftPlannerV3.Budget(8192),
+                reduced -> solve(reduced, 7));
+        assertNotNull(plan);
+        assertEquals(Map.of(plate, 1L, batch, 1L), plan.firings());
+        assertEquals(BigInteger.TWO, plan.executionCount());
+        assertEquals(Map.of("ore", 1L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 7));
+        assertEquals(Map.of("ingot", 14L), seed.usedStock());
+        assertEquals(BigInteger.valueOf(7), seed.executionCount());
+    }
+
+    @Test
+    void smallerTagBatchCanUseStockBeforeAnyIntermediateWasVisited() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 6, List.of(of("A", 3)))
+                .pattern("X", 2, List.of(of("metal", 1)))
+                .pattern("A", 1, List.of(of("X", 2)))
+                .pattern(CraftPattern.tagConversion("A", "metal", "a"))
+                .stock("A", 2).build();
+        var plan = solve(graph, 3);
+        assertNotNull(plan);
+        assertEquals(Map.of("A", 2L), plan.usedStock());
+        assertEquals(2L, plan.firings().get(graph.patternsFor("X").getLast()));
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+        assertNull(solve(graph.withStockLimits(Map.of("A", 1L)), 3));
+    }
+
+    @Test
+    void firstStockedTagDoesNotHideACheaperBatch() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("small", 1)))
+                .pattern("X", 2, List.of(of("large", 1)))
+                .pattern(CraftPattern.tagConversion("A", "small", "a"))
+                .pattern(CraftPattern.tagConversion("B", "large", "b"))
+                .stock("A", 1_000_000).stock("B", 500_000).build();
+        var plan = solve(graph, 1_000_000);
+        assertNotNull(plan);
+        assertEquals(Map.of("B", 500_000L), plan.usedStock());
+        assertEquals(500_000L, plan.executionCount().longValueExact());
+    }
+
+    @Test
     void sideOutputMakesThePaidSiblingConversionRedundant() {
         // The supplier fires once for both boxes. Keep a wide unused branch behind
         // the stocked ore so this exercises the same route with either graph guard.

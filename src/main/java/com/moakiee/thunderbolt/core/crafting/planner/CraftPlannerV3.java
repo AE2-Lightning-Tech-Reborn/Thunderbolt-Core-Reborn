@@ -19,6 +19,7 @@ import java.util.function.Supplier;
  * calculation budget. No whole-order planner is used, even for reduced optimization regions.
  */
 final class CraftPlannerV3 {
+    static final int FIXED_PROBE_WORK = 4_096;
     private static final int MAX_COST_AMOUNT = 32_768;
     private static final int MAX_COST_WORK = 65_536;
     private static final int MAX_DUAL_ALLOCATION_WORK = 65_536;
@@ -28,7 +29,7 @@ final class CraftPlannerV3 {
     enum Path {
         SKIPPED, REUSED, STOCK, DAG, FRONTIER, UNIT_FLOW, CAPACITY, PRESOLVED, MATERIAL_BALANCE, INTEGER_SEARCH, BULK, BULK_CANDIDATE,
         RING, COVER, QUANTITY, SMALL_SEARCH,
-        TAG_REPAIR, PRICED, REGION, JOINT_OUTPUT, PRODUCIBILITY_ORIENTATION, CYCLE_ORIENTATION, COMPATIBILITY_RECOVERY,
+        TAG_REPAIR, PRICED, REGION, JOINT_OUTPUT, PRODUCIBILITY_ORIENTATION, CYCLE_ORIENTATION,
         FIXED, RANKED, BATCH, REDUCED, OPTIMIZED, CUTOFF
     }
 
@@ -80,7 +81,6 @@ final class CraftPlannerV3 {
     static final class Session<K> {
         // No stock-dependent plan may escape its graph, target and calculation thread.
         private final CraftPlannerV2.PlanningSession<K> cache = new CraftPlannerV2.PlanningSession<>();
-        private CraftPlannerV2.SharedCounterBudget compatibilityRecoveryWork;
         private final int limit;
         private V3MaterialSearch<K> search;
         private boolean inspected;
@@ -163,7 +163,12 @@ final class CraftPlannerV3 {
         private final int work, before, fallback;
         private final boolean reused;
         private CraftPlan<K> best;
+        private CraftPlan<K> priced;
+        // Use small fixed allocations for cost probes. Supplied stock projections
+        // always use a separate session and the full regional search.
+        private boolean preferFixedRegions;
         private CraftPlan<K> preview;
+        private CraftPlan<K> attemptedAllocation;
         private CraftPlan<K> baseline;
         private ConservativeReplenishment<K> policy;
         private CraftPlan<K> cyclicSeed;
@@ -171,16 +176,16 @@ final class CraftPlannerV3 {
         private Status status = Status.UNRESOLVED;
         private PlanningDiagnostics allocation;
         private InfeasibilityCertificate.AssemblyBound<K> assemblyBound;
+        private boolean checkedReachability;
+        private boolean rankedFullGraph;
+        private CraftPlan<K> projectedPreview;
+        private CraftPlan<K> reroutedPreview;
         private boolean cutoff;
         private int probes, improvements;
         private V3Replenishment<K> supply;
         private int probeLimit = FeasibleConsumptionOptimizer.MAX_V3_PROBES;
-        private int regionOptimizationRemaining = 8_192;
         private int regionCostRemaining = 32_768;
-        private boolean nestedRegionOptimization;
         private long optimizationNanos;
-        private final int compatibilityReserve;
-        private final Budget compatibilityBudget;
 
         Request(CraftGraph<K> graph, K target, long amount, Session<K> session) {
             this.graph = graph;
@@ -190,20 +195,7 @@ final class CraftPlannerV3 {
             cache = session.cache;
             work = cache.reachableWork(graph, target);
             fallback = CraftPlannerV2.fallbackWorkBudget(work);
-            var index = cache.ensurePrimaryInputIndex();
-            compatibilityReserve = V3CompatibilityRouteRecovery.admits(
-                    graph, index, work, amount, session.limit)
-                    ? V3CompatibilityRouteRecovery.RESERVE : 0;
-            if (compatibilityReserve > 0) {
-                if (session.compatibilityRecoveryWork == null)
-                    session.compatibilityRecoveryWork = new CraftPlannerV2.SharedCounterBudget(compatibilityReserve);
-                compatibilityBudget = session.compatibilityRecoveryWork.remaining > 0
-                        ? new Budget(session.compatibilityRecoveryWork, session.compatibilityRecoveryWork.remaining)
-                        : null;
-            } else {
-                compatibilityBudget = null;
-            }
-            cache.bind(graph, target, session.limit - compatibilityReserve, fallback, fallback);
+            cache.bind(graph, target, session.limit, fallback, fallback);
             shared = cache.searchWorkBudget;
             before = shared.remaining;
             reused = session.scanned;
@@ -234,9 +226,17 @@ final class CraftPlannerV3 {
             if (work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) return largeGraph();
             if (cache.ordinaryDag() != null && amount < Sat.SAT) {
                 attempts.add(Path.DAG);
-                best = OrdinaryDagPlanner.tryPlan(graph, target, amount, cache.ordinaryDag());
+                var dag = cache.ordinaryDag();
+                best = OrdinaryDagPlanner.tryPlan(dagStock(dag), target, amount, dag);
                 if (best != null) {
                     path = Path.DAG;
+                    // Entry scanning excludes alternative producers, tag and execution
+                    // slots, feedback byproducts and cycles. Each ceil-rounded batch is
+                    // mandatory after using all local stock. The exact sweep returns null
+                    // on saturation, so a remaining raw deficit proves infeasibility.
+                    if (!best.feasible() && !best.missing().isEmpty() && !dag.hasSimpleCatalysts()
+                            && graph.seedOnlyKeys().isEmpty() && !graph.hasHostFeedbackSeeds())
+                        status = Status.PROVEN_INFEASIBLE;
                     return finish();
                 }
             }
@@ -260,23 +260,13 @@ final class CraftPlannerV3 {
                     }
                 }
             }
-            // V2's successful independent route was its stock-independent producibility ranking.
-            // It also solved ordinary cyclic graphs with no byproducts, so admit on cycles rather
-            // than on the presence of byproducts. V3 builds its own oriented view, finds a witness
-            // with its linear pass, and replays the counts on the original graph.
-            if (best == null && ordinary && status != Status.PROVEN_INFEASIBLE
-                    && work <= V3ProducibilityOrientationSearch.MAX_GRAPH_WORK && shared.remaining >= 32_768
-                    && V3ProducibilityOrientationSearch.mayContainCycle(cache.ensurePrimaryInputIndex())) {
-                attempts.add(Path.PRODUCIBILITY_ORIENTATION);
-                int reserve = Math.min(65_536, shared.remaining / 4);
-                int allowance = Math.max(0, shared.remaining - reserve);
-                if (allowance > 0) {
-                    var result = V3ProducibilityOrientationSearch.search(graph, target, amount,
-                            cache.ensurePrimaryInputIndex(), new Budget(shared, allowance));
-                    cutoff |= result.cutoff();
-                    accept(Path.PRODUCIBILITY_ORIENTATION, result.plan());
-                }
+            if (ordinary && status != Status.PROVEN_INFEASIBLE && graph.hasByproducts()
+                    && (session.requested == 0 || session.requested == amount)
+                    && work > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK && shared.remaining >= 4L * work) {
+                if (session.requested != amount || !tryJointMaximum()) priceWideClosure();
             }
+            if (ordinary && status != Status.PROVEN_INFEASIBLE) tryRankedOrientation();
+            if (best == null && priced != null && !partialAssemblyStock()) accept(Path.PRICED, priced);
             // A wide joint graph can spend the whole request budget pricing an
             // infeasible top amount before its quantity projection gets a turn.
             // In CRAFT_LESS mode, reserve the bounded projection first so its
@@ -293,18 +283,6 @@ final class CraftPlannerV3 {
                     ? searchOrdinary() : null;
             if (terminal != null && terminal.status() == BatchOptimizationResult.Status.COMPLETE
                     && best != null) return finish();
-            if (best == null && ordinary && status != Status.PROVEN_INFEASIBLE
-                    && compatibilityBudget != null) {
-                attempts.add(Path.COMPATIBILITY_RECOVERY);
-                best = V3CompatibilityRouteRecovery.tryPlan(
-                        graph, target, amount, work,
-                        compatibilityBudget);
-                if (best != null) {
-                    path = Path.COMPATIBILITY_RECOVERY;
-                    status = Status.FEASIBLE;
-                    return finish();
-                }
-            }
             // Wide groups can require an integer split across several overlapping tags.
             // A direct order still needs the full amount, including its fixed non-tag slots.
             if (ordinary && best == null && session.requested == 0 && graph.hasTagConversions()
@@ -331,6 +309,58 @@ final class CraftPlannerV3 {
             return finish();
         }
 
+        // A DAG has no feedback. A reserved seed can be borrowed by a returned
+        // slot, but cannot be delivered as output or consumed. Admission guarantees
+        // that a catalyst key is never also a normal input or the target.
+        private CraftGraph<K> dagStock(PrimaryInputIndex.DeterministicOrdinaryDag<K> dag) {
+            if (graph.seedOnlyKeys().isEmpty()) return graph;
+            var reserved = new HashMap<K, Long>();
+            for (K key : graph.seedOnlyKeys()) {
+                PlanningCancellation.check();
+                reserved.put(key, graph.seedOnlyStock(key));
+            }
+            if (dag.hasSimpleCatalysts()) {
+                for (var route : dag.patterns) {
+                    if (route == null) continue;
+                    PlanningCancellation.check();
+                    for (var input : route.inputs()) {
+                        if (input.returned()) reserved.remove(input.key());
+                    }
+                }
+            }
+            return reserved.isEmpty() ? graph : graph.withoutStock(reserved);
+        }
+
+        // A joint expansion can succeed with an expensive bulk route. Keep that
+        // incumbent while exploring an independent acyclic allocation, with or without
+        // side outputs. The full integer joint solver already tried the cheap routes.
+        private void tryRankedOrientation() {
+            boolean greedyJoint = path == Path.JOINT_OUTPUT && allocation == null;
+            if (rankedFullGraph || best != null && !greedyJoint
+                    || work > V3ProducibilityOrientationSearch.MAX_GRAPH_WORK
+                    || shared.remaining < 32_768) return;
+            var index = cache.ensurePrimaryInputIndex();
+            if (!V3ProducibilityOrientationSearch.mayContainCycle(index)) return;
+            rankedFullGraph = true;
+            attempts.add(Path.PRODUCIBILITY_ORIENTATION);
+            // If no policy has even produced a preview, keep the first fixed pass available.
+            int reserve = wideDirectOrder() && priced == null && best == null && preview == null
+                    ? Math.min(2 * work, shared.remaining / 2) : Math.min(65_536, shared.remaining / 4);
+            var result = V3ProducibilityOrientationSearch.search(graph, target, amount, index,
+                    new Budget(shared, shared.remaining - reserve));
+            cutoff |= result.cutoff();
+            if (result.plan() == null) return;
+            if (greedyJoint) {
+                cyclicSeed = result.plan();
+                preferFixedRegions = false;
+            }
+            accept(Path.PRODUCIBILITY_ORIENTATION, result.plan());
+            // Stock can make a short but costly order feasible. On compact cycles
+            // keep the alternative cuts available for comparison before optimizing.
+            if (result.orientations() > 1 && work <= V3MaterialSearch.MAX_GRAPH_WORK && graph.hasByproducts())
+                tryCycleOrientationPortfolio();
+        }
+
         private void optimizeRequestedAmount() {
             // A successful full request releases the reserve for smaller probes. Price
             // this batch at the ordinary search limit. Keep the first witness as the
@@ -353,13 +383,40 @@ final class CraftPlannerV3 {
             boolean trim = large && graph.hasByproducts();
             var frontier = large ? largeCandidate(this::frontierCandidate) : null;
             var reduced = trim ? largeCandidate(this::trimPaidBatches) : null;
-            if (shared.remaining > 0 && shouldImprove()) improve();
+            // If even one probe per active pattern would exceed a pass, improve the
+            // cheaper policy in small regions. Shorter plans retain their distinct
+            // orientation, which can uncover a better combination than the price alone.
+            if (priced != null && priced != best && !preferFixedRegions
+                    && best.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES
+                    && priced.executionCount().compareTo(best.executionCount()) < 0) {
+                accept(Path.PRICED, priced);
+                preferFixedRegions = best == priced;
+            }
+            // For short priced plans, first try substitutions with limited fan-out.
+            if (priced != null && best == priced
+                    && priced.firings().size() <= FeasibleConsumptionOptimizer.REGION_ALTERNATIVES)
+                preferFixedRegions = true;
+            if (shared.remaining > 0 && shouldImprove()) improve(seed);
+            accept(Path.PRICED, priced);
             if (alternative != null) accept(alternative.path(), alternative.plan());
+            // The ranked DAG can split one item across several paid recipes to use
+            // every available stock. A single larger batch may cost fewer executions.
+            if (path == Path.PRODUCIBILITY_ORIENTATION && work <= V3MaterialSearch.MAX_GRAPH_WORK
+                    && preview == null && shared.remaining >= work && splitsProduction()) allocate();
             if (large) {
                 accept(Path.FRONTIER, frontier);
                 if (trim && best != seed) accept(Path.OPTIMIZED, largeCandidate(this::trimPaidBatches));
                 accept(Path.OPTIMIZED, reduced);
             }
+        }
+
+        private boolean splitsProduction() {
+            var seen = new HashSet<K>();
+            for (var p : best.firings().keySet()) {
+                PlanningCancellation.check();
+                if (p.executionCost() > 0 && !seen.add(p.output())) return true;
+            }
+            return false;
         }
 
         private CraftPlan<K> largeCandidate(Supplier<CraftPlan<K>> probe) {
@@ -478,8 +535,12 @@ final class CraftPlannerV3 {
                 int limit = preview == null ? shared.remaining
                         : Math.min(2_048, Math.min(shared.initial / 12, shared.remaining / 4));
                 var alternative = V3LargeFrontier.planOrPreview(graph, target, amount,
-                        new Budget(shared, limit), this::region);
+                        new Budget(shared, limit), this::region, this::blockedSupply);
                 if (preview == null || alternative != null && alternative.feasible()) preview = alternative;
+                if (preview != null && !preview.feasible() && blockedSupply()) {
+                    best = preview;
+                    return finish();
+                }
                 if ((preview == null || !preview.feasible())
                         && shared.remaining >= (session.compact == null ? 4_096 : session.compact.minimumWork(amount))) {
                     if (!session.compactInspected) {
@@ -508,6 +569,16 @@ final class CraftPlannerV3 {
                 if (best != null) return finishFrontier();
             }
             return shortFrontier();
+        }
+
+        private boolean blockedSupply() {
+            if (status == Status.PROVEN_INFEASIBLE) return true;
+            if (reused || session.requested != 0 || shared.remaining < 4_096 || !attempts.add(Path.CAPACITY))
+                return false;
+            if (!V3BlockedSupply.prove(graph, target, amount, new Budget(shared, 1_024))) return false;
+            status = Status.PROVEN_INFEASIBLE;
+            path = Path.CAPACITY;
+            return true;
         }
 
         private void tryFrontierMaximum() {
@@ -546,9 +617,12 @@ final class CraftPlannerV3 {
                 if (larger != null && larger.amount() > amount) session.remember(larger.amount(), larger.plan());
             }
             // A partial probe must leave the remaining search work for larger quantities.
-            if ((session.requested == 0 || session.requested == amount) && graph.hasByproducts()
-                    && best.usedReusableStock().isEmpty())
-                accept(Path.OPTIMIZED, largeCandidate(this::trimPaidBatches));
+            if ((session.requested == 0 || session.requested == amount) && best.usedReusableStock().isEmpty()) {
+                if (graph.hasTagConversions() || best.firings().size() == 1)
+                    accept(Path.OPTIMIZED, largeCandidate(() -> V3LargePrices.cheaperStockedBatch(
+                            graph, target, amount, best, new Budget(shared, shared.remaining), this::region)));
+                if (graph.hasByproducts()) accept(Path.OPTIMIZED, largeCandidate(this::trimPaidBatches));
+            }
             return finish();
         }
 
@@ -656,7 +730,11 @@ final class CraftPlannerV3 {
                 path = Path.FIXED;
                 // A failed policy, projection or replay never proves infeasibility. Only the
                 // full admitted closure may rule out every alternative and every side output.
-                if (ordinary && work <= MAX_DUAL_ALLOCATION_WORK && shared.tryConsume(work)) {
+                // The wide proof already checked reachability. Only a new potential
+                // based on the diagnosed shortage can change that result.
+                if (ordinary && work <= MAX_DUAL_ALLOCATION_WORK
+                        && (!checkedReachability || InfeasibilityCertificate.usesDiagnosis(cache.ensurePrimaryInputIndex()))
+                        && shared.tryConsume(work)) {
                     attempts.add(Path.CAPACITY);
                     if (InfeasibilityCertificate.proveIndexedShortage(graph, target, amount, best,
                             cache.ensurePrimaryInputIndex())) {
@@ -665,7 +743,59 @@ final class CraftPlannerV3 {
                     }
                 }
             }
+            // A replenishment preview can switch routes when additional inputs arrive.
+            // Redistribute actual inventory across the competing recipes only on a still
+            // unresolved order, without consuming the reserve for later quantity probes.
+            if (ordinary && session.requested == 0 && !best.feasible() && status == Status.UNRESOLVED
+                    && allocation.cycleCuts() > 0 && shared.remaining >= 1_024) {
+                attempts.add(Path.REGION);
+                var budget = new Budget(shared, shared.remaining);
+                var repaired = repairShortage(budget);
+                if (repaired != null) {
+                    path = Path.REGION;
+                    best = repaired;
+                } else cutoff |= budget.refused;
+            }
             cutoff |= best.budgetExhausted();
+        }
+
+        private CraftPlan<K> repairShortage(Budget budget) {
+            var prepared = cache.defaultPreparation();
+            boolean wide = work > V3Replenishment.MAX_WORK;
+            boolean rerouteFirst = wide && best.missing().size() > 1;
+            CraftPlan<K> repaired = null;
+            // Many coupled deficits need a joint redistribution. Large closures
+            // can often fit just the two allocations selected by a linear sweep.
+            boolean longChain = preview.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES;
+            if ((wide || longChain) && attemptedAllocation != null && best.missing().size() == 1
+                    && attemptedAllocation.firings().size() > best.firings().size()) {
+                // A short preview may have collapsed the only alternative chain.
+                // In a smaller closure we can also keep both sides of binary choices.
+                repaired = V3BatchProjection.solve(graph, target, amount, attemptedAllocation, prepared, budget,
+                        wide ? V3BatchProjection.Mode.EXPANDED : V3BatchProjection.Mode.PAIRED);
+            } else if (rerouteFirst && best != reroutedPreview)
+                repaired = V3NeighborhoodRepair.reroute(graph, target, amount, best, prepared, budget);
+            else if (!wide && preview.missing().size() > 1 && longChain)
+                repaired = V3BatchProjection.solve(graph, target, amount, preview, prepared, budget,
+                        V3BatchProjection.Mode.STRICT);
+            if (repaired == null)
+                repaired = V3NeighborhoodRepair.tryPlan(graph, target, amount, best, attemptedAllocation, budget);
+            if (!rerouteFirst && repaired == null && (wide || best.missing().size() > 1))
+                repaired = V3NeighborhoodRepair.reroute(graph, target, amount, best, prepared, budget);
+            if (repaired != null) return repaired;
+
+            if (!wide && attemptedAllocation != null && attemptedAllocation.missing().size() == 1
+                    && shared.remaining > 2L * work) {
+                attempts.add(Path.CYCLE_ORIENTATION);
+                var cut = CraftPlannerV2.allocateFirstCut(cache, amount, attemptedAllocation, 4_096);
+                if (cut != null && cut.feasible()) {
+                    repaired = replay(graph, cut.firings(), target, amount);
+                    if (repaired != null) return repaired;
+                }
+            }
+            if (wide || !graph.hasTagConversions() || preview == projectedPreview) return null;
+            return V3BatchProjection.solve(graph, target, amount, preview, prepared, budget,
+                    V3BatchProjection.Mode.EXPANDED);
         }
 
         private boolean hasQuantityBudget() {
@@ -773,6 +903,9 @@ final class CraftPlannerV3 {
 
         private boolean shouldImprove() {
             if (path == Path.RING || path == Path.BULK) return false;
+            // A narrow withdrawal cannot represent the complete joint allocation that
+            // survived the failed price policies, in particular a reserved token walk.
+            if (path == Path.JOINT_OUTPUT && preferFixedRegions) return false;
             // On compact joint networks the joint policy already considers all co-products.
             // A much wider unit-flow network is split by the optimizer's region cap, separating
             // consumers that competed for the same stock. Preserve the complete allocation.
@@ -834,10 +967,32 @@ final class CraftPlannerV3 {
                     keys, target, amount, shared::tryConsume, cache.lowWidthWorkBudget));
         }
 
+        private boolean wideDirectOrder() {
+            return session.requested == 0 && work > V3Replenishment.MAX_WORK && work <= MAX_DUAL_ALLOCATION_WORK;
+        }
+
+        private int repairReserve() {
+            return (int) Math.min(2L * work, 2L * shared.remaining / 3);
+        }
+
         private int allocationLimit() {
-            // Leave room for a linear repair of the selected batches after a costly failed search.
-            if (work > V3MaterialSearch.MAX_GRAPH_WORK && graph.hasByproducts() && ordinary())
+            if (work > V3MaterialSearch.MAX_GRAPH_WORK && graph.hasByproducts() && ordinary()) {
+                // Beyond the replenishment probe limit, leave room to reprice one
+                // orientation and redistribute the selected batches on the original stock.
+                if (wideDirectOrder() && status == Status.UNRESOLVED) {
+                    // Scale the initial fixed probe with the number of scanned producers.
+                    // Leave enough work to change the cut and repair the batch allocation.
+                    if (preferFixedRegions)
+                        return Math.min(shared.remaining, Math.max(FIXED_PROBE_WORK, cache.scannedPatterns() / 2));
+                    return shared.remaining - repairReserve();
+                }
+                // A rejected price on a tagged graph often needs a second binding
+                // and a batch redistribution after the fixed pass.
+                if (preferFixedRegions && session.requested == 0 && graph.hasTagConversions()
+                        && status == Status.UNRESOLVED)
+                    return shared.remaining - (int) Math.min(6L * work, shared.remaining / 2);
                 return shared.remaining - Math.min(65_536, shared.remaining / 4);
+            }
             if (!graph.hasTagConversions() || !ordinary()) return session.limit;
             return shared.remaining - Math.min(8_192, shared.remaining / 8);
         }
@@ -859,14 +1014,27 @@ final class CraftPlannerV3 {
 
         private void allocate() {
             attempts.add(Path.FIXED);
-            int limit = best == null ? allocationLimit() : Math.min(4_096, shared.remaining);
-            var fixed = CraftPlannerV2.allocateFixed(cache, amount, limit, DEFAULT, (candidate, fixedPolicy) -> {
-                baseline = candidate;
-                policy = fixedPolicy;
-            });
+            int limit = best == null ? allocationLimit() : Math.min(FIXED_PROBE_WORK, shared.remaining);
+            var fixed = CraftPlannerV2.allocateFixed(cache, amount, limit, DEFAULT,
+                    status == Status.PROVEN_INFEASIBLE, (attempted, candidate, fixedPolicy) -> {
+                        attemptedAllocation = attempted;
+                        baseline = candidate;
+                        policy = fixedPolicy;
+                    }, this::verifyLinear);
             allocation = fixed.diagnostics();
             preview = fixed.plan();
             accept(Path.FIXED, preview);
+        }
+
+        private CraftPlan<K> verifyLinear(CraftPlan<K> linear) {
+            if (session.requested != 0 || status != Status.UNRESOLVED || !ordinary()) return null;
+            int charge = linear.grossDemand().size();
+            for (var route : linear.firings().keySet()) {
+                PlanningCancellation.check();
+                charge += 1 + route.inputs().size() + route.byproducts().size();
+                if (charge > shared.remaining || !V3StockSupport.ordinary(route)) return null;
+            }
+            return shared.tryConsume(charge) ? replay(graph, linear.firings(), target, amount) : null;
         }
 
         private V3MaterialSearch<K> materialSearch() {
@@ -942,9 +1110,10 @@ final class CraftPlannerV3 {
                 accept(Path.COVER, JointProductExactCoverRecovery.tryPlan(graph, target, amount, shared::tryConsume));
                 if (best != null) return;
             }
-            boolean tryJoint = true;
+            boolean tryJoint = !attempts.contains(Path.JOINT_OUTPUT);
             if (work > V3MaterialSearch.MAX_GRAPH_WORK) {
-                price();
+                if (priced != null) accept(Path.PRICED, priced);
+                else if (!attempts.contains(Path.PRICED)) price();
                 if (best == null && shared.remaining > 0) {
                     presolved();
                     if (best != null || status == Status.PROVEN_INFEASIBLE) return;
@@ -964,9 +1133,13 @@ final class CraftPlannerV3 {
                         cyclicSeed = ranked.plan();
                 }
             }
-            if (best == null && tryJoint) {
+            if (best == null) {
                 tryCycleOrientationPortfolio();
-                if (best == null) cutoff |= jointCandidate(shared.remaining);
+                if (best == null && tryJoint) {
+                    // Keep the fixed allocator available when a greedy expansion hits its limit.
+                    int reserve = wideDirectOrder() ? repairReserve() : Math.min(4_096, shared.remaining / 4);
+                    cutoff |= jointCandidate(shared.remaining - reserve);
+                }
             }
             // On small orders the first full expansion can spend orders of magnitude more
             // than a stocked route. Charge one ranking step per pattern in the shared index.
@@ -981,19 +1154,21 @@ final class CraftPlannerV3 {
             return budget.refused;
         }
 
-        /** Try additional V3-owned cycle cuts when the ranked DAG view did not find a witness. */
+        /** Try additional V3-owned cycle cuts independently of any incumbent. */
         private void tryCycleOrientationPortfolio() {
             if (!ordinary() || !graph.hasByproducts() || status == Status.PROVEN_INFEASIBLE
-                    || best != null || work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) return;
+                    || work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) return;
             if (work <= V3CycleOrientationSearch.MAX_GRAPH_WORK && shared.remaining >= 8_192) {
                 attempts.add(Path.CYCLE_ORIENTATION);
                 int allowance = Math.min(16_384, shared.remaining / 3);
-                if (allowance > 0) {
-                    var result = V3CycleOrientationSearch.search(
-                            graph, target, amount, null, new Budget(shared, allowance), 8);
+                if (allowance < work) {
+                    cutoff = true;
+                } else {
+                    var result = V3CycleOrientationSearch.searchAdmitted(
+                            graph, target, amount, null, new Budget(shared, allowance), 8,
+                            cache.ensurePrimaryInputIndex(), work);
                     cutoff |= result.cutoff();
                     accept(Path.CYCLE_ORIENTATION, result.plan());
-                    if (best != null) return;
                 }
             }
         }
@@ -1027,7 +1202,141 @@ final class CraftPlannerV3 {
             return ranked;
         }
 
-        private void price() {
+        // Try a necessary input bound before spending the quantity search on an impossible
+        // top amount. The witness is for the smaller request only. The full request still
+        // returns its own shortage preview, and no failed projection changes the binary walk.
+        private boolean tryJointMaximum() {
+            long upper = V3FrontierLimit.upper(graph, target, amount, new Budget(shared, shared.remaining / 16));
+            if (upper <= 0 || upper >= amount) return false;
+            attempts.add(Path.JOINT_OUTPUT);
+            var budget = new Budget(shared, shared.remaining - Math.max(work, shared.remaining / 4));
+            var plan = V3RoutePolicy.tryPlan(graph, target, upper, budget);
+            cutoff |= budget.refused;
+            if (plan == null) return false;
+            session.remember(upper, plan);
+            if (session.plannedAmount != upper) return false;
+            session.maximum = upper;
+            session.triedQuantity = true;
+            status = Status.PROVEN_INFEASIBLE;
+            path = Path.CAPACITY;
+            attempts.add(path);
+            return true;
+        }
+
+        // A rejected price can supply a small union of alternatives. Keep it alongside
+        // the fixed allocation and the joint search on the original graph.
+        private void priceWideClosure() {
+            var primary = primaryPrice();
+            priced = primary == null ? null : primary.plan();
+            if (priced != null) return;
+            // An unavailable price is only a scheduling hint. Confirm a shortage against
+            // the uncut graph. The default allocator still builds a usable missing-items plan.
+            checkedReachability = shared.remaining >= 3L * work && shared.tryConsume(work);
+            if (checkedReachability && InfeasibilityCertificate.proveWideShortage(
+                            graph, target, amount, null, cache.ensurePrimaryInputIndex())) {
+                path = Path.CAPACITY;
+                attempts.add(path);
+                status = Status.PROVEN_INFEASIBLE;
+                return;
+            }
+            if (primary == null) return;
+            preferFixedRegions = true;
+            // Joint production can cover many siblings with a single expansion. Try the
+            // cheap policies now, before a failed fixed allocation can exhaust the request.
+            attempts.add(Path.JOINT_OUTPUT);
+            var greedy = new Budget(shared, Math.min(work, shared.remaining / 4));
+            accept(Path.JOINT_OUTPUT, V3RoutePolicy.tryGreedy(graph, target, amount, greedy));
+            cutoff |= greedy.refused;
+            boolean compact = work <= V3Replenishment.MAX_WORK;
+            if (best != null) {
+                if (compact && shared.remaining > 3L * work) comparePriceRegion(primary.graph());
+                return;
+            }
+            allocate();
+            boolean triedCombined = best == null && wideDirectOrder() && allocation.searchCutoff()
+                    && shared.remaining > 2L * work;
+            if (triedCombined) {
+                // A small union can solve the bottleneck without ranking the full closure.
+                // Otherwise spend the reserve on an independent cut before other orderings.
+                var combined = priceRegion(primary.graph(), shared.remaining / 2, true);
+                if (combined != null && combined.feasible()) {
+                    priced = combined;
+                    tryAllocationOrder(CraftPlannerV2.AllocationOrder.PRODUCIBLE);
+                    if (best == null) accept(Path.REGION, priced);
+                    return;
+                }
+                tryRankedOrientation();
+                if (best != null) {
+                    preferFixedRegions = false;
+                    return;
+                }
+                // After a failed cut, reassign the scarce stock in the existing
+                // orientation before compiling two more full orderings.
+                if (rankedFullGraph && preview.missing().size() > 1
+                        && preview.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES) {
+                    attempts.add(Path.REGION);
+                    var budget = new Budget(shared, Math.min(work, shared.remaining));
+                    accept(Path.REGION, V3NeighborhoodRepair.reroute(graph, target, amount, preview,
+                            cache.defaultPreparation(), budget));
+                    if (best != null) return;
+                    if (!budget.refused) reroutedPreview = preview;
+                }
+            }
+            if (best == null) {
+                tryAllocationOrder(CraftPlannerV2.AllocationOrder.PRODUCIBLE);
+                // A cut may hide the only stocked route even when the failed preview
+                // consumed nothing. Inspect the inventory rather than that preview.
+                if (best == null && allocation.cycleCuts() > 0 && !graph.hasSameOrdinaryStock(Map.of()))
+                    tryAllocationOrder(STOCK_FIRST);
+            }
+            if (compact && best == null && shared.remaining > 3L * work) {
+                accept(Path.REGION, priceRegion(primary.graph(), shared.remaining / 2, false));
+                if (best != null) {
+                    preferFixedRegions = false;
+                    return;
+                }
+            }
+            if (!triedCombined) comparePriceRegion(primary.graph());
+            if (best == null && shared.remaining > 2L * work) {
+                var budget = new Budget(shared, shared.remaining - Math.max(work, shared.remaining / 4));
+                accept(Path.JOINT_OUTPUT, V3RoutePolicy.trySupported(graph, target, amount, budget));
+                cutoff |= budget.refused;
+            }
+            // Many simultaneous deficits often indicate a bad cut. Solve the
+            // existing orientation before another full ranking spends its reserve.
+            if (best == null && preview != null && session.requested == 0 && status == Status.UNRESOLVED
+                    && allocation.cycleCuts() > 0 && preview.missing().size() > 16
+                    && work <= V3Replenishment.MAX_WORK && shared.remaining <= 5L * work) {
+                attempts.add(Path.REGION);
+                var budget = new Budget(shared, (int) Math.min(4L * work, 3L * shared.remaining / 4));
+                accept(Path.REGION, V3BatchProjection.solve(graph, target, amount, preview,
+                        cache.defaultPreparation(), budget, V3BatchProjection.Mode.EXPANDED));
+                projectedPreview = preview;
+                cutoff |= budget.refused;
+            }
+        }
+
+        // A feasible allocation and a combined price policy can admit different
+        // substitutions. Keep both starting points until the cost search finishes.
+        private void comparePriceRegion(CraftGraph<K> reduced) {
+            var regional = priceRegion(reduced, best == null ? 0 : shared.remaining / 2, true);
+            if (best == null) accept(Path.REGION, regional);
+            else if (regional != null && regional.feasible()) priced = regional;
+        }
+
+        private CraftPlan<K> priceRegion(CraftGraph<K> reduced, int reserve, boolean fixed) {
+            attempts.add(Path.REGION);
+            return region(reduced, reserve, null, fixed);
+        }
+
+        private void tryAllocationOrder(CraftPlannerV2.AllocationOrder order) {
+            if (!shared.tryConsume(cache.scannedPatterns())) return;
+            attempts.add(Path.RANKED);
+            var ranked = CraftPlannerV2.allocateFixed(cache, amount, Math.min(FIXED_PROBE_WORK, shared.remaining), order);
+            accept(Path.RANKED, ranked.plan());
+        }
+
+        private FeasibleConsumptionOptimizer.PrimaryResult<K> primaryPrice() {
             // Primary-output prices are cheap on large closures with stocked intermediates.
             // The rejected policies can still supply a small union for an integer allocation.
             attempts.add(Path.PRICED);
@@ -1037,6 +1346,11 @@ final class CraftPlannerV3 {
             var index = graph.hasByproducts() ? cache.primaryIndex() : cache.consumptionIndex;
             var primary = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, index, pricing::spend);
             cutoff |= pricing.refused;
+            return primary;
+        }
+
+        private void price() {
+            var primary = primaryPrice();
             if (primary != null) {
                 if (primary.plan() != null) accept(Path.PRICED, primary.plan());
                 else {
@@ -1054,6 +1368,10 @@ final class CraftPlannerV3 {
         // Only a replenishment keeps every original route. An optimization projection must
         // compute its own index, capacities and orientation, even when it has the same size.
         private CraftPlan<K> region(CraftGraph<K> reduced, int reserve, Map<K, Long> supplied) {
+            return region(reduced, reserve, supplied, preferFixedRegions);
+        }
+
+        private CraftPlan<K> region(CraftGraph<K> reduced, int reserve, Map<K, Long> supplied, boolean fixed) {
             var local = new CraftPlannerV2.PlanningSession<K>();
             if (supplied != null) local.prepareSupplyProbe(cache, reduced, supplied);
             int size = local.reachableWork(reduced, target);
@@ -1061,38 +1379,6 @@ final class CraftPlannerV3 {
             if (size > Math.min(FeasibleConsumptionOptimizer.PRIMARY_MAX_REGION_WORK,
                     CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) || charge > shared.remaining - reserve
                     || !shared.tryConsume(charge)) return null;
-            if (Boolean.getBoolean("thunderbolt.plannerV3.useV2RegionCore")) {
-                local.refineMissing = false;
-                local.optimizeFeasible = false;
-                local.searchWorkBudget = shared;
-                local.lowWidthWorkBudget = cache.lowWidthWorkBudget;
-                local.resolutionWorkBudget = cache.resolutionWorkBudget;
-                local.fallbackWorkBudget = cache.fallbackWorkBudget;
-                int allowance = Math.min(4_096, Math.max(0, shared.remaining - reserve));
-                return CraftPlannerV2.planCore(reduced, target, amount, CraftPlannerV2.DEFAULT_VISIT_CAP,
-                        allowance, size, local).plan();
-            }
-            if (nestedRegionOptimization) {
-                local.refineMissing = false;
-                local.optimizeFeasible = true;
-                int allowance = Math.min(regionOptimizationRemaining,
-                        Math.max(0, shared.remaining - reserve));
-                if (allowance > 0) {
-                    var regionBudget = new CraftPlannerV2.SharedCounterBudget(allowance);
-                    local.searchWorkBudget = regionBudget;
-                    local.lowWidthWorkBudget = cache.lowWidthWorkBudget;
-                    local.resolutionWorkBudget = cache.resolutionWorkBudget;
-                    local.fallbackWorkBudget = cache.fallbackWorkBudget;
-                    var plan = OptionalPlanningStages.planDetailed(reduced, target, amount,
-                            CraftPlannerV2.DEFAULT_VISIT_CAP, allowance, size, local).plan();
-                    int spent = allowance - regionBudget.remaining;
-                    if (spent > 0) {
-                        if (!shared.tryConsume(spent)) throw new IllegalStateException("region work accounting");
-                        regionOptimizationRemaining -= spent;
-                    }
-                    return plan;
-                }
-            }
             if (FeasibleConsumptionOptimizer.TRACE && Integer.toString(target.hashCode()).equals(
                     System.getProperty("thunderbolt.feasibleOptimizationTraceTarget")))
                 System.err.println("region size=" + size + " scanPatterns=" + local.scannedPatterns()
@@ -1100,12 +1386,15 @@ final class CraftPlannerV3 {
                         + " regionCostRemaining=" + regionCostRemaining);
             if (local.ordinaryDag() != null && !Boolean.getBoolean("thunderbolt.plannerV3.skipRegionDag"))
                 return OrdinaryDagPlanner.tryPlan(reduced, target, amount, local.ordinaryDag());
+            // When the full price policies failed together, keep the smaller withdrawal
+            // regions cheap. Full stock overlays still need their own material and cycle passes.
+            if (fixed && supplied == null) return fixedRegion(local, size, reserve, null, true);
             if (reduced.hasByproducts() && size <= V3ProducibilityOrientationSearch.MAX_GRAPH_WORK) {
                 int available = Math.max(0, shared.remaining - reserve);
                 int allowance = Math.min(16_384, available / 2);
                 if (allowance > 0) {
                     attempts.add(Path.PRODUCIBILITY_ORIENTATION);
-                    var result = V3ProducibilityOrientationSearch.search(reduced, target, amount,
+                    var result = V3ProducibilityOrientationSearch.searchRegion(reduced, target, amount,
                             local.ensurePrimaryInputIndex(), new Budget(shared, allowance));
                     if (result.plan() != null) return result.plan();
                 }
@@ -1148,19 +1437,26 @@ final class CraftPlannerV3 {
             }
             if (reduced.hasByproducts()) {
                 int allowance = Math.min(16_384, Math.max(0, (shared.remaining - reserve) / 4));
-                if (allowance > 0) {
+                if (allowance >= size) {
                     attempts.add(Path.CYCLE_ORIENTATION);
-                    var cycleCandidate = V3CycleOrientationSearch.search(
-                            reduced, target, amount, best, new Budget(shared, allowance), 12);
+                    var cycleCandidate = V3CycleOrientationSearch.searchAdmitted(
+                            reduced, target, amount, best, new Budget(shared, allowance), 12,
+                            local.ensurePrimaryInputIndex(), size);
                     if (cycleCandidate.plan() != null) return cycleCandidate.plan();
                 }
             }
+            return fixedRegion(local, size, reserve, supplied, false);
+        }
+
+        private CraftPlan<K> fixedRegion(CraftPlannerV2.PlanningSession<K> local, int size, int reserve,
+                Map<K, Long> supplied, boolean narrow) {
             local.refineMissing = local.optimizeFeasible = false;
             local.searchWorkBudget = shared;
             local.lowWidthWorkBudget = cache.lowWidthWorkBudget;
             local.resolutionWorkBudget = cache.resolutionWorkBudget;
             local.fallbackWorkBudget = cache.fallbackWorkBudget;
-            int limit = supplied == null ? 32_768 : Math.min(size, 1_024);
+            int limit = narrow ? FIXED_PROBE_WORK : 32_768;
+            if (supplied != null) limit = Math.min(size, 1_024);
             int allowance = Math.min(limit, (shared.remaining - reserve) / 4);
             var fixed = CraftPlannerV2.allocateFixed(local, amount, allowance, DEFAULT);
             // A default cut can remove a usable conversion. Retry only failed cyclic regions,
@@ -1168,11 +1464,11 @@ final class CraftPlannerV3 {
             // Re-ranking a large region with many shortages crowds out other withdrawals.
             if ((supplied == null || size <= V3MaterialSearch.MAX_GRAPH_WORK)
                     && !fixed.plan().feasible() && fixed.diagnostics().cycleCuts() > 0
-                    && (path == Path.RANKED || size <= V3MaterialSearch.MAX_GRAPH_WORK
+                    && (narrow || path == Path.RANKED || size <= V3MaterialSearch.MAX_GRAPH_WORK
                             || fixed.plan().missing().size() == 1)
                     && size <= shared.remaining - reserve && shared.tryConsume(size)) {
                 var ranked = CraftPlannerV2.allocateFixed(local, amount,
-                        Math.min(32_768, (shared.remaining - reserve) / 4), STOCK_FIRST);
+                        Math.min(narrow ? FIXED_PROBE_WORK : 32_768, (shared.remaining - reserve) / 4), STOCK_FIRST);
                 if (ranked.plan().feasible()) return ranked.plan();
             }
             return fixed.plan();
@@ -1198,7 +1494,7 @@ final class CraftPlannerV3 {
                     PlanningCancellation.remainingNanos(Long.MAX_VALUE) / 2);
         }
 
-        private void improve() {
+        private void improve(CraftPlan<K> original) {
             long allowance = optimizationAllowance();
             int left = Math.min(probeLimit,
                     FeasibleConsumptionOptimizer.MAX_V3_PROBES - cache.consumptionOptimizationProbes);
@@ -1236,24 +1532,18 @@ final class CraftPlannerV3 {
                     if (preview == null && shared.remaining > 0) allocate();
                 }
                 attempts.add(Path.OPTIMIZED);
-                var seed = cyclicSeed != null ? cyclicSeed : best;
-                var optimized = FeasibleConsumptionOptimizer.optimizeWithDetours(graph, target, amount, seed, left,
-                        this::region, cache.consumptionIndex, shared::tryConsume);
-                probes = optimized.probes();
-                improvements = optimized.improvements();
-                accept(Path.OPTIMIZED, optimized.plan());
-                if (Boolean.getBoolean("thunderbolt.plannerV3.useV2RegionOptional") && best.feasible()
-                        && shared.remaining >= 16_384
-                        && cache.consumptionOptimizationProbes + probes < FeasibleConsumptionOptimizer.MAX_PROBES) {
-                    nestedRegionOptimization = true;
-                    int remaining = FeasibleConsumptionOptimizer.MAX_PROBES
-                            - cache.consumptionOptimizationProbes - probes;
-                    var additional = FeasibleConsumptionOptimizer.optimize(graph, target, amount, best,
-                            remaining, this::region, cache.consumptionIndex, shared::tryConsume);
-                    nestedRegionOptimization = false;
-                    probes += additional.probes();
-                    improvements += additional.improvements();
-                    accept(Path.OPTIMIZED, additional.plan());
+                var search = new V3CostSearch<>(graph, target, amount, cache, attempts, left,
+                        (reduced, reserve, fixed) -> region(reduced, reserve, null, fixed),
+                        (source, candidate) -> {
+                            accept(source, candidate);
+                            return best;
+                        });
+                try {
+                    search.run(best, cyclicSeed != null ? cyclicSeed : best, priced, original, path,
+                            preferFixedRegions, preview != null);
+                } finally {
+                    probes += search.probes;
+                    improvements += search.improvements;
                 }
             } catch (PlanningCancellation.OptionalWorkLimit stop) {
                 // Keep the last complete witness. Interrupts and external deadlines propagate.
@@ -1271,8 +1561,7 @@ final class CraftPlannerV3 {
                 path = Path.CUTOFF;
                 best = CraftPlannerV2.markBudgetExhausted(best);
             }
-            int consumed = before - shared.remaining
-                    + (compatibilityBudget == null ? 0 : compatibilityBudget.used);
+            int consumed = before - shared.remaining;
             // A single immutable high-water mark bounds retention across a binary search.
             if (consumed > 0) session.remember(amount, best);
             long elapsed = Math.max(0L, System.nanoTime() - start);

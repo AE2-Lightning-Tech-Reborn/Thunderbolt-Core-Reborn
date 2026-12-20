@@ -23,7 +23,8 @@ final class V3CandidateBalance<K> {
     private static final int MAX_TABLE_CELLS = 262_144;
     private static final int MAX_LIVE_CELLS = 4_194_304;
     private static final int CELLS_PER_WORK = 128;
-    private static final double EPSILON = 1e-7;
+    private static final double MIN_TOLERANCE = 1e-7;
+    private static final double MAX_TOLERANCE = 1e-4;
     private static final double MAX_INPUT = 0x1.0p50;
     private static final double MAX_ENTRY = 1e80;
 
@@ -32,36 +33,76 @@ final class V3CandidateBalance<K> {
     private final Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier;
     private final int variables;
     private final int verificationWork;
+    private final int[] pivotColumns;
+    private final double tolerance;
+    private enum Branching { FRACTIONAL, REDISTRIBUTE, BATCH_FIRST, MIXED_BATCHES }
+
+    private final Branching branching;
     private int nodes;
     private int pivots;
     private int rejections;
     private long liveCells;
 
     private V3CandidateBalance(List<CraftPattern<K>> patterns, int variables, int verificationWork,
-            CraftPlannerV3.Budget budget, Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier) {
+            CraftPlannerV3.Budget budget, Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier,
+            double scale, Branching branching) {
         this.patterns = patterns;
         this.variables = variables;
+        this.pivotColumns = new int[variables + 1];
         this.verificationWork = verificationWork;
         this.budget = budget;
         this.verifier = verifier;
+        // Subtracting two large material balances can leave several ulps of the
+        // original RHS even if the new RHS is near zero. These tolerances affect
+        // proposals only. Every rounded vector still needs exact verification.
+        tolerance = Math.max(MIN_TOLERANCE, Math.min(MAX_TOLERANCE, 8 * Math.ulp(scale)));
+        // In mixed allocations a small alternative often determines whether the
+        // bulk route can consume the rest of a large stockpile.
+        this.branching = branching == Branching.REDISTRIBUTE && tolerance < MAX_TOLERANCE
+                ? Branching.FRACTIONAL : branching;
     }
 
     /** Each quota limits the sum of the listed orientations to one selected macro. */
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, List<CraftPattern<K>> patterns, K target, long amount,
             List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
             Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier) {
+        return tryPlan(graph, patterns, target, amount, quotas, budget, verifier, Branching.FRACTIONAL);
+    }
+
+    static <K> CraftPlan<K> redistribute(CraftGraph<K> graph, List<CraftPattern<K>> patterns,
+            K target, long amount, CraftPlannerV3.Budget budget) {
+        return tryPlan(graph, patterns, target, amount, List.of(), budget,
+                counts -> CraftPlannerV3.replay(graph, counts, target, amount), Branching.REDISTRIBUTE);
+    }
+
+    static <K> CraftPlan<K> allocateBatches(CraftGraph<K> graph, List<CraftPattern<K>> patterns,
+            K target, long amount, CraftPlannerV3.Budget budget, boolean mixed) {
+        // When many members share an input, repeatedly rounding large batches
+        // can just move one unit back and forth. Split across all variables.
+        return tryPlan(graph, patterns, target, amount, List.of(), budget,
+                counts -> CraftPlannerV3.replay(graph, counts, target, amount),
+                mixed ? Branching.MIXED_BATCHES : Branching.BATCH_FIRST);
+    }
+
+    private static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, List<CraftPattern<K>> patterns, K target, long amount,
+            List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
+            Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier, Branching branching) {
         PlanningCancellation.check();
         if (patterns.isEmpty() || patterns.size() > MAX_PATTERNS || amount <= 0 || amount > MAX_INPUT) return null;
         var keys = new LinkedHashMap<K, Integer>();
         keys.put(target, 0);
         var distinct = Collections.newSetFromMap(new IdentityHashMap<CraftPattern<K>, Boolean>());
-        int auxiliaries = 0;
+        // In the batch projection a raw input only needs a stock row. Other
+        // searches retain their original relaxation and deterministic pivot order.
+        boolean compact = branching == Branching.BATCH_FIRST || branching == Branching.MIXED_BATCHES;
+        var anchors = compact ? new LinkedHashMap<K, Integer>() : keys;
+        var producers = compact ? new int[patterns.size()] : null;
         int slots = 0;
         for (var p : patterns) {
             if (!budget.spend(1 + p.inputs().size() + p.byproducts().size()) || !distinct.add(p)) return null;
             keys.computeIfAbsent(p.output(), ignored -> keys.size());
             if (p.outputAmount() > MAX_INPUT) return null;
-            if (p.outputAmount() > 1) auxiliaries++;
+            if (compact) producers[anchors.computeIfAbsent(p.output(), ignored -> anchors.size())]++;
             for (var input : p.inputs()) {
                 if (input.amount() > MAX_INPUT) return null;
                 keys.computeIfAbsent(input.key(), ignored -> keys.size());
@@ -69,9 +110,12 @@ final class V3CandidateBalance<K> {
             for (var side : p.byproducts()) if (side.amount() > MAX_INPUT) return null;
             slots += p.inputs().size() + p.byproducts().size() + 1;
         }
+        int auxiliaries = 0;
+        for (var p : patterns)
+            if (p.outputAmount() > 1 && (!compact || producers[anchors.get(p.output())] > 1)) auxiliaries++;
         int nKeys = keys.size();
         int variables = patterns.size() + auxiliaries;
-        int rows = 1 + 2 * nKeys + auxiliaries + quotas.size();
+        int rows = 1 + nKeys + anchors.size() + auxiliaries + quotas.size();
         long cells = (long) rows * (variables + 1);
         if (nKeys > MAX_KEYS || cells > MAX_TABLE_CELLS || !spendCells(budget, cells)) return null;
         var table = new double[rows][variables + 1];
@@ -79,16 +123,19 @@ final class V3CandidateBalance<K> {
         var nonbasic = new int[variables];
         for (int i = 0; i < basic.length; i++) basic[i] = variables + i;
         for (int i = 0; i < variables; i++) nonbasic[i] = i;
+        double scale = amount;
         for (var entry : keys.entrySet()) {
             long stock = graph.ordinaryStock(entry.getKey());
             if (stock > MAX_INPUT) return null;
             int row = entry.getValue() + 1;
             long requested = entry.getKey().equals(target) ? amount : 0;
             table[row][0] = stock - requested;
-            table[nKeys + row][0] = requested;
+            var anchor = anchors.get(entry.getKey());
+            if (anchor != null) table[1 + nKeys + anchor][0] = requested;
+            scale = Math.max(scale, table[row][0]);
         }
         int auxiliary = patterns.size();
-        int lastBatchRow = 1 + 2 * nKeys;
+        int lastBatchRow = 1 + nKeys + anchors.size();
         var columns = new IdentityHashMap<CraftPattern<K>, Integer>();
         for (int i = 0; i < patterns.size(); i++) {
             PlanningCancellation.check();
@@ -97,21 +144,32 @@ final class V3CandidateBalance<K> {
             columns.put(p, column);
             table[0][column] = p.executionCost();
             table[1 + keys.get(p.output())][column] += p.outputAmount();
-            table[1 + nKeys + keys.get(p.output())][column] -= 1;
+            int anchor = anchors.get(p.output());
+            var demand = table[1 + nKeys + anchor];
+            demand[column] -= 1;
             for (var input : p.inputs()) {
                 int row = 1 + keys.get(input.key());
                 table[row][column] -= input.amount();
-                table[nKeys + row][column] += input.amount();
+                var consumed = anchors.get(input.key());
+                if (consumed != null) table[1 + nKeys + consumed][column] += input.amount();
             }
             for (var side : p.byproducts()) {
                 var key = keys.get(side.key());
                 if (key != null) table[1 + key][column] += side.amount();
             }
             if (p.outputAmount() > 1) {
+                scale = Math.max(scale, p.outputAmount() - 1);
+                // A sole producer needs no auxiliary. For integral x >= 0 and
+                // demand D >= 0, x + max(0, (q-1)(x-1)) <= D iff q*x <= D+q-1.
+                if (compact && producers[anchor] == 1) {
+                    demand[0] += p.outputAmount() - 1;
+                    demand[column] -= p.outputAmount() - 1;
+                    continue;
+                }
                 // z >= (q - 1)(x - 1), z >= 0. For integer x, x + z is
                 // exactly the least primary demand that justifies the final batch.
                 int z = ++auxiliary;
-                table[1 + nKeys + keys.get(p.output())][z] = -1;
+                demand[z] = -1;
                 table[lastBatchRow][0] = p.outputAmount() - 1;
                 table[lastBatchRow][column] = -(p.outputAmount() - 1);
                 table[lastBatchRow++][z] = 1;
@@ -125,13 +183,26 @@ final class V3CandidateBalance<K> {
             }
             lastBatchRow++;
         }
-        var run = new V3CandidateBalance<>(patterns, variables, 8 * (slots + nKeys + 1), budget, verifier);
-        run.liveCells = cells;
-        return run.search(new Table(table, basic, nonbasic), 0);
+        var run = new V3CandidateBalance<>(patterns, variables, 8 * (slots + nKeys + 1), budget, verifier,
+                scale, branching);
+        run.liveCells = cells + 2L * rows + variables;
+        return run.search(new Table(table, basic, nonbasic, null), 0);
     }
 
-    private record Table(double[][] values, int[] basic, int[] nonbasic) {
-        long cells() { return (long) values.length * values[0].length; }
+    private record Table(double[][] values, int[] basic, int[] nonbasic, double[][] parentRows) {
+    }
+
+    // DFS leaves the parent frozen. Charge a shared row only once, before
+    // its first write. Refused branches must never dirty a sibling's basis.
+    private double[] writable(Table table, int row) {
+        var values = table.values;
+        if (table.parentRows != null && row < table.parentRows.length && values[row] == table.parentRows[row]) {
+            int width = values[row].length;
+            if (liveCells + width > MAX_LIVE_CELLS || !spendCells(budget, width)) return null;
+            values[row] = values[row].clone();
+            liveCells += width;
+        }
+        return values[row];
     }
 
     private static boolean spendCells(CraftPlannerV3.Budget budget, long cells) {
@@ -144,18 +215,24 @@ final class V3CandidateBalance<K> {
         PlanningCancellation.check();
         if (++nodes > MAX_NODES || !budget.spend() || !relax(table)) return null;
         int split = -1;
-        double fractionScore = -1;
+        double bestScore = Double.NEGATIVE_INFINITY;
         var a = table.values;
         for (int row = 1; row < a.length; row++) {
             if (table.basic[row - 1] >= patterns.size()) continue;
             double value = a[row][0];
-            if (!Double.isFinite(value) || value < -EPSILON || value > MAX_INPUT) return null;
+            if (!Double.isFinite(value) || value < -tolerance || value > MAX_INPUT) return null;
             double fraction = value - Math.floor(value);
             double distance = Math.min(fraction, 1 - fraction);
-            double tolerance = Math.max(EPSILON, Math.min(1e-4, 8 * Math.ulp(value)));
-            if (distance <= tolerance) continue;
-            if (distance > fractionScore) {
-                fractionScore = distance;
+            if (distance <= Math.max(tolerance, Math.min(MAX_TOLERANCE, 8 * Math.ulp(value)))) continue;
+            // On long production chains settle batch rounding before splitting
+            // unit transfers. A rounded batch changes many upstream demands.
+            double score = switch (branching) {
+                case FRACTIONAL, MIXED_BATCHES -> distance;
+                case REDISTRIBUTE -> -value;
+                case BATCH_FIRST -> patterns.get(table.basic[row - 1]).outputAmount() > 1 ? 1 + distance : distance;
+            };
+            if (score > bestScore) {
+                bestScore = score;
                 split = row;
             }
         }
@@ -193,27 +270,35 @@ final class V3CandidateBalance<K> {
                     up ? Math.ceil(a[split][0]) : Math.floor(a[split][0]), up);
             if (child == null) return null;
             var result = branch(child, depth);
-            if (result != null || budget.refused) return result;
+            if (result != null || budget.refused || nodes >= MAX_NODES) return result;
         }
         return null;
     }
 
     private CraftPlan<K> branch(Table child, int depth) {
         if (child == null) return null;
-        liveCells += child.cells();
+        long parentCells = liveCells;
+        liveCells += branchCells(child.values.length);
         try {
             return search(child, depth + 1);
         } finally {
-            liveCells -= child.cells();
+            liveCells = parentCells;
         }
+    }
+
+    // Row references, both basis arrays and the new inequality. Shared
+    // coefficients are counted in the parent until writable() copies them.
+    private long branchCells(int rows) {
+        return 2L * (rows + variables);
     }
 
     private Table child(Table parent, int variable, double bound, boolean up) {
         int rows = parent.values.length;
         long cells = (long) (rows + 1) * (variables + 1);
-        if (cells > MAX_TABLE_CELLS || cells + liveCells > MAX_LIVE_CELLS || !spendCells(budget, cells)) return null;
-        var values = new double[rows + 1][];
-        for (int i = 0; i < rows; i++) values[i] = parent.values[i].clone();
+        long added = branchCells(rows + 1);
+        if (cells > MAX_TABLE_CELLS || liveCells + added > MAX_LIVE_CELLS
+                || !spendCells(budget, added)) return null;
+        var values = Arrays.copyOf(parent.values, rows + 1);
         values[rows] = new double[variables + 1];
         int row = -1;
         for (int i = 0; i < parent.basic.length; i++) if (parent.basic[i] == variable) { row = i + 1; break; }
@@ -229,7 +314,7 @@ final class V3CandidateBalance<K> {
         }
         var basic = Arrays.copyOf(parent.basic, rows);
         basic[rows - 1] = variables + rows - 1;
-        return new Table(values, basic, parent.nonbasic.clone());
+        return new Table(values, basic, parent.nonbasic.clone(), parent.values);
     }
 
     private boolean relax(Table table) {
@@ -238,7 +323,7 @@ final class V3CandidateBalance<K> {
             if (!spendCells(budget, a.length + variables)) return false;
             int leaving = -1;
             for (int row = 1; row < a.length; row++) {
-                if (a[row][0] < -EPSILON && (leaving < 0 || a[row][0] < a[leaving][0]
+                if (a[row][0] < -tolerance && (leaving < 0 || a[row][0] < a[leaving][0]
                         || a[row][0] == a[leaving][0] && table.basic[row - 1] < table.basic[leaving - 1]))
                     leaving = row;
             }
@@ -254,24 +339,36 @@ final class V3CandidateBalance<K> {
                     entering = column;
                 }
             }
-            if (entering == 0 || ++pivots > MAX_PIVOTS || !spendCells(budget, table.cells())) return false;
-            double pivot = a[leaving][entering];
+            // A recipe usually touches just a few materials. Normalize the pivot once,
+            // then visit only the nonzero columns of rows affected by this substitution.
+            // Pay for both scans and every changed row before mutating it. No tolerance
+            // is applied to the sparsity test, even tiny coefficients stay in the basis.
+            if (entering == 0 || ++pivots > MAX_PIVOTS
+                    || !spendCells(budget, a.length + variables + 1L)) return false;
+            var source = writable(table, leaving);
+            if (source == null) return false;
+            double pivot = source[entering];
+            int count = 0;
             for (int column = 0; column <= variables; column++) {
-                double value = -a[leaving][column] / pivot;
+                double value = column == entering ? 1 / pivot : -source[column] / pivot;
                 if (!finite(value)) return false;
-                a[leaving][column] = value;
+                source[column] = value;
+                if (value != 0) pivotColumns[count++] = column;
             }
-            a[leaving][entering] = 1 / pivot;
             for (int row = 0; row < a.length; row++) {
                 if ((row & 15) == 0) PlanningCancellation.check();
                 if (row == leaving) continue;
                 double factor = a[row][entering];
                 if (factor == 0) continue;
-                a[row][entering] = 0;
-                for (int column = 0; column <= variables; column++) {
-                    double value = a[row][column] + factor * a[leaving][column];
+                if (!spendCells(budget, count)) return false;
+                var destination = writable(table, row);
+                if (destination == null) return false;
+                destination[entering] = 0;
+                for (int j = 0; j < count; j++) {
+                    int column = pivotColumns[j];
+                    double value = destination[column] + factor * source[column];
                     if (!finite(value)) return false;
-                    a[row][column] = value;
+                    destination[column] = value;
                 }
             }
             int id = table.nonbasic[entering - 1];

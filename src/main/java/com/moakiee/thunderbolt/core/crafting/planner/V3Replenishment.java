@@ -6,7 +6,7 @@ import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.PlanningSess
 
 /** Recheck reductions on a stock overlay of the full graph. Never infer a shortage from a failed probe. */
 final class V3Replenishment<K> {
-    private static final int MAX_WORK = 32_768;
+    static final int MAX_WORK = 32_768;
     private static final long MAX_NANOS = 100_000_000L;
 
     /** Repeated quantity probes share the same calculation-wide limits. */

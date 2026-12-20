@@ -6,6 +6,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -55,16 +56,21 @@ final class V3LargeFrontier<K> {
 
     static <K> CraftPlan<K> planOrPreview(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
             Function<CraftGraph<K>, CraftPlan<K>> region) {
+        return planOrPreview(graph, target, amount, budget, region, () -> false);
+    }
+
+    static <K> CraftPlan<K> planOrPreview(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
+            Function<CraftGraph<K>, CraftPlan<K>> region, BooleanSupplier blocked) {
         PlanningCancellation.check();
         if (!admits(graph, target, amount)) return null;
         var search = new V3LargeFrontier<>(graph, budget, null);
-        var answer = search.run(target, amount, region);
+        var answer = search.run(target, amount, region, blocked);
         return answer == null ? search.preview : answer;
     }
 
     static <K> CraftPlan<K> retry(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
             Map<K, List<CraftPattern<K>>> subset) {
-        return new V3LargeFrontier<>(graph, budget, subset).run(target, amount, ignored -> null);
+        return new V3LargeFrontier<>(graph, budget, subset).run(target, amount, ignored -> null, () -> false);
     }
 
     /**
@@ -114,14 +120,16 @@ final class V3LargeFrontier<K> {
         return preferred == null ? graph.patternsFor(key) : preferred.getOrDefault(key, graph.patternsFor(key));
     }
 
-    private CraftPlan<K> run(K target, long amount, Function<CraftGraph<K>, CraftPlan<K>> region) {
+    private CraftPlan<K> run(K target, long amount, Function<CraftGraph<K>, CraftPlan<K>> region,
+            BooleanSupplier blocked) {
         var pending = new Layer();
         pending.add(target, amount, false);
         boolean priced = preferred != null;
         for (int depth = 0; !pending.empty() && depth < MAX_LAYERS; depth++) {
             if (!priced && (wide || shortLeaf && depth > 2)) {
                 priced = true;
-                if (wide || !shortInProjection(target, amount)) {
+                if ((wide || !shortInProjection(target, amount))
+                        && (preview == null || !blocked.getAsBoolean())) {
                     var plan = new V3LargePrices<>(graph, amount, budget).tryPlan(target, region);
                     if (plan != null || budget.refused) return plan;
                 }
@@ -133,8 +141,10 @@ final class V3LargeFrontier<K> {
             if (!bound || !pending.expandInto(next)) {
                 // A deeper shortage can be caused by an earlier, locally cheap choice.
                 // A failed first assembly offers little evidence to justify a full retry.
-                if (!priced && (wide || depth > 1) && !budget.refused)
+                if (!priced && (wide || depth > 1) && !budget.refused) {
+                    if (preview != null && blocked.getAsBoolean()) return preview;
                     return new V3LargePrices<>(graph, amount, budget).tryPlan(target, region);
+                }
                 return null;
             }
             pending = next;
@@ -142,6 +152,7 @@ final class V3LargeFrontier<K> {
         if (budget.refused || !budget.spend(replayWork)) return null;
         var plan = pending.empty() ? V3TokenLoop.replay(graph, counts, target, amount, loops, shortLeaf) : null;
         if (!priced && (plan == null || !plan.feasible() && !shortInProjection(target, amount))) {
+            if ((plan != null || preview != null) && blocked.getAsBoolean()) return plan;
             var alternative = new V3LargePrices<>(graph, amount, budget).tryPlan(target, region);
             if (alternative != null) return alternative;
         }
@@ -360,6 +371,7 @@ final class V3LargeFrontier<K> {
         private List<Offer<K>> collect(K key, long need, Layer next) {
             var choices = new ArrayList<Offer<K>>();
             Offer<K> best = null;
+            boolean firstLayer = counts.isEmpty() && routes(key).size() <= V3LargePrices.MAX_CHOICES;
             for (var route : routes(key)) {
                 if (!budget.spend()) return null;
                 if (1L + route.inputs().size() + route.byproducts().size() > MAX_COLUMNS_AND_SLOTS
@@ -375,6 +387,7 @@ final class V3LargeFrontier<K> {
                 // assembly is available. Stocked chains can instead benefit from unpacking.
                 boolean unary = route.inputs().size() == 1;
                 if (!stocked && !joint && best != null && best.priority >= ASSEMBLY
+                        && !(firstLayer && unary && best.priority == READY)
                         && (unary || !route.byproducts().isEmpty())) continue;
 
                 double pressure = 0, fraction = 0;
@@ -387,7 +400,10 @@ final class V3LargeFrontier<K> {
                     raw |= leaf;
                     if (unary && (stock.containsKey(input) || material.containsKey(input))) reverse = true;
                     long spare = Math.max(0, available(input) - next.reserved(input));
-                    if (stocked && spare < units && tag(input)) {
+                    // The first conversion may be the only way into a stocked tag.
+                    // No intermediate has been visited yet to set stocked.
+                    if (spare < units && tag(input) && (stocked
+                            || firstLayer && unary && routes(input).size() <= V3LargePrices.MAX_CHOICES)) {
                         spare = Sat.add(spare, tagCapacity(input));
                         if (budget.refused) return null;
                     }

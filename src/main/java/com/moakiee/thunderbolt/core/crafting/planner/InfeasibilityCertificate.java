@@ -192,11 +192,16 @@ final class InfeasibilityCertificate {
         return proveHornSatInfeasible(graph, target, amount, index, distances, MAX_FIXPOINT_PATTERNS);
     }
 
+    /** Only potential weights can benefit from a newly available missing-items witness. */
+    static boolean usesDiagnosis(PrimaryInputIndex<?> index) {
+        return index.patternCount <= MAX_FIXPOINT_PATTERNS;
+    }
+
     /** The caller has already admitted and charged the entire uncut input closure. Use only
      * the linear reachability pass above the size limit for repeated potential relaxations. */
     static <K> boolean proveIndexedShortage(CraftGraph<K> graph, K target, long amount,
             CraftPlan<K> diagnosis, PrimaryInputIndex<K> index) {
-        if (index.patternCount <= MAX_FIXPOINT_PATTERNS)
+        if (usesDiagnosis(index))
             return proveFarkasPotentialInfeasible(graph, target, amount, diagnosis, index, null);
         return proveHornSatInfeasible(graph, target, amount, index, null, index.patternCount);
     }
@@ -289,10 +294,26 @@ final class InfeasibilityCertificate {
             CraftPlan<K> diagnosis,
             PrimaryInputIndex<K> index,
             Map<K, Integer> distances) {
+        return proveFarkasPotentialInfeasible(graph, target, amount, diagnosis, index, distances,
+                MAX_FIXPOINT_PATTERNS);
+    }
+
+    /** V3 can spend a full-closure pass after primary pricing fails.
+     * Bound the optional potential search independently of the host's admission setting. */
+    static <K> boolean proveWideShortage(CraftGraph<K> graph, K target, long amount,
+            CraftPlan<K> diagnosis, PrimaryInputIndex<K> index) {
+        if (index.patternCount > 2 * MAX_FIXPOINT_PATTERNS)
+            return proveHornSatInfeasible(graph, target, amount, index, null, index.patternCount);
+        return proveFarkasPotentialInfeasible(graph, target, amount, diagnosis, index, null,
+                2 * MAX_FIXPOINT_PATTERNS);
+    }
+
+    private static <K> boolean proveFarkasPotentialInfeasible(CraftGraph<K> graph, K target, long amount,
+            CraftPlan<K> diagnosis, PrimaryInputIndex<K> index, Map<K, Integer> distances, int patternLimit) {
         if (amount <= 0L || amount >= Sat.SAT || graph.hasHostFeedbackSeeds()) return false;
         if (graph.stock(target) >= amount) return false;
 
-        UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances, 1, MAX_FIXPOINT_PATTERNS);
+        UncutClosure<K> closure = UncutClosure.build(graph, target, index, distances, 1, patternLimit);
         if (closure == null) return false;
 
         int n = closure.n;

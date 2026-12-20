@@ -68,6 +68,37 @@ class V3ProducibilityOrientationSearchTest {
     }
 
     @Test
+    void repeatedSlotsAndBothSeedModesMatchTheGenericDependencyOrder() {
+        var random = new java.util.Random(20261219);
+        for (int trial = 0; trial < 256; trial++) {
+            var b = CraftGraph.<Integer>builder();
+            for (int key = 0; key < 14; key++) {
+                if (random.nextBoolean()) b.stock(key, 1);
+                for (int remaining = random.nextInt(4); remaining > 0; remaining--) {
+                    var inputs = new ArrayList<CraftInput<Integer>>();
+                    for (int n = random.nextInt(6); n > 0; n--) {
+                        int id = random.nextInt(16);
+                        inputs.add(CraftInput.of(id, 1));
+                        if (random.nextBoolean()) inputs.add(CraftInput.of(id, 2));
+                    }
+                    b.pattern(key, 1, inputs);
+                }
+            }
+            var graph = b.build();
+            var index = PrimaryInputIndex.build(graph, 0);
+            var structure = ProducibleRouteOrder.buildStructuralIndex(index);
+            var dependencies = new ProducibleRouteOrder.PrimaryDependencies<>(index);
+            for (boolean seeded : new boolean[] {false, true, false}) {
+                var expected = ProducibleRouteOrder.rankIndexed(graph, structure, index.distancesMap(),
+                        seeded, (pattern, slot) -> true);
+                var actual = dependencies.rank(graph, seeded);
+                assertEquals(expected.rankedCount(), actual.rankedCount());
+                org.junit.jupiter.api.Assertions.assertArrayEquals(expected.ordinals(), actual.ordinals());
+            }
+        }
+    }
+
+    @Test
     void v2FoundAwnastCycleIsSolvedByTheIndependentV3ModuleWithoutByproducts() {
         var graph = v2FoundGraph();
         assertFalse(graph.hasByproducts());
@@ -184,6 +215,27 @@ class V3ProducibilityOrientationSearchTest {
         assertNull(result.plan());
         assertEquals(0, result.orientations());
         assertEquals(0, budget.used);
+    }
+
+    @Test
+    void retriesWithStockSeededReadinessWhenAStockedCycleMemberStartsTheRing() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("A", 1, List.of(in("B", 1)))
+                .pattern("B", 1, List.of(in("A", 1)))
+                .pattern("target", 1, List.of(in("B", 1)))
+                .stock("A", 1)
+                .build();
+        var index = PrimaryInputIndex.build(graph, "target");
+
+        var result = V3ProducibilityOrientationSearch.search(graph, "target", 1, index,
+                new CraftPlannerV3.Budget(65_536));
+
+        assertNotNull(result.plan(), result::toString);
+        assertEquals(2, result.orientations(), result::toString);
+        assertTrue(result.plan().feasible(), result::toString);
+        var replayed = CraftPlannerV3.replay(graph, result.plan().firings(), "target", 1);
+        assertNotNull(replayed, result::toString);
+        assertTrue(replayed.feasible(), result::toString);
     }
 
     @Test
