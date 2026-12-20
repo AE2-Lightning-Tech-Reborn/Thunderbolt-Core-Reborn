@@ -186,4 +186,22 @@ class V3SupplyProjectionTest {
                 .build();
         assertNull(project(graph, 1));
     }
+
+    @Test
+    void unreachableFrontierIndexShortCircuitsSubsequentProbes() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1)))
+                .pattern("A", 1, List.of(of("B", 1)))
+                .pattern("B", 1, List.of(of("A", 1)))
+                .build();
+        var budget = new CraftPlannerV3.Budget(10_000);
+        var index = new V3SupplyProjection.Index<String>(budget);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 8, index));
+        assertFalse(budget.refused);
+        int remainingAfterFirst = budget.remaining();
+        assertTrue(remainingAfterFirst < 10_000);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 4, index));
+        assertNull(V3SupplyProjection.frontier(graph, "X", 1, index));
+        assertEquals(remainingAfterFirst, budget.remaining());
+    }
 }

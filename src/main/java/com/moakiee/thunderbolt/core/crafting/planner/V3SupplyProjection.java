@@ -103,16 +103,19 @@ final class V3SupplyProjection<K> {
         var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER);
         if (!index.prepared) {
             if (!projection.collect()) return null;
-            if (!projection.rank()) return null;
+            boolean ranked = projection.rank();
+            if (index.budget.refused) return null;
+            index.prepared = true;
+            if (!ranked) return null;
             var snapshot = new LinkedHashMap<K, V3SupplyPool<K>>();
             for (var entry : projection.pools.entrySet())
                 snapshot.put(entry.getKey(), entry.getValue().copy());
             index.pools = snapshot;
-            index.prepared = true;
+        } else {
+            if (!index.depth.containsKey(target)) return null;
+            for (var entry : index.pools.entrySet())
+                projection.pools.put(entry.getKey(), entry.getValue().copy());
         }
-        if (index.budget.refused || !index.depth.containsKey(target)) return null;
-        for (var entry : index.pools.entrySet())
-            projection.pools.put(entry.getKey(), entry.getValue().copy());
         return projection.solve();
     }
 
