@@ -58,10 +58,20 @@ final class V3CostSearch<K> {
     void run(CraftPlan<K> incumbent, CraftPlan<K> seed, CraftPlan<K> priced, CraftPlan<K> original,
             Path path, boolean fixed, boolean hasPreview) {
         best = incumbent;
+        // A warehouse order skipped ranking. Try both narrow substitutions and
+        // different cuts against its own withdrawals, on the same shared counter.
+        if (fixed && wide && priced != null && priced == seed
+                && stockedIntermediates(graph, priced) >= REGION_ALTERNATIVES) {
+            improve(priced, true, REGION_ALTERNATIVES);
+            if (canContinue()) improve(priced, false, REGION_ALTERNATIVES);
+            return;
+        }
         if (work > V3MaterialSearch.MAX_GRAPH_WORK
                 && tryOtherOrders(seed, priced, path, fixed, hasPreview)) return;
         boolean tight = shared.remaining < 3L * work;
         if (!fixed && wide && !tight && priced != null && prioritizeDetours(seed, priced)) {
+            if (priced.firings().size() > seed.firings().size() && preferBufferedPrice(graph, seed, priced))
+                improve(priced, true, 2);
             improve(priced, false, REGION_ALTERNATIVES);
             if (canContinue()) improve(seed, false, REGION_ALTERNATIVES);
         } else if (!fixed && wide && prioritizePrice(seed, priced, tight)) {
@@ -75,16 +85,12 @@ final class V3CostSearch<K> {
     private boolean tryOtherOrders(CraftPlan<K> seed, CraftPlan<K> priced, Path path, boolean fixed,
             boolean hasPreview) {
         int size = seed.firings().size();
-        if (priced != null && priced != seed) {
-            if (!wide && !fixed && priced.firings().size() < size && cheaper(priced, seed)
-                    && priced.usedStock().size() == seed.usedStock().size())
-                improve(priced, true, REGION_ALTERNATIVES);
-            if (wide && priced.firings().size() > MAX_PROBES && shared.remaining > work) {
-                var alternative = allocation(DEFAULT);
-                if (alternative != null && alternative.feasible() && alternative.firings().size() < size) {
-                    accept(Path.FIXED, alternative);
-                    improve(alternative, true, REGION_ALTERNATIVES);
-                }
+        if (wide && priced != null && priced != seed && priced.firings().size() > MAX_PROBES
+                && shared.remaining > work) {
+            var alternative = allocation(DEFAULT);
+            if (alternative != null && alternative.feasible() && alternative.firings().size() < size) {
+                accept(Path.FIXED, alternative);
+                improve(alternative, true, REGION_ALTERNATIVES);
             }
         }
         if (fixed || !graph.hasByproducts()) return false;
@@ -192,6 +198,12 @@ final class V3CostSearch<K> {
     private void improveOriginal(CraftPlan<K> seed, CraftPlan<K> priced, CraftPlan<K> original,
             boolean tight, boolean fixed) {
         boolean compare = !fixed && priced != null && priced != seed;
+        // Schedule a full-width fixed pass at most once for a given price.
+        boolean triedPrice = compare && work > V3MaterialSearch.MAX_GRAPH_WORK
+                && (preferBufferedPrice(graph, seed, priced) || !wide && cheaper(priced, seed)
+                        && priced.firings().size() < seed.firings().size()
+                        && priced.usedStock().size() == seed.usedStock().size());
+        if (triedPrice) improve(priced, true, REGION_ALTERNATIVES);
         if (compare && tight && priced.firings().size() > seed.firings().size()) improve(priced, true, 2);
         improve(seed, fixed, REGION_ALTERNATIVES);
         // On a joint order, changing the number of retained producers can change
@@ -199,13 +211,42 @@ final class V3CostSearch<K> {
         if (fixed && attempts.contains(Path.JOINT_OUTPUT) && attempts.contains(Path.FIXED)
                 && improvements > 0 && shared.remaining >= work && (priced == null || cheaper(best, priced)))
             improve(seed, true, REGION_ALTERNATIVES / (attempts.contains(Path.RANKED) ? 2 : 4));
-        if (compare && canContinue() && priced.firings().size() > 1
+        if (compare && !triedPrice && canContinue() && priced.firings().size() > 1
                 && priced.firings().size() >= seed.firings().size() && cheaper(priced, best))
             improve(priced, true, REGION_ALTERNATIVES);
         var alternate = seed == priced ? original : priced;
         if (alternate != null && alternate != seed && canContinue() && alternate.firings().size() > 1
                 && !sameFirings(seed, alternate))
             improve(alternate, false, REGION_ALTERNATIVES);
+    }
+
+    // This only decides which witness to improve first. A short price by itself
+    // says nothing about how cheaply an alternative can use the remaining stock.
+    static <K> boolean startWithPrice(CraftGraph<K> graph, CraftPlan<K> priced, int work) {
+        int size = priced.firings().size();
+        if (size > FeasibleConsumptionOptimizer.MAX_DETOUR_PROBES) return false;
+        if (priced.executionCount().compareTo(BigInteger.TWO) <= 0) return true;
+        if (work <= V3Replenishment.MAX_WORK) return false;
+        int stocked = stockedIntermediates(graph, priced);
+        return stocked >= REGION_ALTERNATIVES && 2L * stocked >= size;
+    }
+
+    // A buffer can be drawn or rebuilt. A cheaper price with several such choices
+    // deserves a pass when it opens more substitutions or cuts the cost by more than half.
+    static <K> boolean preferBufferedPrice(CraftGraph<K> graph, CraftPlan<K> seed, CraftPlan<K> priced) {
+        if (priced.firings().size() > MAX_PROBES || !cheaper(priced, seed)) return false;
+        int stocked = stockedIntermediates(graph, priced);
+        return stocked >= 2 && (seed.executionCount().compareTo(priced.executionCount().shiftLeft(1)) > 0
+                || stocked >= stockedIntermediates(graph, seed) + 2);
+    }
+
+    private static <K> int stockedIntermediates(CraftGraph<K> graph, CraftPlan<K> plan) {
+        int count = 0;
+        for (K key : plan.usedStock().keySet()) {
+            PlanningCancellation.check();
+            if (!graph.patternsFor(key).isEmpty()) count++;
+        }
+        return count;
     }
 
     private boolean canContinue() {

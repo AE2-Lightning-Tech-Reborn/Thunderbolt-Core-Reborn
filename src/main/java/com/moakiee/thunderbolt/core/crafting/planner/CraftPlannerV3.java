@@ -352,16 +352,18 @@ final class CraftPlannerV3 {
                     if (best != null) return finish();
                 }
             }
-            if (ordinary && status != Status.PROVEN_INFEASIBLE && graph.hasByproducts()
-                    && (session.requested == 0 || session.requested == amount)
-                    && work > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK && shared.remaining >= 4L * work) {
+            if (ordinary && status != Status.PROVEN_INFEASIBLE && canPriceWideClosure()
+                    && (session.requested == 0 || session.requested == amount)) {
                 if (session.requested != amount || !tryJointMaximum()) priceWideClosure();
             }
-            // A short verified policy fits one withdrawal pass. Start that pass on its own
-            // stock instead of spending the reserve on an unrelated full-graph orientation.
+            // A short primary policy can still miss a cheaper route through a cycle.
+            // Retain the ranked alternative unless there is little to gain or the
+            // priced plan already exposes a wide choice of stocked intermediates.
             boolean usePrice = best == null && priced != null && !partialAssemblyStock();
-            if (usePrice && priced.firings().size() <= FeasibleConsumptionOptimizer.MAX_PROBES)
+            if (usePrice && V3CostSearch.startWithPrice(graph, priced, work)) {
                 accept(Path.PRICED, priced);
+                preferFixedRegions = true;
+            }
             if (ordinary && status != Status.PROVEN_INFEASIBLE) tryRankedOrientation();
             if (usePrice && best == null) accept(Path.PRICED, priced);
             // A wide joint graph can spend the whole request budget pricing an
@@ -476,8 +478,9 @@ final class CraftPlannerV3 {
             // replenish every consumed unit. Use only the full, uncut inventory here.
             if (amount <= 1) return false;
             if (!compact) {
-                return work <= MAX_DUAL_ALLOCATION_WORK && shared.remaining >= 2L * work
-                        && V3SupplyPotential.provesShortage(graph, target, amount, new Budget(shared, 2_048));
+                // The primary price may supply a witness without using any of the
+                // reserve for a negative proof. Check the potential if pricing fails.
+                return !canPriceWideClosure() && proveWideSupplyGap();
             }
             if (graph.hasByproducts() || shared.remaining < 8 * work) return false;
             var index = cache.ensurePrimaryInputIndex();
@@ -547,20 +550,19 @@ final class CraftPlannerV3 {
             boolean trim = large && graph.hasByproducts();
             var frontier = large ? largeCandidate(this::frontierCandidate) : null;
             var reduced = trim ? largeCandidate(this::trimPaidBatches) : null;
-            if (priced != null) {
-                boolean compactPrice = priced.firings().size() <= FeasibleConsumptionOptimizer.MAX_PROBES;
-                // A compact regional price can replace the fixed seed. For a long
-                // orientation keep its distinct withdrawals as a second starting point.
-                boolean switchSeed = preferFixedRegions ? compactPrice
-                        : best.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES;
-                if (switchSeed && priced != best
-                        && priced.executionCount().compareTo(best.executionCount()) < 0) {
-                    accept(Path.PRICED, priced);
-                    if (preferFixedRegions) seed = best;
-                    else preferFixedRegions = best == priced;
-                }
-                if (best == priced && compactPrice) preferFixedRegions = true;
+            // If even one probe per active pattern would exceed a pass, improve the
+            // cheaper policy in small regions. Shorter plans retain their distinct
+            // orientation, which can uncover a better combination than the price alone.
+            if (priced != null && priced != best && !preferFixedRegions
+                    && best.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES
+                    && priced.executionCount().compareTo(best.executionCount()) < 0) {
+                accept(Path.PRICED, priced);
+                preferFixedRegions = best == priced;
             }
+            // For short priced plans, first try substitutions with limited fan-out.
+            if (priced != null && best == priced
+                    && priced.firings().size() <= FeasibleConsumptionOptimizer.REGION_ALTERNATIVES)
+                preferFixedRegions = true;
             if (shared.remaining > 0 && shouldImprove()) improve(seed);
             accept(Path.PRICED, priced);
             if (alternative != null) accept(alternative.path(), alternative.plan());
@@ -1464,6 +1466,17 @@ final class CraftPlannerV3 {
             return true;
         }
 
+        private boolean canPriceWideClosure() {
+            return graph.hasByproducts() && work > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK
+                    && shared.remaining >= 4L * work;
+        }
+
+        private boolean proveWideSupplyGap() {
+            return session.requested == 0 && amount > 1 && graph.hasTagConversions()
+                    && work <= MAX_DUAL_ALLOCATION_WORK && shared.remaining >= 2L * work
+                    && V3SupplyPotential.provesShortage(graph, target, amount, new Budget(shared, 2_048));
+        }
+
         // A rejected price can supply a small union of alternatives. Keep it alongside
         // the fixed allocation and the joint search on the original graph.
         private void priceWideClosure() {
@@ -1472,9 +1485,10 @@ final class CraftPlannerV3 {
             if (priced != null) return;
             // An unavailable price is only a scheduling hint. Confirm a shortage against
             // the uncut graph. The default allocator still builds a usable missing-items plan.
-            checkedReachability = shared.remaining >= 3L * work && shared.tryConsume(work);
-            if (checkedReachability && InfeasibilityCertificate.proveWideShortage(
-                            graph, target, amount, null, cache.ensurePrimaryInputIndex())) {
+            boolean shortage = proveWideSupplyGap();
+            checkedReachability = !shortage && shared.remaining >= 3L * work && shared.tryConsume(work);
+            if (shortage || checkedReachability && InfeasibilityCertificate.proveWideShortage(
+                    graph, target, amount, null, cache.ensurePrimaryInputIndex())) {
                 path = Path.CAPACITY;
                 attempts.add(path);
                 status = Status.PROVEN_INFEASIBLE;
