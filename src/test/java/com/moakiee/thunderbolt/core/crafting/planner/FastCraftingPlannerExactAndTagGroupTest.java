@@ -1,32 +1,26 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import static com.moakiee.thunderbolt.core.crafting.planner.FastPlannerFixtures.FakeInput;
+import static com.moakiee.thunderbolt.core.crafting.planner.FastPlannerFixtures.FakePattern;
+import static com.moakiee.thunderbolt.core.crafting.planner.FastPlannerFixtures.TestKey;
+import static com.moakiee.thunderbolt.core.crafting.planner.FastPlannerFixtures.network;
+import static com.moakiee.thunderbolt.core.crafting.planner.FastPlannerFixtures.service;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Proxy;
 import java.math.BigInteger;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 
-import net.minecraft.core.BlockPos;
-import net.minecraft.nbt.CompoundTag;
-import net.minecraft.network.FriendlyByteBuf;
-import net.minecraft.network.chat.Component;
-import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 
 import appeng.api.config.Actionable;
 import appeng.api.crafting.IPatternDetails;
-import appeng.api.networking.crafting.ICraftingService;
-import appeng.api.stacks.AEItemKey;
 import appeng.api.stacks.AEKey;
-import appeng.api.stacks.AEKeyType;
 import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
 import appeng.crafting.execution.CraftingCpuHelper;
@@ -34,17 +28,13 @@ import appeng.crafting.inv.ChildCraftingSimulationState;
 import appeng.crafting.inv.ListCraftingInventory;
 
 import com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports;
-import com.moakiee.thunderbolt.core.crafting.support.CraftingProviderRevision;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class FastCraftingPlannerExactAndTagGroupTest {
-    @org.junit.jupiter.api.BeforeAll
-    static void bootstrapMinecraft() {
-        com.moakiee.thunderbolt.test.MinecraftTestBootstrap.ensureInitialized();
-    }
 
     @Test
     void saturatedAmountShortCircuitsDirectlyToExactPreviewForBothSimulateModes() {
@@ -242,8 +232,8 @@ class FastCraftingPlannerExactAndTagGroupTest {
     }
 
     @ParameterizedTest
-    @ValueSource(longs = {1, 3})
-    void commonRemainderMixSharesStockWithExactInputAndReturnsOncePerTemplate(long bundle) {
+    @CsvSource({"1,false", "3,false", "1,true", "3,true"})
+    void commonRemainderMixSharesStockWithExactInputAndReturnsOncePerTemplate(long bundle, boolean v3) {
         AEKey red = new TestKey("red-filled");
         AEKey blue = new TestKey("blue-filled");
         AEKey empty = new TestKey("empty");
@@ -272,7 +262,8 @@ class FastCraftingPlannerExactAndTagGroupTest {
                     new FakeInput(1, new GenericStack(empty, containers.get(empty) + extra))});
             var service = service(Map.of(target, List.of(pack), mixture, List.of(mix)), Set.of());
             var attempt = FastCraftingPlanner.tryAttempt(service, new ChildCraftingSimulationState(inventory),
-                    null, target, 1, extra > 0);
+                    null, target, 1, extra > 0, null, v3
+                            ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2());
             assertTrue(attempt.handled());
             var plan = attempt.plan();
             assertNotNull(plan);
@@ -411,70 +402,30 @@ class FastCraftingPlannerExactAndTagGroupTest {
         }
     }
 
-    private static ICraftingService service(Map<AEKey, List<IPatternDetails>> patterns, Set<AEKey> emittable) {
-        var map = new HashMap<>(patterns);
-        return (ICraftingService) Proxy.newProxyInstance(
-                FastCraftingPlannerExactAndTagGroupTest.class.getClassLoader(),
-                new Class<?>[] {ICraftingService.class, CraftingProviderRevision.class},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "thunderbolt$getCraftingProviderRevision" -> 1L;
-                    case "getCraftingFor" -> map.getOrDefault(args[0], List.of());
-                    case "getCraftables" -> map.keySet();
-                    case "canEmitFor" -> emittable.contains(args[0]);
-                    case "getFuzzyCraftable" -> null;
-                    default -> throw new UnsupportedOperationException(method.getName());
-                });
-    }
-
-    private record FakePattern(AEKey output, IInput[] inputs) implements IPatternDetails {
-        @Override public AEItemKey getDefinition() { return null; }
-        @Override public IInput[] getInputs() { return inputs; }
-        @Override public GenericStack[] getOutputs() { return new GenericStack[] {new GenericStack(output, 1)}; }
-    }
-
-    private record FakeInput(AEKey remainder, long multiplier, GenericStack... possible) implements IPatternDetails.IInput {
-        FakeInput(long multiplier, GenericStack... possible) { this(null, multiplier, possible); }
-        @Override public GenericStack[] getPossibleInputs() { return possible; }
-        @Override public long getMultiplier() { return multiplier; }
-        @Override public boolean isValid(AEKey key, Level level) {
-            for (GenericStack stack : possible) {
-                if (stack.what().equals(key)) return true;
+    @Test
+    void v3KeepsTheOrdinarySessionUsableAfterExactDisplay() {
+        AEKey raw = new TestKey("raw"), target = new TestKey("target");
+        var recipe = new FakePattern(target, new IPatternDetails.IInput[] {
+                new FakeInput(1, new GenericStack(raw, 5))});
+        var service = service(Map.of(target, List.of(recipe)), Set.of());
+        var network = network(raw, 35);
+        var session = FastCraftingPlanner.CalculationSession.v3();
+        for (long amount : new long[]{8, 7, Sat.SAT / 3, Sat.SAT, Long.MAX_VALUE, 2, 8, 7}) {
+            var attempt = FastCraftingPlanner.tryAttempt(service, network, null, target, amount, false, null, session);
+            assertTrue(attempt.handled());
+            if (amount <= 7) {
+                assertFalse(attempt.plan().simulation());
+                assertEquals(5 * amount, attempt.plan().usedItems().get(raw));
+                assertEquals(Map.of(recipe, amount), attempt.plan().patternTimes());
+            } else if (amount == 8) {
+                assertNull(attempt.plan());
+                assertEquals(5, attempt.simulationFallback().missingItems().get(raw));
+            } else {
+                assertTrue(attempt.plan().simulation());
+                assertTrue(attempt.plan().patternTimes().isEmpty());
+                assertEquals(BigInteger.valueOf(amount).multiply(BigInteger.valueOf(5)).subtract(BigInteger.valueOf(35)),
+                        ExactPlanReports.get(attempt.plan()).entries().get(raw).missing());
             }
-            return false;
         }
-        @Override public AEKey getRemainingKey(AEKey template) { return remainder; }
-    }
-
-    private static final class TestKey extends AEKey {
-        private static final TestKeyType TYPE = new TestKeyType();
-        private final String id;
-
-        private TestKey(String id) { this.id = id; }
-
-        @Override public AEKeyType getType() { return TYPE; }
-        @Override public AEKey dropSecondary() { return this; }
-        @Override public CompoundTag toTag() {
-            var tag = new CompoundTag();
-            tag.putString("id", id);
-            return tag;
-        }
-        @Override public Object getPrimaryKey() { return id; }
-        @Override public ResourceLocation getId() {
-            return new ResourceLocation("thunderbolt_test", id);
-        }
-        @Override public void writeToPacket(FriendlyByteBuf data) {}
-        @Override protected Component computeDisplayName() { return Component.literal(id); }
-        @Override public void addDrops(long amount, List<ItemStack> drops, Level level, BlockPos pos) {}
-        @Override public boolean equals(Object obj) { return obj instanceof TestKey other && id.equals(other.id); }
-        @Override public int hashCode() { return Objects.hash(id); }
-    }
-
-    private static final class TestKeyType extends AEKeyType {
-        private TestKeyType() {
-            super(new ResourceLocation("thunderbolt_test", "exact_tag_key"),
-                    TestKey.class, Component.literal("exact tag key"));
-        }
-        @Override public AEKey loadKeyFromTag(CompoundTag tag) { return null; }
-        @Override public AEKey readFromPacket(FriendlyByteBuf input) { return null; }
     }
 }

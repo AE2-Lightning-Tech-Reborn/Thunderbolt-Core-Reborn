@@ -26,20 +26,11 @@ import java.util.function.Function;
 import java.util.function.IntPredicate;
 
 /**
- * Optional anytime improvement of an already certified plan; probes never replace its witness.
- * Fewer executions come first, using any ordinary stock in the inventory snapshot. At equal
- * executions, stock and net resource loss must improve without increasing any material's draw.
+ * Optional improvement of a certified plan. Prefer fewer executions using ordinary snapshot
+ * stock; at equal executions, reduce stock/loss without increasing any material's draw.
  *
- * <p>Candidates are pruned before the planner runs. A forward fixpoint from the available stock
- * keeps only patterns that can ever fire, and a dual-feasible cost potential over them bounds the
- * executions (and stock units) of every plan inside the probed pattern set. A probe whose bound
- * cannot beat the incumbent by 1% executions, or by stock at equal executions, never enters the
- * planner, and once the whole reachable graph is bounded that way the search stops.
- *
- * <p>The first proposal is the cheapest route per item over the whole reachable graph, with scarce
- * stock priced up until its fixed replay fits the inventory snapshot. Subsequent local probes use
- * the incumbent's draws: adding unrelated stocked routes to every withdrawal dilutes the bounded
- * search and can hide the improvements it already finds within the incumbent's materials.
+ * <p>Fireability and dual cost bounds prune probes. The first policy uses the reachable graph;
+ * local withdrawals stay inside incumbent materials. Every replacement requires certification.
  */
 final class FeasibleConsumptionOptimizer {
     static final int MAX_PROBES = 32;
@@ -49,12 +40,12 @@ final class FeasibleConsumptionOptimizer {
     static final int MAX_V3_PROBES = MAX_PROBES + MAX_DETOUR_PROBES;
     private static final int MAX_DETOUR_SEEDS = 4;
     private static final int MAX_DETOUR_EXECUTION_MULTIPLIER = 2;
-    static final long MAX_NANOS = 2_800_000_000L;
+    // Retain the Forge JVM override; use the upstream allowance by default.
+    static final long MAX_NANOS = Math.max(1_000_000L,
+            Long.getLong("thunderbolt.maxConsumptionOptimizationNanos", 2_800_000_000L));
     static final long EXPORT_RESERVE_NANOS = 50_000_000L;
     /**
-     * Stop once probes have spent this long without cutting executions by at least 1%; 0 disables.
-     * Measured in time, not probes: a probe is a whole planning run, milliseconds on a small graph
-     * and over a second on a large pack, and the player waits for every one of them.
+     * Elapsed time without at least 1% fewer executions; 0 disables the stall cutoff.
      */
     static final long STALL_NANOS = Math.max(0L, Long.getLong("thunderbolt.feasibleOptimizationStallMs", 500L))
             * 1_000_000L;
@@ -92,10 +83,16 @@ final class FeasibleConsumptionOptimizer {
 
     /** Ordinary candidates are optional; all quantity probes of a calculation share these limits. */
     static final long PRIMARY_MAX_NANOS = 150_000_000L;
+    private static final long LARGE_PRIMARY_MAX_NANOS = 500_000_000L;
     static final int PRIMARY_MAX_WORK = 1_048_576;
     private static final int PRIMARY_MAX_SCAN_ROWS = 4_194_304;
     static final int PRIMARY_MIN_GRAPH_WORK = 4_096;
     static final int PRIMARY_MAX_REGION_WORK = 32_768;
+
+    static long primaryNanos(int reachableWork) {
+        return Math.min(LARGE_PRIMARY_MAX_NANOS,
+                Math.max(PRIMARY_MAX_NANOS, reachableWork * 1_500L));
+    }
 
     record PrimaryResult<K>(CraftPlan<K> plan, CraftGraph<K> graph,
             int keys, int patterns, int inputs, int choices, boolean directStock) {
@@ -114,7 +111,7 @@ final class FeasibleConsumptionOptimizer {
             IndexCache<K> cache, IntPredicate spendWork) {
         if (amount <= 0 || amount >= Sat.SAT) return null;
         var empty = new CraftPlan<K>(true, true, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, false);
-        var state = new Search<K>(graph, target, amount, empty, 0, ignored -> null, cache, spendWork);
+        var state = new Search<K>(graph, target, amount, empty, 0, ignored -> null, cache, spendWork, null);
         state.primaryWork = true;
         CraftPlan<K> best = null;
         boolean directStock = false;
@@ -212,7 +209,11 @@ final class FeasibleConsumptionOptimizer {
     static <K> Result<K> optimize(CraftGraph<K> graph, K target, long amount, CraftPlan<K> initial,
             int probeLimit, Function<CraftGraph<K>, CraftPlan<K>> oracle, IndexCache<K> cache,
             IntPredicate spendWork) {
-        return optimize(graph, target, amount, initial, probeLimit, oracle, cache, spendWork, REGION_ALTERNATIVES);
+        try (var budget = new FeasibleOptimizationBudget(MAX_NANOS)) {
+            return optimize(graph, target, amount, initial, probeLimit, oracle, cache, spendWork, budget);
+        } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
+            return new Result<>(initial, 0, 0, 0);
+        }
     }
 
     /** Limit the alternatives retained per material for this pass only. */
@@ -235,11 +236,29 @@ final class FeasibleConsumptionOptimizer {
             IntPredicate spendWork, int alternatives, boolean detours, PropagationCache reuse) {
         if (alternatives < 1 || alternatives > REGION_ALTERNATIVES)
             throw new IllegalArgumentException("invalid local alternative count");
-        var state = new Search<>(graph, target, amount, initial, probeLimit, oracle, cache, spendWork);
-        state.regionAlternatives = alternatives;
-        if (detours) state.enableDetours();
-        if (reuse != null && graph.hasByproducts() && !cache.primaryOnly) state.reuse = reuse;
-        return optimizeInternal(state, detours);
+        try (var budget = new FeasibleOptimizationBudget(MAX_NANOS)) {
+            var state = new Search<>(graph, target, amount, initial, probeLimit, oracle, cache, spendWork, budget);
+            state.regionAlternatives = alternatives;
+            if (detours) state.enableDetours();
+            if (reuse != null && graph.hasByproducts() && !cache.primaryOnly) state.reuse = reuse;
+            return optimizeInternal(state, detours);
+        } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
+            return new Result<>(initial, 0, 0, 0);
+        }
+    }
+
+    static <K> Result<K> optimize(CraftGraph<K> graph, K target, long amount, CraftPlan<K> initial,
+            int probeLimit, Function<CraftGraph<K>, CraftPlan<K>> oracle, IndexCache<K> cache,
+            IntPredicate spendWork, FeasibleOptimizationBudget budget) {
+        return optimize(graph, target, amount, initial, probeLimit, oracle, cache, spendWork, budget, false);
+    }
+
+    static <K> Result<K> optimize(CraftGraph<K> graph, K target, long amount, CraftPlan<K> initial,
+            int probeLimit, Function<CraftGraph<K>, CraftPlan<K>> oracle, IndexCache<K> cache,
+            IntPredicate spendWork, FeasibleOptimizationBudget budget, boolean batchFirst) {
+        var state = new Search<>(graph, target, amount, initial, probeLimit, oracle, cache, spendWork, budget);
+        state.batchFirst = batchFirst;
+        return optimizeInternal(state, false);
     }
 
     private static <K> Result<K> optimizeInternal(Search<K> state, boolean exploreDetours) {
@@ -330,6 +349,12 @@ final class FeasibleConsumptionOptimizer {
     static <K> boolean targetOnlyBound(CraftGraph<K> graph, K target, long amount, CraftPlan<K> best) {
         if (graph.hasByproducts() || graph.hasTagConversions()
                 || graph.stock(target) != 0 || best.firings().isEmpty()) return false;
+        // An upstream firing already disproves this target-only certificate. Check the small
+        // incumbent before scanning a potentially wide target portfolio under the stall cutoff.
+        for (var pattern : best.firings().keySet()) {
+            PlanningCancellation.check();
+            if (!pattern.output().equals(target)) return false;
+        }
         BigInteger largestOutput = BigInteger.ZERO;
         BigInteger smallestDraw = null;
         for (var pattern : graph.patternsFor(target)) {
@@ -374,9 +399,10 @@ final class FeasibleConsumptionOptimizer {
         private int mixedProbes;
         private int improvements;
         private int pruned;
-        private long lastGain;
+        private final FeasibleOptimizationBudget budget;
         private boolean exhausted;
         private boolean targetOptimal;
+        private boolean batchFirst;
 
         private ConsumptionIndex<K> index;
         private long[] limits;
@@ -501,7 +527,8 @@ final class FeasibleConsumptionOptimizer {
         private final List<String> traceProbes = TRACE ? new ArrayList<>() : null;
 
         Search(CraftGraph<K> graph, K target, long amount, CraftPlan<K> initial, int limit,
-                Function<CraftGraph<K>, CraftPlan<K>> oracle, IndexCache<K> cache, IntPredicate spendWork) {
+                Function<CraftGraph<K>, CraftPlan<K>> oracle, IndexCache<K> cache, IntPredicate spendWork,
+                FeasibleOptimizationBudget budget) {
             this.graph = graph;
             this.target = target;
             this.amount = amount;
@@ -510,6 +537,7 @@ final class FeasibleConsumptionOptimizer {
             this.oracle = oracle;
             this.cache = cache;
             this.spendWork = spendWork;
+            this.budget = budget;
         }
 
         private void enableDetours() {
@@ -540,7 +568,7 @@ final class FeasibleConsumptionOptimizer {
                 if (TRACE) traceProbes.add("detour-seed/" + detourRetainedPatterns(seed) + "/"
                         + detourNovelty(seed) + "/" + candidateSummary(seed));
                 detourRuns++;
-                var search = new Search<>(graph, target, amount, seed, allowance, oracle, cache, spendWork);
+                var search = new Search<>(graph, target, amount, seed, allowance, oracle, cache, spendWork, budget);
                 search.enableDetours();
                 search.reuse = reuse;
                 var branch = optimizeInternal(search, false);
@@ -602,6 +630,10 @@ final class FeasibleConsumptionOptimizer {
 
         /** Finish small ordinary DAGs with integer batch mixes under the same budgets. */
         private void mixSmallBatches() {
+            mixSmallBatches(false);
+        }
+
+        private void mixSmallBatches(boolean executionsOnly) {
             if (targetOptimal || index == null || !index.choices || index.patterns.size() > MAX_MIXED_PATTERNS
                     || exhausted || probes >= limit)
                 return;
@@ -613,6 +645,14 @@ final class FeasibleConsumptionOptimizer {
                 PlanningCancellation.check();
                 var ordinary = OrdinaryBatchOptimizer.startSearch(graph, target, amount, best, charge, reserve);
                 var candidate = ordinary.tryWhole(index.keys);
+                // Reserve the early slice for the cheap whole-output proof. Upstream expansion
+                // retains its established position after policies/withdrawals, where its larger
+                // work allowance cannot starve a better full-inventory route proposal.
+                if (executionsOnly) {
+                    if (candidate == null || executionCount(candidate) >= executionCount(best)
+                            || !accept(candidate)) break;
+                    continue;
+                }
                 UpstreamBatchOptimizer.Search<K> upstream = null;
                 if (candidate == null && !exhausted && probes < limit) {
                     upstream = UpstreamBatchOptimizer.startSearch(graph, target, amount, best, index.keys,
@@ -625,16 +665,13 @@ final class FeasibleConsumptionOptimizer {
                 // Keep the same upstream allowance after the earlier local neighborhoods finish.
                 if (candidate == null && upstream != null && !exhausted && probes < limit)
                     candidate = upstream.tryAdditional();
-                if (candidate == null || !improves(best, candidate)) break;
-                best = candidate;
-                improvements++;
+                // Early batch proofs must not tighten the incumbent stock domain before route
+                // search. Equal-execution exchanges and final normalization remain deferred.
+                if (!accept(candidate)) break;
             }
-            if (!exhausted && probes < limit) {
+            if (!executionsOnly && !exhausted && probes < limit) {
                 var normalized = OrdinaryBatchOptimizer.normalizeStock(graph, target, amount, best, charge, reserve);
-                if (normalized != null && improves(best, normalized)) {
-                    best = normalized;
-                    improvements++;
-                }
+                accept(normalized);
             }
         }
 
@@ -644,10 +681,7 @@ final class FeasibleConsumptionOptimizer {
                     || exhausted || probes >= limit) return;
             var candidate = TerminalBatchOptimizer.tryImprove(graph, target, amount, best, index.patterns,
                     this::chargeMixedWork, this::reserveMixedProbe);
-            if (candidate != null && improves(best, candidate)) {
-                best = candidate;
-                improvements++;
-            }
+            accept(candidate);
             mixTerminalFixedDepthBatches();
         }
 
@@ -656,10 +690,7 @@ final class FeasibleConsumptionOptimizer {
             if (exhausted || probes >= limit) return;
             var candidate = TerminalFixedDepthOptimizer.tryImprove(graph, target, amount, best,
                     this::chargeMixedWork, this::reserveMixedProbe);
-            if (candidate != null && improves(best, candidate)) {
-                best = candidate;
-                improvements++;
-            }
+            accept(candidate);
         }
 
         private boolean chargeMixedWork(int work) {
@@ -723,6 +754,11 @@ final class FeasibleConsumptionOptimizer {
                 return;
             }
 
+            // A small exact batch proof is cheaper than a whole planning probe. Waiting until
+            // withdrawals finish lets unproductive probes consume the entire stall allowance.
+            int beforeBatches = improvements;
+            if (batchFirst) mixSmallBatches(true);
+            if (improvements != beforeBatches) propagateStock();
             CraftPlan<K> beforeRestricted = best;
             probePolicy();
             if (targetOnlyBound()) {
@@ -736,9 +772,7 @@ final class FeasibleConsumptionOptimizer {
             availableStock = false;
             boolean stockLimitsChanged = propagateStock();
             if ((stockLimitsChanged || best != beforeRestricted) && !proven()) probePolicy();
-            // The stall clock times withdrawals only. Indexing, bounds and the policy proposal
-            // are paid once and grow with the pack; a slow machine must still get to reroute.
-            lastGain = System.nanoTime();
+            // Policy probes and withdrawals share the same no-improvement allowance.
             var tried = new HashSet<Integer>();
             while (!exhausted && probes < limit && !stalled()) {
                 PlanningCancellation.check();
@@ -1003,7 +1037,7 @@ final class FeasibleConsumptionOptimizer {
         }
 
         private boolean stalled() {
-            return STALL_NANOS != 0 && System.nanoTime() - lastGain >= STALL_NANOS;
+            return budget.stalled();
         }
 
         private long bestExecutionCount() {
@@ -1899,8 +1933,13 @@ final class FeasibleConsumptionOptimizer {
             if (exhausted || probes >= limit) return false;
             probes++;
             long probeStarted = TRACE ? System.nanoTime() : 0;
-            CraftPlan<K> candidate = oracle.apply(candidateGraph);
-            if (TRACE) oracleNanos.add(System.nanoTime() - probeStarted);
+            CraftPlan<K> candidate;
+            try (var ignored = PlanningCancellation.limitOptionalWork(budget.remainingNanos())) {
+                candidate = oracle.apply(candidateGraph);
+                PlanningCancellation.check();
+            } finally {
+                if (TRACE) oracleNanos.add(System.nanoTime() - probeStarted);
+            }
             lastCandidate = null;
             if (candidate == null) {
                 if (TRACE) traceProbes.add("null");
@@ -1926,17 +1965,15 @@ final class FeasibleConsumptionOptimizer {
             return true;
         }
 
+        private boolean accept(CraftPlan<K> candidate) {
+            return candidate != null && acceptCandidate(candidate);
+        }
+
         private boolean acceptCandidate(CraftPlan<K> candidate) {
             if (comparison == null || comparison.incumbent != best) comparison = new PlanImprovement<>(best);
             BigInteger cost = comparison.improvedCost(candidate);
             if (cost == null) return false;
-            BigInteger before = comparison.executionCount();
-            BigInteger gain = before.subtract(cost);
-            // Stock-only tie-breaks and sub-percent gains do not restart the stall clock.
-            if (gain.signum() > 0 && gain.multiply(BigInteger.valueOf(100))
-                    .compareTo(before.multiply(BigInteger.valueOf(MIN_GAIN_PERCENT))) >= 0) {
-                lastGain = System.nanoTime();
-            }
+            budget.improved(best, candidate);
             best = candidate;
             improvements++;
             region = null;
@@ -1981,6 +2018,7 @@ final class FeasibleConsumptionOptimizer {
          * bounds executions; a second potential that also prices limited stock subtracts it.
          */
         private Prop propagate(int[] patterns, boolean keepChoices, Prop previous) {
+            PlanningCancellation.check();
             int n = index.keys.size(), m = patterns.length;
             // The fixed linear scan belongs to admitted graph compilation, like the core's
             // initial DAG pass. Like the existing optimizer, shared search work charges proposed
@@ -2102,7 +2140,8 @@ final class FeasibleConsumptionOptimizer {
             if (availableStock) {
                 // This phase only proposes a whole-inventory policy. The local region uses the
                 // next, capped-stock propagation, so production prices are not needed yet.
-                prop.execBound = Math.max(0L, (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
+                prop.execBound = Math.max(
+                        exactPotentialBound(free, 1), (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
                 prop.freeCost = free;
                 prop.cost = free;
                 prop.argmin = prop.freeArgmin;
@@ -2120,7 +2159,8 @@ final class FeasibleConsumptionOptimizer {
             // and zero limited-stock deduction; if free left infinite keys, only relax those seeds.
             if (!anyLimitedProduced) {
                 if (!hadFreeInf) {
-                    prop.execBound = Math.max(0L, (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
+                    prop.execBound = Math.max(
+                        exactPotentialBound(free, 1), (long) Math.ceil(freeBound * (1 - 1e-9) - 1e-9));
                     prop.freeCost = free;
                     prop.cost = free;
                     prop.argmin = keepChoices ? prop.freeArgmin : null;
@@ -2141,7 +2181,8 @@ final class FeasibleConsumptionOptimizer {
                 }
                 scale = settle(prop, priced);
                 double bound = Math.max(freeBound, Double.isInfinite(scale) ? 0 : amount * priced[t] / scale);
-                prop.execBound = Math.max(0L, (long) Math.ceil(bound * (1 - 1e-9) - 1e-9));
+                prop.execBound = Math.max(
+                        exactPotentialBound(priced, 1), (long) Math.ceil(bound * (1 - 1e-9) - 1e-9));
                 prop.cost = priced;
                 prop.argmin = argmin;
                 return prop;
@@ -2170,6 +2211,7 @@ final class FeasibleConsumptionOptimizer {
             for (int key : limited) charged -= limits[key] * priced[key] * (1 + 1e-9);
             double bound = Math.max(freeBound, Double.isInfinite(scale) ? 0 : charged / scale);
             prop.execBound = Math.max(0L, (long) Math.ceil(bound * (1 - 1e-9) - 1e-9));
+            prop.execBound = Math.max(prop.execBound, exactPotentialBound(priced, 1));
             prop.cost = priced;
             prop.argmin = argmin;
 
@@ -2974,11 +3016,47 @@ final class FeasibleConsumptionOptimizer {
                 exact = units[index.out[p]] * index.outAmount[p] <= consumed * (1 + 1e-9) + 1e-9;
             }
             long bound = exact ? Math.max(0L, (long) Math.ceil(amount * units[t] * (1 - 1e-9) - 1e-9)) : 0L;
+            bound = Math.max(bound, exactPotentialBound(units, 0));
             if (prop == global) {
                 stockBound = bound;
                 stockBoundComputed = true;
             }
             return bound;
+        }
+
+        /**
+         * Small-denominator potentials often give an exact dual certificate on ordinary DAGs.
+         * Rounding only proposes the weights: original BigInteger amounts must validate every row,
+         * including routes outside a local region. A failed check leaves the floating bound intact.
+         */
+        private long exactPotentialBound(double[] proposed, int work) {
+            BigInteger scale = index.potentialScale();
+            var weights = new BigInteger[index.keys.size()];
+            for (int k = 0; k < weights.length; k++) {
+                if ((k & 255) == 0) PlanningCancellation.check();
+                double value = proposed[k] * scale.doubleValue();
+                if (Double.isNaN(value) || value < 0 || value > (1L << 53)) return 0L;
+                weights[k] = BigInteger.valueOf(Math.round(value));
+            }
+            if (work == 0) for (int k : limited)
+                if (weights[k].compareTo(scale) > 0) return 0L;
+            for (int p = 0; p < index.patterns.size(); p++) {
+                PlanningCancellation.check();
+                var pattern = index.patterns.get(p);
+                if (index.stateful[p] || !pattern.byproducts().isEmpty()) return 0L;
+                BigInteger cost = scale.multiply(BigInteger.valueOf((long) work * pattern.executionCost()));
+                for (var input : pattern.inputs()) {
+                    PlanningCancellation.check();
+                    cost = cost.add(weights[index.ids.get(input.key())].multiply(input.exactAmount()));
+                }
+                if (weights[index.out[p]].multiply(pattern.exactOutputAmount()).compareTo(cost) > 0)
+                    return 0L;
+            }
+            BigInteger bound = weights[index.ids.get(target)].multiply(BigInteger.valueOf(amount));
+            if (work != 0) for (int k : limited)
+                bound = bound.subtract(weights[k].multiply(BigInteger.valueOf(limits[k])));
+            return bound.max(BigInteger.ZERO).add(scale).subtract(BigInteger.ONE).divide(scale)
+                    .min(BigInteger.valueOf(Sat.SAT)).longValueExact();
         }
 
         /** Key-level SLF label-correcting shortest costs over reached patterns; false when work cap stops it. */
@@ -3620,7 +3698,7 @@ final class FeasibleConsumptionOptimizer {
 
     /** Revisit the selected slots directly instead of retaining a second copy of every edge. */
     static <K> List<K> dagOrder(Map<K, List<CraftPattern<K>>> patterns) {
-        var degree = new HashMap<K, Incoming>(Math.max(16, (int) ((patterns.size() / 0.75f) + 1)));
+        var degree = com.google.common.collect.Maps.<K, Incoming>newHashMapWithExpectedSize(patterns.size());
         long pass = 0;
         for (var routes : patterns.values()) {
             PlanningCancellation.check();

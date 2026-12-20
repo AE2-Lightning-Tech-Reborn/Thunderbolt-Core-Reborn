@@ -6,6 +6,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import org.junit.jupiter.api.Test;
@@ -327,6 +328,52 @@ class FeasibleCostPropagationTest {
     }
 
     @Test
+    void primaryRestrictionsKeepTheSharedInventoryBoundToItsGraph() {
+        var graph = CraftGraph.<String>builder().stock("raw", 1).stock("part", 1)
+                .pattern("T", 1, List.of(CraftInput.of("part", 1)))
+                .pattern("part", 1, List.of(CraftInput.of("raw", 2))).build();
+        var cache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        var refilled = graph.withAdditionalStock(Map.of("raw", 1L));
+        assertNull(FeasibleConsumptionOptimizer.primaryPlan(graph, "T", 2, cache, work -> true));
+        var smaller = FeasibleConsumptionOptimizer.primaryPlan(graph, "T", 1, cache, work -> true);
+        assertEquals(Map.of("part", 1L), smaller.plan().usedStock());
+        var larger = FeasibleConsumptionOptimizer.primaryPlan(refilled, "T", 2, cache, work -> true);
+        assertEquals(Map.of("part", 1L, "raw", 2L), larger.plan().usedStock());
+        assertNull(FeasibleConsumptionOptimizer.primaryPlan(graph, "T", 2, cache, work -> true));
+    }
+
+    @Test
+    void restrictingInventoryClearsPreviousSideOutputsAndKeepsOriginalChoices() throws Exception {
+        var direct = new CraftPattern<>("T", 1, List.of(CraftInput.of("raw", 1)), "direct");
+        var graph = CraftGraph.<String>builder().stock("raw", 40).stock("spare", 10)
+                .pattern(direct)
+                .pattern("T", 2, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)))
+                .pattern("A", 1, List.of(CraftInput.of("spare", 1)), List.of(CraftOutput.of("B", 1)))
+                .build();
+        var plan = CraftPlannerV3.replay(graph, Map.of(direct, 10L), "T", 10);
+        assertNotNull(plan);
+        var reused = new Harness(graph);
+        var fresh = new Harness(graph);
+        Method update = reused.search.getClass().getDeclaredMethod("propagateStock");
+        update.setAccessible(true);
+        set(reused.search, "best", plan);
+        set(fresh.search, "best", plan);
+        assertEquals(true, update.invoke(reused.search));
+        Object full = field(reused.search, "global");
+        int[] choices = (int[]) field(full, "freeArgmin");
+        int[] original = choices.clone();
+        assertTrue(((boolean[]) field(full, "side"))[reused.keys.indexOf("B")]);
+        set(reused.search, "availableStock", false);
+        set(fresh.search, "availableStock", false);
+        assertEquals(true, update.invoke(reused.search));
+        assertEquals(true, update.invoke(fresh.search));
+        assertPropagationEquals(field(fresh.search, "global"), field(reused.search, "global"));
+        assertArrayEquals((long[]) field(fresh.search, "limits"), (long[]) field(reused.search, "limits"));
+        assertArrayEquals(original, choices);
+        assertEquals(false, update.invoke(reused.search));
+    }
+
+    @Test
     void localWorthwhileMatchesFullPropagateWorthwhileAcrossRegions() throws Exception {
         var graph = CraftGraph.<String>builder()
                 .stock("raw", 50).stock("mid", 5)
@@ -543,11 +590,14 @@ class FeasibleCostPropagationTest {
             }
             set(search, "limits", limits);
             set(search, "limited", limited.stream().mapToInt(Integer::intValue).toArray());
-            propagate = type.getDeclaredMethod("propagate", int[].class, boolean.class);
+            propagate = type.getDeclaredMethod("propagate", int[].class, boolean.class,
+                    type.getDeclaredField("global").getType());
             propagate.setAccessible(true);
         }
 
-        Object propagate(int[] patterns, boolean choices) throws Exception { return propagate.invoke(search, patterns, choices); }
+        Object propagate(int[] patterns, boolean choices) throws Exception {
+            return propagate.invoke(search, patterns, choices, null);
+        }
         int[] fullPatterns() throws Exception {
             Method full = index.getClass().getDeclaredMethod("fullTopology");
             full.setAccessible(true);

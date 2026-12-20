@@ -3,9 +3,12 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.HashSet;
 import java.util.Random;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -165,7 +168,7 @@ class CpSatPetriRefinementTest {
         assertDoesNotThrow(PlanningCancellation::check);
     }
 
-    @Test void returnedPlansAndReplenishedPlansExecuteInAnIndependentSmallNetOracle() {
+    @Test void returnedPlansAndReplenishedPlansExecuteInAnIndependentSmallNetOracle() throws Exception {
         var random = new Random(901733L);
         var ab = new CraftPattern<>("B", 1, List.of(CraftInput.of("A", 2)), List.of(CraftOutput.of("C", 1)), "ab");
         var bc = new CraftPattern<>("C", 1, List.of(CraftInput.of("B", 2)), List.of(CraftOutput.of("A", 1)), "bc");
@@ -176,27 +179,43 @@ class CpSatPetriRefinementTest {
         var items = List.of("A","B","C","R","T");
         long[][] pre = {{2,0,0,0,0}, {0,2,0,0,0}, {0,0,2,0,0}, {0,0,0,2,0}, {0,0,1,0,0}};
         long[][] post = {{0,1,1,0,0}, {1,0,1,0,0}, {1,1,0,0,0}, {0,0,1,0,0}, {0,0,0,0,1}};
-        for (int sample = 0; sample < 50; sample++) {
-            var builder = CraftGraph.<String>builder();
-            patterns.forEach(builder::pattern);
-            for (int i = 0; i < 4; i++) builder.stock(items.get(i), random.nextInt(3));
-            var graph = builder.build();
-            long amount = 1 + random.nextInt(3);
-            var result = CpSatRankedFlowSolver.solve(graph, "T", amount);
-            assertEquals(CpSatRankedFlowSolver.Status.SOLVED, result.status(),
-                    "sample=" + sample + " amount=" + amount + " stock=" + items.stream().map(graph::stock).toList());
-            var replenished = CpSatRankedFlowSolver.solve(
-                    graph.withAdditionalStock(result.plan().missing()), "T", amount);
-            assertEquals(CpSatRankedFlowSolver.Status.SOLVED, replenished.status());
-            assertTrue(replenished.plan().feasible(), "replenishment at sample=" + sample);
-            for (var plan : List.of(result.plan(), replenished.plan())) {
-                assertNotNull(plan);
-                long[] counts = patterns.stream().mapToLong(p -> plan.firings().getOrDefault(p, 0L)).toArray();
-                long[] marking = items.stream().mapToLong(i -> plan.usedStock().getOrDefault(i, 0L)
-                        + plan.missing().getOrDefault(i, 0L)).toArray();
-                assertTrue(PetriExecutionVerifierTest.oracle(pre, post, counts, marking, 4, amount, new HashSet<>()),
-                        "non-executable returned plan at sample=" + sample);
+        // Draw in seed order. Each worker owns both solver calls and both independent replays.
+        int workers = Math.min(4, Runtime.getRuntime().availableProcessors());
+        var pool = Executors.newFixedThreadPool(workers);
+        try {
+            var checks = new ArrayList<Future<?>>();
+            for (int sample = 0; sample < 50; sample++) {
+                var builder = CraftGraph.<String>builder();
+                patterns.forEach(builder::pattern);
+                for (int i = 0; i < 4; i++) builder.stock(items.get(i), random.nextInt(3));
+                var graph = builder.build();
+                long amount = 1 + random.nextInt(3);
+                int index = sample;
+                checks.add(pool.submit(() -> checkSample(index, graph, amount, patterns, items, pre, post)));
             }
+            for (var check : checks) check.get();
+        } finally {
+            pool.shutdown();
+        }
+    }
+
+    private static void checkSample(int sample, CraftGraph<String> graph, long amount,
+                                    List<CraftPattern<String>> patterns, List<String> items,
+                                    long[][] pre, long[][] post) {
+        var result = CpSatRankedFlowSolver.solve(graph, "T", amount);
+        assertEquals(CpSatRankedFlowSolver.Status.SOLVED, result.status(),
+                "sample=" + sample + " amount=" + amount + " stock=" + items.stream().map(graph::stock).toList());
+        var replenished = CpSatRankedFlowSolver.solve(
+                graph.withAdditionalStock(result.plan().missing()), "T", amount);
+        assertEquals(CpSatRankedFlowSolver.Status.SOLVED, replenished.status());
+        assertTrue(replenished.plan().feasible(), "replenishment at sample=" + sample);
+        for (var plan : List.of(result.plan(), replenished.plan())) {
+            assertNotNull(plan);
+            long[] counts = patterns.stream().mapToLong(p -> plan.firings().getOrDefault(p, 0L)).toArray();
+            long[] marking = items.stream().mapToLong(i -> plan.usedStock().getOrDefault(i, 0L)
+                    + plan.missing().getOrDefault(i, 0L)).toArray();
+            assertTrue(PetriExecutionVerifierTest.oracle(pre, post, counts, marking, 4, amount, new HashSet<>()),
+                    "non-executable returned plan at sample=" + sample);
         }
     }
 

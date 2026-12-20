@@ -270,6 +270,13 @@ sourceSets.test.runtimeClasspath += sourceSets.main.runtimeClasspath
 
 test {
     useJUnitPlatform()
+    // Separate JVMs isolate Minecraft registries and planner system properties.
+    def processors = Runtime.runtime.availableProcessors()
+    maxParallelForks = providers.gradleProperty('testForks').map { it.toInteger() }
+            .getOrElse(Math.max(1, Math.min(4, processors.intdiv(4))))
+    if (maxParallelForks > 1) {
+        jvmArgs "-XX:ActiveProcessorCount=${Math.max(1, processors.intdiv(maxParallelForks))}"
+    }
     dependsOn 'prepareOptionalModShapeArtifacts'
     systemProperty 'thunderbolt.optionalModShapeDir',
             layout.buildDirectory.dir('optional-mod-shapes').get().asFile.absolutePath

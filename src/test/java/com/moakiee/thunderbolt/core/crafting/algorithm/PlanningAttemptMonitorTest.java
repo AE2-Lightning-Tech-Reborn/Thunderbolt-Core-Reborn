@@ -2,6 +2,7 @@ package com.moakiee.thunderbolt.core.crafting.algorithm;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
@@ -143,6 +144,26 @@ class PlanningAttemptMonitorTest {
         assertTrue(beforeClose.isolated());
         assertFalse(worker.isAlive());
         assertFalse(worker.isInterrupted());
+    }
+
+    @Test
+    void onlyTheMonitorsOwnBudgetExitAllowsACompletedResultDuringGrace() throws Exception {
+        var id = new ResourceLocation("thunderbolt_test", "finish");
+        try (var monitor = PlanningAttemptMonitor.startForTest(id, "finish", 0, 10, 2_000, 4_000)) {
+            waitUntil(monitor::timedOut);
+            var budget = assertThrows(PlanningExitException.class, monitor::checkpoint);
+            assertTrue(monitor.canReturnAfter(budget));
+            assertFalse(monitor.canReturnAfter(new PlanningExitException(budget.getMessage())));
+
+            monitor.requestExitForExternalCancellation();
+            assertTrue(Thread.interrupted());
+            assertFalse(monitor.canReturnAfter(budget));
+            var cancellation = assertThrows(PlanningExitException.class, monitor::checkpoint);
+            assertTrue(Thread.interrupted());
+            assertFalse(monitor.canReturnAfter(cancellation));
+            assertThrows(PlanningExitException.class, monitor::acceptReturnedResult);
+        }
+        assertFalse(Thread.currentThread().isInterrupted());
     }
 
     private static void waitUntil(java.util.function.BooleanSupplier condition) throws Exception {

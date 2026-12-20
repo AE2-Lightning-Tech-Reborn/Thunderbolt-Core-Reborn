@@ -3,7 +3,10 @@ package com.moakiee.thunderbolt.ae2.crafting;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.math.BigInteger;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -148,6 +151,64 @@ class ThunderboltCraftingPlanSummaryTest {
         @Override public GenericStack[] getOutputs() {
             return new GenericStack[] { new GenericStack(output, amount) };
         }
+    }
+
+    @Test
+    void reportPreflightMatchesCountAndEncodedBodyLimits() throws Exception {
+        try (var ignored = openKeyRegistry(TestKey.TYPE)) {
+            var buffer = new FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+            try {
+                var rows = new HashMap<AEKey, ExactPlanReport.Amounts>();
+                // One byte for this key's type, two each for zero stored and missing,
+                // then a one-byte length and 58 amount bytes. 8192 * 64 == 512 KiB.
+                var fitting = new ExactPlanReport.Amounts(BigInteger.ZERO, BigInteger.ZERO, BigInteger.ONE.shiftLeft(456));
+                for (int i = 0; i < 8192; i++) rows.put(new TestKey("part" + i), fitting);
+                var exact = new ExactPlanReport(BigInteger.ONE, rows, false, false);
+                assertTrue(exact.fitsPacket());
+                exact.write(buffer);
+                assertEquals(512 * 1024 + 6, buffer.writerIndex());
+                buffer.clear();
+
+                rows.put(new TestKey("part1"), new ExactPlanReport.Amounts(
+                        BigInteger.ZERO, BigInteger.ZERO, BigInteger.ONE.shiftLeft(464)));
+                var overBytes = new ExactPlanReport(BigInteger.ONE, rows, false);
+                assertFalse(overBytes.fitsPacket());
+                assertThrows(IllegalArgumentException.class, () -> overBytes.write(buffer));
+                buffer.clear();
+
+                var small = new ExactPlanReport.Amounts(BigInteger.ZERO, BigInteger.ZERO, BigInteger.ONE);
+                rows.replaceAll((key, value) -> small);
+                rows.put(PRODUCT, small);
+                var overCount = new ExactPlanReport(BigInteger.ONE, rows, false, false);
+                assertFalse(overCount.fitsPacket());
+                assertThrows(IllegalArgumentException.class, () -> overCount.write(buffer));
+                assertEquals(0, buffer.writerIndex());
+            } finally {
+                buffer.release();
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static AutoCloseable openKeyRegistry(AEKeyType... extraTypes) throws ReflectiveOperationException {
+        var field = appeng.api.stacks.AEKeyTypesInternal.class.getDeclaredField("registry");
+        field.setAccessible(true);
+        var previous = field.get(null);
+        var constructor = net.minecraftforge.registries.ForgeRegistry.class.getDeclaredConstructor(
+                net.minecraftforge.registries.RegistryManager.class,
+                ResourceLocation.class,
+                net.minecraftforge.registries.RegistryBuilder.class);
+        constructor.setAccessible(true);
+        var registry = (net.minecraftforge.registries.ForgeRegistry<AEKeyType>)
+                constructor.newInstance(net.minecraftforge.registries.RegistryManager.ACTIVE,
+                        new ResourceLocation("thunderbolt_test", "summary_key_types"),
+                        new net.minecraftforge.registries.RegistryBuilder<AEKeyType>());
+        registry.register(AEKeyType.items().getId(), AEKeyType.items());
+        registry.register(AEKeyType.fluids().getId(), AEKeyType.fluids());
+        for (var type : extraTypes) registry.register(type.getId(), type);
+        java.util.function.Supplier<net.minecraftforge.registries.IForgeRegistry<AEKeyType>> supplier = () -> registry;
+        field.set(null, supplier);
+        return () -> field.set(null, previous);
     }
 
     private static final class TestKey extends AEKey {

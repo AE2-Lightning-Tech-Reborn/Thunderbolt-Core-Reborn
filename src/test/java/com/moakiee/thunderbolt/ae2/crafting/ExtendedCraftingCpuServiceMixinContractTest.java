@@ -9,11 +9,12 @@ import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
 final class ExtendedCraftingCpuServiceMixinContractTest {
+    private static final Path MIXIN = Path.of("src/main/java/com/moakiee/thunderbolt/mixin/ae2/crafting/"
+            + "ExtendedCraftingCpuServiceMixin.java");
+
     @Test
     void automaticSelectionDoesNotOverrideExplicitThirdPartyCpu() throws Exception {
-        String source = Files.readString(Path.of(
-                "src/main/java/com/moakiee/thunderbolt/mixin/ae2/crafting/"
-                        + "ExtendedCraftingCpuServiceMixin.java"));
+        String source = Files.readString(MIXIN);
 
         int automaticHook = source.indexOf(
                 "private void thunderbolt$submitToAutomaticExtendedCpuCluster(");
@@ -33,5 +34,21 @@ final class ExtendedCraftingCpuServiceMixinContractTest {
         assertTrue(explicitTargetGuard >= 0, "explicit third-party CPU targets must bypass automatic selection");
         assertTrue(explicitTargetGuard < extendedCpuLookup,
                 "the explicit-target guard must run before selecting an extended CPU");
+    }
+
+    @Test
+    void nativeFallbackChecksTheSelectedCpuAfterThirdPartyHooks() throws Exception {
+        Path guardMixin = Path.of("src/main/java/com/moakiee/thunderbolt/mixin/ae2/crafting/"
+                + "NativeCraftingSubmitGuardMixin.java");
+        String source = Files.readString(guardMixin);
+        int call = source.indexOf("Lappeng/me/cluster/implementations/CraftingCPUCluster;submitJob");
+        assertTrue(call >= 0, "unclaimed explicit targets can reach the native submit call");
+        assertTrue(source.contains("priority = 1500") && source.contains("method = \"submitJob\""),
+                "allow the owning add-on to claim its target before checking AE2's fallback");
+        assertTrue(source.contains("@Local CraftingCPUCluster selected")
+                        && source.contains("selected.getClass() == CraftingCPUCluster.class")
+                        && source.contains("PlanningMetadataStore.blocksNative(job)")
+                        && source.contains("cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE)"),
+                "the actual native destination must refuse a restricted plan before withdrawal");
     }
 }

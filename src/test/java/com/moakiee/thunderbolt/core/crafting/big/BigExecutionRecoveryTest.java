@@ -2,13 +2,215 @@ package com.moakiee.thunderbolt.core.crafting.big;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 import com.moakiee.thunderbolt.core.crafting.planner.*;
+import com.moakiee.thunderbolt.core.storage.big.BigAmounts;
 import java.math.BigInteger;
 import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class BigExecutionRecoveryTest {
     private static final BigInteger AMOUNT = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.TWO);
+
+    private static final BigInteger HALF = BigInteger.ONE.shiftLeft(BigAmounts.MAX_BITS - 1);
+    private static final BigInteger MAX = HALF.shiftLeft(1).subtract(BigInteger.ONE);
+
+    @Test
+    void wholeOrderRejectsUnrepresentableResultsWithoutThrowing() {
+        var raw = List.of(CraftInput.of("R", 1));
+        var stock = Map.of("R", HALF);
+        var side = CraftGraph.<String>builder().stockExact("R", HALF)
+                .pattern("X", 1, raw, List.of(CraftOutput.of("S", 2))).build();
+        var pair = CraftGraph.<String>builder().stockExact("R", HALF)
+                .pattern("X", 2, raw).build();
+        var step = CraftGraph.<String>builder().stockExact("R", HALF)
+                .pattern("B", 2, raw)
+                .pattern("A", 1, List.of(CraftInput.of("B", 1)))
+                .pattern("X", 1, List.of(CraftInput.of("A", 2))).build();
+        assertFalse(BigCraftingPlanner.plan(side, "X", HALF, stock).executable());
+        assertFalse(BigCraftingPlanner.plan(pair, "X", MAX, stock).executable());
+        assertFalse(BigCraftingPlanner.plan(step, "X", HALF, stock).executable());
+        assertThrows(IllegalArgumentException.class,
+                () -> BigCraftingPlanner.plan(pair, "X", MAX.add(BigInteger.ONE), stock));
+    }
+
+    @Test
+    void abstractToolsAndHostSeedsStayDiagnosticUntilTheirPhysicalArcsAreKnown() {
+        var source = new ReusableStockSource("host", "pool");
+        for (var input : List.of(CraftInput.finiteUse("tool", 1, 2), CraftInput.returnedFrom("tool", 1, source))) {
+            var recipe = new CraftPattern<>("X", 1, List.of(input), null);
+            assertThrows(IllegalArgumentException.class, () -> BigExecutionProgram.arcs(recipe));
+            for (var amount : List.of(BigInteger.valueOf(4), AMOUNT)) {
+                var graph = CraftGraph.<String>builder().stockExact("tool", amount).pattern(recipe).build();
+                var stock = Map.of("tool", amount);
+                assertTrue(BigExecutionProgram.certify(Map.of(recipe, amount), stock).isEmpty());
+                var result = BigCraftingPlanner.plan(graph, "X", amount, stock);
+                assertFalse(result.verified());
+                assertFalse(result.executable());
+                assertNull(result.program());
+                assertNotNull(result.diagnostic());
+                assertEquals(amount, result.diagnostic().firings().get(recipe));
+                assertFalse(repeat(amount, Map.of(recipe, 1L)));
+            }
+        }
+    }
+
+    @Test
+    void physicalAlternativeSurvivesAnAbstractWinnerAtEitherDepth() {
+        var source = new ReusableStockSource("host", "pool");
+        for (var input : List.of(CraftInput.finiteUse("tool", 1, 2), CraftInput.returnedFrom("tool", 1, source))) {
+            for (var amount : List.of(BigInteger.valueOf(4), BigInteger.ONE.shiftLeft(64))) {
+                for (boolean nested : List.of(false, true)) {
+                    String output = nested ? "mid" : "X";
+                    var tool = new CraftPattern<>(output, 1, List.of(input), null);
+                    var physical = new CraftPattern<>(output, 1, List.of(CraftInput.of("R", 1)), null);
+                    var finish = new CraftPattern<>("X", 1, List.of(CraftInput.of("mid", 1)), null);
+                    for (boolean toolFirst : List.of(true, false)) {
+                        var builder = CraftGraph.<String>builder().stockExact("tool", amount).stockExact("R", amount)
+                                .pattern(toolFirst ? tool : physical).pattern(toolFirst ? physical : tool);
+                        if (nested) builder.pattern(finish);
+                        var graph = builder.build();
+                        var stock = Map.of("tool", amount, "R", amount);
+                        var result = BigCraftingPlanner.plan(graph, "X", amount, stock);
+                        assertTrue(result.executable());
+                        assertEquals(Map.of("R", amount), result.program().required());
+                        assertEquals(amount, result.program().delta().get("X"));
+                        assertEquals(nested ? Map.of(physical, amount, finish, amount) : Map.of(physical, amount),
+                                result.diagnostic().firings());
+                        var shortStock = Map.of("tool", amount, "R", amount.subtract(BigInteger.ONE), "X", amount);
+                        var shortResult = BigCraftingPlanner.plan(graph, "X", amount, shortStock);
+                        assertFalse(shortResult.executable());
+                        if (toolFirst) {
+                            assertFalse(shortResult.verified());
+                            assertEquals(amount, shortResult.diagnostic().firings().get(tool));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void aSnapshotContainingFinishedGoodsStillRequiresFreshProduction() {
+        for (var amount : List.of(BigInteger.valueOf(4), AMOUNT)) {
+            var graph = CraftGraph.<String>builder().stockExact("X", amount).stockExact("R", amount)
+                    .pattern("X", 1, List.of(CraftInput.of("R", 1))).build();
+            var stock = Map.of("X", amount, "R", amount);
+            var result = BigCraftingPlanner.plan(graph, "X", amount, stock);
+            assertTrue(result.executable());
+            assertEquals(Map.of("R", amount), result.program().required());
+            assertEquals(amount, result.program().delta().get("X"));
+            assertFalse(BigCraftingPlanner.plan(graph, "X", amount, Map.of("X", amount)).executable());
+        }
+    }
+
+    @Test
+    void aStartupReserveCanBeBorrowedButNeverSpent() {
+        for (var amount : List.of(BigInteger.valueOf(4), AMOUNT)) {
+            var stock = Map.of("R", amount);
+            var consumable = CraftGraph.<String>builder().stockExact("R", amount.subtract(BigInteger.ONE))
+                    .selfSeedStock("R", 1).pattern("X", 1, List.of(CraftInput.of("R", 1))).build();
+            var shortOrder = BigCraftingPlanner.plan(consumable, "X", amount, stock);
+            assertFalse(shortOrder.executable());
+            assertEquals(Map.of("R", BigInteger.ONE), shortOrder.missing());
+            assertEquals(Map.of("R", BigInteger.ONE), shortOrder.diagnostic().missing());
+            var mold = CraftGraph.<String>builder().selfSeedStock("R", 1)
+                    .pattern("X", 1, List.of(CraftInput.returned("R", 1))).build();
+            var borrowed = BigCraftingPlanner.plan(mold, "X", amount, Map.of("R", BigInteger.ONE));
+            assertTrue(borrowed.executable());
+            assertEquals(Map.of("R", BigInteger.ONE), borrowed.program().required());
+            assertEquals(Map.of("X", amount), borrowed.program().delta());
+            assertFalse(BigCraftingPlanner.plan(mold, "X", amount, Map.of()).executable());
+        }
+    }
+
+    @Test
+    void unusedWarehouseStockIsNotCommittedToEscrow() {
+        var graph = CraftGraph.<String>builder().stockExact("R", HALF).stockExact("S", MAX)
+                .pattern("X", 1, List.of(CraftInput.of("R", 1)), List.of(CraftOutput.of("S", 1))).build();
+        var stock = Map.of("R", HALF, "S", MAX);
+        var result = BigCraftingPlanner.plan(graph, "X", HALF, stock);
+        assertTrue(result.executable());
+        assertEquals(Map.of("R", HALF), result.program().required());
+        assertEquals(HALF, result.program().delta().get("S"));
+    }
+
+    @Test
+    void repeatedTemplatesRespectEscrowAndDispatchLimits() {
+        var raw = List.of(CraftInput.of("R", 1));
+        var single = new CraftPattern<>("X", 1, raw, List.of(CraftOutput.of("S", 1)), null);
+        var side = new CraftPattern<>("X", 1, raw, List.of(CraftOutput.of("S", 2)), null);
+        var pair = new CraftPattern<>("X", 2, raw, null);
+        assertTrue(repeat(MAX, Map.of(single, 1L)));
+        assertFalse(repeat(HALF, Map.of(side, 1L)));
+        assertFalse(repeat(MAX, Map.of(pair, 1L)));
+
+        // Both net inventory and output fit, but this dispatch would require 2^MAX_BITS copies.
+        var start = new CraftPattern<>("B", 2, raw, null);
+        var convert = new CraftPattern<>("A", 1, List.of(CraftInput.of("B", 1)), null);
+        var finish = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 2)), null);
+        assertFalse(repeat(HALF, Map.of(start, 1L, convert, 2L, finish, 1L)));
+    }
+
+    private static boolean repeat(BigInteger amount, Map<CraftPattern<String>, Long> counts) {
+        var builder = CraftGraph.<String>builder().stockExact("R", amount);
+        counts.keySet().forEach(builder::pattern);
+        var unit = new CraftPlan<>(true, true, counts, Map.of("R", 1L), Map.of(), Map.of(), Map.of(), 0, false);
+        return BigExecutionRecovery.fromTemplate(builder.build(), "X", amount, Map.of("R", amount), unit)
+                .isPresent();
+    }
+
+    @Test
+    void finalBalanceCannotHideAnIntermediateEscrowOverflow() {
+        var start = new CraftPattern<>("A", 2, List.of(CraftInput.of("R", 1)), null);
+        var finish = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 2)), null);
+        var first = BigExecutionProgram.block(List.of(new BigExecutionProgram.Step<>(start, HALF)), BigInteger.ONE);
+        var last = BigExecutionProgram.block(List.of(new BigExecutionProgram.Step<>(finish, HALF)), BigInteger.ONE);
+        var program = BigExecutionProgram.of(List.of(first, last));
+        assertEquals(Map.of("R", HALF.negate(), "X", HALF), program.delta());
+        assertFalse(program.fitsExecutionBounds());
+    }
+
+    @Test
+    void unrepresentableShortageRemainsAnUnverifiedExactDiagnostic() {
+        var graph = CraftGraph.<String>builder().pattern("X", 1, List.of(CraftInput.of("R", 2))).build();
+        var result = BigCraftingPlanner.plan(graph, "X", HALF, Map.of());
+        assertFalse(result.verified());
+        assertFalse(result.executable());
+        assertNull(result.program());
+        assertTrue(result.missing().isEmpty());
+        assertEquals(Map.of("R", HALF.shiftLeft(1)), result.diagnostic().missing());
+    }
+
+    @Test
+    void cumulativeProductionIncludesConsumedByproductsAcrossBlocks() {
+        var start = new CraftPattern<>("A", 1, List.of(CraftInput.of("R", 1)), null);
+        var convert = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 1)),
+                List.of(CraftOutput.of("A", 1)), null);
+        var first = BigExecutionProgram.block(List.of(new BigExecutionProgram.Step<>(start, HALF)), BigInteger.ONE);
+        var last = BigExecutionProgram.block(List.of(new BigExecutionProgram.Step<>(convert, HALF)), BigInteger.ONE);
+        var program = BigExecutionProgram.of(List.of(first, last));
+        assertEquals(HALF, program.delta().get("A"));
+        assertFalse(program.fitsExecutionBounds());
+    }
+
+    @Test
+    void repeatedBlockChecksStreamingPeakInsideLastSweep() {
+        var raw = new CraftPattern<>("A", 2, List.of(CraftInput.of("R", 1)), null);
+        var use = new CraftPattern<>("X", 1, List.of(CraftInput.of("A", 1)), null);
+        var finish = new CraftPattern<>("Y", 1, List.of(CraftInput.of("A", 1)), null);
+        var sweep = List.of(new BigExecutionProgram.Step<>(raw, BigInteger.ONE),
+                new BigExecutionProgram.Step<>(use, BigInteger.ONE));
+        var block = BigExecutionProgram.block(sweep, BigInteger.TWO);
+        // A later step forces the initial withdrawal of A. The block nets +2 A, but
+        // the second sweep reaches +3 A before returning to the block balance.
+        for (var n : List.of(MAX, MAX.subtract(BigInteger.ONE))) {
+            var end = BigExecutionProgram.block(List.of(new BigExecutionProgram.Step<>(finish, n)), BigInteger.ONE);
+            var program = BigExecutionProgram.of(List.of(block, end));
+            assertEquals(n.subtract(BigInteger.TWO), program.required().get("A"));
+            assertEquals(!n.equals(MAX), program.fitsExecutionBounds());
+        }
+    }
 
     @Test
     void mixedShortageAndCertifiedInputsAgreeBeforeAndAfterRestocking() {

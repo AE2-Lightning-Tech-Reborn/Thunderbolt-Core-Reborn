@@ -1,14 +1,17 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Maps;
 import com.moakiee.thunderbolt.core.crafting.pattern.ReusableStockSource;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.Objects;
 
 /**
  * Immutable snapshot the planner runs against: patterns indexed by their output item, plus a
@@ -99,10 +102,12 @@ public final class CraftGraph<K> {
 
     /** Available amount of {@code key} in the snapshot (0 if none). */
     public BigInteger exactStock(K key) {
+        Objects.requireNonNull(key);
         return exactStock.getOrDefault(key, BigInteger.ZERO).max(BigInteger.ZERO);
     }
 
     public long stock(K key) {
+        Objects.requireNonNull(key);
         Long v = stock.get(key);
         return v == null ? 0L : Math.max(0L, v);
     }
@@ -169,8 +174,8 @@ public final class CraftGraph<K> {
                 exactMerged.merge(key, BigInteger.valueOf(amount), BigInteger::add);
             }
         });
-        return new CraftGraph<>(patternsByOutput, overrideOutput, overridePatterns, Map.copyOf(merged),
-                seedOnlyStock, reusableStock, reusableStockRoutes, Map.copyOf(exactMerged),
+        return new CraftGraph<>(patternsByOutput, overrideOutput, overridePatterns, stockSnapshot(merged),
+                seedOnlyStock, reusableStock, reusableStockRoutes, stockSnapshot(exactMerged),
                 hasByproducts, hasHostFeedbackSeeds, hasTagConversions, sideOutputs);
     }
 
@@ -190,14 +195,14 @@ public final class CraftGraph<K> {
     /** Read-only recipe projection over exactly the same inventory snapshot. */
     CraftGraph<K> withPatterns(Map<K, List<CraftPattern<K>>> selected) {
         var frozen = selected.size() > 16
-                ? com.google.common.collect.Maps.<K, List<CraftPattern<K>>>newHashMapWithExpectedSize(selected.size())
+                ? Maps.<K, List<CraftPattern<K>>>newHashMapWithExpectedSize(selected.size())
                 : new HashMap<K, List<CraftPattern<K>>>();
         boolean selectedByproducts = false;
         boolean selectedHostFeedbackSeeds = false;
         boolean selectedTagConversions = false;
         Map<K, List<CraftPattern<K>>> sideOutputs = null;
         for (var entry : selected.entrySet()) {
-            frozen.put(entry.getKey(), List.copyOf(entry.getValue()));
+            frozen.put(Objects.requireNonNull(entry.getKey()), List.copyOf(entry.getValue()));
             var patterns = entry.getValue();
             for (int p = 0; p < patterns.size(); p++) {
                 var pattern = patterns.get(p);
@@ -210,9 +215,9 @@ public final class CraftGraph<K> {
                 selectedTagConversions |= pattern.executionCost() == 0;
             }
         }
-        return new CraftGraph<>(Map.copyOf(frozen), stock, seedOnlyStock, reusableStock, reusableStockRoutes, exactStock,
-                selectedByproducts, selectedHostFeedbackSeeds, selectedTagConversions,
-                freezeSides(sideOutputs));
+        return new CraftGraph<>(Collections.unmodifiableMap(frozen), stock, seedOnlyStock, reusableStock,
+                reusableStockRoutes, exactStock, selectedByproducts, selectedHostFeedbackSeeds,
+                selectedTagConversions, freezeSides(sideOutputs));
     }
 
     /** O(1) immutable view overriding one output's route list with exact metadata flags. */
@@ -243,8 +248,8 @@ public final class CraftGraph<K> {
                 exact.put(key, BigInteger.valueOf(amount));
             }
         });
-        return new CraftGraph<>(patternsByOutput, overrideOutput, overridePatterns, Map.copyOf(limited),
-                seedOnlyStock, reusableStock, reusableStockRoutes, Map.copyOf(exact),
+        return new CraftGraph<>(patternsByOutput, overrideOutput, overridePatterns, stockSnapshot(limited),
+                seedOnlyStock, reusableStock, reusableStockRoutes, stockSnapshot(exact),
                 hasByproducts, hasHostFeedbackSeeds, hasTagConversions, sideOutputs);
     }
 
@@ -257,9 +262,21 @@ public final class CraftGraph<K> {
             remaining.put(key, stock(key) - amount);
             exactRemaining.put(key, exactStock(key).subtract(BigInteger.valueOf(amount)));
         });
-        return new CraftGraph<>(patternsByOutput, overrideOutput, overridePatterns, Map.copyOf(remaining),
-                seedOnlyStock, reusableStock, reusableStockRoutes, Map.copyOf(exactRemaining),
+        return new CraftGraph<>(patternsByOutput, overrideOutput, overridePatterns, stockSnapshot(remaining),
+                seedOnlyStock, reusableStock, reusableStockRoutes, stockSnapshot(exactRemaining),
                 hasByproducts, hasHostFeedbackSeeds, hasTagConversions, sideOutputs);
+    }
+
+    /** Inventory misses are common; large open-addressed Map.copyOf tables can probe whole clusters. */
+    private static <K, V> Map<K, V> stockSnapshot(Map<K, V> values) {
+        if (values.size() <= 8) return Map.copyOf(values);
+        var copy = new HashMap<K, V>(values);
+        // Keep Map.copyOf's null rejection and own the copy even when the builder is reused.
+        copy.forEach((key, value) -> {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(value);
+        });
+        return Collections.unmodifiableMap(copy);
     }
 
     Map<ReusableStockKey<K>, Long> reusableStock() {
@@ -367,9 +384,10 @@ public final class CraftGraph<K> {
                 PlanningCancellation.check();
                 frozenRoutes.put(entry.getKey(), List.copyOf(entry.getValue()));
             }
-            return new CraftGraph<>(frozen, Map.copyOf(stock), Map.copyOf(seedOnlyStock),
-                    Map.copyOf(reusableStock), Map.copyOf(frozenRoutes), Map.copyOf(exactStock),
-                    hasByproducts, hasHostFeedbackSeeds, hasTagConversions, frozenSideOutputs);
+            return new CraftGraph<>(Collections.unmodifiableMap(frozen), stockSnapshot(stock), stockSnapshot(seedOnlyStock),
+                    Map.copyOf(reusableStock),
+                    Map.copyOf(frozenRoutes), stockSnapshot(exactStock), hasByproducts, hasHostFeedbackSeeds,
+                    hasTagConversions, frozenSideOutputs);
         }
     }
 
@@ -380,7 +398,7 @@ public final class CraftGraph<K> {
 
     private static <K> Map<K, List<CraftPattern<K>>> freezeSides(Map<K, List<CraftPattern<K>>> index) {
         if (index == null) return Map.of();
-        var frozen = com.google.common.collect.Maps.<K, List<CraftPattern<K>>>newHashMapWithExpectedSize(index.size());
+        var frozen = Maps.<K, List<CraftPattern<K>>>newHashMapWithExpectedSize(index.size());
         index.forEach((key, routes) -> frozen.put(key, List.copyOf(routes)));
         return Map.copyOf(frozen);
     }
