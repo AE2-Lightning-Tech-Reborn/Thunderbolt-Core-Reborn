@@ -12,7 +12,7 @@ import java.util.regex.Pattern;
 public final class ComponentProbe {
     enum Method {
         DAG, MIX, ADAPTIVE, MATERIAL, PRIMARY, RETRY, CUTS, REVERSE, FRACTIONAL, DEMAND,
-        RING, COVER, JOINT, PRICED, FIXED, RANKED;
+        RING, COVER, JOINT, PRICED, FIXED, RANKED, FRONTIER, SUPPLY, FRONTIER_SUPPLY;
         boolean dictionary() { return ordinal() >= PRIMARY.ordinal() && ordinal() <= DEMAND.ordinal(); }
     }
 
@@ -21,17 +21,26 @@ public final class ComponentProbe {
     }
 
     private static CraftPlan<Integer> solve(Method method, CraftGraph<Integer> graph, int target, long amount,
-            PrimaryInputIndex.EntryScan<Integer> scan, CraftPlannerV3.Budget budget) {
-        if (scan.index() == null) throw new Unsupported();
+            PrimaryInputIndex.EntryScan<Integer> scan, PrimaryInputIndex<Integer> index, CraftPlannerV3.Budget budget) {
+        // The frontier operates on the original producers, even if the entire graph
+        // did not fit the entry scan. A fresh supply index belongs to one attempt.
+        if (method == Method.FRONTIER || method == Method.SUPPLY || method == Method.FRONTIER_SUPPLY) {
+            if (!V3LargeFrontier.admits(graph, target, amount)) throw new Unsupported();
+            if (method == Method.FRONTIER) return V3LargeFrontier.tryPlan(graph, target, amount, budget);
+            if (method == Method.FRONTIER_SUPPLY)
+                return V3SupplyProjection.frontier(graph, target, amount, new V3SupplyProjection.Index<>(budget));
+            return V3SupplyProjection.recover(graph, target, amount, budget, V3SupplyProjection.Scope.LOCAL);
+        }
+        if (index == null) throw new Unsupported();
         if (method.dictionary()) {
-            var search = V3MaterialSearch.compileAdmitted(graph, target, scan.index());
+            var search = V3MaterialSearch.compileAdmitted(graph, target, index);
             if (search != null) {
-                if (!V3BulkMix.admitsOrdinary(scan.index().keys.size(), scan.patternCount())) throw new Unsupported();
+                if (!V3BulkMix.admitsOrdinary(index.keys.size(), scan.patternCount())) throw new Unsupported();
                 var result = search.bulk(amount, budget);
                 return result == null ? null : result.plan();
             }
-            if (!graph.hasByproducts() || !V3BulkMix.admitsJoint(scan.index())) throw new Unsupported();
-            return V3BulkMix.tryJoint(graph, target, amount, scan.index(), budget);
+            if (!graph.hasByproducts() || !V3BulkMix.admitsJoint(index)) throw new Unsupported();
+            return V3BulkMix.tryJoint(graph, target, amount, index, budget);
         }
         return switch (method) {
             case FIXED, RANKED -> {
@@ -54,14 +63,14 @@ public final class ComponentProbe {
                         ? OrdinaryDagPlanner.tryPlan(graph, target, amount, scan.deterministicOrdinaryDag()) : null;
             }
             case MIX, ADAPTIVE, MATERIAL -> {
-                var search = V3MaterialSearch.compileAdmitted(graph, target, scan.index());
+                var search = V3MaterialSearch.compileAdmitted(graph, target, index);
                 if (search == null) throw new Unsupported();
                 yield search.solve(amount, budget).plan();
             }
             case RING -> {
-                var assembly = ConservativeRingSearch.candidateAssembly(graph, scan.index(), target, amount);
+                var assembly = ConservativeRingSearch.candidateAssembly(graph, index, target, amount);
                 if (assembly == null) throw new Unsupported();
-                yield ConservativeRingSearch.tryPlan(graph, scan.index(), assembly, amount, budget::spend);
+                yield ConservativeRingSearch.tryPlan(graph, index, assembly, amount, budget::spend);
             }
             case COVER -> {
                 if (!JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount)) throw new Unsupported();
@@ -69,10 +78,10 @@ public final class ComponentProbe {
             }
             case JOINT -> V3RoutePolicy.tryPlan(graph, target, amount, budget);
             case PRICED -> {
-                var index = new FeasibleConsumptionOptimizer.IndexCache<Integer>(true);
-                index.shareEntryIndex(scan.index());
-                index.expectSize(graph, target, scan.distances().size(), scan.patternCount(), scan.inputCount(), 0);
-                var result = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, index, budget::spend);
+                var prices = new FeasibleConsumptionOptimizer.IndexCache<Integer>(true);
+                prices.shareEntryIndex(index);
+                prices.expectSize(graph, target, scan.distances().size(), scan.patternCount(), scan.inputCount(), 0);
+                var result = FeasibleConsumptionOptimizer.primaryPlan(graph, target, amount, prices, budget::spend);
                 yield result == null ? null : result.plan();
             }
             default -> throw new AssertionError(method);
@@ -90,6 +99,8 @@ public final class ComponentProbe {
         double seconds = Double.parseDouble(System.getProperty("bench.seconds", "0.5"));
         if (!Double.isFinite(seconds) || seconds <= 0 || seconds > 60) throw new IllegalArgumentException("invalid timeout");
         int limit = Integer.getInteger("bench.limit", Integer.MAX_VALUE), observed = 0;
+        int scanLimit = Integer.getInteger("bench.scanWork", 8_000_000);
+        if (scanLimit < 1 || scanLimit == Integer.MAX_VALUE) throw new IllegalArgumentException("invalid scan limit");
         for (var file : args) {
             var cfg = AwrBench.JSON.fromJson(Files.readString(Path.of(file)), com.google.gson.JsonObject.class);
             String dataset = cfg.get("dataset").getAsString();
@@ -115,17 +126,31 @@ public final class ComponentProbe {
                     case "available" -> r.query().amount();
                     default -> throw new IllegalArgumentException("unknown stock policy");
                 };
-                var scan = PrimaryInputIndex.scanReachable(graph, target, 8_000_000);
+                var scan = PrimaryInputIndex.scanReachable(graph, target, scanLimit);
+                // Small graphs and deterministic DAGs pass admission without edge
+                // tables. Only a rejected scan lacks distances as well as an index.
+                var index = scan.index();
+                if (index == null && scan.distances() != null)
+                    index = PrimaryInputIndex.build(graph, target, scan.distances().size());
                 var key = dataset + "/" + r.stock() + "/" + (target + 1) + "/" + r.query().amount();
                 int alternatives = 0, stocked = 0;
-                if (scan.index() != null) {
-                    var index = scan.index();
+                boolean tags = false;
+                if (index != null) {
                     for (int i = 0; i < index.keys.size(); i++) {
                         if (index.patternStarts[i + 1] - index.patternStarts[i] > 1) alternatives++;
-                        if (graph.ordinaryStock(index.keys.get(i)) > 0) stocked++;
+                        int item = index.keys.get(i);
+                        if (graph.ordinaryStock(item) > 0) stocked++;
+                        if (!tags && graph.hasTagConversions()) {
+                            for (var route : graph.patternsFor(item)) {
+                                if (route.executionCost() == 0) {
+                                    tags = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
-                String graphGroup = graphGroup(graph, scan.index(), scan.patternCount(), alternatives);
+                String graphGroup = graphGroup(scan, tags, alternatives);
                 for (var method : Method.values()) {
                     if (!filter.matcher(method.name()).matches()) continue;
                     for (int allocation : budgets) {
@@ -142,9 +167,9 @@ public final class ComponentProbe {
                                     method == Method.ADAPTIVE || method == Method.MATERIAL || method.dictionary()));
                             System.setProperty("thunderbolt.plannerV3.dictionaryPass",
                                     method.dictionary() || method == Method.MATERIAL ? method.name() : "");
-                            answer = solve(method, graph, target, amount, scan, budget);
+                            answer = solve(method, graph, target, amount, scan, index, budget);
                             if (budget.refused || answer != null && answer.budgetExhausted()) status = "cutoff";
-                            else if (budget.used == 0) status = "declined";
+                            else if (answer == null && budget.used == 0) status = "declined";
                         } catch (Unsupported unsupported) {
                             status = "unsupported";
                         } catch (PlanningCancellation.OptionalWorkLimit stop) {
@@ -158,6 +183,8 @@ public final class ComponentProbe {
                         if (answer != null && answer.feasible()) {
                             status = AwrBench.replay(input, AwrBench.physicalFirings(answer), answer.usedStock(), target, amount);
                             if (!"pass".equals(status) || !answer.supported() || !answer.missing().isEmpty()
+                                    || !answer.usedReusableStock().isEmpty()
+                                    || answer.firings().values().stream().anyMatch(n -> n <= 0)
                                     || answer.usedStock().entrySet().stream().anyMatch(e -> e.getValue() <= 0
                                             || e.getValue() > graph.stock(e.getKey())))
                                 throw new AssertionError(key + " " + method + " " + status);
@@ -167,7 +194,7 @@ public final class ComponentProbe {
                         if (budget.used > allocation) throw new AssertionError("budget overrun");
                         System.out.printf(Locale.ROOT, "%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.4f,%d,%s,%s,%d,%d,%d,%s,%s,%d,%s%n",
                                 csv(key), csv(dataset + "/" + (target + 1)), csv(dataset), scan.work(),
-                                scan.index() == null ? 0 : scan.index().keys.size(), scan.patternCount(), scan.inputCount(),
+                                index == null ? 0 : index.keys.size(), scan.patternCount(), scan.inputCount(),
                                 scan.byproductCount(), alternatives, stocked, amount, allocation, budget.used, method, status,
                                 ms, bytes, "pass".equals(status) ? answer.executionCount() : "",
                                 single == null ? "" : single.features().group(), single == null ? -1 : single.allocation(),
@@ -185,11 +212,11 @@ public final class ComponentProbe {
         else System.setProperty(key, value);
     }
 
-    private static String graphGroup(CraftGraph<?> graph, PrimaryInputIndex<?> index, int patterns,
-            int alternatives) {
-        if (index == null) return "unindexed";
-        String kind = index.hasStatefulInputs ? "stateful"
-                : graph.hasTagConversions() ? "tag" : graph.hasByproducts() ? "co-product" : "ordinary";
+    private static String graphGroup(PrimaryInputIndex.EntryScan<?> scan, boolean tags, int alternatives) {
+        if (scan.distances() == null) return "unindexed";
+        String kind = scan.hasStatefulInputs() ? "stateful"
+                : tags ? "tag" : scan.byproductCount() > 0 ? "co-product" : "ordinary";
+        int patterns = scan.patternCount();
         String size = patterns <= 16 ? "small" : patterns <= 64 ? "medium" : "large";
         String routes = alternatives == 0 ? "single-route"
                 : alternatives <= 4 ? "few-alternative-items" : "many-alternative-items";

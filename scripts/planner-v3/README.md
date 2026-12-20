@@ -1,6 +1,110 @@
 # V2 and experimental V3 comparison
 
-See the [cooperative scheduling and December 18 presolve experiments](../../docs/planner-v3-scheduling.zh-CN.md) for the latest measurements and the [December 17 checkpoint and assembly quantity oracle](../../docs/planner-v3-checkpoint.zh-CN.md) for earlier scope and outstanding failures. The [Wormgate cycle report](../../docs/planner-v3-wormgate.zh-CN.md) and [reproduction tools](wormgate/README.md) cover the latest large-quantity cycle validation. See the [earlier results](../../docs/planner-v3-tuning.zh-CN.md) and [component screen](../../docs/planner-v3-portfolio.zh-CN.md) for scope, limitations, and results. For multi-output and cyclic graphs use the [AWR workload runner](../planner-stress/README.md).
+The [independent V3 comparison](../../docs/planner-v3-independent.zh-CN.md) covers mixed
+batches, startup stock and the real-order cohorts below. See also the [acceptance
+runs](../../docs/planner-v3-acceptance.zh-CN.md), [scheduling and presolve](../../docs/planner-v3-scheduling.zh-CN.md),
+[assembly quantities](../../docs/planner-v3-checkpoint.zh-CN.md), [Wormgate cycle](../../docs/planner-v3-wormgate.zh-CN.md)
+and [reproduction tools](wormgate/README.md), [earlier results](../../docs/planner-v3-tuning.zh-CN.md)
+and [component screen](../../docs/planner-v3-portfolio.zh-CN.md).
+
+## Replay the December 19 AWR samples
+
+Use a trusted local [full run](../planner-stress/README.md) with the four matching **AWR v3**
+exports and their original stock files. The [sample manifest](../../docs/benchmarks/planner-v3-independent-20261219.json)
+records the normalized graph and inventory hashes. The older AWR v1 files used by the frozen
+acceptance profiles have different item numbers. The runner rejects mismatched inputs before
+starting Java. Use one full run per build, JDK 21 on PATH, Python 3.10+ and fresh output paths.
+
+```sh
+src=scripts/planner-v3
+run=build/awr-v3-full
+for sample in extra validation blind nast; do
+  python3 -B "$src/replay_samples.py" "$run" "build/$sample-v3" --sample "$sample" --planner v3
+  python3 -B "$src/replay_samples.py" "$run" "build/$sample-v2" --sample "$sample" --planner v2
+done
+python3 -B "$src/verify_independence.py" build/validation-v3 --compare-results
+python3 -B "$src/test_replay_samples.py"
+python3 -B "$src/test_replay_samples.py" --run "$run"
+```
+
+Each dataset uses a fresh JVM, one worker, all physical output anchors, additional demand, no
+warmup, one measurement and a 12 second guard per request. The four samples cover 3,072,
+3,072, 3,072 and 768 requests respectively. Timings exclude graph loading and physical replay.
+The commands above reproduce a single pass. The report uses A/B/B/A order for each dataset
+and compares cost only on jointly feasible requests.
+
+For all 9,984 requests in A/B/B/A order, run the following comparisons in sequence
+with no other benchmark active. Each comparison starts 52 JVMs. V2 and V3 can share
+one build. To compare two V3 revisions supply a separate baseline build.
+
+```sh
+python3 -B "$src/compare_samples.py" "$run" "$run" build/v2-vs-v3
+python3 -B "$src/compare_samples.py" build/awr-v3-before "$run" build/v3-vs-v3 --baseline v3
+```
+
+The runner checks each order's consumed and configured search work against the
+experiment limit. It writes `comparison.json` with input build fingerprints, cost changes,
+pooled percentiles, mean total time and allocation per run. The `timing_by_outcome`
+section compares the same requests in each nonempty group (both solved, newly
+solved, lost, or neither solved) using the first A and B passes to form the groups.
+Each pass must have the same orders and starting target stock. A change in feasibility,
+cost, physical firings, missing items, withdrawals, status or path between repetitions exits nonzero after
+writing the report. The first A and B passes determine counts and costs.
+The optional independence check above blocks eight whole-order V2 entry points.
+With `--compare-results`, it checks the same seven fields against the original
+single-repeat V3 JSONL, ignoring warmups and timing.
+
+## Compare CRAFT_LESS quantities
+
+Use two trusted local full runs built from the same AWR v3 exports. Set `before` to a
+run built from `520ba9b` and `run` to the candidate. The command compiles
+[PartialSampleProbe.java](PartialSampleProbe.java) against the selected classpath.
+
+```sh
+before=build/awr-v3-before
+for sample in extra validation blind nast; do
+  python3 -B "$src/replay_samples.py" "$before" "build/$sample-old" \
+    --sample "$sample" --planner v3 --partial
+  python3 -B "$src/replay_samples.py" "$run" "build/$sample-new" \
+    --sample "$sample" --planner v3 --partial --compare "build/$sample-old"
+done
+```
+
+Each order tries the full amount and then the largest certified maximum, or the
+descending bits followed by a larger cached witness. Every successful probe must
+use original pattern identities, match the weighted execution count and pass
+physical replay. The checker rejects any session over budget, a cached plan
+that needs additional work, incomplete output, a result below initial stock or
+a decrease relative to the same baseline order.
+`full` counts orders that meet the requested **additional** demand. `additional`
+counts orders delivering more than the starting target stock. `delivered` in
+the JSONL includes that stock. Timing and allocation are excluded from this check.
+The ordinary replay above uses separate output directories and a wall-clock guard.
+The partial walk has only a shared work counter. Neither models a host rejecting a plan.
+
+## Verify ordinary shortages
+
+For the **full** AWR v3 workload including the Wormgate **1.1.0** export, use the matching
+supplement. It is independent of the extra target samples above. Without the supplement,
+the original four-corpus run still uses only `shortages.json`.
+
+```sh
+python3 -B "$src/verify_shortages.py" "$run" "$src/shortages.json" \
+  --supplement "$src/shortages-wormgate-1.1.0.json" --non-growing --report build/shortage-report.json
+```
+
+By default, the checker exits nonzero when an order has no unconditional proof. On this
+five-corpus input that leaves one birch-plank request. The explicit `--non-growing` option
+also checks the assumption that the two directions of a strictly growing direct conversion
+may not both fire. For every listed one-based intermediate, it identifies the pair on the
+uncut graph, removes either the forward or reverse recipe, and verifies integer conservation
+in every combination, crediting all outputs. These bounds have their own
+`conditional_non_growing` label. They do not establish physical infeasibility if gain cycles
+are permitted. Verification needs only the Python standard library. The reachability
+pass shares an optimistic material closure across targets with the same stock.
+Each conservation proof is still checked against that target's own input ancestry.
+
+## Ordinary planner comparison
 
 Run from the Thunderbolt checkout with JDK 21 and a local FastUtil 8.5.12 jar. These fixtures use the ordinary Java planner with fresh sessions. They measure offline planning, excluding graph construction, oracle work, validation, AE2 and the game.
 
@@ -65,6 +169,27 @@ java -Xmx5g -Xss16m -XX:ActiveProcessorCount=2 -Dthunderbolt.maxReachablePlannin
 python3 -B scripts/planner-v3/screen.py "$classes/components.csv"
 python3 -B scripts/planner-v3/verify_independence.py "$run" --jobs 6
 ```
+
+For the five real packs, enable the three extra methods explicitly. Keep the scan
+limit and the two search checkpoints distinct. A rejected entry scan still allows
+frontier methods to read the original graph. The component screen builds an index
+for admitted small graphs and deterministic DAGs outside the timed section.
+Previous versions marked those graphs as unsupported when the scan returned
+only distances. The graph group uses tag and co-product routes in the target's
+input closure, excluding unrelated recipes. Compare runs made with the same probe version.
+
+```sh
+java -Xmx3g -Xss16m -XX:ActiveProcessorCount=2 -Dbench.scanWork=65536 \
+  -Dbench.budgets=65536,262144 -Dbench.methods='DAG|JOINT|PRICED|FIXED|FRONTIER|SUPPLY|FRONTIER_SUPPLY' \
+  -cp "$classes:$cpref" com.moakiee.thunderbolt.core.crafting.planner.ComponentProbe \
+  "$run"/recipes-*/config.json >"$classes/supply.csv"
+python3 -B scripts/planner-v3/screen.py "$classes/supply.csv" --json "$classes/supply.json"
+```
+
+`FRONTIER` tests the original large-graph route selection without regional repair.
+`SUPPLY` runs the local supply projection and eligible expanded retry. `FRONTIER_SUPPLY`
+builds a new supply index with the frontier scope on each attempt. No method inherits
+another's plan or budget. The default set of eight methods remains unchanged.
 
 Each method starts with the same original graph and inventory. Each optional attempt has a cooperative 500 ms cap and up to one million search units. A successful result must replay against the physical recipes. The optional JVM argument `-Dbench.methods='PRICED|JOINT'` limits the screen to matching components. The summed hit counts overlap. A unique hit is one executable answer where every other measured method failed to produce one. The cheapest column includes ties. The screen measures candidate coverage. Methods build different indexes, and cold starts and time cutoffs affect the timings.
 

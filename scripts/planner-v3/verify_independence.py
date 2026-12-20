@@ -14,7 +14,34 @@ SOURCE = ROOT / "src/main/java" / PACKAGE.replace(".", "/") / "CraftPlannerV2.ja
 ENTRY = re.compile(r"static\s+<K>\s+(?:CraftPlan|PlanningResult)<K>\s+(plan|planDetailed|planCore)\s*\([^)]*\)\s*\{")
 
 
-def verify(run, jobs=1):
+RESULT_FIELDS = ("feasible", "cost", "firings", "missing", "used_stock", "v3_status", "v3_path")
+
+
+def check_results(original, guarded):
+    def results(path):
+        indexed = {}
+        with path.open(encoding="utf-8") as data:
+            for row in map(json.loads, data):
+                # Older single-order exports omit the type on the config header.
+                if row.get("type") != "query" or row.get("warmup"):
+                    continue
+                key = tuple(row[name] for name in
+                            ("dataset", "stock", "target", "amount", "target_stock_policy", "target_stock"))
+                if key in indexed or row["config"] != "tb-v3" or row["status"] not in ("ok", "missing"):
+                    raise ValueError(f"expected one measured V3 result per order in {path}, got {key}")
+                indexed[key] = {field: row[field] for field in RESULT_FIELDS}
+        return indexed
+
+    before, after = results(original), results(guarded)
+    if not before or before.keys() != after.keys():
+        raise AssertionError(f"guarded orders differ from {original}")
+    for key, expected in before.items():
+        changed = [field for field in RESULT_FIELDS if expected[field] != after[key][field]]
+        if changed:
+            raise AssertionError(f"guarded result changed for {key} in {original}: {changed}")
+
+
+def verify(run, jobs=1, compare_results=False):
     if jobs < 1:
         raise ValueError("--jobs must be positive")
     with tempfile.TemporaryDirectory() as tmp:
@@ -31,13 +58,16 @@ def verify(run, jobs=1):
         subprocess.run(["javac", "--release", "21", "-proc:none", "-encoding", "UTF-8",
                         "-cp", cp, "-d", tmp, str(java)], check=True)
         groups = {}
+        originals = {}
         for path in sorted(run.glob("*/config.json")):
             config = json.loads(path.read_text(encoding="utf-8"))
             if config["config"] != "tb-v3":
                 raise ValueError(f"expected an ordinary V3 run, got {path}")
+            new = scratch / (path.parent.name + ".json")
+            if compare_results:
+                originals[new] = Path(config["output_path"])
             config.update(warmup_passes=0, repeats=1, request_workers=jobs,
                           output_path=str(scratch / (path.parent.name + ".jsonl")))
-            new = scratch / (path.parent.name + ".json")
             new.write_text(json.dumps(config), encoding="utf-8")
             groups.setdefault(tuple(config["jvm_arguments"]), []).append(new)
         outcomes = Counter()
@@ -61,6 +91,8 @@ def verify(run, jobs=1):
                                             or not row["balance_ok"] or not row["cost_consistent"]):
                         raise AssertionError(row)
                     outcomes[row["status"]] += 1
+                if compare_results:
+                    check_results(originals[config], config.with_suffix(".jsonl"))
         if not outcomes:
             raise ValueError("no requests found")
         print(f"V2 entry points blocked: {dict(entries)}. Ordinary V3 results: {dict(outcomes)}. Workers: {jobs}")
@@ -70,5 +102,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="planner-stress V3 output directory with its matching classpath")
     parser.add_argument("--jobs", type=int, default=1, help="shared AwrBench request workers per JVM")
+    parser.add_argument("--compare-results", action="store_true",
+                        help="also compare each result to the original single-repeat V3 run")
     args = parser.parse_args()
-    verify(args.run, args.jobs)
+    verify(args.run, args.jobs, args.compare_results)
