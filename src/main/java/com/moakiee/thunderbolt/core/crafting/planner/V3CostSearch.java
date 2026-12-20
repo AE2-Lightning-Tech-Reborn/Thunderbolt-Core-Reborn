@@ -61,7 +61,10 @@ final class V3CostSearch<K> {
         if (work > V3MaterialSearch.MAX_GRAPH_WORK
                 && tryOtherOrders(seed, priced, path, fixed, hasPreview)) return;
         boolean tight = shared.remaining < 3L * work;
-        if (!fixed && wide && prioritizePrice(seed, priced, tight)) {
+        if (!fixed && wide && !tight && priced != null && prioritizeDetours(seed, priced)) {
+            improve(priced, false, REGION_ALTERNATIVES);
+            if (canContinue()) improve(seed, false, REGION_ALTERNATIVES);
+        } else if (!fixed && wide && prioritizePrice(seed, priced, tight)) {
             improvePrice(seed, priced, tight);
         } else {
             improveOriginal(seed, priced, original, tight, fixed);
@@ -132,6 +135,19 @@ final class V3CostSearch<K> {
             return result;
         });
         accept(Path.PRICED, plan);
+    }
+
+    /**
+     * A fixed pass can consume the whole probe allowance before trying a different cut.
+     * Skip it for a substantially cheaper, long policy with similar stock requirements.
+     * Shorter policies lose more route diversity, so require a larger cost gap.
+     */
+    private static boolean prioritizeDetours(CraftPlan<?> seed, CraftPlan<?> priced) {
+        int size = priced.firings().size();
+        if (size < seed.firings().size())
+            return seed.executionCount().compareTo(priced.executionCount().shiftLeft(3)) > 0;
+        return size > MAX_PROBES / 2 && priced.usedStock().size() <= 2L * seed.usedStock().size()
+                && seed.executionCount().compareTo(priced.executionCount().shiftLeft(1)) > 0;
     }
 
     // Cheap withdrawals have the most leverage when several recipes share side outputs.

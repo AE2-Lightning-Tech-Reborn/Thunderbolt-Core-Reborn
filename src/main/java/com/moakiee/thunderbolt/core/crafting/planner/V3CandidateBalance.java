@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 
 /**
  * Bounded floating-point search for integer count candidates. Numerical results never authorize
@@ -66,12 +67,12 @@ final class V3CandidateBalance<K> {
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, List<CraftPattern<K>> patterns, K target, long amount,
             List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
             Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier) {
-        return tryPlan(graph, patterns, target, amount, quotas, budget, verifier, Branching.FRACTIONAL);
+        return search(graph::ordinaryStock, patterns, target, amount, quotas, budget, verifier, Branching.FRACTIONAL);
     }
 
     static <K> CraftPlan<K> redistribute(CraftGraph<K> graph, List<CraftPattern<K>> patterns,
             K target, long amount, CraftPlannerV3.Budget budget) {
-        return tryPlan(graph, patterns, target, amount, List.of(), budget,
+        return search(graph::ordinaryStock, patterns, target, amount, List.of(), budget,
                 counts -> CraftPlannerV3.replay(graph, counts, target, amount), Branching.REDISTRIBUTE);
     }
 
@@ -79,12 +80,21 @@ final class V3CandidateBalance<K> {
             K target, long amount, CraftPlannerV3.Budget budget, boolean mixed) {
         // When many members share an input, repeatedly rounding large batches
         // can just move one unit back and forth. Split across all variables.
-        return tryPlan(graph, patterns, target, amount, List.of(), budget,
+        return search(graph::ordinaryStock, patterns, target, amount, List.of(), budget,
                 counts -> CraftPlannerV3.replay(graph, counts, target, amount),
                 mixed ? Branching.MIXED_BATCHES : Branching.BATCH_FIRST);
     }
 
-    private static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, List<CraftPattern<K>> patterns, K target, long amount,
+    // Inventory aggregates are bounds for this model only. The verifier must expand
+    // them into the individual original recipes and replay the unmodified snapshot.
+    static <K> CraftPlan<K> allocateSupply(ToLongFunction<K> available, List<CraftPattern<K>> patterns,
+            K target, long amount, CraftPlannerV3.Budget budget,
+            Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier) {
+        return search(available, patterns, target, amount, List.of(), budget, verifier, Branching.BATCH_FIRST);
+    }
+
+    private static <K> CraftPlan<K> search(ToLongFunction<K> available,
+            List<CraftPattern<K>> patterns, K target, long amount,
             List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
             Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier, Branching branching) {
         PlanningCancellation.check();
@@ -125,7 +135,7 @@ final class V3CandidateBalance<K> {
         for (int i = 0; i < variables; i++) nonbasic[i] = i;
         double scale = amount;
         for (var entry : keys.entrySet()) {
-            long stock = graph.ordinaryStock(entry.getKey());
+            long stock = available.applyAsLong(entry.getKey());
             if (stock > MAX_INPUT) return null;
             int row = entry.getValue() + 1;
             long requested = entry.getKey().equals(target) ? amount : 0;
