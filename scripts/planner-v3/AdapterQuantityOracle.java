@@ -221,9 +221,11 @@ public final class AdapterQuantityOracle {
         try (var ignored = PlanningCancellation.bind(context)) {
             // No live grid is captured by the fixture. Explicitly model a native CPU for
             // flexible slots. A pool with a different reservation policy has a different bound.
-            var session = !slots.isEmpty() && CraftPlannerV3.enabled()
+            boolean v3 = CraftPlannerV3.enabled();
+            var engine = v3 ? ThunderboltV3PlanningEngine.INSTANCE : ThunderboltV2PlanningEngine.INSTANCE;
+            var session = !slots.isEmpty() && v3
                     ? new FastPlannerEngineSession(request, FastCraftingPlanner.CalculationSession.v3(true))
-                    : ThunderboltV2PlanningEngine.INSTANCE.createSession(request, null, context);
+                    : engine.createSession(request, null, context);
             var plan = CraftingCalculationProbe.candidate(request, session, context);
             if (plan == null || context.planningCalls == 0 || plan.bytes() <= 0 || !plan.emittedItems().isEmpty())
                 throw invalid("invalid candidate for " + strategy);
@@ -412,7 +414,7 @@ public final class AdapterQuantityOracle {
             if (out.checkError()) throw new java.io.IOException("cannot write " + output);
         }
         System.out.printf("engine=%s orders=%d short=%d gap=%d sameLost=%d ceilingLost=%d restricted=%d%n",
-                Boolean.getBoolean("thunderbolt.experimentalPlannerV3") ? "v3" : "v2",
+                CraftPlannerV3.enabled() ? "v3" : "v2",
                 summary.orders, summary.shortOrders, summary.gap, summary.sameLost, summary.ceilingLost, summary.restricted);
         if (args.length == 3 && (summary.shortOrders + summary.sameLost + summary.ceilingLost != 0))
             throw new AssertionError("adapter quantity loss");

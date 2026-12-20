@@ -15,8 +15,8 @@ import java.util.Set;
 import java.util.function.Supplier;
 
 /**
- * Experimental, package-private portfolio. One admission scan, one stock snapshot and one
- * calculation budget. No whole-order planner is used, even for reduced optimization regions.
+ * The default solver shares one admission scan, stock snapshot and work budget across
+ * quantity probes. Reduced optimization regions also use this budget.
  */
 final class CraftPlannerV3 {
     static final int FIXED_PROBE_WORK = 4_096;
@@ -159,7 +159,7 @@ final class CraftPlannerV3 {
     private CraftPlannerV3() {}
 
     static boolean enabled() {
-        return Boolean.getBoolean("thunderbolt.experimentalPlannerV3");
+        return Boolean.parseBoolean(System.getProperty("thunderbolt.experimentalPlannerV3", "true"));
     }
 
     static <K> CraftPlan<K> plan(CraftGraph<K> graph, K target, long amount) {

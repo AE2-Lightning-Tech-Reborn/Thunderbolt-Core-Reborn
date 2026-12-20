@@ -6,7 +6,7 @@ from typing import NamedTuple
 if not __debug__:
     raise SystemExit("Verification needs Python assertions enabled")
 
-NATIVE, TB = "ae2:vanilla", "thunderbolt:v2"
+NATIVE, TB = "ae2:vanilla", "tb"
 LESS, REPORT = "CRAFT_LESS", "REPORT_MISSING_ITEMS"
 LINEAR = [(1, 1), (2, 1), (4, 1), (8, 1), (128, 1), (128, 0), (15, 11), (8, 4)]
 RATIOS = ("1-3", "2-1", "3-2", "4-3", "5-4", "6-5", "7-6", "8-7", "8-3", "3-4", "5-5")
@@ -259,8 +259,19 @@ def verify_mixed(text, v3):
     assert seen == expected, expected - seen
 
 
+def matrix_log(log, version):
+    text = log.read_text(encoding="utf-8", errors="replace")
+    # Only compare corresponding routes after checking the engine ID on each side.
+    selected = "thunderbolt:v3" if version == "true" else "thunderbolt:v2"
+    other = "thunderbolt:v2" if version == "true" else "thunderbolt:v3"
+    for line in text.splitlines():
+        if line.startswith("TB"):
+            assert other not in line.split(), line
+    return text.replace(selected, TB)
+
+
 def read(log, version, wide):
-    text = log.read_text()
+    text = matrix_log(log, version)
     assert "BUILD SUCCESSFUL" in text and "Launching target 'forgedatadev'" in text, log
     assert f"TBPROBE SUCCESS v3={version}" in text, log
     verify_cpu(text, version == "true")
@@ -314,7 +325,7 @@ def expected(key, v3):
 def compare(directory, wide, slots=False, mixed=False, shared=False, gates=False):
     base, trial = (read(directory / f"matrix-{version}.log", version, wide) for version in ("false", "true"))
     if slots or mixed or shared or gates:
-        logs = [(directory / f"matrix-{version}.log").read_text() for version in ("false", "true")]
+        logs = [matrix_log(directory / f"matrix-{version}.log", version) for version in ("false", "true")]
         if slots:
             verify_slots(*logs)
         if shared:

@@ -11,13 +11,17 @@ import java.util.function.IntPredicate;
 public final class V3BigTemplate {
     private V3BigTemplate() {}
 
+    public static boolean enabledByDefault() {
+        return CraftPlannerV3.enabled();
+    }
+
     /**
      * Keep a single work limit across the stock projection, route choices, replay and
      * seed recovery. Only the exact executor can accept the repeated physical order.
      */
     public static <K, R> Optional<R> tryUnit(CraftGraph<K> graph, K target, BigInteger amount,
             Map<K, BigInteger> stock, BiFunction<CraftPlan<K>, IntPredicate, Optional<R>> certify) {
-        if (!CraftPlannerV3.enabled() || amount.signum() <= 0 || amount.bitLength() <= 63
+        if (amount.signum() <= 0 || amount.bitLength() <= 63
                 || graph.outputKeys().size() <= V3MaterialSearch.MAX_GRAPH_WORK
                 || !V3LargeFrontier.admits(graph, target, 1)) return Optional.empty();
         int limit = Math.min(CraftPlannerV2.bigTemplateSearchBudget(), CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);

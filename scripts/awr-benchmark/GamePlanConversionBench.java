@@ -42,7 +42,7 @@ public final class GamePlanConversionBench {
     private GamePlanConversionBench() {}
 
     private static FastCraftingPlanner.CalculationSession newSession() {
-        return V3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+        return new FastCraftingPlanner.CalculationSession();
     }
 
     public static void main(String[] args) throws Throwable {

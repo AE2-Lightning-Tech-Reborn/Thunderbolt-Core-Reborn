@@ -33,9 +33,15 @@ public final class BigCraftingPlanner {
 
     public static <K> Result<K> plan(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
+        return plan(graph, target, amount, stock, V3BigTemplate.enabledByDefault());
+    }
+
+    /** A selected engine supplies its policy before the order reaches the planning worker. */
+    public static <K> Result<K> plan(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock, boolean useV3Template) {
         if (BigAmounts.nonNegative(amount).signum() == 0)
             throw new IllegalArgumentException("amount");
-        var result = planCandidate(graph, target, amount, stock);
+        var result = planCandidate(graph, target, amount, stock, useV3Template);
         if (!result.verified()) return result;
         var reserved = V3BigTemplate.seedShortages(graph, result.program().delta());
         if (reserved.isEmpty()) return result;
@@ -45,12 +51,13 @@ public final class BigCraftingPlanner {
     }
 
     private static <K> Result<K> planCandidate(
-            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
-        // On a large closure, try the bounded template before preparing every alternative.
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock, boolean useV3Template) {
         // The exact recount and prefix certificate still use the original inventory.
-        var projected = V3BigTemplate.tryUnit(graph, target, amount, stock,
-                (template, spend) -> certifyUnit(graph, target, amount, stock, template, spend));
-        if (projected.isPresent()) return projected.get();
+        if (useV3Template) {
+            var projected = V3BigTemplate.tryUnit(graph, target, amount, stock,
+                    (template, spend) -> certifyUnit(graph, target, amount, stock, template, spend));
+            if (projected.isPresent()) return projected.get();
+        }
         var result = diagnosticResult(graph, target, amount, stock);
         if (!result.verified() && needsPhysicalRecount(result.diagnostic(), target)) {
             // Keep the original report unless the alternative passes the entire exact proof.

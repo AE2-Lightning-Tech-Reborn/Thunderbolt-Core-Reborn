@@ -263,7 +263,7 @@ class FastCraftingPlannerExactAndTagGroupTest {
             var service = service(Map.of(target, List.of(pack), mixture, List.of(mix)), Set.of());
             var attempt = FastCraftingPlanner.tryAttempt(service, new ChildCraftingSimulationState(inventory),
                     null, target, 1, extra > 0, null, v3
-                            ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession());
+                            ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2());
             assertTrue(attempt.handled());
             var plan = attempt.plan();
             assertNotNull(plan);

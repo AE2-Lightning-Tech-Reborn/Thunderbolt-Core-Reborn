@@ -90,7 +90,7 @@ class NativeSlotReplayTest {
         var service = service(Map.of(mid, List.of(stage), target, List.of(pack)), Set.of());
         var stock = stock(1, bundle);
         var v2 = FastCraftingPlanner.tryAttempt(service, network(stock), null, target, 1, false,
-                null, new FastCraftingPlanner.CalculationSession()).plan();
+                null, FastCraftingPlanner.CalculationSession.v2()).plan();
         assertNotNull(v2);
         assertFalse(v2.simulation());
         assertEquals(Map.of(stage, 1L, pack, 1L), v2.patternTimes());
@@ -168,7 +168,7 @@ class NativeSlotReplayTest {
         assertEquals(1, stock.get(plain));
         assertEquals(2L * bundle, stock.get(filled));
         var onlyFilled = FastCraftingPlanner.tryAttempt(service, network(filled, 2L * bundle), null, target, 1,
-                false, null, new FastCraftingPlanner.CalculationSession()).plan();
+                false, null, FastCraftingPlanner.CalculationSession.v2()).plan();
         assertNotNull(onlyFilled);
         // The two flexible slots draw the same key, but occupy two AE2 nodes.
         assertEquals(onlyFilled.bytes() + 8, v3.bytes());
@@ -573,7 +573,7 @@ class NativeSlotReplayTest {
         }
         var pattern = new FakePattern(target, slots);
         var catalog = service(Map.of(target, List.of(pattern)), Set.of());
-        var legacy = new FastCraftingPlanner.CalculationSession();
+        var legacy = FastCraftingPlanner.CalculationSession.v2();
         FastCraftingPlanner.tryAttempt(catalog, network(stock), null, target, 1, false, null, legacy);
         assertEquals(FastCraftingPlanner.FUZZY_NONCYCLE_STEPS, legacy.graph().patternsFor(target).size());
         for (boolean nativeOnly : List.of(false, true)) {
@@ -1112,7 +1112,8 @@ class NativeSlotReplayTest {
             cpu.list.addAll(made);
         }
         assertNull(CraftingCpuHelper.extractPatternInputs(finish, cpu, null, new KeyCounter(), new KeyCounter()));
-        var legacy = FastCraftingPlanner.tryAttempt(catalog, network(available), null, target, 1, false).plan();
+        var legacy = FastCraftingPlanner.tryAttempt(catalog, network(available), null, target, 1, false, null,
+                FastCraftingPlanner.CalculationSession.v2()).plan();
         assertNotNull(legacy);
         assertFalse(PlanningMetadataStore.blocksNative(legacy));
         assertNull(FastCraftingPlanner.tryAttempt(catalog, network(available), null, target, 1, false, null,

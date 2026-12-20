@@ -122,7 +122,7 @@ public final class SlotReplayProbe {
 
         CraftingPlan plan(KeyCounter stock, boolean v3) {
             var patterns = service(Map.of(M, List.of(stage), T, List.of(pack)), Set.of());
-            var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+            var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2();
             var plan = FastCraftingPlanner.tryAttempt(patterns, network(stock), null, T, copies, false, null, session).plan();
             if (plan != null) {
                 if (plan.simulation() || !plan.patternTimes().equals(Map.of(stage, (long) copies, pack, (long) copies)))

@@ -64,9 +64,9 @@ class V3BigTemplateTest {
         var trial = V3BigTemplate.tryUnit(graph, "X", AMOUNT, stock, (template, spend) -> Optional.of(template));
         boolean enough = Math.min(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET,
                 CraftPlannerV2.bigTemplateSearchBudget()) >= 8192;
-        if (enough) assertEquals(Boolean.getBoolean("thunderbolt.experimentalPlannerV3"), trial.isPresent());
+        if (enough) assertTrue(trial.isPresent());
         if (trial.isPresent()) {
-            var plan = BigCraftingPlanner.plan(graph, "X", AMOUNT, stock);
+            var plan = BigCraftingPlanner.plan(graph, "X", AMOUNT, stock, true);
             assertTrue(plan.executable());
             assertEquals(stock, plan.program().required());
             assertEquals(AMOUNT, plan.program().delta().get("X"));

@@ -65,8 +65,8 @@ import com.moakiee.thunderbolt.core.crafting.support.CraftingProviderRevision;
  * {@code simulate=false} returns a feasible plan or {@code null} (this amount can't be made);
  * {@code simulate=true} must return a non-null plan carrying the missing items.
  *
- * <p>V2 remains the default. The experimental V3 solver shares graph export, exact diagnostics
- * and AE2 plan conversion. A calculation selects its ordinary solver once, including loop retries.
+ * <p>V3 is the default. Both solvers share graph export, exact diagnostics and AE2 plan
+ * conversion. A calculation selects its ordinary solver once, including loop retries.
  *
  * <p>Correctness rules:
  * <ul>
@@ -121,7 +121,7 @@ public final class FastCraftingPlanner {
 
     /**
      * Hard-fuzzy budget: an input slot that accepts several substitutes is expanded into the cartesian
-     * product of concrete choices, each becoming a competing recipe the v2 planner selects among by
+     * product of concrete choices, each becoming a competing recipe the planner selects among by
      * availability. If a pattern's product of substitute counts exceeds this, we DON'T drop the recipe
      * (that would be a false negative for something AE2 can craft); instead we greedily keep the best
      * {@code FUZZY_NONCYCLE_STEPS} combinations — the lowest rank-sum over per-slot, most-available-first
@@ -261,7 +261,7 @@ public final class FastCraftingPlanner {
         private long exactAmount;
 
         public CalculationSession() {
-            this(SolverKind.V2, false);
+            this(CraftPlannerV3.enabled() ? SolverKind.V3 : SolverKind.V2, false);
         }
 
         private CalculationSession(SolverKind solverKind, boolean requireNative) {
@@ -269,6 +269,10 @@ public final class FastCraftingPlanner {
             this.requireNative = requireNative;
             this.v3Session = solverKind == SolverKind.V3 ? new CraftPlannerV3.Session<>() : null;
             this.cpSatSession = solverKind == SolverKind.CP_SAT ? new CpSatRankedFlowSolver.PlanningSession() : null;
+        }
+
+        static CalculationSession v2() {
+            return new CalculationSession(SolverKind.V2, false);
         }
 
         static CalculationSession v3() {
@@ -1888,7 +1892,7 @@ public final class FastCraftingPlanner {
     /**
      * Emit up to {@link #FUZZY_NONCYCLE_STEPS} {@link CraftPattern}s for the per-slot substitute options,
      * choosing the lowest rank-sum (most-available-first) combinations when the full cartesian product
-     * exceeds the budget. All share the same {@code source} {@link IPatternDetails}; the v2 planner
+     * exceeds the budget. All share the same {@code source} {@link IPatternDetails}. The planner
      * treats them as competing recipes and picks per availability. Runtime input allocation belongs
      * to the executing CPU; exported tasks retain their registered pattern identities.
      */

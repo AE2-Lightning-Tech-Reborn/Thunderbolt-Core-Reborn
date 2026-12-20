@@ -38,7 +38,9 @@ import com.moakiee.thunderbolt.api.crafting.ICraftingPlanningService;
 import com.moakiee.thunderbolt.api.crafting.PlanningChoice;
 import com.moakiee.thunderbolt.core.crafting.algorithm.CraftingAlgorithmCalculationStatus;
 import com.moakiee.thunderbolt.core.crafting.algorithm.CraftingPlanningService;
+import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltPlanningEngine;
 import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltV2PlanningEngine;
+import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltV3PlanningEngine;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.Items;
@@ -51,7 +53,7 @@ import net.neoforged.neoforge.data.event.GatherDataEvent;
 @Mod("tbprobe")
 public final class Probe {
     private static final boolean V3 = Boolean.getBoolean("thunderbolt.experimentalPlannerV3");
-    private static final ResourceLocation TB = ThunderboltV2PlanningEngine.ID;
+    private static final ResourceLocation TB = V3 ? ThunderboltV3PlanningEngine.ID : ThunderboltV2PlanningEngine.ID;
     private static final ResourceLocation NATIVE = CraftingPlanningEngines.VANILLA_ID;
 
     private static final boolean WIDE = Boolean.getBoolean("tbprobe.wide");
@@ -82,11 +84,10 @@ public final class Probe {
         check(CraftingPlanningControl.class.isAssignableFrom(CraftingCalculation.class), "missing Mixin interface");
         check(Arrays.stream(CraftingCalculation.class.getDeclaredMethods())
                 .anyMatch(m -> m.getName().equals("thunderbolt$craftLess")), "missing quantity hook");
-        // Data runs skip common setup. Register the production engine with its normal priority and visibility.
-        if (CraftingPlanningEngines.get(TB) == null) {
-            CraftingPlanningEngines.register(ThunderboltV2PlanningEngine.INSTANCE, 1000, false);
-        }
-        check(CraftingPlanningEngines.get(TB) == ThunderboltV2PlanningEngine.INSTANCE, "unexpected engine");
+        // Data runs skip common setup.
+        ThunderboltPlanningEngine.register();
+        check(CraftingPlanningEngines.get(TB) == (V3 ? ThunderboltV3PlanningEngine.INSTANCE
+                : ThunderboltV2PlanningEngine.INSTANCE), "unexpected engine");
         var level = new ProbeLevel(event.getLookupProvider().join());
         CpuProbe.run(level, V3, NATIVE, TB);
         for (var route : List.of(NATIVE, TB)) {

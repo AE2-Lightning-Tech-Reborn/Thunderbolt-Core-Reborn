@@ -90,6 +90,18 @@ class V3BigBatchTest {
     }
 
     @Test
+    void explicitEngineSelectionControlsTheExactTemplateForEachOrder() {
+        enabledForWideGraph();
+        var graph = wide().stockExact("R", BATCHES)
+                .pattern("T", 1, List.of(of("A", 1)))
+                .pattern("A", 4, List.of(of("R", 1))).build();
+        var stock = Map.of("R", BATCHES);
+        assertFalse(BigCraftingPlanner.plan(graph, "T", N, stock, false).executable());
+        assertTrue(BigCraftingPlanner.plan(graph, "T", N, stock, true).executable());
+        assertFalse(BigCraftingPlanner.plan(graph, "T", N, stock, false).executable());
+    }
+
+    @Test
     void largeAlternativeClosureKeepsWholeOrderRounding() {
         boolean enabled = enabledForWideGraph();
         for (BigInteger raw : List.of(N, BATCHES)) {

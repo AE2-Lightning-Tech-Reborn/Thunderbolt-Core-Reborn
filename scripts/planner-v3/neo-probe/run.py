@@ -52,7 +52,8 @@ def main():
     base.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=base))
     print("Output", run, flush=True)
-    gradle = args.gradle or one(CACHE / "wrapper/dists/gradle-8.14-bin", "*/gradle-8.14/bin/gradle")
+    executable = "gradle.bat" if os.name == "nt" else "gradle"
+    gradle = args.gradle or one(CACHE / "wrapper/dists/gradle-8.14-bin", f"*/gradle-8.14/bin/{executable}")
     if not (ASSETS / "indexes/17.json").is_file():
         raise SystemExit(f"Missing Minecraft 1.21.1 cached asset index in {ASSETS}")
     jdk = Path(os.environ["JAVA_HOME"]).resolve()
@@ -101,7 +102,7 @@ def main():
     shutil.copy2(HERE / "build.gradle", probe)
     shutil.copy2(tb / "settings.gradle", probe)
     (probe / "run/config/fml.toml").write_text("versionCheck = false\nearlyWindowControl = false\n")
-    (probe / "build/moddev/minecraft_assets.properties").write_text(f"asset_index=17\nassets_root={ASSETS}\n")
+    (probe / "build/moddev/minecraft_assets.properties").write_text(f"asset_index=17\nassets_root={ASSETS.as_posix()}\n")
     userdev = one(MODULES / "net.neoforged/neoforge/21.1.219", "*/neoforge-21.1.219-userdev.jar")
     with zipfile.ZipFile(userdev) as bundle:
         (probe / "neoforge-21.1.219-moddev-config.json").write_bytes(bundle.read("config.json"))

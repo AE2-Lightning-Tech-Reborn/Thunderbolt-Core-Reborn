@@ -35,6 +35,7 @@ import appeng.api.stacks.KeyCounter;
 import appeng.crafting.CraftingPlan;
 
 import com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports;
+import com.moakiee.thunderbolt.api.crafting.CraftingPlanningEngines;
 import com.moakiee.thunderbolt.api.crafting.PlanningAttempt;
 import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
@@ -48,6 +49,8 @@ import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
 import com.moakiee.thunderbolt.mixin.ae2.crafting.CraftingCalculationProbe;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -92,17 +95,35 @@ class FastPlannerQuantityTest {
         }
     }
 
-    @Test
-    void registeredEngineUsesTheSelectedSolverWithoutChangingTheEngineId() throws ReflectiveOperationException {
+    @ParameterizedTest
+    @CsvSource({",true", "true,true", "false,false"})
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void selectedEngineOverridesStandaloneDefault(String setting, boolean defaultV3)
+            throws ReflectiveOperationException {
+        String key = "thunderbolt.experimentalPlannerV3";
+        String previous = setting == null ? System.clearProperty(key) : System.setProperty(key, setting);
+        try {
+            assertEquals(defaultV3, new FastCraftingPlanner.CalculationSession().usesV3());
+            ThunderboltPlanningEngine.register();
+            checkRegisteredEngine(false);
+            checkRegisteredEngine(true);
+        } finally {
+            if (previous == null) System.clearProperty(key);
+            else System.setProperty(key, previous);
+        }
+    }
+
+    private void checkRegisteredEngine(boolean v3) throws ReflectiveOperationException {
         AEKey raw = new TestKey("raw"), item = new TestKey("item");
         AEKey extra = new TestKey("extra"), target = new TestKey("target");
         var source = jointPattern(raw, item, 4, extra, 3);
         var assemble = new FakePattern(target, new IPatternDetails.IInput[] {
                 new FakeInput(1, new GenericStack(item, 1)), new FakeInput(1, new GenericStack(extra, 1))});
         var catalog = service(Map.of(item, List.of(source), target, List.of(assemble)), Set.of());
-        var engine = ThunderboltV2PlanningEngine.INSTANCE;
-        assertEquals("v2", engine.id().getPath());
-        boolean enabled = Boolean.getBoolean("thunderbolt.experimentalPlannerV3");
+        var id = v3 ? ThunderboltV3PlanningEngine.ID : ThunderboltV2PlanningEngine.ID;
+        var engine = CraftingPlanningEngines.get(id);
+        assertEquals(v3 ? "thunderbolt:v3" : "thunderbolt:v2", engine.id().toString());
+        assertTrue(ThunderboltPlanningEngine.supportsAutoLoop(id));
         for (var strategy : List.of(CalculationStrategy.CRAFT_LESS, CalculationStrategy.REPORT_MISSING_ITEMS)) {
             var request = new PlanningRequest(null, catalog, network(raw, 2), target, 8, strategy, null);
             var context = new AttemptContext();
@@ -115,8 +136,8 @@ class FastPlannerQuantityTest {
                     assertFalse(selected.missingItems().isEmpty());
                 } else {
                     assertFalse(selected.simulation());
-                    assertEquals(enabled ? 6 : 3, selected.finalOutput().amount());
-                    assertEquals(enabled ? 2 : 1, selected.usedItems().get(raw));
+                    assertEquals(v3 ? 6 : 3, selected.finalOutput().amount());
+                    assertEquals(v3 ? 2 : 1, selected.usedItems().get(raw));
                 }
             }
         }
@@ -135,7 +156,7 @@ class FastPlannerQuantityTest {
         var request = new PlanningRequest(null, catalog, network(stock), target, amount,
                 CalculationStrategy.CRAFT_LESS, null);
         var nativePlan = CraftingCalculationProbe.nativePlan(request, storage(stock));
-        for (var session : List.of(new FastCraftingPlanner.CalculationSession(),
+        for (var session : List.of(FastCraftingPlanner.CalculationSession.v2(),
                 FastCraftingPlanner.CalculationSession.v3())) {
             var context = new AttemptContext();
             try (var bound = PlanningCancellation.bind(context)) {
@@ -163,7 +184,7 @@ class FastPlannerQuantityTest {
         for (int copies : new int[]{1, 2, 8, 9, 64}) {
             var catalog = service(Map.of(item, java.util.Collections.nCopies(copies, source),
                     target, List.of(assemble)), Set.of());
-            var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+            var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2();
             var attempt = FastCraftingPlanner.tryAttempt(catalog, network(raw, 2), null, target, 2, false, null, session);
             assertNull(attempt.plan());
             assertEquals(1, attempt.simulationFallback().missingItems().get(extra));
@@ -185,7 +206,7 @@ class FastPlannerQuantityTest {
         var request = new PlanningRequest(null, catalog, network(raw, 2), target, 8,
                 CalculationStrategy.CRAFT_LESS, null);
         var context = new AttemptContext();
-        var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+        var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2();
         try (var bound = PlanningCancellation.bind(context);
                 var engine = new FastPlannerEngineSession(request, session)) {
             // The standard quantity probes miss 5 and 6. At 4 the last primary batch
@@ -381,7 +402,7 @@ class FastPlannerQuantityTest {
         V2LoopFallback fallback = (graph, incomplete) -> List.of(new V2LoopFallback.Alternative(
                 Map.of(target, List.of(loop)), candidate -> false));
         var context = new AttemptContext();
-        var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+        var session = v3 ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2();
         try (var bound = PlanningCancellation.bind(context);
                 var engine = new FastPlannerEngineSession(request, session, fallback)) {
             for (long amount : new long[]{16, 8, 4, 6, 7, 8}) {
@@ -485,7 +506,7 @@ class FastPlannerQuantityTest {
         var context = new StoppingContext();
         context.stopAt = stopAt;
         context.finishStop = FinishStop.DEADLINE;
-        var solver = v3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+        var solver = v3 ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2();
         var session = new FastPlannerEngineSession(request, solver);
         try (var bound = PlanningCancellation.bind(context)) {
             assertEquals(v3, FastCraftingPlanner.canRetainPartial(session));
@@ -550,7 +571,7 @@ class FastPlannerQuantityTest {
             stock.add(a, split ? 4 : 8);
             if (split) stock.add(b, 4);
             assertTrue(CpSatIntegerLinearSolver.initializeFromTestClasspath());
-            for (var solver : List.of(new FastCraftingPlanner.CalculationSession(),
+            for (var solver : List.of(FastCraftingPlanner.CalculationSession.v2(),
                     FastCraftingPlanner.CalculationSession.cpSat(), FastCraftingPlanner.CalculationSession.v3())) {
                 var plan = FastCraftingPlanner.tryAttempt(service, network(stock), null, target, 4, false, null, solver).plan();
                 assertNotNull(plan);
@@ -580,7 +601,7 @@ class FastPlannerQuantityTest {
                 return deadline;
             }
         };
-        var solver = v3 ? FastCraftingPlanner.CalculationSession.v3() : new FastCraftingPlanner.CalculationSession();
+        var solver = v3 ? FastCraftingPlanner.CalculationSession.v3() : FastCraftingPlanner.CalculationSession.v2();
         try (var bound = PlanningCancellation.bind(computation)) {
             var plan = CraftingCalculationProbe.candidate(request, new FastPlannerEngineSession(request, solver), context);
             assertEquals(completed, computation.planningCalls);

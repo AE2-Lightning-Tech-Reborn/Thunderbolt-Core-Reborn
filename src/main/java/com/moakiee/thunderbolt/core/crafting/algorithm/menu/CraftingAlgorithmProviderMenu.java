@@ -17,7 +17,7 @@ import appeng.menu.ISubMenu;
 import appeng.menu.implementations.MenuTypeBuilder;
 
 import com.moakiee.thunderbolt.ThunderboltCore;
-import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltV2PlanningEngine;
+import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltPlanningEngine;
 import com.moakiee.thunderbolt.api.crafting.CraftingAlgorithmSelection;
 import com.moakiee.thunderbolt.api.crafting.CraftingPlanningEngines;
 
@@ -165,7 +165,7 @@ public final class CraftingAlgorithmProviderMenu extends AEBaseMenu implements I
 
     public boolean showAutoLoop() {
         return host instanceof AutoLoopSettings.Host
-                && ThunderboltV2PlanningEngine.ID.equals(selectedAlgorithm());
+                && ThunderboltPlanningEngine.supportsAutoLoop(selectedAlgorithm());
     }
 
     public boolean autoLoopEnabled() {

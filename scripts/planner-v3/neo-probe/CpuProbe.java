@@ -50,7 +50,6 @@ import com.moakiee.thunderbolt.api.crafting.ICraftingPlanningService;
 import com.moakiee.thunderbolt.api.crafting.cpu.ExtendedCraftingCpuClusterProvider;
 import com.moakiee.thunderbolt.core.crafting.algorithm.CraftingAlgorithmCalculationStatus;
 import com.moakiee.thunderbolt.core.crafting.algorithm.CraftingPlanningService;
-import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltV2PlanningEngine;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.chat.Component;
@@ -258,14 +257,14 @@ final class CpuProbe implements ICraftingProvider, ICraftingRequester, ICrafting
         add.invoke(cpu, core);
         done.invoke(cpu);
         policy = new CraftingPlanningService(grid);
-        if (route.equals(ThunderboltV2PlanningEngine.ID)) policy.addNode(node, new CompoundTag());
+        if (!route.equals(CraftingPlanningEngines.VANILLA_ID)) policy.addNode(node, new CompoundTag());
         service = new CraftingService(grid, storage, power);
     }
 
     private Core machine() { return core; }
     private CraftingService crafting() { return service; }
     private CraftingPlanningService planning() { return policy; }
-    @Override public ResourceLocation getProvidedAlgorithm() { return ThunderboltV2PlanningEngine.ID; }
+    @Override public ResourceLocation getProvidedAlgorithm() { return route; }
     @Override public ResourceLocation getSelectedAlgorithm() { return getProvidedAlgorithm(); }
     @Override public int getPriority() { return 10; }
     @Override public IGridNode getGridNode() { return node; }
