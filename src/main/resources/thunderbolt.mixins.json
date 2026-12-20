@@ -37,7 +37,6 @@
     "ae2.client.CraftConfirmScreenMixin",
     "ae2.client.ExactCraftConfirmTableMixin",
     "ae2.client.CPUSelectionListStorageMixin",
-    "ae2.client.CraftConfirmScreenCpuStatusMixin",
     "ae2.client.TooltipsByteAmountMixin"
   ],
   "injectors": {

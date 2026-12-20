@@ -1,9 +1,8 @@
 package com.moakiee.thunderbolt.mixin.ae2.client;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import appeng.core.localization.Tooltips;
 
@@ -12,12 +11,13 @@ public final class TooltipsByteAmountMixin {
     private TooltipsByteAmountMixin() {
     }
 
-    @Inject(method = "getByteAmount", at = @At("HEAD"), cancellable = true)
-    private static void thunderbolt$getInfiniteByteAmount(
+    @WrapMethod(method = "getByteAmount")
+    private static Tooltips.Amount thunderbolt$getInfiniteByteAmount(
             long amount,
-            CallbackInfoReturnable<Tooltips.Amount> cir) {
+            Operation<Tooltips.Amount> original) {
         if (amount == Long.MAX_VALUE) {
-            cir.setReturnValue(new Tooltips.Amount("∞", ""));
+            return new Tooltips.Amount("∞", "");
         }
+        return original.call(amount);
     }
 }
