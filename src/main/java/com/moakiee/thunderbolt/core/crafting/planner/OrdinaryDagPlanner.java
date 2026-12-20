@@ -4,12 +4,34 @@ import com.google.common.collect.Maps;
 
 import java.math.BigInteger;
 import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /** Closed-form demand propagation for the single-route graph recognized during entry scanning. */
 final class OrdinaryDagPlanner {
     private OrdinaryDagPlanner() {}
+
+    // A deterministic DAG cannot use a catalyst as a consumed input or a target.
+    // Keep the startup stock visible only on keys known to be returned unchanged.
+    private static <K> CraftGraph<K> dagStock(CraftGraph<K> graph,
+            PrimaryInputIndex.DeterministicOrdinaryDag<K> dag) {
+        if (graph.seedOnlyKeys().isEmpty()) return graph;
+        var reserved = new HashMap<K, Long>();
+        for (K key : graph.seedOnlyKeys()) {
+            PlanningCancellation.check();
+            reserved.put(key, graph.seedOnlyStock(key));
+        }
+        if (dag.hasSimpleCatalysts()) {
+            for (var route : dag.patterns) {
+                if (route == null) continue;
+                PlanningCancellation.check();
+                for (var input : route.inputs())
+                    if (input.returned()) reserved.remove(input.key());
+            }
+        }
+        return reserved.isEmpty() ? graph : graph.withoutStock(reserved);
+    }
 
     /**
      * Direct topological demand sweep for an acyclic, single-route ordinary DAG admitted
@@ -24,6 +46,7 @@ final class OrdinaryDagPlanner {
             long amount,
             PrimaryInputIndex.DeterministicOrdinaryDag<K> dag) {
         PlanningCancellation.check();
+        graph = dagStock(graph, dag);
         long rootStock = graph.stock(target);
         if (rootStock >= amount) {
             Map<K, Long> single = Map.of(target, amount);

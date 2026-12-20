@@ -1,0 +1,342 @@
+package com.moakiee.thunderbolt.core.crafting.planner;
+
+import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Budget;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+
+/**
+ * Find a small joint allocation on the uncut graph. Settle the supply depth of
+ * each reachable key, then follow only the alternatives needed to cover the order.
+ * Capacities guide selection, never acceptance or a negative conclusion.
+ */
+final class V3SupplyProjection<K> {
+    private static final int MAX_DEPTH = 48;
+    private static final int UNKNOWN = Integer.MAX_VALUE / 2;
+    private static final int MAX_SLOTS = 64;
+    private static final int MAX_POOL_SUPPLIERS = 3;
+
+    enum Scope {
+        LOCAL(10_240, 3),
+        EXPANDED(16_384, 4),
+        FRONTIER(20_480, 4);
+
+        private final int width;
+        private final int choices;
+
+        Scope(int width, int choices) {
+            this.width = width;
+            this.choices = choices;
+        }
+    }
+
+    // FRONTIER uses a one-batch threshold for every quantity. The ranked routes
+    // belong to the graph snapshot. Reservations and integer columns do not.
+    static final class Index<K> {
+        final Budget budget;
+        private final Map<K, List<CraftPattern<K>>> routes = new LinkedHashMap<>();
+        private Map<K, V3SupplyPool<K>> pools = new LinkedHashMap<>();
+        private final Map<K, Integer> depth = new HashMap<>();
+        private boolean prepared;
+
+        Index(Budget budget) {
+            this.budget = budget;
+        }
+    }
+
+    private final CraftGraph<K> graph;
+    private final K target;
+    private final long amount;
+    private final long threshold;
+    private final Budget budget;
+    private final Scope scope;
+    private final Map<K, List<CraftPattern<K>>> routes;
+    private final Map<K, V3SupplyPool<K>> pools;
+    private final Map<K, Integer> depth;
+    private final List<CraftPattern<K>> columns = new ArrayList<>();
+    private final Map<K, Long> expanded = new HashMap<>();
+    private final Set<K> visiting = new HashSet<>();
+
+    private V3SupplyProjection(CraftGraph<K> graph, K target, long amount, Index<K> index, Scope scope) {
+        this.graph = graph;
+        this.target = target;
+        this.amount = amount;
+        budget = index.budget;
+        routes = index.routes;
+        depth = index.depth;
+        pools = new LinkedHashMap<>();
+        this.scope = scope;
+        // A tiny stack may only fund startup for a bulk order. On a partial
+        // closure retain even a one-batch seed: the upstream route may be absent.
+        threshold = scope == Scope.FRONTIER ? 1 : Math.max(1, amount / 16);
+    }
+
+    /** The two projections share a budget. Broadening a failed slice is useful
+     * only where a side output can open a different combination of routes. */
+    static <K> CraftPlan<K> recover(CraftGraph<K> graph, K target, long amount, Budget budget, Scope scope) {
+        var plan = solve(graph, target, amount, budget, scope);
+        if (plan != null || budget.refused || scope != Scope.LOCAL || !graph.hasByproducts()
+                || budget.remaining() < Scope.EXPANDED.width) return plan;
+        return solve(graph, target, amount, budget, Scope.EXPANDED);
+    }
+
+    static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount, Budget budget, Scope scope) {
+        PlanningCancellation.check();
+        if (!V3LargeFrontier.admits(graph, target, amount) || budget.remaining() == 0) return null;
+        var projection = new V3SupplyProjection<>(graph, target, amount, new Index<>(budget), scope);
+        return projection.collect() && projection.rank() ? projection.solve() : null;
+    }
+
+    static <K> CraftPlan<K> frontier(CraftGraph<K> graph, K target, long amount, Index<K> index) {
+        PlanningCancellation.check();
+        if (index.budget.refused || index.budget.remaining() == 0) return null;
+        var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER);
+        if (!index.prepared) {
+            if (!projection.collect()) return null;
+            boolean ranked = projection.rank();
+            if (index.budget.refused) return null;
+            index.prepared = true;
+            if (!ranked) return null;
+            var snapshot = new LinkedHashMap<K, V3SupplyPool<K>>();
+            for (var entry : projection.pools.entrySet())
+                snapshot.put(entry.getKey(), entry.getValue().copy());
+            index.pools = snapshot;
+        } else {
+            if (!index.depth.containsKey(target)) return null;
+            for (var entry : index.pools.entrySet())
+                projection.pools.put(entry.getKey(), entry.getValue().copy());
+        }
+        return projection.solve();
+    }
+
+    private CraftPlan<K> solve() {
+        if (offer(target, amount) < amount || budget.refused) return null;
+        // A discarded alternative can leave a complete but unused prefix.
+        var kept = new HashSet<K>();
+        kept.add(target);
+        var live = new ArrayList<CraftPattern<K>>();
+        for (var p : com.google.common.collect.Lists.reverse(columns)) {
+            PlanningCancellation.check();
+            if (!kept.contains(p.output())) continue;
+            live.add(p);
+            for (var in : p.inputs()) kept.add(in.key());
+        }
+        if (!pools.isEmpty()) {
+            pools.keySet().retainAll(kept);
+            V3SupplyPool.reserve(pools.values(), kept, live);
+        }
+        if (live.isEmpty()) return restore(Map.of());
+        return V3CandidateBalance.allocateSupply(this::available, live, target, amount, budget, this::restore);
+    }
+
+    private record Step<K>(K key, int priority, int serial) {}
+
+    private boolean collect() {
+        var queue = new PriorityQueue<>(Comparator.<Step<K>>comparingInt(Step::priority)
+                .thenComparingInt(Step::serial));
+        var seen = new HashSet<K>();
+        int remaining = scope.width;
+        queue.add(new Step<>(target, 0, 0));
+        seen.add(target);
+        while (!queue.isEmpty() && remaining > 0) {
+            PlanningCancellation.check();
+            var step = queue.remove();
+            K key = step.key();
+            var all = graph.patternsFor(key);
+            if (!budget.spend()) return false;
+            if (all.isEmpty() || all.size() > remaining) continue;
+            var opts = new ArrayList<CraftPattern<K>>();
+            var distinct = all.size() == 1 ? null
+                    : Collections.newSetFromMap(new IdentityHashMap<CraftPattern<K>, Boolean>());
+            for (var p : all) {
+                PlanningCancellation.check();
+                long width = 1L + p.inputs().size() + p.byproducts().size();
+                if (width > remaining) break;
+                remaining -= (int) width;
+                if (!budget.spend((int) width)) return false;
+                if (width <= MAX_SLOTS && key.equals(p.output()) && (distinct == null || distinct.add(p))
+                        && usable(p)) opts.add(p);
+            }
+            var pool = V3SupplyPool.compress(graph, opts, budget);
+            if (budget.refused) return false;
+            if (pool != null) {
+                pools.put(key, pool);
+                depth.put(key, 0);
+            }
+            routes.put(key, opts);
+            // On an oversized graph, follow narrow branches before enumerating
+            // another layer of the widest alternatives.
+            int stepCost = scope == Scope.FRONTIER ? Integer.SIZE - Integer.numberOfLeadingZeros(opts.size()) : 1;
+            for (var p : opts) {
+                PlanningCancellation.check();
+                for (var in : p.inputs()) {
+                    if (seen.add(in.key())) queue.add(new Step<>(in.key(), step.priority() + stepCost, seen.size()));
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean usable(CraftPattern<K> p) {
+        if (!V3StockSupport.ordinary(p)) return false;
+        // This module builds a DAG. Feedback requires a separate startup proof.
+        for (var in : p.inputs()) {
+            if (p.output().equals(in.key()) || graph.patternsFor(in.key()).isEmpty()
+                    && graph.ordinaryStock(in.key()) < in.amount()) return false;
+        }
+        return !V3StockSupport.returnsInput(p);
+    }
+
+    private boolean stocked(CraftInput<K> input) {
+        return graph.ordinaryStock(input.key()) >= Sat.mul(input.amount(), threshold);
+    }
+
+    /** Settle each material at its earliest ready layer. Each occurrence of a
+     * repeated input contributes a separate reverse edge and pending count. */
+    private boolean rank() {
+        var pending = new ArrayDeque<K>();
+        var edges = new HashMap<K, List<CraftPattern<K>>>();
+        var left = new IdentityHashMap<CraftPattern<K>, Integer>();
+        for (var entry : routes.entrySet()) {
+            PlanningCancellation.check();
+            for (var p : entry.getValue()) {
+                PlanningCancellation.check();
+                int missing = 0;
+                for (var in : p.inputs()) {
+                    if (stocked(in) || pools.containsKey(in.key())) continue;
+                    edges.computeIfAbsent(in.key(), k -> new ArrayList<>()).add(p);
+                    missing++;
+                }
+                if (missing != 0) left.put(p, missing);
+                else if (depth.putIfAbsent(entry.getKey(), 1) == null) pending.add(entry.getKey());
+            }
+        }
+        while (!pending.isEmpty()) {
+            PlanningCancellation.check();
+            var key = pending.removeFirst();
+            var uses = edges.get(key);
+            if (uses == null) continue;
+            if (!budget.spend(uses.size())) return false;
+            int next = depth.get(key) + 1;
+            for (var p : uses) {
+                PlanningCancellation.check();
+                if (left.merge(p, -1, Integer::sum) == 0 && depth.putIfAbsent(p.output(), next) == null)
+                    pending.add(p.output());
+            }
+        }
+        return depth.containsKey(target);
+    }
+
+    private record Choice<K>(CraftPattern<K> route, int layer, double units) {}
+
+    private Choice<K> score(CraftPattern<K> p) {
+        int d = 0;
+        double units = 0;
+        for (var in : p.inputs()) {
+            units += in.amount();
+            if (!stocked(in)) d = Math.max(d, depth.getOrDefault(in.key(), UNKNOWN));
+        }
+        return new Choice<>(p, d + 1, units / p.outputAmount());
+    }
+
+    private List<Choice<K>> ordered(List<CraftPattern<K>> routes) {
+        if (routes.size() == 1) return List.of(score(routes.get(0)));
+        var options = new ArrayList<Choice<K>>(routes.size());
+        for (var p : routes) {
+            PlanningCancellation.check();
+            options.add(score(p));
+        }
+        options.sort(Comparator.<Choice<K>>comparingInt(Choice::layer).thenComparingDouble(Choice::units));
+        return options;
+    }
+
+    private long available(K key) {
+        long stock = graph.ordinaryStock(key);
+        var pool = pools.get(key);
+        return pool == null ? stock : Sat.add(stock, pool.available());
+    }
+
+    private long offer(K key, long need) {
+        long stock = graph.ordinaryStock(key);
+        if (stock >= need || !depth.containsKey(key)) return stock;
+        Long known = expanded.get(key);
+        if (known != null) return known;
+        if (visiting.size() >= MAX_DEPTH || !visiting.add(key)) return 0;
+        PlanningCancellation.check();
+        var opts = routes.get(key);
+        boolean pooled = pools.containsKey(key);
+        stock = available(key);
+        long cap = stock;
+        int first = UNKNOWN, count = 0;
+        Set<K> suppliers = opts.size() > 1 ? new HashSet<>() : Set.of();
+        candidate: for (var choice : ordered(opts)) {
+            PlanningCancellation.check();
+            var p = choice.route();
+            if (!budget.spend(1 + p.inputs().size() + p.byproducts().size())) return 0;
+            int d = choice.layer();
+            if (d >= UNKNOWN || columns.size() >= V3CandidateBalance.MAX_PATTERNS) break;
+            if (pooled) {
+                if (count >= MAX_POOL_SUPPLIERS || d > MAX_DEPTH) break;
+            } else if (count >= scope.choices && cap >= need
+                    || d > first + 1 && (cap >= need || first == 1 && cap >= threshold)) break;
+            boolean unary = p.inputs().size() == 1;
+            if (unary && cap >= need && p.executionCost() != 0 && suppliers.contains(p.inputs().get(0).key()))
+                continue;
+            for (var in : p.inputs()) if (visiting.contains(in.key())) continue candidate;
+            for (var out : p.byproducts()) if (visiting.contains(out.key())) continue candidate;
+            long times = Sat.ceilDiv(Math.max(1, need - stock), p.outputAmount());
+            long batches = Sat.SAT;
+            for (var in : p.inputs()) {
+                long available = graph.ordinaryStock(in.key());
+                if (!stocked(in) || opts.size() == 1 || cap < need)
+                    available = offer(in.key(), Sat.mul(in.amount(), times));
+                batches = Math.min(batches, available / in.amount());
+                if (budget.refused) return 0;
+                if (batches == 0) continue candidate;
+            }
+            if (columns.size() >= V3CandidateBalance.MAX_PATTERNS) break;
+            columns.add(p);
+            count++;
+            if (unary && opts.size() > 1) suppliers.add(p.inputs().get(0).key());
+            cap = Sat.add(cap, Sat.mul(batches, p.outputAmount()));
+            first = Math.min(first, d);
+        }
+        visiting.remove(key);
+        expanded.put(key, cap);
+        return cap;
+    }
+
+    private CraftPlan<K> restore(Map<CraftPattern<K>, Long> proposal) {
+        if (pools.isEmpty()) return CraftPlannerV3.replay(graph, proposal, target, amount);
+        var counts = new IdentityHashMap<CraftPattern<K>, Long>();
+        var demand = new HashMap<K, Long>();
+        var made = new HashMap<K, Long>();
+        demand.put(target, amount);
+        for (var entry : proposal.entrySet()) {
+            PlanningCancellation.check();
+            var p = entry.getKey();
+            long n = entry.getValue();
+            counts.put(p, n);
+            made.merge(p.output(), Sat.mul(p.outputAmount(), n), Sat::add);
+            for (var side : p.byproducts()) made.merge(side.key(), Sat.mul(side.amount(), n), Sat::add);
+            for (var in : p.inputs()) demand.merge(in.key(), Sat.mul(in.amount(), n), Sat::add);
+        }
+        for (var entry : pools.entrySet()) {
+            K key = entry.getKey();
+            long deficit = Math.max(0, demand.getOrDefault(key, 0L) - graph.ordinaryStock(key));
+            long required = deficit - made.getOrDefault(key, 0L);
+            if (required > 0 && !entry.getValue().expand(graph, required, counts, budget)) return null;
+        }
+        return CraftPlannerV3.replay(graph, counts, target, amount);
+    }
+}

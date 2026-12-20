@@ -481,7 +481,12 @@ final class LinearRepairWorkspace<K> {
                         }
                     }
                 }
-                long fromStock = Math.min(Math.max(0L, d - reservedProduction), stockOf(i));
+                long available = stockOf(i);
+                if (!preparedGraph.graph.seedOnlyKeys().isEmpty()) {
+                    var page = returnedSeedReservePages == null ? null : returnedSeedReservePages[pIdx];
+                    available = preparedGraph.graph.stockForDemand(x, page == null ? 0 : page[o]);
+                }
+                long fromStock = Math.min(Math.max(0L, d - reservedProduction), available);
                 if (fromStock > 0L) {
                     long[] usedPage = usedPages[pIdx];
                     if (usedPage == null) {

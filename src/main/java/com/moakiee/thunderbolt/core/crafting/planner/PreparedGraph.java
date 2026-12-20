@@ -196,6 +196,13 @@ final class PreparedGraph<K> {
             copy.materialFootprintByPattern = rootFp.materialFootprintByPattern;
             copy.materialFootprintsPrimitive = rootFp.materialFootprintsPrimitive;
             copy.contendedById = rootFp.contendedById;
+            // Raw-leaf refills preserve the decision cones. Self-returning seeds can
+            // change those choices, and ordinary templates cache a stock-dependent ceiling.
+            if (!hasSelfReturnedSeeds && byproductSchedule.hasRelevantByproducts()) {
+                copy.lowWidthDecisions = rootFp.lowWidthDecisions;
+                copy.coupledLowWidthTemplate = rootFp.coupledLowWidthTemplate;
+                copy.relaxedLowWidthTemplate = rootFp.relaxedLowWidthTemplate;
+            }
         }
         return copy;
     }

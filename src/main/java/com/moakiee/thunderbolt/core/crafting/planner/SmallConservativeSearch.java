@@ -33,6 +33,18 @@ final class SmallConservativeSearch {
 
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, K target, long amount, int stateLimit,
             BooleanSupplier tryConsumeWork) {
+        return search(graph, target, amount, stateLimit, tryConsumeWork, false);
+    }
+
+    // A joint producer may increase the total number of items while every feedback component
+    // is conservative. The same per-component and all-orders certificates remain mandatory.
+    static <K> CraftPlan<K> tryJointPlan(CraftGraph<K> graph, K target, long amount, int stateLimit,
+            BooleanSupplier tryConsumeWork) {
+        return search(graph, target, amount, stateLimit, tryConsumeWork, true);
+    }
+
+    private static <K> CraftPlan<K> search(CraftGraph<K> graph, K target, long amount, int stateLimit,
+            BooleanSupplier tryConsumeWork, boolean allowJoint) {
         if (amount <= 0 || amount > MAX_STOCK || stateLimit <= 0) return null;
         var indices = new LinkedHashMap<K, Integer>();
         var keys = new ArrayList<K>();
@@ -97,7 +109,7 @@ final class SmallConservativeSearch {
             nonGrowing &= produced.compareTo(consumed) <= 0;
             onlyContainerGrowth &= produced.subtract(containers).compareTo(consumed) <= 0;
         }
-        if (!onlyContainerGrowth && !terminalOnly) return null;
+        if (!allowJoint && !onlyContainerGrowth && !terminalOnly) return null;
         int[] stock = new int[n]; int total = 0;
         for (int i = 0; i < n; i++) {
             BigInteger available = graph.exactStock(keys.get(i));
@@ -105,6 +117,7 @@ final class SmallConservativeSearch {
             stock[i] = available.intValueExact(); total += stock[i];
         }
         if (nonGrowing && total < amount) return null;
+        var assembly = allowJoint ? FinalAssembly.find(inputs, outputs) : null;
         var queue = new ArrayDeque<Node>();
         var seen = new HashSet<Counts>();
         var first = new Counts(new int[m]);
@@ -123,19 +136,8 @@ final class SmallConservativeSearch {
                 }
                 // A successful sequential witness alone is not safe to export to an unordered
                 // CPU. This also checks primary-demand support for every selected final batch.
-                CraftPlan<K> certified = dagPlan(keys, patterns, inputs, outputs, node.counts.values, stock, amount);
-                if (certified != null) return certified;
-                certified = MaterialDagReplay.trySmallPlan(graph, vector, target, amount);
-                if (certified != null && admittedMasks.computeIfAbsent(mask, ignored -> {
-                    var selected = new LinkedHashMap<K, List<CraftPattern<K>>>();
-                    for (var pattern : vector.keySet())
-                        selected.computeIfAbsent(pattern.output(), key -> new ArrayList<>()).add(pattern);
-                    // External fuel may pay for growth of an internal cycle even when the
-                    // global unit-weight total decreases. Prove each active SCC separately.
-                    var analysis = ConservativeFeedbackAnalysis.analyzeAll(keys, selected);
-                    return analysis.components().size() + analysis.fallbacks().size()
-                            == analysis.cyclicComponents().size();
-                }))
+                CraftPlan<K> certified = MaterialDagReplay.trySmallPlan(graph, vector, target, amount);
+                if (certified != null && admittedMasks.computeIfAbsent(mask, ignored -> conservative(keys, vector)))
                     // CPU dispatch may take any stock-backed prefix of the remaining copies.
                     // Such a batch is a sequence of enabled unit firings, already covered by
                     // trySmallPlan's all-orders proof. Requiring every copy of one pattern to
@@ -143,7 +145,10 @@ final class SmallConservativeSearch {
                     return certified;
             }
             if (node.depth == MAX_FIRINGS) continue;
-            for (int r = 0; r < m; r++) {
+            boolean assembling = assembly != null && node.stock[0] > stock[0];
+            int start = assembly == null || assembly.canFinish(node.stock, amount) ? 0 : assembly.size;
+            int end = assembling ? assembly.size : m;
+            for (int r = start; r < end; r++) {
                 boolean enabled = true;
                 for (int i = 0; i < n; i++) if (node.stock[i] < inputs[r][i]) { enabled = false; break; }
                 if (!enabled) continue;
@@ -162,60 +167,54 @@ final class SmallConservativeSearch {
         return null;
     }
 
-    /** Reuse the bounded search's exact tables for a DAG certificate. Rebuilding the material
-     * graph and loading the general replay portfolio here can consume the cold preflight slice
-     * after discovery has already found an inventory-backed alternative. Cyclic supports still
-     * go through the all-orders verifier below; this is not a sequential-schedule certificate. */
-    private static <K> CraftPlan<K> dagPlan(List<K> keys, List<CraftPattern<K>> patterns,
-            int[][] inputs, int[][] outputs, int[] counts, int[] stock, long amount) {
-        int n = keys.size();
-        long[] demand = new long[n], produced = new long[n], primary = new long[n];
-        int[] edges = new int[n], indegree = new int[n];
-        demand[0] = amount;
-        var fired = new LinkedHashMap<CraftPattern<K>, Long>();
-        for (int r = 0; r < counts.length; r++) {
-            PlanningCancellation.check();
-            int copies = counts[r];
-            if (copies == 0) continue;
-            var pattern = patterns.get(r);
-            fired.put(pattern, (long) copies);
-            int output = keys.indexOf(pattern.output());
-            primary[output] += pattern.outputAmount() * (copies - 1L) + 1L;
-            int post = 0;
-            for (int i = 0; i < n; i++) {
-                demand[i] += (long) inputs[r][i] * copies;
-                produced[i] += (long) outputs[r][i] * copies;
-                if (outputs[r][i] > 0) post |= 1 << i;
+    // External fuel can pay for growth inside a cycle even if the global material total falls.
+    // Certify each active SCC, ignoring unused alternatives.
+    static <K> boolean conservative(List<K> keys, Map<CraftPattern<K>, Long> vector) {
+        var selected = new LinkedHashMap<K, List<CraftPattern<K>>>();
+        for (var pattern : vector.keySet())
+            selected.computeIfAbsent(pattern.output(), key -> new ArrayList<>()).add(pattern);
+        var analysis = ConservativeFeedbackAnalysis.analyzeAll(keys, selected);
+        return analysis.components().size() + analysis.fallbacks().size() == analysis.cyclicComponents().size();
+    }
+
+    // If no recipe consumes the target and its producers supply nothing useful to
+    // another recipe, all their firings can be moved to the end of any witness.
+    // This only narrows enumeration. The CPU can still execute the resulting
+    // vector in any order, so the all-orders check above remains mandatory.
+    private record FinalAssembly(int size, int[] inputs, int[] yields) {
+        static FinalAssembly find(int[][] inputs, int[][] outputs) {
+            int n = inputs[0].length;
+            int size = 0;
+            for (int r = 0; r < inputs.length; r++) {
+                if (inputs[r][0] > 0) return null;
+                if (outputs[r][0] == 0) continue;
+                if (r != size) return null;
+                for (int i = 1; i < n; i++) if (outputs[r][i] != 0) return null;
+                size++;
             }
-            for (int i = 0; i < n; i++) if (inputs[r][i] > 0) edges[i] |= post;
+            if (size == 0 || size == inputs.length) return null;
+            // Relax the remaining demand using each ingredient's cheapest ratio
+            // independently. Each factor is at most MAX_STOCK.
+            int[] units = inputs[0].clone();
+            int[] yields = new int[n];
+            Arrays.fill(yields, outputs[0][0]);
+            for (int r = 1; r < size; r++) {
+                for (int i = 1; i < n; i++) {
+                    if (inputs[r][i] * yields[i] < units[i] * outputs[r][0]) {
+                        units[i] = inputs[r][i];
+                        yields[i] = outputs[r][0];
+                    }
+                }
+            }
+            return new FinalAssembly(size, units, yields);
         }
-        for (int i = 0; i < n; i++) {
-            PlanningCancellation.check();
-            if (primary[i] > demand[i] || demand[i] - produced[i] > stock[i]) return null;
-            for (int j = 0; j < n; j++) if ((edges[i] & (1 << j)) != 0) indegree[j]++;
+
+        boolean canFinish(int[] stock, long amount) {
+            for (int i = 1; i < inputs.length; i++) {
+                if (stock[i] * yields[i] < (amount - stock[0]) * inputs[i]) return false;
+            }
+            return true;
         }
-        int ready = 0, visited = 0;
-        for (int i = 0; i < n; i++) if (indegree[i] == 0) ready |= 1 << i;
-        while (ready != 0) {
-            PlanningCancellation.check();
-            int i = Integer.numberOfTrailingZeros(ready);
-            ready &= ~(1 << i);
-            visited++;
-            for (int j = 0; j < n; j++) if ((edges[i] & (1 << j)) != 0 && --indegree[j] == 0)
-                ready |= 1 << j;
-        }
-        if (visited != n) return null;
-        var used = new LinkedHashMap<K, Long>();
-        var gross = new LinkedHashMap<K, Long>();
-        for (int i = 0; i < n; i++) {
-            long draw = Math.max(0L, demand[i] - produced[i]);
-            if (draw > 0L) used.put(keys.get(i), draw);
-            if (demand[i] > 0L) gross.put(keys.get(i), demand[i]);
-        }
-        // In a material DAG, the earliest unfinished producer always has its inputs. Complete
-        // balances therefore prove all enabled orders, independent of the BFS discovery order.
-        return new CraftPlan<>(true, true, Map.copyOf(fired), Map.copyOf(used), Map.of(), Map.of(),
-                Map.copyOf(gross), n, false);
     }
 
     private static final class Counts {

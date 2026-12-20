@@ -76,6 +76,16 @@ final class JointProductExactCoverRecovery {
 
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, K target, long amount, int nodeLimit,
             IntPredicate spendWork) {
+        return tryPlan(graph, target, amount, nodeLimit, new Budget(spendWork, MAX_NANOS));
+    }
+
+    /** The V3 portfolio shares a request counter and an external cancellation deadline. */
+    static <K> CraftPlan<K> tryBoundedCover(CraftGraph<K> graph, K target, long amount, IntPredicate spendWork) {
+        return tryPlan(graph, target, amount, MAX_NODES, new Budget(spendWork, 0));
+    }
+
+    private static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, K target, long amount, int nodeLimit,
+            Budget budget) {
         PlanningCancellation.check();
         if (nodeLimit <= 0 || !graph.hasByproducts() || amount <= 0 || amount >= Sat.SAT) return null;
         long targetStock = graph.stock(target);
@@ -84,7 +94,6 @@ final class JointProductExactCoverRecovery {
         List<CraftPattern<K>> targetPatterns = graph.patternsFor(target);
         if (targetPatterns.isEmpty() || targetPatterns.size() > MAX_TARGET_PATTERNS) return null;
 
-        var budget = new Budget(spendWork);
         var seenRoots = new IdentityHashMap<CraftPattern<K>, Boolean>();
         for (int i = 0, n = targetPatterns.size(); i < n; i++) {
             if (!budget.spendWork(1)) return null;
@@ -1128,15 +1137,19 @@ final class JointProductExactCoverRecovery {
         private int innerAccum;
         boolean exhausted;
 
-        Budget(IntPredicate sharedWork) {
+        Budget(IntPredicate sharedWork, long nanos) {
             this.sharedWork = sharedWork;
-            this.deadlineNanos = System.nanoTime() + MAX_NANOS;
+            this.deadlineNanos = nanos == 0 ? 0 : System.nanoTime() + nanos;
+        }
+
+        private boolean expired() {
+            return deadlineNanos != 0 && System.nanoTime() - deadlineNanos >= 0L;
         }
 
         boolean spendWork(int work) {
             PlanningCancellation.check();
             if (exhausted) return false;
-            if (work > localOpsRemaining || System.nanoTime() - deadlineNanos >= 0L) {
+            if (work > localOpsRemaining || expired()) {
                 exhausted = true;
                 return false;
             }
@@ -1157,7 +1170,7 @@ final class JointProductExactCoverRecovery {
             if (++innerAccum >= INNER_OPS_PER_WORK) {
                 innerAccum = 0;
                 PlanningCancellation.check();
-                if (System.nanoTime() - deadlineNanos >= 0L || !sharedWork.test(1)) {
+                if (expired() || !sharedWork.test(1)) {
                     exhausted = true;
                     return false;
                 }
@@ -1178,7 +1191,7 @@ final class JointProductExactCoverRecovery {
             innerAccum = total % INNER_OPS_PER_WORK;
             if (units > 0) {
                 PlanningCancellation.check();
-                if (System.nanoTime() - deadlineNanos >= 0L || !sharedWork.test(units)) {
+                if (expired() || !sharedWork.test(units)) {
                     exhausted = true;
                     return false;
                 }

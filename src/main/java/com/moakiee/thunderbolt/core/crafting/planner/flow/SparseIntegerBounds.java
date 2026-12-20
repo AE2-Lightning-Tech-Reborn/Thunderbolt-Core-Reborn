@@ -35,7 +35,9 @@ final class SparseIntegerBounds {
                 long coefficient = constraint.value(term);
                 if (coefficient != 0) {
                     count++;
-                    gcd = gcd.gcd(BigInteger.valueOf(coefficient));
+                    if (!BigInteger.ONE.equals(gcd))
+                        gcd = gcd.signum() == 0 ? BigInteger.valueOf(coefficient).abs()
+                                : gcd.gcd(BigInteger.valueOf(coefficient));
                 }
             }
             if (count == 0) {
@@ -51,7 +53,8 @@ final class SparseIntegerBounds {
                 if (coefficient == 0) continue;
                 int variable = constraint.column(term);
                 indices[next] = variable;
-                values[next] = BigInteger.valueOf(coefficient).divide(gcd);
+                BigInteger value = BigInteger.valueOf(coefficient);
+                values[next] = BigInteger.ONE.equals(gcd) ? value : value.divide(gcd);
                 incident.get(variable).add(new Incidence(rows.size(), values[next]));
                 next++;
             }
@@ -59,7 +62,8 @@ final class SparseIntegerBounds {
             nonzeros += count;
         }
 
-        BigInteger[] activity = new BigInteger[rows.size()];
+        BigInteger ceiling = BigInteger.valueOf(maximum);
+        var slack = new Slacks(rows.size());
         var pending = new ArrayDeque<Integer>();
         boolean[] queued = new boolean[rows.size()];
         for (int index = 0; index < rows.size(); index++) {
@@ -69,9 +73,9 @@ final class SparseIntegerBounds {
             BigInteger value = BigInteger.ZERO;
             for (int term = 0; term < row.variables.length; term++) {
                 if (row.coefficients[term].signum() > 0)
-                    value = value.add(row.coefficients[term].multiply(BigInteger.valueOf(maximum)));
+                    value = value.add(scale(ceiling, row.coefficients[term]));
             }
-            activity[index] = value;
+            slack.set(index, value.subtract(row.minimum));
             pending.addLast(index);
             queued[index] = true;
         }
@@ -88,16 +92,15 @@ final class SparseIntegerBounds {
             if (!budget.tryConsume(row.variables.length))
                 return new Result(Status.BUDGET_EXHAUSTED, rows, lower, upper, work);
             if ((work += row.variables.length) > limit) break;
-            BigInteger slack = activity[index].subtract(row.minimum);
-            if (slack.signum() < 0)
+            if (slack.negative(index))
                 return new Result(Status.INFEASIBLE, rows, lower, upper, work);
             for (int term = 0; term < row.variables.length; term++) {
                 int variable = row.variables[term];
                 BigInteger coefficient = row.coefficients[term];
-                BigInteger movement = slack.divide(coefficient.abs());
                 long width = upper[variable] - lower[variable];
-                if (movement.compareTo(BigInteger.valueOf(width)) >= 0) continue;
-                long distance = width - movement.longValueExact();
+                if (width == 0) continue;
+                long distance = slack.tightening(index, coefficient, width);
+                if (distance == 0) continue;
                 List<Incidence> affected = incident.get(variable);
                 if (work + affected.size() > limit) break propagation;
                 if (!budget.tryConsume(affected.size()))
@@ -110,8 +113,7 @@ final class SparseIntegerBounds {
                     // Raising a lower bound changes a row's maximum only for a negative term;
                     // lowering an upper bound changes it only for a positive term.
                     if ((arc.coefficient.signum() < 0) != raiseLower) continue;
-                    activity[arc.row] = activity[arc.row].subtract(
-                            arc.coefficient.abs().multiply(BigInteger.valueOf(distance)));
+                    slack.decrease(arc.row, distance, arc.coefficient);
                     if (!queued[arc.row]) {
                         pending.addLast(arc.row);
                         queued[arc.row] = true;
@@ -122,7 +124,66 @@ final class SparseIntegerBounds {
         return new Result(Status.REDUCED, List.copyOf(rows), lower, upper, work);
     }
 
+    private static BigInteger scale(BigInteger value, BigInteger magnitude) {
+        return BigInteger.ONE.equals(magnitude) ? value : value.multiply(magnitude);
+    }
+
+    /**
+     * Maximum row activity minus the mandatory minimum only decreases. Keep
+     * nonnegative values in a long once they fit. A negative row stays infeasible,
+     * but report it in the original queue order to preserve the work budget.
+     */
+    private static final class Slacks {
+        private final long[] small;
+        private BigInteger[] large;
+
+        Slacks(int rows) {
+            small = new long[rows];
+        }
+
+        void set(int row, BigInteger value) {
+            if (value.bitLength() <= 63 || value.signum() < 0) {
+                small[row] = value.signum() < 0 ? -1 : value.longValue();
+                if (large != null) large[row] = null;
+            } else {
+                if (large == null) large = new BigInteger[small.length];
+                large[row] = value;
+            }
+        }
+
+        boolean negative(int row) {
+            return small[row] < 0;
+        }
+
+        void decrease(int row, long distance, BigInteger coefficient) {
+            if (large != null && large[row] != null) {
+                set(row, large[row].subtract(scale(BigInteger.valueOf(distance), coefficient.abs())));
+                return;
+            }
+            if (small[row] < 0) return;
+            // Every normalized coefficient is a signed long. For MIN_VALUE
+            // even a unit step exceeds every nonnegative signed-long slack.
+            long magnitude = Math.abs(coefficient.longValue());
+            long delta = distance * magnitude;
+            small[row] = magnitude < 0 || delta < 0 || Math.multiplyHigh(distance, magnitude) != 0
+                    ? -1 : small[row] - delta;
+        }
+
+        long tightening(int row, BigInteger coefficient, long width) {
+            if (large == null || large[row] == null) {
+                long magnitude = Math.abs(coefficient.longValue());
+                return magnitude < 0 ? width : Math.max(0L, width - small[row] / magnitude);
+            }
+            var slack = large[row];
+            var magnitude = coefficient.abs();
+            if (slack.bitLength() > Long.SIZE - Long.numberOfLeadingZeros(width) + magnitude.bitLength()) return 0;
+            BigInteger movement = slack.divide(magnitude);
+            return movement.bitLength() > 63 ? 0 : Math.max(0L, width - movement.longValue());
+        }
+    }
+
     private static BigInteger ceilDivide(BigInteger value, BigInteger positive) {
+        if (BigInteger.ONE.equals(positive)) return value;
         BigInteger[] division = value.divideAndRemainder(positive);
         return division[1].signum() > 0 ? division[0].add(BigInteger.ONE) : division[0];
     }

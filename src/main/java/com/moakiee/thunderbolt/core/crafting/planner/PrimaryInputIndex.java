@@ -90,11 +90,12 @@ final class PrimaryInputIndex<K> {
         }
     }
 
-    record EntryScan<K>(int work, int patternCount, int inputCount, int byproductCount,
+    record EntryScan<K>(int work, int patternCount, int inputCount, int byproductCount, boolean hasStatefulInputs,
+            boolean hasInputFreeProducer,
             Map<K, Integer> distances, PrimaryInputIndex<K> index,
             DeterministicOrdinaryDag<K> deterministicOrdinaryDag) {
         static <K> EntryScan<K> overLimit(int maxWork) {
-            return new EntryScan<>(maxWork + 1, 0, 0, 0, null, null, null);
+            return new EntryScan<>(maxWork + 1, 0, 0, 0, false, false, null, null, null);
         }
     }
 
@@ -163,7 +164,7 @@ final class PrimaryInputIndex<K> {
         List<CraftPattern<K>> rootRoutes = graph.patternsFor(target);
         if (rootRoutes.isEmpty()) {
             return maxWork < 1 ? EntryScan.overLimit(maxWork)
-                    : new EntryScan<>(1, 0, 0, 0, Map.of(target, 0), null,
+                    : new EntryScan<>(1, 0, 0, 0, false, false, Map.of(target, 0), null,
                             DeterministicOrdinaryDag.singleLeaf(target));
         }
         HashMap<K, Integer> keyIds = new HashMap<>();
@@ -175,6 +176,7 @@ final class PrimaryInputIndex<K> {
 
         boolean hasNonForward = false;
         boolean hasStateful = false;
+        boolean hasInputFree = false;
         boolean deterministicDag = rootRoutes.size() <= 1;
         boolean fastHasSimpleCatalysts = false;
         ArrayList<K> fastByproducts = null;
@@ -229,6 +231,7 @@ final class PrimaryInputIndex<K> {
                 if (!hasStateful && pattern.hasStatefulInputs()) hasStateful = true;
                 List<CraftInput<K>> inputs = pattern.inputs();
                 int iLen = inputs.size();
+                if (iLen == 0) hasInputFree = true;
                 for (int slot = 0; slot < iLen; slot++) {
                     if (++work > maxWork) return EntryScan.overLimit(maxWork);
                     if (((inCount + slot) & 4095) == 0) PlanningCancellation.check();
@@ -264,7 +267,7 @@ final class PrimaryInputIndex<K> {
                 IntBuffer inputKeys = new IntBuffer(Math.max(64, inCount));
                 backfillPrefix(graph, keys, primitiveMap, true, k, patternStarts, inputStarts, inputKeys);
                 return scanReachableLarge(graph, maxWork, k + 1, keys, primitiveMap, dists,
-                        patternStarts, inputStarts, inputKeys, work, patCount, inCount, bpCount, hasStateful);
+                        patternStarts, inputStarts, inputKeys, work, patCount, inCount, bpCount, hasStateful, hasInputFree);
             }
         }
 
@@ -289,7 +292,7 @@ final class PrimaryInputIndex<K> {
             }
         }
         Map<K, Integer> distMap = buildLightweightDistanceMap(keys, keyIds, false, dists.data);
-        return new EntryScan<>(finalWork, patCount, inCount, bpCount, distMap, null, fastDag);
+        return new EntryScan<>(finalWork, patCount, inCount, bpCount, hasStateful, hasInputFree, distMap, null, fastDag);
     }
 
     private static <K> int validateExtraordinaryDeterministicDag(
@@ -373,7 +376,7 @@ final class PrimaryInputIndex<K> {
             CraftGraph<K> graph, int maxWork, int startK,
             ArrayList<K> keys, Map<K, Integer> keyIds, IntBuffer dists,
             IntBuffer patternStarts, IntBuffer inputStarts, IntBuffer inputKeys,
-            long work, int patCount, int inCount, int bpCount, boolean hasStateful) {
+            long work, int patCount, int inCount, int bpCount, boolean hasStateful, boolean hasInputFree) {
         for (int k = startK; k < keys.size(); k++) {
             PlanningCancellation.check();
             int nextDist = dists.data[k] + 1;
@@ -389,6 +392,7 @@ final class PrimaryInputIndex<K> {
                 inputStarts.add(inCount);
                 List<CraftInput<K>> inputs = pattern.inputs();
                 int iLen = inputs.size();
+                if (iLen == 0) hasInputFree = true;
                 for (int slot = 0; slot < iLen; slot++) {
                     if (++work > maxWork) return EntryScan.overLimit(maxWork);
                     if (((inCount + slot) & 4095) == 0) PlanningCancellation.check();
@@ -417,7 +421,7 @@ final class PrimaryInputIndex<K> {
         inputStarts.add(inCount);
         var index = new PrimaryInputIndex<>(keys, keyIds, true, dists.data, patCount, inCount,
                 patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
-        return new EntryScan<>(finalWork, patCount, inCount, bpCount, index.distancesMap(), index, null);
+        return new EntryScan<>(finalWork, patCount, inCount, bpCount, hasStateful, hasInputFree, index.distancesMap(), index, null);
     }
 
     /** Kahn topological sort over compact single-route edges; returns {@code null} iff cyclic. */

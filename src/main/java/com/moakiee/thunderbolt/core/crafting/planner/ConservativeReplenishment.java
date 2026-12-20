@@ -46,7 +46,7 @@ final class ConservativeReplenishment<K> {
     private static <K> BigInteger computeStockCost(CraftGraph<K> graph, Map<K, BigInteger> weights) {
         BigInteger total = BigInteger.ZERO;
         for (var entry : weights.entrySet()) {
-            long s = graph.stock(entry.getKey());
+            long s = graph.ordinaryStock(entry.getKey());
             if (s != 0L) {
                 total = total.add(BigInteger.valueOf(s).multiply(entry.getValue()));
             }
@@ -322,7 +322,7 @@ final class ConservativeReplenishment<K> {
             if (demand.signum() <= 0) continue;
             processed++;
             gross.put(item, demand.longValueExact());
-            BigInteger available = BigInteger.valueOf(graph.stock(item))
+            BigInteger available = BigInteger.valueOf(graph.ordinaryStock(item))
                     .add(BigInteger.valueOf(additionalStock.getOrDefault(item, 0L)));
             BigInteger drawn = demand.min(available);
             if (drawn.signum() > 0) used.put(item, drawn.longValueExact());

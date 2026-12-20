@@ -52,9 +52,10 @@ final class ExactBigTemplates {
             K key = (K) keys[i];
             gross.put(key, requested);
             BigInteger remaining = requested;
-            BigInteger fromStock = (hasEmitted && emitted.contains(key))
-                    ? remaining
-                    : remaining.min(graph.exactStock(key));
+            BigInteger available = graph.exactStock(key);
+            long reserved = graph.seedOnlyStock(key);
+            if (reserved > 0) available = available.subtract(BigInteger.valueOf(reserved)).max(BigInteger.ZERO);
+            BigInteger fromStock = (hasEmitted && emitted.contains(key)) ? remaining : remaining.min(available);
             if (fromStock.signum() > 0) {
                 used.put(key, fromStock);
                 remaining = remaining.subtract(fromStock);

@@ -1,7 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 /**
- * Measurements exported by one {@link CraftPlannerV2} request.
+ * Measurements exported by one planning request, including optional refinement.
  */
 public record PlanningDiagnostics(
         int reachableWorkEstimate,
@@ -90,6 +90,12 @@ public record PlanningDiagnostics(
 
     /** Phase counters describe the initial search; optional probes have separate counters and total time includes both. */
     PlanningDiagnostics withConsumptionOptimization(int probes, int improvements, long nanos, long total) {
+        return withOptionalWork(missingRefinementProbes, missingRefinementImprovements, missingRefinementNanos,
+                probes, improvements, nanos, total);
+    }
+
+    PlanningDiagnostics withOptionalWork(int supplyProbes, int supplyImprovements, long supplyNanos,
+            int probes, int improvements, long nanos, long total) {
         return new PlanningDiagnostics(reachableWorkEstimate, reachableItems, reachablePatterns, inputEdges, contendedOutputs,
                 cycleCuts, seedOrdered, configuredSearchBudget, consumedSearchBudget,
                 configuredResolutionBudget, consumedResolutionBudget, configuredFallbackBudget,
@@ -97,8 +103,8 @@ public record PlanningDiagnostics(
                 dynamicCapacityEvaluations, equivalentRoutesPruned, failureMemoHits, frontierPeak,
                 searchCutoff, resolutionCutoff, fallbackCutoff, graphCompileNanos, linearPassNanos,
                 searchNanos, total, separatorWidthPeak, lowWidthAttempts, lowWidthSolved,
-                lowWidthInfeasible, lowWidthCutoffs, lowWidthIntegerNodes, missingRefinementProbes,
-                missingRefinementImprovements, missingRefinementNanos, probes, improvements, nanos);
+                lowWidthInfeasible, lowWidthCutoffs, lowWidthIntegerNodes, supplyProbes,
+                supplyImprovements, supplyNanos, probes, improvements, nanos);
     }
 
     /** Retains the existing constructor for integrations that do not report optional refinement. */

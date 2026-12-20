@@ -430,7 +430,7 @@ final class OrdinaryBatchOptimizer {
      * upstream count can only decrease. This removes surplus batches that would otherwise fail
      * the primary-demand certificate after a downstream substitution saves an intermediate.
      */
-    private static <K> IdentityHashMap<CraftPattern<K>, Long> trim(Map<CraftPattern<K>, Long> proposed,
+    static <K> IdentityHashMap<CraftPattern<K>, Long> trim(Map<CraftPattern<K>, Long> proposed,
             Map<K, Long> stock, K target, long amount, CraftGraph<K> graph) {
         var byOutput = new HashMap<K, List<CraftPattern<K>>>();
         var edges = new HashMap<K, LinkedHashSet<K>>();

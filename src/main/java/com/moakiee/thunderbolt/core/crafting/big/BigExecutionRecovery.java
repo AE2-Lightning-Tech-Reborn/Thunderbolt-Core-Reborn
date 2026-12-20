@@ -3,6 +3,7 @@ package com.moakiee.thunderbolt.core.crafting.big;
 import com.moakiee.thunderbolt.core.crafting.planner.*;
 import java.math.BigInteger;
 import java.util.*;
+import java.util.function.IntPredicate;
 
 /** Builds a repeatable physical template; final acceptance uses the original exact inventory. */
 final class BigExecutionRecovery {
@@ -103,7 +104,13 @@ final class BigExecutionRecovery {
     static <K> Optional<BigCraftingPlanner.Result<K>> fromTemplate(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
             CraftPlan<K> template) {
-        var certified = certifyTemplate(graph, target, amount, stock, template);
+        return fromTemplate(graph, target, amount, stock, template, ignored -> true);
+    }
+
+    static <K> Optional<BigCraftingPlanner.Result<K>> fromTemplate(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
+            CraftPlan<K> template, IntPredicate spend) {
+        var certified = certifyTemplate(graph, target, amount, stock, template, spend);
         if (certified.isEmpty()) return Optional.empty();
         var supplied = suppliedStock(stock, target);
         BigInteger output = certified.get().delta().getOrDefault(target, ZERO);
@@ -126,7 +133,7 @@ final class BigExecutionRecovery {
                 graph, target, amount, batchAmount, stock, keepSubBatchSeeds);
         if (templateOpt.isEmpty()) return Optional.empty();
         var supplied = suppliedStock(stock, target);
-        var certifiedMain = certifyTemplate(graph, target, amount, stock, templateOpt.get());
+        var certifiedMain = certifyTemplate(graph, target, amount, stock, templateOpt.get(), ignored -> true);
         if (certifiedMain.isEmpty()) return Optional.empty();
         var mainProgram = certifiedMain.get();
         BigInteger mainOut = mainProgram.delta().getOrDefault(target, ZERO);
@@ -153,6 +160,7 @@ final class BigExecutionRecovery {
         var mainRawOpt = repeatAsRawBlock(mainProgram, fullReps);
         if (mainRawOpt.isEmpty()) return Optional.empty();
         var mainProgramRepeated = BigExecutionProgram.ofRaw(List.of(mainRawOpt.get()));
+        if (!mainProgramRepeated.fitsExecutionBounds()) return Optional.empty();
         for (var entry : mainProgramRepeated.required().entrySet()) {
             PlanningCancellation.check();
             if (entry.getValue().compareTo(supplied.getOrDefault(entry.getKey(), ZERO)) > 0) {
@@ -162,13 +170,13 @@ final class BigExecutionRecovery {
 
         // Compute residual exact stock after executing the main block, then plan the exact tail.
         var residualStock = new LinkedHashMap<K, BigInteger>(supplied);
-        BigExecutionProgram.apply(residualStock, mainProgramRepeated.delta(), ONE);
+        BigExecutionProgram.applyToPlanningStock(residualStock, mainProgramRepeated.delta(), ONE);
         residualStock.remove(target);
 
         long remLong = remainder.longValueExact();
         var tailPlanOpt = CraftPlannerV2.findResidualExactPlan(graph, target, remLong, residualStock);
         if (tailPlanOpt.isEmpty()) return Optional.empty();
-        var certifiedTail = certifyTemplate(graph, target, remainder, residualStock, tailPlanOpt.get());
+        var certifiedTail = certifyTemplate(graph, target, remainder, residualStock, tailPlanOpt.get(), ignored -> true);
         if (certifiedTail.isEmpty()) return Optional.empty();
 
         var rawBlocks = new ArrayList<BigExecutionProgram.PendingBlock<K>>(
@@ -182,12 +190,14 @@ final class BigExecutionRecovery {
 
     private static <K> Optional<BigExecutionProgram<K>> certifyTemplate(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
-            CraftPlan<K> template) {
+            CraftPlan<K> template, IntPredicate spend) {
         var counts = new IdentityHashMap<CraftPattern<K>, BigInteger>();
-        template.firings().forEach((pattern, times) -> counts.put(pattern, BigInteger.valueOf(times)));
+        for (var entry : template.firings().entrySet()) {
+            if (!BigExecutionProgram.canRepresent(entry.getKey())) return Optional.empty();
+            counts.put(entry.getKey(), BigInteger.valueOf(entry.getValue()));
+        }
         var supplied = suppliedStock(stock, target);
-        closeSeeds(counts, graph, supplied, amount);
-        return BigExecutionProgram.certify(counts, supplied);
+        return certifyWithSeeds(counts, graph, supplied, amount, spend);
     }
 
     private static <K> Map<K, BigInteger> suppliedStock(Map<K, BigInteger> stock, K target) {
@@ -220,6 +230,21 @@ final class BigExecutionRecovery {
             List<BigExecutionProgram.PendingBlock<K>> rawBlocks, K target, BigInteger amount,
             Map<K, BigInteger> supplied) {
         var program = BigExecutionProgram.ofRaw(rawBlocks);
+        if (!program.fitsExecutionBounds()) return Optional.empty();
+        return finish(program, target, amount, supplied);
+    }
+
+    /** A whole-order recount still needs its physical startup seeds and every executable prefix. */
+    static <K> Optional<BigCraftingPlanner.Result<K>> fromWholeCounts(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
+            Map<CraftPattern<K>, BigInteger> counts, IntPredicate spend) {
+        var supplied = suppliedStock(stock, target);
+        return certifyWithSeeds(counts, graph, supplied, ONE, spend)
+                .flatMap(program -> finish(program, target, amount, supplied));
+    }
+
+    private static <K> Optional<BigCraftingPlanner.Result<K>> finish(
+            BigExecutionProgram<K> program, K target, BigInteger amount, Map<K, BigInteger> supplied) {
         for (var entry : program.required().entrySet()) {
             PlanningCancellation.check();
             if (entry.getValue().compareTo(supplied.getOrDefault(entry.getKey(), ZERO)) > 0) {
@@ -249,13 +274,16 @@ final class BigExecutionRecovery {
         return Optional.of(new BigCraftingPlanner.Result<>(program, Map.of(), true, diagnostic));
     }
 
-    private static <K> void closeSeeds(
+    private static <K> Optional<BigExecutionProgram<K>> certifyWithSeeds(
             Map<CraftPattern<K>, BigInteger> counts, CraftGraph<K> graph,
-            Map<K, BigInteger> stock, BigInteger repetitions) {
+            Map<K, BigInteger> stock, BigInteger repetitions, IntPredicate spend) {
+        var arcs = new IdentityHashMap<CraftPattern<K>, BigExecutionProgram.Summary<K>>(counts.size());
         var delta = new LinkedHashMap<K, BigInteger>();
         counts.forEach((pattern, times) -> {
             PlanningCancellation.check();
-            BigExecutionProgram.arcs(pattern).delta().forEach((key, value) ->
+            var physical = BigExecutionProgram.arcs(pattern);
+            arcs.put(pattern, physical);
+            physical.delta().forEach((key, value) ->
                     delta.merge(key, value.multiply(times), BigInteger::add));
         });
         for (var deficit : new ArrayList<>(delta.entrySet())) {
@@ -278,6 +306,7 @@ final class BigExecutionRecovery {
                     break;
                 }
                 for (var pattern : graph.patternsFor(key)) {
+                    if (!spend.test(1)) return Optional.empty();
                     PlanningCancellation.check();
                     if (pattern.inputs().size() != 1 || !pattern.byproducts().isEmpty()) continue;
                     var input = pattern.inputs().get(0);
@@ -301,5 +330,6 @@ final class BigExecutionRecovery {
             delta.merge(source, demand.negate(), BigInteger::add);
             delta.merge(deficit.getKey(), demand, BigInteger::add);
         }
+        return BigExecutionProgram.certify(counts, stock, arcs);
     }
 }

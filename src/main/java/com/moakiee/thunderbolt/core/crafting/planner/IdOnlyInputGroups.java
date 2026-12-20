@@ -98,6 +98,31 @@ final class IdOnlyInputGroups {
                 : CraftInput.consumedReturning(group, units, first.remainder());
     }
 
+    /** V3 can bind different physical costs to one logical input unit. */
+    @Nullable CraftInput<AEKey> registerMixedTag(List<CraftInput<AEKey>> options, long units,
+            CraftGraph.Builder<AEKey> builder, Consumer<AEKey> discover, Runnable chargeWork) {
+        var first = options.get(0);
+        boolean mixed = false;
+        for (var option : options) {
+            if (option.returned() || option.remainder() != null || option.reusableStockSource() != null
+                    || option.key() instanceof LateBoundOutputKey
+                    || !CraftPlannerV3.bounded(option.exactAmount(), option.amount()))
+                return null;
+            mixed |= option.amount() != first.amount();
+        }
+        if (!mixed) return null;
+        var proposed = DemandKey.mixedTag(options);
+        if (tagGroups == null) tagGroups = new HashMap<>();
+        var group = tagGroups.putIfAbsent(proposed, proposed);
+        if (group != null) return CraftInput.of(group, units);
+        for (var option : options) {
+            chargeWork.run();
+            builder.pattern(CraftPattern.tagConversion(option.key(), option.amount(), proposed, proposed));
+            discover.accept(option.key());
+        }
+        return CraftInput.of(proposed, units);
+    }
+
     private AEKey registerMembers(List<AEKey> members, long unitAmount, CraftGraph.Builder<AEKey> builder,
             Consumer<AEKey> discover, Runnable chargeWork) {
         DemandKey proposed = DemandKey.tagGroup(members, unitAmount);
@@ -182,14 +207,16 @@ final class IdOnlyInputGroups {
     private static final class DemandKey extends AEKey {
         private final AEKey representative;
         private final @Nullable AEKey identity;
-        private final @Nullable List<AEKey> members;
+        // Uniform groups store keys. Mixed groups also include the per-member
+        // costs so two slots cannot borrow one another's cheaper binding.
+        private final @Nullable List<?> members;
         private final long unitAmount;
         private final int hash;
 
         private DemandKey(
                 AEKey representative,
                 @Nullable AEKey identity,
-                @Nullable List<AEKey> members,
+                @Nullable List<?> members,
                 long unitAmount,
                 int hash) {
             this.representative = representative;
@@ -208,6 +235,11 @@ final class IdOnlyInputGroups {
         private static DemandKey tagGroup(List<AEKey> members, long unitAmount) {
             return new DemandKey(members.get(0), null, members, unitAmount,
                     31 * members.hashCode() + Long.hashCode(unitAmount));
+        }
+
+        private static DemandKey mixedTag(List<CraftInput<AEKey>> options) {
+            var first = options.get(0);
+            return new DemandKey(first.key(), null, List.copyOf(options), first.amount(), options.hashCode());
         }
 
         @Override public AEKeyType getType() { return representative.getType(); }
