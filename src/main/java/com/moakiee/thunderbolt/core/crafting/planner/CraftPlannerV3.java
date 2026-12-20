@@ -356,8 +356,13 @@ final class CraftPlannerV3 {
                     && work > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK && shared.remaining >= 4L * work) {
                 if (session.requested != amount || !tryJointMaximum()) priceWideClosure();
             }
+            // A short verified policy fits one withdrawal pass. Start that pass on its own
+            // stock instead of spending the reserve on an unrelated full-graph orientation.
+            boolean usePrice = best == null && priced != null && !partialAssemblyStock();
+            if (usePrice && priced.firings().size() <= FeasibleConsumptionOptimizer.MAX_PROBES)
+                accept(Path.PRICED, priced);
             if (ordinary && status != Status.PROVEN_INFEASIBLE) tryRankedOrientation();
-            if (best == null && priced != null && !partialAssemblyStock()) accept(Path.PRICED, priced);
+            if (usePrice && best == null) accept(Path.PRICED, priced);
             // A wide joint graph can spend the whole request budget pricing an
             // infeasible top amount before its quantity projection gets a turn.
             // In CRAFT_LESS mode, reserve the bounded projection first so its
@@ -422,8 +427,12 @@ final class CraftPlannerV3 {
                 return (graph.hasByproducts() || compact) && !cache.hasInputFreeProducer;
             // Even with a seed, recolouring and other conversions cannot necessarily
             // replenish every consumed unit. Use only the full, uncut inventory here.
-            if (!compact || amount <= 1 || graph.hasByproducts() || !graph.hasTagConversions()
-                    || shared.remaining < 8 * work) return false;
+            if (amount <= 1 || !graph.hasTagConversions()) return false;
+            if (!compact) {
+                return work <= MAX_DUAL_ALLOCATION_WORK && shared.remaining >= 2L * work
+                        && V3SupplyPotential.provesShortage(graph, target, amount, new Budget(shared, 2_048));
+            }
+            if (graph.hasByproducts() || shared.remaining < 8 * work) return false;
             var index = cache.ensurePrimaryInputIndex();
             if (!V3ProducibilityOrientationSearch.mayContainCycle(index) || !shared.tryConsume(work)) return false;
             attempts.add(Path.CAPACITY);
@@ -491,19 +500,20 @@ final class CraftPlannerV3 {
             boolean trim = large && graph.hasByproducts();
             var frontier = large ? largeCandidate(this::frontierCandidate) : null;
             var reduced = trim ? largeCandidate(this::trimPaidBatches) : null;
-            // If even one probe per active pattern would exceed a pass, improve the
-            // cheaper policy in small regions. Shorter plans retain their distinct
-            // orientation, which can uncover a better combination than the price alone.
-            if (priced != null && priced != best && !preferFixedRegions
-                    && best.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES
-                    && priced.executionCount().compareTo(best.executionCount()) < 0) {
-                accept(Path.PRICED, priced);
-                preferFixedRegions = best == priced;
+            if (priced != null) {
+                boolean compactPrice = priced.firings().size() <= FeasibleConsumptionOptimizer.MAX_PROBES;
+                // A compact regional price can replace the fixed seed. For a long
+                // orientation keep its distinct withdrawals as a second starting point.
+                boolean switchSeed = preferFixedRegions ? compactPrice
+                        : best.firings().size() > FeasibleConsumptionOptimizer.MAX_PROBES;
+                if (switchSeed && priced != best
+                        && priced.executionCount().compareTo(best.executionCount()) < 0) {
+                    accept(Path.PRICED, priced);
+                    if (preferFixedRegions) seed = best;
+                    else preferFixedRegions = best == priced;
+                }
+                if (best == priced && compactPrice) preferFixedRegions = true;
             }
-            // For short priced plans, first try substitutions with limited fan-out.
-            if (priced != null && best == priced
-                    && priced.firings().size() <= FeasibleConsumptionOptimizer.REGION_ALTERNATIVES)
-                preferFixedRegions = true;
             if (shared.remaining > 0 && shouldImprove()) improve(seed);
             accept(Path.PRICED, priced);
             if (alternative != null) accept(alternative.path(), alternative.plan());
@@ -705,10 +715,12 @@ final class CraftPlannerV3 {
 
         private boolean blockedSupply() {
             if (status == Status.PROVEN_INFEASIBLE) return true;
-            if (checkedBlockedSupply || reused || session.requested != 0 || shared.remaining < 4_096) return false;
+            if (checkedBlockedSupply || reused || shared.remaining < 4_096) return false;
             checkedBlockedSupply = true;
             attempts.add(Path.CAPACITY);
             if (!V3BlockedSupply.prove(graph, target, amount, new Budget(shared, 1_024))) return false;
+            // No producer can start, even for a smaller probe. Only existing stock is deliverable.
+            session.upper = graph.ordinaryStock(target);
             status = Status.PROVEN_INFEASIBLE;
             path = Path.CAPACITY;
             return true;
