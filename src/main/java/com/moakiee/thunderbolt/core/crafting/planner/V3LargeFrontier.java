@@ -20,6 +20,7 @@ final class V3LargeFrontier<K> {
     private static final int MAX_COLUMNS_AND_SLOTS = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK / 2;
     final CraftGraph<K> graph;
     private final Map<K, List<CraftPattern<K>>> preferred;
+    private final boolean quantityTrial;
     final CraftPlannerV3.Budget budget;
     private final Map<K, Long> stock = new HashMap<>();
     private final Map<CraftPattern<K>, Long> counts = new IdentityHashMap<>();
@@ -36,9 +37,10 @@ final class V3LargeFrontier<K> {
     private K shortKey;
 
     private V3LargeFrontier(CraftGraph<K> graph, CraftPlannerV3.Budget budget,
-            Map<K, List<CraftPattern<K>>> preferred) {
+            Map<K, List<CraftPattern<K>>> preferred, boolean quantityTrial) {
         this.graph = graph;
         this.preferred = preferred;
+        this.quantityTrial = quantityTrial;
         this.budget = budget;
     }
 
@@ -58,31 +60,31 @@ final class V3LargeFrontier<K> {
 
     static <K> CraftPlan<K> planOrPreview(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
             Function<CraftGraph<K>, CraftPlan<K>> region) {
-        return planOrPreview(graph, target, amount, budget, region, () -> false);
+        return planOrPreview(graph, target, amount, budget, region, () -> false, false);
     }
 
     static <K> CraftPlan<K> planOrPreview(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
-            Function<CraftGraph<K>, CraftPlan<K>> region, BooleanSupplier blocked) {
+            Function<CraftGraph<K>, CraftPlan<K>> region, BooleanSupplier blocked, boolean quantityTrial) {
         PlanningCancellation.check();
         if (!admits(graph, target, amount)) return null;
-        var search = new V3LargeFrontier<>(graph, budget, null);
+        var search = new V3LargeFrontier<>(graph, budget, null, quantityTrial);
         var answer = search.run(target, amount, region, blocked);
         return answer == null ? search.preview : answer;
     }
 
     static <K> CraftPlan<K> retry(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
             Map<K, List<CraftPattern<K>>> subset) {
-        return new V3LargeFrontier<>(graph, budget, subset).run(target, amount, ignored -> null, () -> false);
+        return new V3LargeFrontier<>(graph, budget, subset, true).run(target, amount, ignored -> null, () -> false);
     }
 
     /**
-     * Keep candidate routes from one independently replayed leaf-only shortage. Counts,
-     * stocks and loop startup are always recomputed. A unit route can serve a new remainder.
+     * Retain routes from a replayed ceiling plan or leaf-only shortage. Recompute counts,
+     * stocks and loop startup for each trial. A unit route can serve a new remainder.
      */
     static <K> Map<K, List<CraftPattern<K>>> remember(CraftGraph<K> graph, CraftPlan<K> plan,
             CraftPlannerV3.Budget budget) {
         var missing = plan.missing();
-        if (missing.isEmpty()) return null;
+        if (plan.firings().isEmpty() || missing.isEmpty() && !plan.feasible()) return null;
         for (K key : missing.keySet()) {
             if (!budget.spend() || !graph.patternsFor(key).isEmpty()) return null;
         }
@@ -273,11 +275,15 @@ final class V3LargeFrontier<K> {
 
         boolean add(K key, long units, boolean seed) {
             boolean virtual = tag(key);
-            if (graph.patternsFor(key).size() > V3LargePrices.MAX_CHOICES) wide = true;
             // A lone loop bootstrap is not evidence of a warehouse of ready intermediates.
             if (!seed && !virtual && graph.ordinaryStock(key) > 0 && !graph.patternsFor(key).isEmpty())
                 stocked = true;
-            return (virtual ? tags : material).merge(key, units, Sat::add) < Sat.SAT;
+            long pending = (virtual ? tags : material).merge(key, units, Sat::add);
+            // Smaller trials only need feasibility. Keep pricing full orders since a
+            // different stocked route can still avoid other paid operations.
+            if (graph.patternsFor(key).size() > V3LargePrices.MAX_CHOICES
+                    && (!quantityTrial || virtual || pending > available(key))) wide = true;
+            return pending < Sat.SAT;
         }
 
         long reserved(K key) {

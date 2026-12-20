@@ -11,6 +11,23 @@ import org.junit.jupiter.api.Test;
 
 class V3QuantityProjectionTest {
     @Test
+    void rejectedCyclicProjectionLeavesTheReplayBudgetForOtherStrategies() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(of("A", 1)), List.of(CraftOutput.of("B", 1)))
+                .pattern("A", 1, List.of(of("T", 1)))
+                .pattern("A", 1, List.of(of("ore", 1)))
+                .stock("ore", 4).build();
+        var index = PrimaryInputIndex.build(graph, "T");
+        int width = index.keys.size() + index.patternCount + index.inputCount;
+        var budget = new CraftPlannerV3.Budget(4 * width + 4096);
+        assertNull(V3QuantityProjection.largest(graph, "T", 4, index, budget));
+        assertFalse(budget.refused);
+        assertTrue(budget.used > 0);
+        assertTrue(budget.remaining() >= 2 * width + 4096);
+        assertTrue(CraftPlannerV3.plan(graph, "T", 4).feasible());
+    }
+
+    @Test
     void wideAssemblyIntersectsBatchRangesAndReservesDuplicateRootInputs() {
         for (int parts : new int[]{12, 240}) {
             var builder = CraftGraph.<String>builder().stock("R", 2 * parts + 12).stock("S", 1);

@@ -54,11 +54,11 @@ final class V3QuantityProjection {
                 || amount <= 0 || amount >= Sat.SAT || !target.equals(index.keys.getFirst())) return null;
         int size = index.keys.size();
         long work = (long) size + index.patternCount + index.inputCount;
-        // Pay for both passes, the reduced index and the original replay before
-        // the integer search. Keep the remaining CRAFT_LESS probes independent.
-        if (4 * work + 4_096 > budget.remaining() || !budget.spend((int) (4 * work))) return null;
+        // Require room for the entire projection. A cycle stops after the two
+        // topological passes, before constructing or replaying a reduced graph.
+        if (4 * work + 4_096 > budget.remaining() || !budget.spend((int) (2 * work))) return null;
         var order = V3MaterialSearch.topologicalOrder(index);
-        if (order == null) return null;
+        if (order == null || !budget.spend((int) (2 * work))) return null;
         var keep = new BitSet(size);
         keep.set(0);
         boolean relevant = false;

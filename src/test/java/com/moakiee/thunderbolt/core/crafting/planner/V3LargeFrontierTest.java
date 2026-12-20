@@ -45,12 +45,27 @@ class V3LargeFrontierTest {
         assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
         assertTrue(plan.usedStock().get("m0") <= 7);
         assertTrue(plan.usedStock().get("m1") > 0);
-        assertEquals(CraftPlannerV3.Status.UNRESOLVED, CraftPlannerV3.solve(graph, "X", 4).status());
 
+        // If the first probe misses the exact request, all later probes are smaller.
+        var exact = new CraftPlannerV3.Session<String>();
+        exact.preparePartial(3);
+        var full = CraftPlannerV3.solve(graph, "X", 3, exact);
+        assertEquals(result.status(), full.status());
+        assertEquals(result.searchWork(), full.searchWork());
+        assertNotNull(CraftPlannerV3.replay(graph, full.planning().plan().firings(), "X", 3));
+        var gameExact = new CraftPlannerV3.Session<String>();
+        gameExact.preparePartial(3);
+        var gameFull = gameExact.gamePlan(graph, "X", 3);
+        assertTrue(gameFull.feasible());
+        assertNotNull(CraftPlannerV3.replay(graph, gameFull.firings(), "X", 3));
+
+        var direct = CraftPlannerV3.solve(graph, "X", 4);
+        assertEquals(CraftPlannerV3.Status.UNRESOLVED, direct.status());
         var partial = new CraftPlannerV3.Session<String>();
         partial.preparePartial(4);
         var probe = CraftPlannerV3.solve(graph, "X", 4, partial);
-        assertEquals(CraftPlannerV3.Status.UNRESOLVED, probe.status());
+        assertEquals(direct.status(), probe.status());
+        assertEquals(direct.searchWork(), probe.searchWork());
 
         var first = CraftPlannerV3.solve(graph, "X", 3, partial);
         assertEquals(CraftPlannerV3.Status.FEASIBLE, first.status());
@@ -64,6 +79,70 @@ class V3LargeFrontierTest {
         assertTrue(gamePartial.feasible());
         assertNotNull(CraftPlannerV3.replay(graph, gamePartial.firings(), "X", 3));
         assertEquals(3L, gameSession.certifiedAmountBelow(4));
+    }
+
+    @Test
+    void aNearbyMandatoryLimitMustBeReplayedBeforeSkippingQuantityBits() {
+        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 32_768);
+        // The cell is mandatory. Plate has an alternate route, so its ore is not
+        // included in the limit even when that alternate cannot start.
+        for (int request : new int[]{4_096, 66_518}) {
+            for (boolean tight : new boolean[]{true, false}) {
+                int cells = request - 1;
+                int ore = tight ? request : request - 1_000;
+                // At 4,096 a full rescan per bit exhausts the budget before 4,095.
+                int slots = request == 4_096 ? 768 : 1;
+                var graph = CraftGraph.<String>builder()
+                        .pattern("X", 1, List.of(of("plate", 1), of("cell", 1)))
+                        .pattern("plate", 1, Collections.nCopies(slots, of("ore", 1)))
+                        .pattern("plate", 1, List.of(of("huge", 1)))
+                        .pattern("huge", 1, oversizedInputs("dust"))
+                        .stock("cell", cells).stock("ore", (long) ore * slots).build();
+                var session = new CraftPlannerV3.Session<String>(32_768);
+                session.preparePartial(request);
+                var full = CraftPlannerV3.solve(graph, "X", request, session);
+                assertFalse(full.planning().plan().feasible());
+                assertEquals(tight ? cells : 0, session.maximumBelow(request));
+                int expected = Math.min(cells, ore);
+                var reduced = CraftPlannerV3.solve(graph, "X", expected, session);
+                assertEquals(CraftPlannerV3.Status.FEASIBLE, reduced.status());
+                if (tight) assertEquals(0, reduced.searchWork());
+                var plan = reduced.planning().plan();
+                assertEquals(Map.of("cell", (long) expected, "ore", (long) expected * slots), plan.usedStock());
+                assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", expected));
+            }
+        }
+    }
+
+    @Test
+    void expensiveHighBitsLeaveWorkForStockedIntermediatesOnLowerBits() {
+        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        var recipes = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("plate", 1)))
+                .pattern("plate", 1, List.of(of("huge", 1)))
+                .pattern("huge", 1, oversizedInputs("dust"))
+                .stock("plate", 353);
+        for (int i = 0; i < 512; i++) recipes.pattern("plate", 1, List.of(of("m" + i, 1)));
+        var graph = recipes.build();
+        var session = new CraftPlannerV3.Session<String>(16_384);
+        session.preparePartial(4_096);
+        var full = CraftPlannerV3.solve(graph, "X", 4_096, session);
+        assertFalse(full.planning().plan().feasible());
+        int work = full.searchWork();
+        long crafted = 0;
+        for (int bit = 2_048; bit > 0; bit /= 2) {
+            long amount = crafted + bit;
+            var result = CraftPlannerV3.solve(graph, "X", amount, session);
+            work += result.searchWork();
+            assertTrue(work <= 16_384);
+            if (!result.planning().plan().feasible()) continue;
+            var plan = result.planning().plan();
+            assertEquals(Map.of("plate", amount), plan.usedStock());
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", amount));
+            crafted = amount;
+        }
+        assertEquals(353L, crafted);
+        assertEquals(crafted, session.certifiedAmountBelow(4_096));
     }
 
     @Test

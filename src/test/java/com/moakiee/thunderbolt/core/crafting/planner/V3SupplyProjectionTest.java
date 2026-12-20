@@ -40,6 +40,40 @@ class V3SupplyProjectionTest {
     }
 
     @Test
+    void cachedFrontierRecomputesMemberReservationsAndDoesNotRememberFailedQuantities() {
+        var graph = members("metal", 3)
+                .pattern("X", 1, List.of(of("metal", 1), of("m0", 1))).build();
+        var budget = new CraftPlannerV3.Budget(65_536);
+        var index = new V3SupplyProjection.Index<String>(budget);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 4, index));
+        for (int n : new int[]{2, 3, 1, 3}) {
+            var plan = V3SupplyProjection.frontier(graph, "X", n, index);
+            assertNotNull(plan);
+            assertEquals(n, plan.usedStock().get("m0"));
+            assertEquals(3L * n, plan.usedStock().entrySet().stream()
+                    .filter(e -> !e.getKey().equals("m0")).mapToLong(Map.Entry::getValue).sum());
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", n));
+        }
+        assertNull(V3SupplyProjection.frontier(graph, "X", 4, index));
+        assertFalse(budget.refused);
+    }
+
+    @Test
+    void cachedUnreachableFrontierStopsAfterOneRankingPass() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1)))
+                .pattern("A", 1, List.of(of("B", 1)))
+                .pattern("B", 1, List.of(of("A", 1))).build();
+        var budget = new CraftPlannerV3.Budget(4_096);
+        var index = new V3SupplyProjection.Index<String>(budget);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 16, index));
+        int first = budget.used;
+        assertTrue(first > 0);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 1, index));
+        assertEquals(first, budget.used);
+    }
+
+    @Test
     void differentBatchSizesCannotSpendTheSameMemberTwice() {
         var graph = CraftGraph.<String>builder();
         for (int i = 0; i < MEMBERS; i++) {
