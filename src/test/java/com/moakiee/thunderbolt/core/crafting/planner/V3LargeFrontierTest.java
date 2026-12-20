@@ -26,6 +26,53 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void mixedBatchesOnAnOversizedGraphStillShareTheFixedInput() {
+        var recipes = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 2), of("B", 1)))
+                .pattern("B", 1, List.of(of("m0", 1)))
+                .pattern("X", 1, List.of(of("huge", 1)))
+                .pattern("huge", 1, oversizedInputs("dust"))
+                .stock("m0", 7).stock("m1", 2);
+        for (int i = 0; i < 40; i++) {
+            recipes.pattern("A", i == 0 ? 1 : 2, List.of(of("p" + i, 1)))
+                    .pattern("p" + i, 1, List.of(of("m" + i, 1)));
+        }
+        var graph = recipes.build();
+        var result = CraftPlannerV3.solve(graph, "X", 3);
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, result.status());
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.SUPPLY));
+        var plan = result.planning().plan();
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+        assertTrue(plan.usedStock().get("m0") <= 7);
+        assertTrue(plan.usedStock().get("m1") > 0);
+        assertEquals(CraftPlannerV3.Status.UNRESOLVED, CraftPlannerV3.solve(graph, "X", 4).status());
+
+        var partial = new CraftPlannerV3.Session<String>();
+        partial.preparePartial(4);
+        var probe = CraftPlannerV3.solve(graph, "X", 4, partial);
+        assertFalse(probe.attempts().contains(CraftPlannerV3.Path.SUPPLY));
+        assertFalse(probe.planning().plan().feasible());
+    }
+
+    @Test
+    void aPinnedSelfOrTwoStepCycleExitsEarlyAndLeavesTheShoppingListIntact() {
+        for (boolean self : new boolean[]{false, true}) {
+            var graph = CraftGraph.<String>builder().pattern("X", 1, List.of(of("A", 1)))
+                    .pattern("A", 1, List.of(of(self ? "A" : "B", 1)))
+                    .pattern("B", 1, List.of(of("A", 1))).build();
+            var retry = new CraftPlannerV3.Budget(64);
+            assertNull(V3LargeFrontier.retry(graph, "X", 12, retry, Map.of()));
+            assertFalse(retry.refused);
+            var preview = V3LargeFrontier.planOrPreview(graph, "X", 12,
+                    new CraftPlannerV3.Budget(4_096), ignored -> null);
+            assertNotNull(preview);
+            assertFalse(preview.feasible());
+            assertEquals(Map.of("A", 12L), preview.missing());
+            assertEquals(Map.of(graph.patternsFor("X").getFirst(), 12L), preview.firings());
+        }
+    }
+
+    @Test
     void directStockCanHideACheaperBulkRouteEvenWithoutATag() {
         var direct = new CraftPattern<>("X", 1, List.of(of("ingot", 1)), "direct");
         var batch = new CraftPattern<>("X", 7, List.of(of("plate", 1)), "batch");

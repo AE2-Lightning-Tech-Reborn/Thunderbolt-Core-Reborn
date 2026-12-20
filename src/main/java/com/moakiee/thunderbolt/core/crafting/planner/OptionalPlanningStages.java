@@ -19,7 +19,8 @@ final class OptionalPlanningStages {
             PlanningSession<K> session) {
         long started = System.nanoTime();
         PlanningResult<K> initial = planCore(graph, target, amount, visitCap, searchWorkBudget, reachableWork, session);
-        if (session.deterministicOrdinaryDagCompleted) return initial;
+        // Optional stock substitutions do not track host-only catalyst reservations.
+        if (session.deterministicOrdinaryDagCompleted || !graph.seedOnlyKeys().isEmpty()) return initial;
         boolean terminalRecovery = TerminalBatchRecovery.hasBoundedFootprint(graph, target, initial.diagnostics());
         boolean exactCoverRecovery = !initial.plan().feasible()
                 && JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount);

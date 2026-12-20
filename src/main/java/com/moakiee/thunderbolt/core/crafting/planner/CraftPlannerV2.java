@@ -463,6 +463,9 @@ public final class CraftPlannerV2<K> {
     private final Map<CraftPattern<K>, Map<K, Long>> linearContainerBootstrapReserves =
             new IdentityHashMap<>(0);
     private Map<K, Long> reservedSelfSeeds;
+    // Network seeds hidden by the host never enter stockLeft or the byproduct pool.
+    private Map<K, Long> startupHeld;
+    private Map<K, Long> startupPeak;
     /**
      * A narrowly proven two-node startup path for a contracted loop:
      * {@code A -> returned seed B -> net A}. The normal {@code A -> B} converter is also the
@@ -970,6 +973,7 @@ public final class CraftPlannerV2<K> {
         // Large byproduct closures pay for feedback analysis even when an ordinary DAG suffices.
         // Pure ordinary graphs retain their established first-pass route and batch choices.
         if (!directGlobalInfeasible && session.optimizeFeasible && graph.hasByproducts()
+                && graph.seedOnlyKeys().isEmpty()
                 && reachableWork > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK && amount < Sat.SAT) {
             long allowance = Math.min(FeasibleConsumptionOptimizer.PRIMARY_MAX_NANOS - session.primaryPolicyNanos,
                     PlanningCancellation.remainingNanos(Long.MAX_VALUE) / 8);
@@ -1953,7 +1957,7 @@ public final class CraftPlannerV2<K> {
         if (!indexedRecursive) {
             for (K x : items) {
                 PlanningCancellation.check();
-                stockLeft.put(x, graph.stock(x));
+                stockLeft.put(x, graph.ordinaryStock(x));
             }
         }
         int recursiveMark = trail.size();
@@ -2103,6 +2107,10 @@ public final class CraftPlannerV2<K> {
     }
 
     private void initializeRecursiveExecution() {
+        if (!graph.seedOnlyKeys().isEmpty()) {
+            startupHeld = new HashMap<>();
+            startupPeak = new HashMap<>();
+        }
         reservedFeedbackSeedOutputs = new HashMap<>();
         reservedFeedbackSeedHostOutputs = new HashMap<>();
         provenDirectConsumableShortfalls = new HashMap<>();
@@ -3323,6 +3331,7 @@ public final class CraftPlannerV2<K> {
                     continue;
                 }
                 if (isSelfReturnedSeed(pattern, input)
+                        || graph.seedOnlyStock(input.key()) > 0
                         || input.reusableStockSource() != null
                         || reachableByproductKeys.contains(input.key())) {
                     return true;
@@ -4828,6 +4837,14 @@ public final class CraftPlannerV2<K> {
             PlanningCancellation.check();
             long amt = in.unitsFor(times); // closed form per flavour
             long unmet;
+            long startup = 0;
+            if (startupHeld != null && in.returned() && in.uses() == CraftInput.INFINITE_USES
+                    && in.reusableStockSource() == null && in.remainder() == null) {
+                startup = borrowStartup(in.key(), amt);
+                if (startup > 0 && !isSelfReturnedSeed(r, in))
+                    bumpGrossDemand(indexedRecursive ? recItemId(in.key()) : -1, in.key(), startup);
+                amt -= startup;
+            }
             ReusableSeedAcquisition reusableAcquisition = null;
             if (in.reusableStockSource() != null) {
                 reusableAcquisition = obtainReusableSeed(r, in, amt, search);
@@ -4858,9 +4875,9 @@ public final class CraftPlannerV2<K> {
             if (search && (inputUnmet > 0 || missingTotal > entryMissing)) {
                 return inputUnmet; // a shortfall appeared; bail early, the caller will roll back
             }
-            if (in.returned() && in.uses() == CraftInput.INFINITE_USES && amt > unmet) {
+            if (in.returned() && in.uses() == CraftInput.INFINITE_USES && (amt > unmet || startup > 0)) {
                 if (seedReturns == null) seedReturns = new ArrayList<>();
-                seedReturns.add(new PendingSeedReturn<>(in, amt - unmet, reusableAcquisition));
+                seedReturns.add(new PendingSeedReturn<>(in, amt - unmet, startup, reusableAcquisition));
             }
         }
         if (seedReturns != null) {
@@ -4884,10 +4901,28 @@ public final class CraftPlannerV2<K> {
         return inputUnmet;
     }
 
-    private record PendingSeedReturn<K>(CraftInput<K> input, long amount, ReusableSeedAcquisition acquisition) {}
+    // Multiple catalysts may overlap during recursive acquisition. Withdraw only
+    // the peak simultaneous demand. Both maps participate in speculative rollback.
+    private long borrowStartup(K key, long amount) {
+        long held = get(startupHeld, key);
+        long draw = Math.min(amount, graph.seedOnlyStock(key) - held);
+        if (draw <= 0) return 0;
+        long next = held + draw;
+        put(startupHeld, key, next);
+        long peak = get(startupPeak, key);
+        if (next > peak) {
+            put(startupPeak, key, next);
+            bumpUsedStock(indexedRecursive ? recItemId(key) : -1, key, next - peak);
+        }
+        return draw;
+    }
+
+    private record PendingSeedReturn<K>(CraftInput<K> input, long amount, long startup,
+            ReusableSeedAcquisition acquisition) {}
 
     private void returnSeed(PendingSeedReturn<K> pending) {
         K key = pending.input().key();
+        if (pending.startup() != 0) put(startupHeld, key, get(startupHeld, key) - pending.startup());
         var source = pending.input().reusableStockSource();
         if (source == null) {
             bumpBpPool(indexedRecursive ? recItemId(key) : -1, key, pending.amount());
@@ -4939,7 +4974,10 @@ public final class CraftPlannerV2<K> {
             }
         }
 
-        long externalExact = 0L;
+        // A host fallback is returned to its logical reusable pool, so keep
+        // the borrowed units out of the general startup pool for this plan.
+        long externalExact = startupHeld == null ? 0 : borrowStartup(input.key(), remaining);
+        remaining -= externalExact;
         if (remaining > 0 && isSelfReturnedSeed(pattern, input)) {
             // A normal-network seed is reserved before ordinary demand can consume the same key.
             // Host stock still has priority; this path is only the fallback when the private host
@@ -4947,7 +4985,7 @@ public final class CraftPlannerV2<K> {
             int inId = indexedRecursive ? recItemId(input.key()) : -1;
             long reserved = drawReservedSelfSeed(inId, input.key(), remaining);
             remaining -= reserved;
-            externalExact = reserved;
+            externalExact += reserved;
         }
         if (remaining > 0 && isFeedbackSeed(pattern, input)) {
             // Cutting the converter's back-edge forbids recursive seed fabrication, not drawing
@@ -5219,7 +5257,7 @@ public final class CraftPlannerV2<K> {
     /** Holds a self-output catalyst aside before ordinary demand can consume it as finished output. */
     private void reserveSelfSeed(int id, K key) {
         if (!hasSelfReturnedSeeds) return;
-        long required = graph.seedOnlyStock(key);
+        long required = 0L;
         var patterns = patternsByOutput.getOrDefault(key, List.of());
         boolean isFixed = !fixedFallbackItems.isEmpty() && fixedFallbackItems.contains(key);
         for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
@@ -5233,6 +5271,7 @@ public final class CraftPlannerV2<K> {
                 }
             }
         }
+        required -= graph.seedOnlyStock(key);
         if (required <= 0L) return;
         long alreadyReserved = getReservedSelfSeed(id, key);
         long additional = Math.max(0L, required - alreadyReserved);
@@ -5467,7 +5506,7 @@ public final class CraftPlannerV2<K> {
             }
             long val = page[o];
             if (val < 0L) {
-                val = graph.stock(key);
+                val = graph.ordinaryStock(key);
                 page[o] = val;
             }
             return val;
@@ -5584,6 +5623,7 @@ public final class CraftPlannerV2<K> {
     private boolean tracksAvailability(Map<?, Long> map) {
         return map == bpPool
                 || map == stockLeft
+                || map == startupHeld
                 || map == reservedSelfSeeds
                 || map == reservedFeedbackSeedOutputs
                 || map == reservedFeedbackSeedHostOutputs

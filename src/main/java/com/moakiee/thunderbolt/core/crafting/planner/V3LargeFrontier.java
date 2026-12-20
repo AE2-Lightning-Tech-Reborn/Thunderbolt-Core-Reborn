@@ -31,6 +31,8 @@ final class V3LargeFrontier<K> {
     boolean stocked;
     private boolean wide;
     private boolean shortLeaf;
+    private boolean primaryFeedback;
+    private Map<K, K> unaryInputs;
     private K shortKey;
 
     private V3LargeFrontier(CraftGraph<K> graph, CraftPlannerV3.Budget budget,
@@ -134,6 +136,10 @@ final class V3LargeFrontier<K> {
                     if (plan != null || budget.refused) return plan;
                 }
             }
+            // Fired primary edges never disappear, even in a contracted token
+            // loop. Once the independent price attempt ran, an immediate cycle
+            // cannot pass DAG replay. Keep the earlier shopping list.
+            if (priced && primaryFeedback) return null;
             var next = new Layer();
             boolean bound = pending.tags.isEmpty() || new V3LargeTags<>(this, pending.material).bind(pending.tags);
             if (preferred == null && bound && depth == 1 && !counts.isEmpty())
@@ -525,6 +531,15 @@ final class V3LargeFrontier<K> {
         for (var slot : route.inputs()) {
             if (!budget.spend() || !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())) return false;
             long units = Sat.mul(times, slot.amount());
+            if (first && !primaryFeedback) {
+                if (slot.key().equals(route.output())
+                        || unaryInputs != null && route.output().equals(unaryInputs.get(slot.key())))
+                    primaryFeedback = true;
+                if (route.inputs().size() == 1) {
+                    if (unaryInputs == null) unaryInputs = new HashMap<>();
+                    unaryInputs.put(route.output(), slot.key());
+                }
+            }
             boolean seed = loop != null && slot.key().equals(loop.seed());
             if (seed && !first) continue;
             if (!next.add(slot.key(), seed ? 1 : units, seed)) return false;
