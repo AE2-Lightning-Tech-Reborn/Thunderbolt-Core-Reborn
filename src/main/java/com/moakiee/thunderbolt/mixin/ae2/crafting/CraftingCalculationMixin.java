@@ -7,6 +7,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.base.Stopwatch;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.jetbrains.annotations.Nullable;
@@ -273,15 +274,13 @@ public abstract class CraftingCalculationMixin implements CraftingPlanningContro
         return PlanningFailurePlans.allFailed(output, requestedAmount);
     }
 
-    @Inject(method = "run", at = @At("RETURN"), cancellable = true, remap = false)
-    private void thunderbolt$finishCalculation(CallbackInfoReturnable<ICraftingPlan> cir) {
-        var result = cir.getReturnValue();
+    @ModifyReturnValue(method = "run", at = @At("RETURN"), remap = false)
+    private ICraftingPlan thunderbolt$finishCalculation(ICraftingPlan result) {
         if (result instanceof CraftingPlan craftingPlan
                 && !com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports.isPreview(result)) {
             result = LoopCraftingPlan.wrapIfNeeded(
                     craftingPlan, PlanningMetadataStore.take(craftingPlan));
         }
-        cir.setReturnValue(result);
         double wallMs = TimeUnit.NANOSECONDS.toMicros(Math.max(
                 0L, System.nanoTime() - thunderbolt$calculationStartedNanos)) / 1_000.0D;
         ThunderboltCore.LOGGER.debug(
@@ -295,6 +294,7 @@ public abstract class CraftingCalculationMixin implements CraftingPlanningContro
         thunderbolt$activeVanilla = false;
         thunderbolt$request = null;
         thunderbolt$candidates = List.of(CapturedPlanningChoice.vanilla());
+        return result;
     }
 
     @Inject(method = "runCraftAttempt", at = @At("HEAD"), cancellable = true, remap = false)

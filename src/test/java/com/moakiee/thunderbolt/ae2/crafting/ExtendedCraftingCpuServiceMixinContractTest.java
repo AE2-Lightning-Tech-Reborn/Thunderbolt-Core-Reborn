@@ -52,4 +52,16 @@ final class ExtendedCraftingCpuServiceMixinContractTest {
                         && guard.contains("cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE)"),
                 "the actual native destination must refuse a restricted plan before withdrawal");
     }
+
+    @Test
+    void cpuAccountingHooksWrapMethodsInsteadOfFragileReturnInjections() throws Exception {
+        String source = Files.readString(MIXIN);
+
+        assertTrue(source.contains("@WrapMethod(method = \"insertIntoCpus\")"),
+                "insertIntoCpus should wrap the method instead of relying on bytecode shift or local ordinals");
+        assertTrue(source.contains("@WrapMethod(method = \"getRequestedAmount\")"),
+                "getRequestedAmount must wrap so cancellable RETURN injectors from other CPU addons cannot skip it");
+        assertTrue(source.contains("@WrapMethod(method = \"hasCpu\")"),
+                "hasCpu should compose through WrapMethod");
+    }
 }

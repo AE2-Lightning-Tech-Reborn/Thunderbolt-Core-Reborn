@@ -54,4 +54,21 @@ final class CraftConfirmPlanningCompositionContractTest {
         assertFalse(hookSource.contains("service.beginCraftingCalculation("),
                 "tracking must not bypass another planner by calling the service directly");
     }
+
+    @Test
+    void confirmScreenAndMenuHooksComposeWithoutFragileOrdinals() throws Exception {
+        String screenSource = Files.readString(Path.of(
+                "src/main/java/com/moakiee/thunderbolt/mixin/ae2/client/CraftConfirmScreenMixin.java"));
+        assertFalse(screenSource.contains("ordinal ="),
+                "CraftConfirmScreenMixin should match by text id and GuiText instance rather than ordinal");
+        assertTrue(screenSource.contains("AEBaseScreen.TEXT_ID_DIALOG_TITLE.equals(id)"));
+        assertTrue(screenSource.contains("text == GuiText.ConfirmCraftCpuStatus"));
+
+        String menuSource = Files.readString(Path.of(
+                "src/main/java/com/moakiee/thunderbolt/mixin/ae2/crafting/CraftConfirmMenuMixin.java"));
+        assertTrue(menuSource.contains("method = \"goBack\""));
+        assertTrue(menuSource.contains("CraftAmountMenu;open"));
+        assertTrue(menuSource.contains("method = \"replan\""));
+        assertTrue(menuSource.contains("@WrapMethod(method = \"cpuMatches\")"));
+    }
 }
