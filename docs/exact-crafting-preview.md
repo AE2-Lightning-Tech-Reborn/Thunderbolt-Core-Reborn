@@ -1,12 +1,12 @@
-# Exact V2 crafting previews
+# Exact crafting previews
 
-V2 retains its existing executable `long` path. When the calculation reaches the
+TB v2 and TB v3 normally plan executable requests using `long` amounts. When the calculation reaches the
 saturating arithmetic boundary, or the AE2 byte estimate exceeds `long`, it produces
 a separate BigInteger preview. Recipe multipliers, output scaling, durability stock,
 aggregate requirements, batch ceilings, missing amounts and preview byte accounting
 retain exact values. Infinite capacity is separate from a finite quantity.
 
-The wide sweep reuses V2's normalized dependency graph, cycle cuts and byproduct
+The wide sweep reuses the normalized dependency graph, cycle cuts and byproduct
 ordering. It is an exact quantity calculation for a retained diagnostic route, not
 an extension of the bounded integer-flow solver to arbitrary precision. Multi-route
 and seed-ordered/cyclic cases carry an incomplete-diagnosis flag; their missing list
@@ -41,9 +41,9 @@ non-executable previews; an explicit over-long request is rejected.
 The same TB confirmation hook owns exact planning, algorithm tracking, CPU
 filtering, summary conversion, replan and Back. Exact plans implement
 `ExactCraftingPlan`; an extended input implements `CraftingAmountMenu` to restore
-the full amount on Back. Addons supply graph capture/execution rather than adding
-another confirmation-menu mixin. AE2LT registers Tianshu support: its extended
-input also requires an online Tianshu CPU and selection of V2, and exact execution
+the full amount on Back. Addons capture the graph and execute the plan. AE2LT
+registers exact backends for both TB v2 and TB v3. The extended amount input
+requires an online Tianshu CPU and an eligible planner. Exact execution
 requires the multidimensional tier. Ordinary long requests retain ordinary CPU
 matching. Input transport and backend selection are separate decisions.
 
