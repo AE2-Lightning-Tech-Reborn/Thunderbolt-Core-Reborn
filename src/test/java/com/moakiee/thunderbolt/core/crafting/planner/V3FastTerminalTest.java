@@ -87,6 +87,33 @@ class V3FastTerminalTest {
     }
 
     @Test
+    void tightStockCanRequireARouteAboveTheRoundedCostThreshold() {
+        var builder = CraftGraph.<String>builder().stock("raw", 10)
+                .pattern(route(1, 100)).pattern(route(6, 5)).pattern(route(4, 6));
+        for (int size = 2; size <= 10; size++) builder.pattern(route(size, 50));
+        var graph = builder.build();
+        var result = V3FastTerminal.solve(graph, "X", 10, new CraftPlannerV3.Budget(1_000));
+        assertNotNull(result);
+        assertEquals(BatchOptimizationResult.Status.COMPLETE, result.status());
+        assertEquals(BigInteger.valueOf(11), result.plan().executionCount());
+        assertNotNull(CraftPlannerV3.replay(graph, result.plan().firings(), "X", 10));
+    }
+
+    @Test
+    void equalCostAtTheThresholdStillPrefersLowerStockUsage() {
+        var builder = CraftGraph.<String>builder().stock("raw", 12)
+                .pattern(route(6, 5)).pattern(route(4, 5));
+        for (int size = 1; size <= 10; size++) builder.pattern(route(size, Integer.MAX_VALUE));
+        var graph = builder.build();
+        var result = V3FastTerminal.solve(graph, "X", 10, new CraftPlannerV3.Budget(1_000));
+        assertNotNull(result);
+        assertEquals(BatchOptimizationResult.Status.COMPLETE, result.status());
+        assertEquals(BigInteger.TEN, result.plan().executionCount());
+        assertEquals(Map.of("raw", 10L), result.plan().usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, result.plan().firings(), "X", 10));
+    }
+
+    @Test
     void noSingleRouteFitsAndTheCheapestMixRequiresThreeSizes() {
         var builder = CraftGraph.<String>builder().stock("raw", 23)
                 .pattern(CraftPattern.weighted("X", 4, List.of(of("raw", 1), of("raw", 3)), List.of(), null, 2))

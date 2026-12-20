@@ -276,6 +276,7 @@ final class CraftPlannerV3 {
                 return provenShortage(leafPreview(candidate) ? candidate : null);
             }
             if (ordinary && session.requested == 0 && shortageBeforeSearch()) {
+                if (assemblyBound != null) return provenShortage(previewAtBound());
                 prepareReversibleBounds();
                 return provenShortage(null);
             }
@@ -409,14 +410,39 @@ final class CraftPlannerV3 {
             return finish();
         }
 
-        private CraftPlan<K> provenShortage(CraftPlan<K> leafPreview) {
+        private CraftPlan<K> provenShortage(CraftPlan<K> verifiedPreview) {
             path = Path.CAPACITY;
             attempts.add(path);
             status = Status.PROVEN_INFEASIBLE;
-            if (leafPreview != null) best = leafPreview;
+            if (verifiedPreview != null) best = verifiedPreview;
             else allocate();
             if (best == null) finishPreview(true);
             return finish();
+        }
+
+        private CraftPlan<K> previewAtBound() {
+            var extra = Map.of(assemblyBound.raw(), assemblyBound.minimum());
+            var funded = graph.withAdditionalOrdinaryStock(extra);
+            var index = cache.ensurePrimaryInputIndex();
+            var slice = new Budget(shared, shared.remaining / 4);
+            var ring = ConservativeRingSearch.candidateAssembly(funded, index, target, amount);
+            CraftPlan<K> plan = null;
+            if (ring != null) {
+                attempts.add(Path.RING);
+                plan = ConservativeRingSearch.tryPlan(funded, index, ring, amount, slice::spend);
+            } else {
+                if (JointProductExactCoverRecovery.hasBoundedFootprint(funded, target, amount)) {
+                    attempts.add(Path.COVER);
+                    plan = JointProductExactCoverRecovery.tryBoundedCover(funded, target, amount, slice::spend);
+                }
+                if (plan == null && !slice.refused) {
+                    attempts.add(Path.JOINT_OUTPUT);
+                    plan = V3RoutePolicy.tryPlan(funded, target, amount, slice);
+                }
+            }
+            if (plan == null) return null;
+            var shortage = MissingRefinement.suppliedPlan(graph, plan, extra, plan);
+            return shortage.feasible() ? null : shortage;
         }
 
         private boolean shortageBeforeSearch() {
@@ -425,9 +451,30 @@ final class CraftPlannerV3 {
             // checked every primary producer, including the large-index continuation.
             if (graph.hasSameOrdinaryStock(Map.of()))
                 return (graph.hasByproducts() || compact) && !cache.hasInputFreeProducer;
+            if (!graph.hasTagConversions()) {
+                var roots = graph.patternsFor(target);
+                if (work > V3Replenishment.MAX_WORK || shared.remaining < 8L * work || roots.size() != 1)
+                    return false;
+                // Wide assemblies can spend the whole budget orienting a provably short order.
+                if (!graph.hasByproducts()) {
+                    if (roots.getFirst().inputs().size() < WIDE_ASSEMBLY_INPUTS || !shared.tryConsume(2 * work))
+                        return false;
+                    var index = cache.ensurePrimaryInputIndex();
+                    for (K key : index.keys) {
+                        PlanningCancellation.check();
+                        for (var route : graph.patternsFor(key)) if (!V3StockSupport.ordinary(route)) return false;
+                    }
+                    return InfeasibilityCertificate.proveIndexedShortage(graph, target, amount, null, index);
+                }
+                // Large single-batch covers already have a one-pass bound in joint().
+                if (!compact && singleBatchTarget()) return false;
+                assemblyBound = V3SupplyPotential.assemblyBound(graph, target, amount,
+                        new Budget(shared, Math.min(8 * work, V3Replenishment.MAX_WORK)));
+                return assemblyBound != null;
+            }
             // Even with a seed, recolouring and other conversions cannot necessarily
             // replenish every consumed unit. Use only the full, uncut inventory here.
-            if (amount <= 1 || !graph.hasTagConversions()) return false;
+            if (amount <= 1) return false;
             if (!compact) {
                 return work <= MAX_DUAL_ALLOCATION_WORK && shared.remaining >= 2L * work
                         && V3SupplyPotential.provesShortage(graph, target, amount, new Budget(shared, 2_048));
