@@ -14,6 +14,46 @@ import org.junit.jupiter.api.Test;
 
 class V3SupplyBoundsTest {
     @Test
+    void onlyReachableAlternativesAffectSignedBatchProofs() {
+        var recipes = CraftGraph.<String>builder()
+                .pattern("bundle", 1, List.of(of("part", 4)))
+                .pattern("part", 4, List.of(of("bundle", 1)))
+                .pattern(CraftPattern.tagConversion("other", "tag", null))
+                .pattern("unrelated", 1, List.of(of("tag", 1)), List.of(CraftOutput.of("scrap", 1)))
+                .stock("part", 7).stock("bundle", 2).stock("other", 1);
+        var graph = recipes.build();
+        var shortOrder = CraftPlannerV3.solve(graph, "bundle", 4);
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, shortOrder.status());
+        assertEquals(Map.of("part", 1L), shortOrder.planning().plan().missing());
+        var ready = CraftPlannerV3.solve(graph, "bundle", 3);
+        assertEquals(CraftPlannerV3.Path.MATERIAL_BALANCE, ready.path());
+        assertNotNull(CraftPlannerV3.replay(graph, ready.planning().plan().firings(), "bundle", 3));
+
+        var alternative = recipes.pattern("part", 1, List.of(of("tag", 1))).build();
+        assertNull(V3SupplyBounds.compile(alternative, PrimaryInputIndex.build(alternative, "bundle"), 4, true));
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, CraftPlannerV3.solve(alternative, "bundle", 4).status());
+    }
+
+    @Test
+    void oppositeBatchesCarrySignedDemandAndStillNeedARealSeed() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("target", 1, List.of(of("a", 2), of("b", 3)))
+                .pattern("b", 3, List.of(of("a", 2)))
+                .pattern("a", 2, List.of(of("b", 3))).build();
+        var bounds = V3SupplyBounds.compile(graph, PrimaryInputIndex.build(graph, "target"), 1, true);
+        assertNotNull(bounds);
+        assertTrue(bounds.impossible(Map.of()));
+        assertTrue(bounds.impossible(Map.of("a", 1L, "b", 5L)));
+        for (var stock : List.of(Map.of("a", 4L), Map.of("b", 6L), Map.of("a", 2L, "b", 3L))) {
+            assertFalse(bounds.impossible(stock));
+            var plan = bounds.replayMinimum(graph.withAdditionalOrdinaryStock(stock), "target", 1);
+            assertNotNull(plan);
+            assertTrue(plan.feasible());
+            assertEquals(stock, plan.usedStock());
+        }
+    }
+
+    @Test
     void coProductsWithTwoPossibleAnchorsCannotHideAnUnavoidableWithdrawal() {
         var g = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("A", 1), of("B", 1)))

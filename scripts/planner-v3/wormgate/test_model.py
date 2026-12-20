@@ -171,6 +171,29 @@ class ConverterChecks(unittest.TestCase):
         self.assertEqual(0, rows[1][2])
         self.assertEqual(real, ids["tag_item:test:union"] - 1)
 
+    def test_write_awr_v3_emits_valid_multi_output_and_tag_edges(self):
+        c = importer()
+        row = c.recipe(reaction(), 0)[0]
+        tag_key, _ = c.ingredient([{"item": "test:seed"}, {"item": "test:alt"}])
+        tag_user = {
+            "id": "test:use_tag",
+            "type": "minecraft:crafting_shapeless",
+            "raw_index": 1,
+            "inputs": [(tag_key, 2)],
+            "outputs": [("item:test:out", 1)],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            prefix = Path(directory) / "recipes-wormgate"
+            info = converter.write_awr_v3(prefix, [row, tag_user], c.virtual)
+            awr = prefix.with_suffix(".awr").read_bytes()
+            self.assertEqual(b"AWR\x03", awr[:4])
+            self.assertEqual(2, info["n_physical"])
+            self.assertEqual(2, info["n_tag_edges"])
+            self.assertEqual(info["n_real"] + 1, info["n_item"])
+            names_lines = prefix.with_suffix(".names.tsv").read_text(encoding="utf-8").splitlines()
+            self.assertTrue(names_lines[0].startswith("# handle\tresource\t"))
+            self.assertEqual(info["n_real"] + 1, len(names_lines))
+
 
 class WitnessChecks(unittest.TestCase):
     @staticmethod

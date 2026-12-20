@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "id": "optimization-core-v2",
-  "query_count": 24,
+  "query_count": 26,
   "big_query_count": 3,
   "datasets": [
     {
@@ -153,6 +153,24 @@
         {
           "key": "none/24721/1",
           "name": "Glyph of Contingency: Fall",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-wormgate",
+      "awr_sha256": "cc1e627e3cb7d658d19fb50193ca2c63555ea3922b7cf34293935bce005d74a2",
+      "queries": [
+        {
+          "key": "leaves/4670/100000",
+          "name": "Brown Fan Dyeing Catalyst (create_connected)",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        },
+        {
+          "key": "none/4670/1",
+          "name": "Brown Fan Dyeing Catalyst (create_connected)",
           "tier": "P1",
           "scenarios": ["S4", "S10"]
         }

@@ -192,6 +192,8 @@ public final class CraftPlannerV2<K> {
         long conservativeSearchNanos;
         private long missingRefinementNanos;
         private int reachableWorkEstimate;
+        boolean hasStatefulInputs;
+        boolean hasInputFreeProducer;
         private Map<K, Integer> inputDistances;
         private PrimaryInputIndex<K> primaryInputIndex;
         private PrimaryInputIndex.DeterministicOrdinaryDag<K> deterministicOrdinaryDag;
@@ -216,6 +218,8 @@ public final class CraftPlannerV2<K> {
             this.deterministicOrdinaryDag = source.deterministicOrdinaryDag;
             this.scannedPatternCount = source.scannedPatternCount;
             this.scannedInputCount = source.scannedInputCount;
+            this.hasStatefulInputs = source.hasStatefulInputs;
+            this.hasInputFreeProducer = source.hasInputFreeProducer;
             this.cycleAnalysis = source.cycleAnalysis;
             this.structuralIndex = source.structuralIndex;
         }
@@ -264,6 +268,8 @@ public final class CraftPlannerV2<K> {
                     deterministicOrdinaryDag = scan.deterministicOrdinaryDag();
                     scannedPatternCount = scan.patternCount();
                     scannedInputCount = scan.inputCount();
+                    hasStatefulInputs = scan.hasStatefulInputs();
+                    hasInputFreeProducer = scan.hasInputFreeProducer();
                     consumptionIndex.shareEntryIndex(primaryInputIndex);
                     consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
                             scan.patternCount(), scan.inputCount(), scan.byproductCount());
@@ -1409,6 +1415,9 @@ public final class CraftPlannerV2<K> {
                     },
                     supplied -> probeReplenishment(supplied, target, amount),
                     count -> diagnostics.missingRefinementImprovements++);
+        } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
+            // Building the supply bound can hit the private deadline before the first probe.
+            return plan;
         } finally {
             long elapsed = Math.max(0L, System.nanoTime() - started);
             session.missingRefinementNanos += elapsed;

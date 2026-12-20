@@ -28,6 +28,34 @@ final class NativeSlotReplay {
     private final NativeOrderedInputs ordered = new NativeOrderedInputs();
     private int remainingRetries = 64;
 
+    /** Disjoint slots with exactly funded whole bundles cannot strand another native withdrawal. */
+    static boolean independentStock(CraftingPlan plan, Level level) {
+        if (plan.patternTimes().size() != 1 || !plan.emittedItems().isEmpty() || plan.simulation()) return false;
+        var task = plan.patternTimes().entrySet().iterator().next();
+        if (!NativeSlotDependencies.ordinaryPattern(task.getKey())) return false;
+        var slots = task.getKey().getInputs();
+        var seen = new java.util.HashSet<Object>();
+        int funded = 0;
+        for (var slot : slots) {
+            PlanningCancellation.check();
+            long needed = Sat.mul(task.getValue(), slot.getMultiplier());
+            if (needed <= 0 || needed >= Sat.SAT) return false;
+            for (var option : slot.getPossibleInputs()) {
+                var key = option.what();
+                if (key.hasComponents() || !key.equals(key.dropSecondary()) || !seen.add(key.getPrimaryKey())
+                        || option.amount() <= 0 || !slot.isValid(key, level) || slot.getRemainingKey(key) != null)
+                    return false;
+                long draw = plan.usedItems().get(key);
+                if (draw < 0 || draw % option.amount() != 0) return false;
+                needed -= draw / option.amount();
+                if (needed < 0) return false;
+                if (draw > 0) funded++;
+            }
+            if (needed != 0) return false;
+        }
+        return funded == plan.usedItems().size();
+    }
+
     /**
      * Reconcile only the adapter's private export. Return physical demand for byte accounting,
      * unchanged on an inconclusive check, or null to decline this particular candidate.

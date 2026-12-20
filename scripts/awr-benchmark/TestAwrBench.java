@@ -89,8 +89,44 @@ public final class TestAwrBench {
         reject(new Recipe(1, 1, 1, new long[][]{{1, 2}}, new long[][]{{0, 1}}));
         reject(new Recipe(4, 1, 0, new long[][]{{2, 1}}, new long[][]{{0, 1}}));
         checkSelection();
+        checkWorkers(joint);
         checkBigBench();
         System.out.println("PASS AWR adapter: legacy, weighted multi-output anchors, summed physical firings, tags, replay, big-bench, malformed input");
+    }
+
+    static void checkWorkers(AwrBench.InputGraph input) throws Exception {
+        var builder = CraftGraph.<Integer>builder();
+        input.recipes().forEach(builder::pattern);
+        var recipes = builder.build();
+        var stock = Map.of(0, 2L);
+        var stocked = AwrBench.stockView(input, recipes, stock);
+        var empty = AwrBench.stockView(input, recipes, Map.of());
+        var zero = AwrBench.stockView(input, recipes, Map.of(0, 0L));
+        check(zero.hasSameOrdinaryStock(Map.of(0, 0L)), "preserve explicit zero entry");
+        check(stocked.patternsFor(1) == empty.patternsFor(1) && stocked.patternsFor(1).getFirst() == input.recipes().getFirst(),
+                "shared immutable routes and source identity");
+        check(stocked.exactStock(0).equals(BigInteger.TWO) && empty.stock(0) == 0, "independent stock views");
+        var query = new AwrBench.Query(3, "joint", 1);
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < 12; i++) {
+                boolean useV3 = (i & 1) == 0;
+                boolean ready = i % 3 != 0;
+                tasks.add(pool.submit(() -> {
+                    var graph = ready ? stocked : empty;
+                    Map<Integer, Long> inventory = ready ? stock : Map.of();
+                    var timeout = AwrBench.run(input, graph, inventory, query, "additional", 0, useV3);
+                    check(timeout.get("status").equals("timeout"), "worker deadline");
+                    PlanningCancellation.check();
+                    var row = AwrBench.run(input, graph, inventory, query, "additional", 10_000_000_000L, useV3);
+                    check(row.get("feasible").equals(ready), "worker inventory isolation");
+                    check(row.get("replay").equals(ready ? "pass" : "not_feasible"), "worker replay");
+                    if (ready) check(row.get("cost").equals(BigInteger.valueOf(8)), "worker execution cost");
+                    if (AwrBench.ALLOCATION != null) check((long) row.get("allocated_bytes") > 0, "worker allocation");
+                }));
+            }
+            for (var task : tasks) task.get();
+        }
     }
 
     static void checkBigBench() throws Exception {

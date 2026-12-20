@@ -1,0 +1,534 @@
+# V3 分层验收记录
+
+## 从 089e261 开始的本地复测
+
+使用 JDK 21、i7-13650HX 和[冻结语料及门禁](planner-complex-workloads.zh-CN.md)。以下各轮按同一方法筛查。默认 / 放宽分别为 65,536 / 262,144 和 2,000,000 / 2,000,000，显式覆盖 S4。每档 630 普通 + 6 大数，0 预热、1 次采样。并行结果用于正确性和定位，差异集另用单 worker 复核。普通单由 `--planner` 选择，大数和微测由实验属性选择。
+
+```powershell
+# 复用套件指南中的 $plannerBenchArgs、$limits 和 $expanded。每版使用新输出目录。
+$env:JAVA_HOME='C:/JAVA/jdk-21'
+$env:PATH="$env:JAVA_HOME/bin;$env:PATH"
+$env:PYTHONUTF8='1'
+$env:JAVA_TOOL_OPTIONS=$null
+./gradlew.bat test
+$run='build/check-r1'
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile smoke --jobs 4 --output "$run/smoke"
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @limits --output "$run/d"
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @expanded --output "$run/e"
+python scripts/planner-v3/verify_independence.py "$run/d" --jobs 4
+# 对照 V2 时清空 JAVA_TOOL_OPTIONS 并改用 --planner v2。串行复核可重复传 --dataset。
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 1 @expanded --dataset industrial-pack-s1-seed20261108 --output "$run/serial-s1"
+```
+
+### 第一轮 · 大数模板和种子回程
+
+固定单核的工业 S3 大数 JFR 中，338 个带规划栈的执行样本有 187 个进入整图诊断，119 个进入旧模板恢复。冷 JVM 的单位构造或回放越过私有 1 秒截止，丢弃已有进度。现在首选前沿与精确重计数共用原有 262,144 工作上限和调用方截止。回程补齐和调度按原始样板身份共用单次认证的物理弧，直接累加净变化，返还工具仍计入前缀需求。发布时从原始步骤独立重建物理弧和库存证明。
+
+下表为单核专项筛查，关闭 JFR，每版独立 JVM，0 预热、6 次测量。耗时中位数包含截止，分配取成功样本中位数。成功样本成本均为 81,910,100,114,643,193,644,841,142，429 种库存用量超过 long。
+
+| 工业 S3 大数 | 回放通过 | 超时 | 耗时 ms | 分配 MiB |
+|---|---:|---:|---:|---:|
+| 起点放宽 | 4/6 | 2 | 1,493 | 83.67 |
+| 本轮放宽 | 6/6 | 0 | 911 | 72.42 |
+| 本轮默认 | 6/6 | 0 | 797 | 72.44 |
+
+```powershell
+# 在每个版本的 full 输出上执行。切换 d / e 选择预算，JFR 定位另加 -XX:StartFlightRecording=filename=big.jfr,settings=profile。
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$dir="$run/e"
+$cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$dir/industrial-pack-s3-seed20261108/big-config.json" -Raw | ConvertFrom-Json
+$cfg.repeats=6
+$cfg.output_path=[IO.Path]::GetFullPath("$dir/big-six.jsonl")
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$dir/big-six.json" -Encoding utf8
+$flags=$cfg.jvm_arguments
+java @flags '-XX:ActiveProcessorCount=1' -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBigBench "$dir/big-six.json"
+```
+
+两档普通均解出 416，V2 为 203 / 298。共同可解降本 48 / 127，涨价 0 / 0。大数各 5 笔解出，1 笔列出 8 种缺料。串行复核默认 51、放宽 73 笔，分类与并行一致，补料或成本仍有 2 / 4 笔不同。Gradle 2,149 通过、5 跳过。按[准入报告](planner-v3-admission.zh-CN.md#复现)编译运行 TestAwrBench 和 LargeOrderOracle，7,168 个会话、11,464 次探测和 2,282 次补料均无漏解。封锁 V2 整单入口后 416 可行、214 缺料。大数首单的重复诊断已消除，下一轮检查缺料预览。
+
+### 第二轮 · 空库存证明和补料分区复用
+
+按[组件探针](../scripts/planner-v3/README.md#component-screen-and-independence-check)对五个 recipes-* 的 config.json 增加 `-Dbench.budgets=262144`。8 个组件单独回放并集 114/240，PRICED 命中 112、独有 42、最低或并列最低 109。FIXED 在计价失败后补回 2 单，保留这条路径。星门 JFR 的 121 个规划栈样本有 29 个进入 LowWidthPartition.analyze。空库存时，只要完整普通输入闭包的每条配方都需要正量输入，就没有可执行的第一步。大联合图据此跳过找可行向量的阶段，继续固定分配和补料细化。任何零输入路线都使该证明退出。仅增加原料叶、无自返种子、含有效副产物的探测可复用静态分区，按当次库存和批次重算外部供需。普通模板含库存相关上界，仍需重建。
+
+星门全部 48 单，放宽档、固定单核，独立 JVM 各 0 预热、3 次计时。下表汇总其中 10 笔大型空库存单，按请求取中位数再求和。整组 144 次均为 60 次可行、84 次缺料，48 单分配合计从 525.09 降至 474.90 MiB。补料细化受 100 ms 截止影响。
+
+| 实现 | 耗时 ms | 分配 MiB | 工作量 | 30 次中的补料改进次数 |
+|---|---:|---:|---:|---:|
+| fbc11f5 | 2,535.57 | 218.82 | 1,727,167 | 6 |
+| 加入空库存证明 | 2,235.75 | 204.24 | 1,566,202 | 7 |
+| 再复用分区 | 2,034.34 | 178.72 | 1,526,729 | 8 |
+
+```powershell
+# 各版复用上文的 $run/e，显式覆盖 JVM 可见处理器数和请求并发。
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$cp=(Get-Content "$run/e/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$run/e/recipes-wormgate/config.json" -Raw | ConvertFrom-Json
+$cfg.request_workers=1
+$cfg.repeats=3
+$cfg.output_path=[IO.Path]::GetFullPath("$run/wg.jsonl")
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$run/wg.json" -Encoding utf8
+$flags=$cfg.jvm_arguments
+java @flags '-XX:ActiveProcessorCount=1' -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBench "$run/wg.json"
+python scripts/planner-v3/run_oracles.py --java-home C:/JAVA/jdk-21 --jvm-arg=-Doracle.failOnMiss=true
+```
+
+两档 full 的分类和共同可解成本计数与第一轮一致。串行复核 51 / 57 笔，2 / 3 笔补料差异，分类与成本一致。[补料复算](../scripts/planner-v3/README.md#replenishment-check)用 4 个 worker，默认 182+32+32、放宽 175+39+39 次全部通过原向量回放和新会话复算。Gradle、独立性、TestAwrBench、执行 1,284、标签 1,792、联合组件 15,600、装配数量 400、大图 7,168 个会话通过。按[独立数量校验](../scripts/planner-v3/quantity-oracle.md)的两个区间生成 5,312 张图，report 加 --strict，71,448 次探测全部选到 Z3 上界，未核实证明为零。下一轮转向工业图计价的整图缓冲区。
+
+### 第三轮 · 计价索引和前向传播
+
+工业 S3 的 64 笔普通单 JFR 中，3,492 个规划执行样本有 853 个落在 FeasibleConsumptionOptimizer.Search.run 调用树上。分配采样中，传播、整图 long 缓冲和转 double 的权重约为 748、558、604 MiB。V2 和 V3 共用这段实现。现在只在单个样板内用 long 饱和合并重复槽，再一次写入 double 计价表。可触发样板按发现顺序入队，直接复用执行序数组。全部库存、仅原料、无库存三组计价策略依次缩小键集，跳过相同集合。候选仍按原图整数库存重计并回放。
+
+日常交叉测量取 extended 的工业 S1 / S3 / S4 普通单。初筛时其他验证进程也在运行，两个方向分别用 0 和 1 次预热，合并分配 −6.68%、耗时 +6.19%。其中 S3 仓库 25963 在第二组的探测中位数从 8 次变到 30 次。下表单独串行按旧、新、新、旧重跑，统一预热 1 次，每个版本每单共 6 个样本，逐单取中位数再求和。
+
+| 层级 | 单数 | e35dbbc ms → 本轮 ms | 分配 MiB | 工作量 |
+|---|---:|---:|---:|---:|
+| P1 | 11 | 14,602.41 → 13,667.98 | 1,599.76 → 1,543.47 | 8,762,045.5 → 8,880,888 |
+| P2 | 5 | 9,137.72 → 8,447.14 | 1,318.45 → 1,124.25 | 2,373,105 → 2,232,009.5 |
+
+每侧 72 次可行、24 次缺料。总耗时 −6.85%、分配 −8.58%。S4 冷启动 38922 在本轮有 1/6 次只完成 JOINT_OUTPUT，成本 33,470,272,484，其余 5 次及旧版 6 次均由 FRONTIER 达到 12,778,463,801。0 预热的初筛中两版都出现了高值，V2 放宽档未解出该单。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+$industrial=@('--dataset','industrial-pack-s1-seed20261108','--dataset','industrial-pack-s3-seed20261108','--dataset','industrial-pack-s4-seed20261108')
+# 每侧使用该版的 classpath，按上述顺序各运行两次，$run 取不同目录。
+python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile extended --jobs 1 --skip-big @industrial --output "$run/industrial"
+```
+
+两档 full 的分类和相对 V2 的降本笔数与第二轮相同，batch-frontier 各 12 笔共同可解均达精确最优。串行复核 6 / 79 笔，分类一致。放宽并行有两笔 S1 成本高于第二轮，串行均未复现，默认 / 放宽各有 2 / 4 笔补料与本轮并行值不同。Gradle、独立性、TestAwrBench 以及第二轮所列全部 Oracle 和两档补料复算通过。计价探测存在墙钟波动，停止细调策略顺序，下一轮检查游戏端重复创建的 AE2 库存视图。
+
+### 第四轮 · 游戏端探测的库存视图
+
+对 GamePlanConversionBench 的 game-chain 组单独开启 JFR，tryAttempt 调用树分配采样权重 14.86 GB，其中约 2.85 GB 经 ChildCraftingSimulationState 构造。每次探测都创建过滤视图，首次导图还总是创建一个未过滤视图。现在由已绑定线程、网络、目标和库存策略的 CalculationSession 持有过滤视图。探测只执行 SIMULATE，沿用 AE2 忽略目标库存和查找模糊变体的语义。只有导图发现正量自种子需求时才读取第二个视图。两版的游戏入口都应用这项优化，缓存活到计算会话结束。
+
+日常 quick 对第二轮 P0 / P1 分配 −15.26% / −5.31%，时间 +84.65% / +129.43%，单独转换基准也慢 90.38%。下表改为逐项相邻运行 00df163 和本轮，V3、固定单核、关闭 JFR、独立 JVM、标准预热及每项 15 批中位数。
+
+| 游戏端场景 | ns/操作 | B/操作 |
+|---|---:|---:|
+| 七次二分探测 | 7,902 → 6,820 | 55,040 → 36,944 |
+| 八级链八次探测 | 18,273 → 16,418 | 80,392 → 59,552 |
+| 4,096 项目录复用 | 1,117 → 606 | 5,112 → 2,424 |
+| 模糊槽两次探测 | 5,232 → 4,840 | 26,144 → 21,856 |
+
+```powershell
+# 各版本先用 run_micro.py --suite all --quick 生成 classpath.txt。$before 和 $after 指向对应输出目录。
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+foreach ($scenario in 'game-craftless-bisect','game-chain8-probes8','game-catalog-4096-probe','game-fuzzy-probes2') {
+    foreach ($dir in $before,$after) {
+        $cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+        java -Xms3g -Xmx3g -Xbatch '-XX:ActiveProcessorCount=1' -cp $cp com.moakiee.thunderbolt.core.crafting.planner.GamePlanConversionBench $scenario
+    }
+}
+```
+
+默认和自适应调度各 2,150 通过、5 跳过。build、TestAwrBench、9 个 Python 脚本的 87 项检查、两档独立性与第二轮全部 Oracle 通过。数量 5,312/5,312，补料 246/246 和 253/253。两档 full 普通各解出 416，较起点 V2 降本 48 / 127，涨价 0 / 0。串行复核 48 / 79 单，分类一致，默认 1 笔、放宽 5 笔补料变化，放宽 2 笔 S1 成本更低。
+
+### 正式对照复现
+
+下列命令按数据集隔离 JVM，使用 extended 自带的预算（普通 2,000,000 / 2,000,000，S4 图上限 8,000,000）。每侧两轮，单轮预热一次、计时三次。关闭 JFR。微测使用标准双 JVM，每个场景每侧共 30 批。测试自检命令见[套件指南第 2 节](planner-complex-workloads.zh-CN.md)，独立校验另执行上文两档 verify_independence.py 和[准入复现中的 Oracle 命令](planner-v3-admission.zh-CN.md#复现)。
+
+```powershell
+./gradlew.bat build
+./gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$bench='scripts/planner-stress'
+$run='build/v3-acceptance'
+$enable='-Dthunderbolt.experimentalPlannerV3=true'
+foreach ($name in 'a1','b1','b2','a2') {
+    $planner=if ($name.StartsWith('a')) {'v2'} else {'v3'}
+    $env:JAVA_TOOL_OPTIONS=if ($planner -eq 'v3') {$enable} else {$null}
+    python "$bench/run.py" @plannerBenchArgs --profile extended --jobs 1 --planner $planner --output "$run/$name"
+}
+$env:JAVA_TOOL_OPTIONS=$null
+python "$bench/run_micro.py" --suite all --java-home $env:JAVA_HOME --output "$run/ma"
+$env:JAVA_TOOL_OPTIONS=$enable
+python "$bench/run_micro.py" --suite all --java-home $env:JAVA_HOME --output "$run/mb" --compare "$run/ma/micro-summary.json"
+$env:JAVA_TOOL_OPTIONS=$null
+```
+
+合并时只去掉 Java 版本字符串开头的开关提示。对每个请求先合并六个原始样本取中位数，再按层求和。下表门禁列使用脚本的等价请求口径，行为、预算或成本变化进入复核，跨引擎大数作对照。单项噪声与总量门槛使用仓库默认策略。
+
+```powershell
+$env:PYTHONPATH=$bench
+@'
+from collections import Counter, defaultdict
+from pathlib import Path
+import json, statistics, sys, run
+root = Path(sys.argv[1])
+for side in 'ab':
+    dirs = [root / f'{side}{i}' for i in (1, 2)]
+    a, b = [json.loads((d / 'summary.json').read_text()) for d in dirs]
+    assert all(a[k] == b[k] for k in ('configuration', 'inputs', 'planner'))
+    cfg = a['configuration']
+    assert cfg['repeats'] == 3 and cfg['warmup'] == 1
+    cfg['repeats'] = 6
+    cfg['java_version'] = cfg['java_version'].removeprefix(
+        'Picked up JAVA_TOOL_OPTIONS: -Dthunderbolt.experimentalPlannerV3=true' + chr(10))
+    samples = defaultdict(list)
+    for d in dirs:
+        for f in d.glob('*.jsonl'):
+            for line in f.read_text(encoding='utf-8').splitlines():
+                r = json.loads(line)
+                if r['type'] == 'query':
+                    samples['/'.join(str(r[k]) for k in ('dataset','stock','target','amount'))].append(r)
+    for kind in ('queries','big_queries'):
+        assert a[kind].keys() == b[kind].keys()
+        for key, row in a[kind].items():
+            other = b[kind][key]
+            assert len(samples[key]) == 6
+            for field in ('classification','v3_paths','v3_statuses'):
+                if field in row:
+                    row[field] = dict(Counter(row[field]) + Counter(other[field]))
+            for field in ('samples','budget_exhausted','behavior_sha256','verified_samples','executable_samples'):
+                if field in row:
+                    row[field] += other[field]
+            for op in (min,max):
+                for prefix in ('cost_', 'exceeds_long_stock_items_'):
+                    field = prefix + op.__name__
+                    if field in row:
+                        v = op((int(x[field]) for x in (row,other) if x[field] is not None), default=None)
+                        row[field] = str(v) if kind == 'big_queries' and prefix == 'cost_' and v is not None else v
+            for metric in row['metrics'].keys() | other['metrics'].keys():
+                values = [r.get(metric,r.get('diagnostics',{}).get(metric)) for r in samples[key]]
+                values = [v for v in values if v is not None]
+                if values:
+                    row['metrics'][metric] = dict(median=statistics.median(values),p95=run.percentile(values,.95))
+    dest = root / ('pool' + side)
+    dest.mkdir()
+    run.write_summary(dest,a['planner'],cfg,a['inputs'],a['queries'],a['big_queries'])
+'@ | python - $run
+python "$bench/run.py" --project "$run/poolb/summary.json" --compare "$run/poola/summary.json" --output "$run/reports"
+```
+
+### 第四轮正式结果
+
+与同一源码上的 V2 相比，下表“全量”含变化项和大数，“可比”按脚本过滤。时间单位 ms，分配单位 MiB。各层逐单合并 6 次样本。总判定 player FAIL、optimization REVIEW、extended FAIL。
+
+| 切片 | 层 | 可比/总数 | 全量耗时 V2 → V3 | 全量分配 V2 → V3 | 可比耗时 / 分配变化 | 门禁 |
+|---|---|---:|---:|---:|---:|---|
+| player | P0 | 10/27 | 5,156 → 1,192 | 414 → 76 | −92.09% / −84.97% | PASS |
+| player | P1 | 6/12 | 3,776 → 1,785 | 443 → 81 | −90.14% / −68.54% | FAIL |
+| optimization | P0 | 7/15 | 4,133 → 1,096 | 374 → 67 | −93.18% / −86.73% | PASS |
+| optimization | P1 | 2/9 | 14,359 → 6,772 | 1,777 → 737 | −88.10% / −73.36% | REVIEW |
+| optimization | P2 | 3/5 | 5,565 → 1,098 | 229 → 17 | −96.73% / −98.51% | REVIEW |
+| extended | P0 | 17/38 | 6,638 → 1,373 | 519 → 103 | −94.36% / −89.33% | PASS |
+| extended | P1 | 15/38 | 31,672 → 20,795 | 3,672 → 1,809 | −44.28% / −62.22% | FAIL |
+| extended | P2 | 6/16 | 19,902 → 9,773 | 1,798 → 1,140 | −96.66% / −97.90% | FAIL |
+
+extended 普通 516 次，V2 解出 336 次，V3 解出 372 次。共同可解的 58 单按 cost_max 降本 24、持平 34。两次 V2 进程在 recipes-small/none/376/1 首个正式样本报 OptionalWorkLimit，程序在输出 summary 后返回非零，原样计入对照。V3 大数工业 S3 六次均通过，耗时中位数 7,130 → 764 ms，分配 929.54 → 71.71 MiB。S4 仓储 38927 的成本随可选优化完成度变化。
+
+player 和 extended 的 vanilla/none/97/1 耗时多 1.687 ms。extended 另有星门 leaves/5642/1 多 265 ms、工业 S1 warehouse/1031/1 多 146 ms、batch-frontier S3 buffered 多 1.044 ms。星门首组 V3 每次做 4 个成本探测，三次成本均保持 21。
+
+标准微测 74 项每项 30 批，P0 69 项耗时 −25.09%、分配 −17.52%，P1 5 项 −56.27%、−32.24%，均 PASS。下一轮转向无库存闭包和可逆转换的补料探测。
+
+### 第五轮 · 可逆物料平衡和空库存补料
+
+可逆样板的两个净物料列互为相反数，正反次数之差可用一个带符号的整数区间表示。V3SupplyBounds 在完整普通小图中按原始批次配对，用每行的最大剩余量给出可以删减的补料上限。取各区间最接近零的次数，只有原样板在实际库存上回放成功才直接采用。该向量在每个方向都达到必需次数下界。区间不够紧或回放失败时继续原有规划。空库存第一步证明扩展到小图，保留零输入路线检查。V2 在构造补料下界时也受可选截止保护，超出本次细化时间就返回已有预览。
+
+单核、独立 JVM、1 次预热后 5 次计时的日常专项。
+
+| 场景 | 49c9c3d ms → 本轮 ms | 分配 KiB | 结果 |
+|---|---:|---:|---|
+| 压缩与解压 4 单 | 58.39 → 23.42 | 1,655 → 678 | 有库存成本仍为 24 和 3,133，工作量 1,213 / 1,326 → 166 / 166 |
+| 原版代表 4 单 | 32.92 → 30.23 | 732 → 604 | 空库存地毯从 18.28 降至 9.75 ms，leaves/1227 从 13.59 升至 19.69 ms |
+
+压缩图空库存单数量 1 的补料从 5 种降至 4 种，耗时多 0.67 ms。数量 128 的一项补料从 1,024 降至 718，其他项持平。首次试验只合并正反批次，后者仍探测 24 次，接入剩余量下界后为 5 次。V2 的 recipes-small 单独复核 12 次，3 次可行、9 次缺料，零错误。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS=$enable
+python "$bench/run.py" @plannerBenchArgs --profile extended --planner v3 --jobs 1 --skip-big --repeats 5 --dataset player-compression-dag-seed20261206 --dataset recipes-vanilla --output "$run/bounds"
+$env:JAVA_TOOL_OPTIONS=$null
+python "$bench/run.py" @plannerBenchArgs --profile extended --jobs 1 --planner v2 --dataset recipes-small --output "$run/small"
+```
+
+Gradle 2,151 通过、5 跳过。两档 full 的分类、降本计数和独立回放与第四轮相同。串行复核 52 / 22 单，分类与成本一致，补料仍有 1 / 6 笔变化。独立性、TestAwrBench、执行、标签、装配、联合组件、大图、5,312 个精确数量上界及 246 / 253 次补料复算通过。下一轮转向星门和工业图的局部成本搜索。
+
+### 第六轮 · 局部改道的供给上界
+
+第五轮的星门两单各预热 1 次、采样 5 次。JFR 中有 144.21 MB 分配采样权重落在成本探测的局部规划，72.74 MB 经过循环定向，68.73 MB 经过固定分配。一次撤去路线的投影含 126 个样板，布尔可达性仍成立，物料供给上界已低于订单量。已有可行方案、存在单批量目标路线且小投影带副产物时，先按原预算检查投影上界。FeasibleConsumptionOptimizer 跳过该次改道，继续其他候选。上界只用于拒绝局部路线，整单仍保留原图回放通过的方案。
+
+复用定向内的索引只把单件分配从 23.35 降至 23.19 MiB。扩大到全部改道后工业 S1 从 2 次探测变为 4 次，分配从 39.03 升至 46.16 MiB。两种尝试均撤销。
+
+日常专项沿用第四轮的单核和 extended 参数。星门和工业 S1 分别以第五轮 / 本轮 / 本轮 / 第五轮的顺序各运行一个 JVM。每次预热 1 遍、测量 5 遍，表中取每侧全部样本的中位数。
+
+| 订单 | 每侧样本 | 耗时 ms | 分配 MiB | 成本 |
+|---|---:|---:|---:|---:|
+| 星门 leaves/5642/1 | 10 | 366.62 → 328.41 | 23.35 → 9.84 | 21 |
+| 星门 leaves/5642/100000 | 10 | 266.03 → 275.38 | 7.66 → 7.69 | 220,576 |
+| 工业 S1 warehouse/1031/1 | 10 | 1,480.50 → 1,620.25 | 39.03 → 39.03 | 3,742 |
+
+星门单件节约 13.51 MiB，另两项耗时超出噪声带。工业 S1 两次对照的耗时中位数分别多 256.57 和 22.91 ms。两次的探测次数序列均为 2、2、2、4、4，前 3 次工作量从 439,203 增到 440,364。保留单件的分配收益，计时回退留待正式对照复核。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS=$enable
+# $dir 指向相应版本的 full 输出，$ext 指向第四轮的 b1，$id 为每次运行的新文件名前缀。
+$cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$ext/recipes-wormgate/config.json" -Raw | ConvertFrom-Json
+$cfg.query_selection=@('leaves/5642/1','leaves/5642/100000')
+# 工业对照改读 industrial-pack-s1-seed20261108/config.json，改用 @('warehouse/1031/1')。
+$cfg.warmup_passes=1
+$cfg.repeats=5
+$cfg.output_path="$id.jsonl"
+$flags=$cfg.jvm_arguments
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$id.json" -Encoding utf8NoBOM
+java @flags -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBench "$id.json"
+```
+
+Gradle 2,151 通过、5 跳过。试验中有一次监控线程时序断言失败，单独复跑和默认并行全测通过。两档 full 各解出 416 单，416 单独立回放通过。对第五轮，分类与成本一致。串行复核 48 / 18 单，补料有 1 / 5 笔随截止变化。默认档独立性、TestAwrBench、执行、标签、装配、联合组件、大图、5,312 个数量上界及两档 246 / 253 次补料复算通过。真实语料还有 22 单缺料缺少整图证明，下一轮检查已有的闭包信息。
+
+### 第七轮 · 在原图闭包上证明缺料
+
+第六轮两档各有 96 笔缺料仍为 UNRESOLVED，其中真实语料 22 笔。普通单路线 DAG 的需求遍历已合并共享输入、扣除库存、逐层向上取整，并在缺料返回前核对实际使用的输入量。入口已排除能回流的副产物。在无状态、无种子保留的条件下，原料缺口就是所有方案的下界，可直接签发证明。
+
+对带库存的紧凑标签循环，普通整单先检查未裁剪的主输入闭包。每条路线可以独占全部外部供给，环内每种物料至多拥有分量初始总量与正净流入之和。只有逐键供给和分量总量稳定且目标上界仍不足时才证明缺料。未收敛继续规划。复用本次索引和数组进行补料细化，每次从原始库存重置。价格界仅筛查补料候选。新增用例覆盖跨层取整、共享原料、已有中间库存以及标签转换的种子上限。
+
+两档的内部证明均从 118 增至 134，新增星门 8、玩家科技树 6、原版 2。真实语料中 102 笔缺料有 90 笔得到内部证明。测试框架按外部已知证据分类，112 笔 certified-shortage 另计。以下为日常单核专项，默认预算，按第六轮 / 本轮 / 本轮 / 第六轮独立 JVM，每次预热 1 遍、采样 5 遍，每侧 10 个样本。
+
+| 原版 random20 | 工作量中位数 | 耗时 ms | 分配 MiB | 补料种类 |
+|---|---:|---:|---:|---:|
+| 97/100000 | 22,950 → 17,356 | 144.97 → 219.95 | 2.04 → 1.75 | 2 |
+| 840/100000 | 135,899 → 35,402 | 62.42 → 6.45 | 1.25 → 0.85 | 1 |
+
+97 的分配和工作量下降，耗时增加 74.98 ms。其 20 次专项补料总量均为 133,328。该轮保留依据是完整证明覆盖提高。复跑上节 AwrBench 命令时使用各版默认档的 classpath 和同一份默认 full 配置，将配置部分替换为下列内容。
+
+```powershell
+$cfg=Get-Content "$dir/recipes-vanilla/config.json" -Raw | ConvertFrom-Json
+$cfg.request_workers=1
+$cfg.query_selection=@('random20/97/100000','random20/840/100000')
+```
+
+### 第七轮终版验收
+
+默认并行和 adaptive 两次 Gradle 全测各 2,153 通过、5 跳过。build、TestAwrBench 通过，9 组 Python 自检的 87 项全部通过。smoke 为 14 笔普通可行、1 笔已知缺料、1 笔大数可行。两档阻断 V2 整单入口后均复现 416 笔可行、214 笔缺料。
+
+严格执行 Oracle 共 1,284 例，418 例找到可行解、660 例证明未被反例推翻、206 例待定。标签 Oracle 的 1,792 个请求中，883 笔可行、763 笔证明吻合、146 笔不可行但缺证明。联合组件 15,600 单全部匹配最优，装配 400 例、大图 7,168 会话零漏解。5,312 个独立数量上界全部匹配，71,448 次探测。补料原向量回放及新会话复算默认 246 次、放宽 253 次全部通过。
+
+同一源码并行 full 后对两个引擎的两个预算档逐一以单 worker 重跑全部 49 个数据集。复用本文开头的参数，$run/d 为并行默认档输出。
+
+```powershell
+$datasets=Get-ChildItem "$run/d/*/config.json" | ForEach-Object { '--dataset', $_.Directory.Name }
+foreach ($planner in 'v2','v3') {
+    $env:JAVA_TOOL_OPTIONS=if ($planner -eq 'v3') {$enable} else {$null}
+    python "$bench/run.py" @plannerBenchArgs --profile full --planner $planner --jobs 1 @limits @datasets --output "$run/$planner-serial-d"
+    python "$bench/run.py" @plannerBenchArgs --profile full --planner $planner --jobs 1 @expanded @datasets --output "$run/$planner-serial-e"
+}
+$env:JAVA_TOOL_OPTIONS=$enable
+python scripts/planner-v3/verify_independence.py "$run/e" --jobs 4
+$env:JAVA_TOOL_OPTIONS=$null
+```
+
+每行各 630 笔普通请求，以共同可解的 cost_max 判定执行成本。两档 V3 的 416 笔均通过独立物理回放，batch-frontier 可解的 12 笔均达到精确最优。默认 / 放宽档 V3 分别有 67 / 30 笔标记工作预算耗尽。
+
+| full | 可解 V2 → V3 | 降本 / 持平 / 涨价 | 真实语料降本 / 共同可解 |
+|---|---:|---:|---:|
+| 默认 4 workers | 203 → 416 | 48 / 155 / 0 | 23 / 90 |
+| 默认 1 worker | 203 → 416 | 48 / 155 / 0 | 23 / 90 |
+| 放宽 4 workers | 303 → 416 | 129 / 174 / 0 | 53 / 138 |
+| 放宽 1 worker | 309 → 416 | 140 / 169 / 0 | 53 / 138 |
+
+真实语料共 240 笔。默认档 ATM 从 0 提高到 48 笔，放宽档 ATM 的 48 笔有 30 笔降本。两档 NAST 均为 48 笔可解、22 笔降本。星门可解的 20 笔成本均持平，原版 20 笔有 1 笔降本，small 的 2 笔持平。
+
+串行复核时 V3 的分类和内部证明逐笔相同，默认 / 放宽各有 3 / 7 笔补料明细变化。放宽档 V2 在工业 S2–S4 有 8 笔分类变化，净增 6 笔。V3 有 6 笔成本变化，S1 降低 5 笔，S3 warehouse/25963/1 从 240 变为 398，V2 为 395,419。放宽档并行对第六轮增加的三笔 S1 成本在串行恢复，分别从 12、13、14 次成本探测增至 32 次。
+
+大数 6 笔，V2 默认档 4 笔可行、1 笔工业 S3 未认证、1 笔已知缺料，放宽档 5 笔可行。两档 V3 均有 5 笔通过验证及物理执行，缺料单列出 8 种材料。工业 S3 放宽档执行成本从 2,269,133,481,221,549,917,517,510,505 降至 81,910,100,114,643,193,644,841,142。
+
+正式对照沿用第四轮的命令和误差带，输出到新目录。按 V2、V3、V3、V2 跑完 4 组，每组 92 单各计时 3 次，4 个进程组退出码均为 0。时间单位 ms，分配单位 MiB。可比列取脚本的同条件请求，全部列包含行为变化和大数。player、optimization、extended 分别有 17、15、48 个复核项，涉及计划、成本、预算或结果变化。
+
+| 切片 | 层 | 可比 / 总数 | 全部耗时 V2 → V3 | 全部分配 V2 → V3 | 可比耗时 / 分配变化 | 门禁 |
+|---|---|---:|---:|---:|---:|---|
+| player | P0 | 11 / 27 | 5,856.82 → 1,370.63 | 411.67 → 75.42 | −88.66% / −58.89% | PASS |
+| player | P1 | 6 / 12 | 3,384.26 → 1,442.33 | 441.96 → 79.05 | −82.74% / −69.39% | REVIEW |
+| optimization | P0 | 7 / 15 | 4,645.78 → 1,275.62 | 371.15 → 67.06 | −94.43% / −90.89% | PASS |
+| optimization | P1 | 2 / 9 | 14,194.26 → 6,253.09 | 1,756.65 → 741.32 | −84.46% / −73.36% | REVIEW |
+| optimization | P2 | 3 / 5 | 5,949.19 → 951.26 | 230.06 → 17.72 | −97.14% / −98.53% | REVIEW |
+| extended | P0 | 18 / 38 | 6,856.18 → 1,534.43 | 524.95 → 101.78 | −81.82% / −67.60% | PASS |
+| extended | P1 | 15 / 38 | 30,172.87 → 20,795.69 | 3,593.94 → 1,847.45 | −51.70% / −60.34% | FAIL |
+| extended | P2 | 6 / 16 | 21,130.88 → 9,421.05 | 1,751.32 → 1,219.59 | −96.96% / −97.91% | FAIL |
+
+每侧 516 次普通测量，V2 解出 338 次、V3 解出 372 次。至少各有一次可行的 58 单按 cost_max 有 23 单降本、35 单持平。星门 random20/4670/1 两侧成本都在 154 和 179 间变化。S3 大数 6 次全部通过，中位耗时 7,026.90 → 771.48 ms，分配 929.42 → 71.71 MiB。第四轮超线的地毯、星门单件和工业 S1 单件此次分别为 21.03 → 10.03、758.40 → 318.49、1,337.52 → 1,189.71 ms。
+
+总判定 player REVIEW、optimization REVIEW、extended FAIL。两笔超线请求各自 6 次均可行且成本相同。
+
+- P1 星门 leaves/5205/100000 多 31.362 ms（+206.41%），成本 260,418。V3 两组测量分别为 80.8、12.8、89.9 和 80.3、12.6、12.8 ms，均走 PRICED。89.9 ms 的样本中有 83.54 ms 用于可选成本优化。分配 3,668.58 → 3,667.73 KiB。
+- P2 batch-frontier S3 buffered/2/4093 多 1.088 ms（+29.08%），两侧成本均为精确最优 792。V3 走 BATCH，每次消耗 849 工作量，分配 331.01 → 313.35 KiB。
+
+标准 run_micro.py --suite all 使用每侧两个独立 JVM，每项 30 批。74 项全部 PASS。P0 的 69 项合计耗时 −22.45%、分配 −17.23%，其中核心 21 项为 −18.79% / −11.24%，游戏端 48 项为 −22.94% / −17.92%。P1 的 5 项合计 −55.09% / −31.04%，其中核心 1 项为 −94.83% / −100%，游戏端 4 项为 −54.97% / −30.79%。
+
+终版并行与串行 full 及四组 extended 样本中，超时、错误、假阳性、无效结果、回放失败及回放未决均为零。保留 V2 默认入口，V3 用实验开关启用。实机复核优先在同一存档和库存快照上对照 ATM 大目录首单、NAST 连续 CRAFT_LESS 与星门大型联合样板，记录规划线程耗时、分配和 GC 停顿，核对 AE2 CPU 实际提取、返还与订单完成量。
+
+## 从 171a445 开始的追加五轮
+
+沿用前七轮的 JDK、语料、两档 full、单 worker 复核、独立性及 Oracle 命令。日常专项从各版本默认 full 的配置读原始图和 JVM 参数，固定单核，独立 JVM 按前版 / 本轮 / 本轮 / 前版执行。每个 JVM 预热 1 遍、测量 5 遍，逐请求合并每侧 10 个样本取中位数再求和。定位用的 JFR 单独运行。下列 PowerShell 中的 $dir 指向各版默认 full 输出，$id 使用各次测量独立的绝对路径前缀。
+
+```powershell
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+$cp=(Get-Content "$dir/classpath.txt" -Raw).Trim()
+$cfg=Get-Content "$dir/recipes-wormgate/config.json" -Raw | ConvertFrom-Json
+$cfg.query_selection=@('leaves/5205/100000','leaves/5453/100000','leaves/7580/100000','leaves/4670/1')
+$cfg.request_workers=1
+$cfg.warmup_passes=1
+$cfg.repeats=5
+$cfg.output_path="$id.jsonl"
+$flags=$cfg.jvm_arguments
+$cfg | ConvertTo-Json -Depth 64 | Set-Content "$id.json" -Encoding utf8NoBOM
+java @flags -cp $cp com.moakiee.thunderbolt.core.crafting.planner.AwrBench "$id.json"
+```
+
+### 第八轮 · 主产物计价与局部改道共用索引
+
+第七轮超线的星门 5205 涉及 9,690 个样板。四笔星门订单各计时 12 次的 JFR 中，规划栈累计分配采样权重 191.59 MB，ConsumptionIndex.build 占 79.09 MB。V3 在普通闭包中两次遍历相同生产者。首选路线和局部降本现在使用同一份生产者及消费邻接表。主产物策略传播时跳过副产物供给，实际方案仍按原样板检查。带状态的入口另行处理。
+
+上述四笔专项分配 14,400.89 → 11,886.70 KiB（−17.46%），耗时 162.48 → 91.76 ms，工作量均为 110。5205 耗时 21.61 → 18.53 ms，4670 耗时 35.95 → 48.70 ms。四笔样本的执行成本逐笔相同。计时受 7580 的两组高值影响，保留依据为四笔各减少约 628 KiB。
+
+Gradle 2,153 通过、5 跳过。两档各 416 笔可行、134 笔内部缺料证明、80 笔待定。默认 / 放宽串行复核 96 / 136 单，分类及证明逐笔相同，补料明细变化 1 / 8 笔，放宽档 S1 有 1 笔成本降低。默认独立性、TestAwrBench、执行、标签、联合组件、装配、大图、5,312 个数量上界和两档 246 / 253 次补料复算通过。下一轮检查价格更新时复制整张代价表的开销。
+
+### 第九轮 · 计价策略按需复制
+
+首轮直接选出可行生产者时，旧实现仍按键复制两份路线表和一份价格表。现在初始策略只读传播结果，第一次实际失效时才复制并增量更新。环路按发现顺序修复时使用独立路线表。增量更新失败和重新计价共用同一段松弛代码。
+
+按第八轮命令复测同一组订单。分配 11,886.72 → 11,047.80 KiB（−7.06%），四单分别减少 179、214、213、233 KiB。耗时 93.21 → 90.75 ms（−2.64%，在误差带内），其中 4670 从 35.29 升至 48.01 ms。工作量和执行成本逐笔相同。停止调整策略缓存，转向完整目录中隐藏的可逆转换。
+
+Gradle 2,153 通过、5 跳过，含逐次提价与全量重算对照。两档 full 分类、证明、回放、独立性和 Oracle 结果与第八轮一致。串行复核 48 / 88 单，补料变化 1 / 5 笔。放宽档并行有 4 笔工业 S1 成本高于第八轮，串行均恢复，另 1 笔降本。两档与 V2 共同可行的请求零涨价。
+
+### 第十轮 · 按可达样板判定可逆批次
+
+第九轮真实语料还有 12 笔缺料待定。星门 1199 的主输入闭包只有一对互逆样板，目录中其他物品的标签和副产物挡住了批次检查。现在编译时检查闭包内的每条路线，遇到可达的零成本转换、副产物、状态输入或越界数量就放弃精确批次路径。普通整单的正反向整数批次区间矛盾时，与空库存证明共用补料预览。可行向量须经原图回放。新增反例覆盖已有目标库存和可补足缺口的标签旁路。
+
+第八轮命令的 query_selection 换为 none、leaves、random20 各自的 1199/1 和 1199/100000。六单合计 21.42 → 7.10 ms，1,477.61 → 231.62 KiB，工作量 2,346 → 152。random20/1199/100000 从待定变为已证明缺料，工作量 727 → 30，补料仍为单种材料 899,266 件。两笔可行样本成本一致。
+
+Gradle 2,154 通过、5 跳过。两档 full 各 416 单可行且回放通过，内部证明 134 → 135，待定 80 → 79。相对 V2 各降本 48 / 131 单，零涨价。串行复核 96 / 133 单，分类和证明相同，补料变化 1 / 6 笔，放宽档工业 S1 降本 1 笔。默认独立性和第八轮各组 Oracle 均通过。余下待定单中有 48 笔工业大图，下一轮检查大图截断后还能从原图得到哪些必要条件。
+
+### 第十一轮 · 用所有目标路线的共同原料证明大图缺料
+
+第十轮放宽档工业 S2–S4 的 48 笔 power-cut 共花费 40,282,086 工作量，均停在待定。复用 V3FrontierLimit 的必要条件，逐条检查原图的所有目标路线，取共同投入的每单位最低消耗。只向下展开一层零库存中间品，目标、计入的中间品和原料都要排除目录中任何副产供给。补齐投影中最后几条路线的副产键收集，校验精确产量。完整准入的大图在搜索前检查，原图回放得到的纯原料预览可以直接使用。图扫描超限时，在前沿预览之后单独从原图求证。
+
+初版只给独立整单增加前置检查，LargeOrderOracle 检出了它与首次数量探测的工作量差异。超限图改用共同预览出口，已有数量上界或后续探测跳过该步骤。新增测试覆盖已有目标库存、最后一条替代路线、可供给的副产物、预算不足及补料回放。大图 7,168 会话共 11,464 次探测，漏解、少合成和 2,282 次补料后的失败均为零。
+
+两档的 48 单都得到缺料证明。默认档工作量 717,775 → 737,729，分配 94.44 → 94.86 MiB，补料逐单一致。放宽档工作量降至 711,624，分配 9,080.82 → 685.97 MiB，单种补料 40 → 48 单。专项沿用第八轮脚本，$dir 取放宽档，数据集取 industrial-pack-s2-seed20261108，query_selection 为 power-cut 下 7365、7364 各 1 和 4096 件。四单合计 2,722.81 → 88.50 ms，419,677.51 → 18,430.53 KiB，工作量 4,094,456 → 40,925。
+
+Gradle 2,155 通过、5 跳过。两档各 416 单可行且回放通过，内部证明 135 → 183，待定 79 → 31。相对 V2 降本 48 / 128 单，零涨价。串行复核 243 / 271 单，分类、证明一致，补料变化 2 / 4 笔。放宽档 7 笔工业成本变化，其中 2 笔上升。再单独串行跑 S3、S4 共 128 单，这两笔恢复，另有 S3 frontier/25968/4096 从 29,523,873 升至 34,388,787。S3 warehouse/25964/4096 在 FRONTIER 和 JOINT_OUTPUT 间波动，成本分别为 795,534 和 19,215,795,727，V2 未解。保留可选降本时限。默认独立性、其余 Oracle 和两档各 246 次补料复算通过。下一轮按星门 JFR 核查重复库存传播。
+
+## 早期验收
+
+最新的[独立准入与整单计价验收](planner-v3-admission.zh-CN.md)覆盖星门归途 1.1.1、两档全量回放和实际启用 V3 的核心微测。
+
+起点为 `f2fe3f6`，JDK 21.0.11，i7-13650HX。离线输入及工作量上限见[冻结清单与门禁](planner-complex-workloads.zh-CN.md)。本机 `recipes` 为 AWR v1。
+
+## 游戏端首单与数量探测
+
+原夹具的首单重载及手工构造的会话均固定使用 V2。现在夹具按游戏引擎使用的属性显式创建会话，启动时打印实际求解器。转换单测沿用同一个预制计划，按游戏路径投影。首次切到真实 V3 后，目录复用探测额外分配约 496 B，末槽二选一的首单额外分配约 21 KiB。
+
+单路线 DAG 直接返回需求扫描结果，同会话只保留最近一笔 DAG 结果及精确预览的不可变数据。每次调用重新生成 AE2 计数器。单选加工槽保留库存和可合成变体的发现顺序，有替代项时再展开。等产量等成本路线可直接按整批扣减库存。只有单个普通样板、各槽主键互斥、整组扣料精确匹配且无返还时，才用计数校验完成原生提取检查。竞争槽继续做原生回放。
+
+固定亲和性掩码 `0x4`，每版 2 个独立 JVM，每项 30 个计时批次。P0 的 48 项耗时中位数之和下降 23.44%，分配下降 15.25%。P1 的 4 项分别下降 57.54% 和 29.26%。两层均为 `PASS`，Gradle 测试通过。
+
+| 场景 | V2 → V3 耗时（ns） | V2 → V3 分配（B） |
+|---|---:|---:|
+| game-missing-preview-first | 7,040 → 6,489 | 30,184 → 25,832 |
+| game-chain8-probes8 | 21,020 → 18,338 | 91,480 → 80,824 |
+| game-combos-last-two-first | 17,647 → 11,360 | 54,564 → 41,552 |
+| game-catalog-4096-probe | 767 → 617 | 6,504 → 5,584 |
+
+```powershell
+$env:JAVA_HOME='C:/JAVA/jdk-21'
+$env:PYTHONUTF8='1'
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+$micro=@('--suite','game','--java-home',$env:JAVA_HOME)
+$env:JAVA_TOOL_OPTIONS=$null
+python scripts/planner-stress/run_micro.py @micro --output build/check/game-a
+$env:JAVA_TOOL_OPTIONS='-Dthunderbolt.experimentalPlannerV3=true'
+python scripts/planner-stress/run_micro.py @micro --output build/check/game-b --compare build/check/game-a/micro-summary.json
+$env:JAVA_TOOL_OPTIONS=$null
+```
+
+## 离线稀疏替代与宽装配
+
+稀疏 DAG 先按单位成本选整批，再按余量重算末批。共享原料不足时尝试输入种类较少的路线。缺料结论需要全图证书，批次向量按原图回放。宽图的单位流已耗尽可达库存时省去第二次固定分配，有余量时仍比较两者。联合产物覆盖沿用节点、操作数和共享预算，V3 使用请求截止时间，消除独立 100 ms 计时器导致的冷启动漏解。装配下界给出缺料量时，先在补足该量的库存上验证覆盖。
+
+固定 `0x4` 的 `extended` 子集共 10 笔，每笔预热 1 次、计时 3 次。V3 的 21 个可行样本全部解出，9 个缺料样本全部获证。分层比较为 P0 `PASS`、P2 `REVIEW`，硬失败为零。V2 覆盖单三次解出两次，V3 三次成本均为 25。下表按原始行取中位数，含行为变化导致门禁跳过计时比较的单据。
+
+| 场景 | V2 → V3 耗时（ms） | V2 → V3 分配（KiB） | V2 → V3 执行成本 |
+|---|---:|---:|---:|
+| sparse / primary-ready / 65 | 272.19 → 8.85 | 8,360 → 197 | 103,903 → 95,723 |
+| sparse / fallback-mix / 65 | 303.36 → 5.21 | 5,377 → 372 | 55,550 → 55,550 |
+| sparse / all-short / 1 | 15.69 → 0.88 | 8,424 → 182 | 缺料 |
+| sparse / all-short / 65 | 16.02 → 1.12 | 8,133 → 205 | 缺料 |
+| layered S3 / witness | 1,171.28 → 47.18 | 36,681 → 1,502 | 35,842,624,248 → 35,842,624,248 |
+| layered S3 / buffered | 890.00 → 104.54 | 73,937 → 1,893 | 18,213,604,576 → 18,213,604,576 |
+| exact-cover S3 / witness | 995.50 → 24.27 | 7,623 → 1,317 | 25 → 25 |
+
+`full --jobs 4` 放宽与默认上限均为 396/582，已知可行 278/278，已知不可行 112/112 获证。真实包成本升高分别为 20 和 8 笔。默认上限下两版的工业 S3 大数 `exact-frontier` 均为 `unverified`，放宽后通过。Gradle 通过。Python 共 42 项通过、4 项跳过。游戏微测 P0 耗时 / 分配下降 20.02% / 15.29%，P1 下降 52.17% / 28.60%，两层均为 `PASS`。
+
+```powershell
+$awr=@('--suite','build/planner-player-scenarios','build/planner-stress-suite','build/planner-modpack-universal','build/planner-modpack-s4-inputs',
+       '--awrlib','build/planner-stress-reader/awrlib.py','--corpus-dir','recipes','--baseline-plans','build/planner-stress-baseline-plans')
+$limits=@('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=65536','--jvm-arg=-Dthunderbolt.maxCraftSearchWork=262144')
+$focus=@('--profile','extended','--dataset','player-sparse-alternatives-seed20261206','--dataset','stress-layered-s3-seed20261106','--dataset','stress-exact-cover-s3-seed20261106')
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+python scripts/planner-stress/run.py @awr @focus --planner v2 --output build/check/focus-a
+python scripts/planner-stress/run.py @awr @focus --planner v3 --output build/check/focus-b --compare build/check/focus-a/summary.json
+```
+
+## 真实包整单计价与缺料预览
+
+放宽上限后，ATM 的 `random20/4520/100000` 走过 `FRONTIER / RANKED / OPTIMIZED`，NAST 的 `none/1073/100000` 走过 `FIXED / RANKED / BATCH / OPTIMIZED`。两者都能回放，但局部降本后仍比 V2 贵。现在 V3 复用入口索引，按消费者传播原料价格，拒绝形成自依赖的生产路线。每次替换生产者都按拓扑顺序汇总共享需求、扣库存、取整批次，再比较整单执行成本。通过原图回放的候选才参与选优。上述两笔均由 `PRICED` 解出，搜索工作量分别从 869,101 降至 624,730、从 156,161 降至 23,320。
+
+| 真实包 / 库存 / 目标 / 数量 | V2 成本 | 上阶段 V3 成本 | 本阶段 V3 成本 |
+|---|---:|---:|---:|
+| atm / random20 / 4520 / 100000 | 2,693,594 | 3,503,894 | 2,177,291 |
+| atm / leaves / 15302 / 100000 | 110,437 | 309,106 | 59,050 |
+| nast / none / 1073 / 100000 | 1,985,974 | 3,698,226 | 1,712,148 |
+| nast / none / 1073 / 1 | 29 | 47 | 29 |
+| atm / none / 24721 / 1 | 22 | 22 | 20 |
+| nast / none / 3891 / 1 | 20 | 20 | 19 |
+| nast / leaves / 11686 / 100000 | 700 | 700 | 624 |
+
+两档 `full --jobs 4` 均为 396/582，已知可行 278/278，已知不可行 112/112 获证，余下 74 笔为 `missing`。两版共同解出的真实包请求中，放宽上限下 52 笔降本、66 笔持平，默认上限下 22 笔降本、48 笔持平。成本升高分别从 20 和 8 笔降至 0。两档均无硬失败，并行检查按规则标为 `REVIEW`。大数请求放宽上限后 5 笔解出、1 笔获证缺料，默认上限下工业 S3 的 `exact-frontier` 两版均为 `unverified`。
+
+首轮固定 `0x4` 的 `extended` A/B/B/A 每次预热 1 遍、测量 3 遍。三笔已降本的请求按原始行列出两次独立 JVM 的中位数。成本变化会使门禁跳过对应计时比较。
+
+| 请求 | V2 耗时（ms） | V3 耗时（ms） | V2 → V3 分配（KiB，首组） |
+|---|---:|---:|---:|
+| atm / none / 24721 / 1 | 475.08、460.63 | 160.93、209.53 | 123,872 → 28,169 |
+| nast / none / 3891 / 1 | 54.94、321.10 | 9.97、11.82 | 14,772 → 1,809 |
+| nast / leaves / 11686 / 100000 | 25.68、25.84 | 14.49、16.67 | 7,409 → 1,975 |
+
+首轮 `player`、`optimization` 和 `extended` 均有 `FAIL`。除小包预览外，`player` 的科技树 DAG `mid-partial/1502/257` 两组多用 1.62–1.69 ms，`extended` 的 `batch-frontier-s3/buffered/2/4093` 两组多用 1.05–1.20 ms，混合副产物和原版配方也出现单组超线。工业 S3 大数 `exact-frontier` 共用同一大数求解器，按 A/B/B/A 顺序每组三次计时分别有 0、1、1、2 次达到 10 秒超时。
+
+小包的两笔缺料预览先前尝试 `CAPACITY / TAG_REPAIR / PRICED / FIXED / RANKED`。现对预算充足的普通标签闭包提前检查全图缺料证书，获证后只调用一次固定分配生成补料明细。证书限于当前请求量。两档全量检查中两笔明细均与上阶段一致。
+
+修复后按 `extended --dataset recipes-small` 重跑 A/B/B/A。两次 V2 各有一笔触发 `OptionalWorkLimit`。下表各取 V2 三次都正常返回缺料明细的同组对照，V3 两笔合计 12 次计时均正常返回缺料明细。两次 V3 的 `acceptance.json` 均为 `REVIEW`，硬失败为零，复核项为 V2 异常和另一笔 `random20/142/100000` 的预算与行为变化。
+
+| 小包请求 | 对照组 | V2 → V3 耗时（ms） | V2 → V3 分配（B） |
+|---|---|---:|---:|
+| leaves / 504 / 100000 | A1 → B1 | 167.35 → 103.45 | 1,875,360 → 986,792 |
+| none / 376 / 1 | A2 → B2 | 209.77 → 12.18 | 2,274,944 → 868,768 |
+
+Gradle 测试通过，Python 42 项通过、4 项跳过。游戏微测首轮 P0 的 `game-midstock-chain8-probes8` 从 18,982 ns 增至 19,570 ns（+3.10%），P1 通过。沿用同一 V2 基线和参数复跑完整 V3 微测，该项为 17,858 ns。P0 耗时 / 分配下降 26.25% / 15.29%，P1 下降 53.92% / 29.43%，两层均为 `PASS`。三套完整离线计时仍待用缺料修复后的版本重新验收。
+
+```powershell
+# 复用上文的 $awr、$limits 和 JDK 21 环境，先在独立终端做并行正确性检查。
+foreach ($mode in 'relaxed','default') {
+    $extra = @()
+    if ($mode -eq 'default') { $extra = $limits }
+    python scripts/planner-stress/run.py @awr @extra --profile full --jobs 4 --planner v2 --output "build/check/$mode-a"
+    python scripts/planner-stress/run.py @awr @extra --profile full --jobs 4 --planner v3 --output "build/check/$mode-b" --compare "build/check/$mode-a/summary.json"
+}
+
+(Get-Process -Id $PID).ProcessorAffinity=0x4
+foreach ($group in 'player','optimization','extended','small') {
+    $options = @('--profile',$group,'--jobs','1')
+    if ($group -eq 'small') { $options = @('--profile','extended','--dataset','recipes-small','--jobs','1') }
+    $out = "build/check/$group"
+    python scripts/planner-stress/run.py @awr @options --planner v2 --output "$out-a1"
+    python scripts/planner-stress/run.py @awr @options --planner v3 --output "$out-b1" --compare "$out-a1/summary.json"
+    python scripts/planner-stress/run.py @awr @options --planner v3 --output "$out-b2" --compare "$out-a1/summary.json"
+    python scripts/planner-stress/run.py @awr @options --planner v2 --output "$out-a2"
+}
+```

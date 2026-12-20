@@ -46,7 +46,8 @@ final class V3Replenishment<K> {
 
     CraftPlan<K> refine(CraftGraph<K> graph, K target, long amount, CraftPlan<K> preview,
             ConservativeReplenishment<K> policy, Probe<K> probe,
-            InfeasibilityCertificate.AssemblyBound<K> assemblyBound, boolean directRequest) {
+            InfeasibilityCertificate.AssemblyBound<K> assemblyBound, boolean directRequest,
+            V3SupplyBounds<K> reversible, V3CycleSupply<K> cycleSupply) {
         var shared = cache.searchWorkBudget;
         if (preview.missing().isEmpty() || work > MAX_WORK || !compact && !graph.hasByproducts()
                 || !graph.seedOnlyKeys().isEmpty() || graph.hasHostFeedbackSeeds()
@@ -66,11 +67,16 @@ final class V3Replenishment<K> {
                 var covered = coverAtBound(graph, target, amount, preview, assemblyBound, shared.remaining - reserve);
                 if (covered != null) return covered;
             }
-            var cycles = allocation.cycleCuts() == 0 ? null : V3CycleSupply.compile(graph, index);
-            var bounds = cycles == null ? V3SupplyBounds.compile(graph, index, amount) : null;
+            var cycles = cycleSupply != null || allocation.cycleCuts() == 0 || reversible != null
+                    ? cycleSupply : V3CycleSupply.compile(graph, index);
+            var bounds = reversible != null ? reversible
+                    : cycles == null ? V3SupplyBounds.compile(graph, index, amount) : null;
+            Map<K, Long> minima = reversible != null && shared.remaining - reserve >= 3 * work
+                    && shared.tryConsume(work) ? reversible.minimumSupply(preview.missing()) : Map.of();
             return MissingRefinement.refine(graph, preview, index.keys,
                     plan -> bound != null && bound.provesMinimumMissing(target, amount, plan.missing()),
-                    (plan, key) -> bound == null ? -1 : bound.minimumSupply(target, amount, plan.missing(), key),
+                    (plan, key) -> bound == null ? minima.getOrDefault(key, -1L)
+                            : bound.minimumSupply(target, amount, plan.missing(), key),
                     supplied -> {
                         if (limits.probes >= CraftPlannerV2.MAX_MISSING_REFINEMENT_PROBES
                                 || shared.remaining - reserve < (compact ? 2 * work : charge)) return null;
@@ -81,7 +87,12 @@ final class V3Replenishment<K> {
                             if (cycles != null ? cycles.reject(target, amount, supplied) : bounds.impossible(supplied))
                                 return preview;
                         }
-                        return probe.plan(graph.withAdditionalOrdinaryStock(supplied), reserve, supplied);
+                        var overlay = graph.withAdditionalOrdinaryStock(supplied);
+                        if (reversible != null) {
+                            var ready = reversible.replayMinimum(overlay, target, amount);
+                            if (ready != null && ready.feasible()) return ready;
+                        }
+                        return probe.plan(overlay, reserve, supplied);
                     }, count -> improvements += (int) count);
         } catch (PlanningCancellation.OptionalWorkLimit stop) {
             return preview;

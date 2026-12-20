@@ -59,15 +59,13 @@ public record BigExecutionProgram<K>(
         if (!canRepresent(p))
             throw new IllegalArgumentException("Physical exact program requires explicit tool/seed arcs");
         var pre = new LinkedHashMap<K, BigInteger>();
-        var post = new LinkedHashMap<K, BigInteger>();
+        var delta = new LinkedHashMap<K, BigInteger>();
         for (var in : p.inputs()) {
             pre.merge(in.key(), in.exactAmount(), BigInteger::add);
-            if (in.returned()) post.merge(in.key(), in.exactAmount(), BigInteger::add);
+            if (!in.returned()) delta.merge(in.key(), in.exactAmount().negate(), BigInteger::add);
         }
-        post.merge(p.output(), p.exactOutputAmount(), BigInteger::add);
-        for (var out : p.byproducts()) post.merge(out.key(), out.exactAmount(), BigInteger::add);
-        var delta = new LinkedHashMap<K, BigInteger>(post);
-        pre.forEach((k, n) -> delta.merge(k, n.negate(), BigInteger::add));
+        delta.merge(p.output(), p.exactOutputAmount(), BigInteger::add);
+        for (var out : p.byproducts()) delta.merge(out.key(), out.exactAmount(), BigInteger::add);
         delta.values().removeIf(n -> n.signum() == 0);
         return new Summary<>(Map.copyOf(pre), Map.copyOf(delta));
     }
@@ -330,6 +328,14 @@ public record BigExecutionProgram<K>(
      */
     public static <K> Optional<BigExecutionProgram<K>> certify(
             Map<CraftPattern<K>, BigInteger> counts, Map<K, BigInteger> supplied) {
+        return certify(counts, supplied, new IdentityHashMap<>(Math.min(counts.size(), MAX_CERTIFICATE_WORK)));
+    }
+
+    // Seed closure and scheduling share only immutable physical arcs within one attempt.
+    // The final prefix proof rebuilds them from the original recipes in ofRaw.
+    static <K> Optional<BigExecutionProgram<K>> certify(
+            Map<CraftPattern<K>, BigInteger> counts, Map<K, BigInteger> supplied,
+            IdentityHashMap<CraftPattern<K>, Summary<K>> recipeArcs) {
         var left = new LinkedHashMap<CraftPattern<K>, BigInteger>();
         for (var entry : counts.entrySet()) {
             var n = entry.getValue();
@@ -341,10 +347,6 @@ public record BigExecutionProgram<K>(
         }
         var stock = new LinkedHashMap<K, BigInteger>(supplied);
         var pendingBlocks = new ArrayList<PendingBlock<K>>();
-        // CraftPattern is immutable. Keep physical arcs local to this certificate attempt;
-        // inventory, remaining counts and execution order must never enter this cache.
-        var recipeArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>(
-                Math.min(left.size(), MAX_CERTIFICATE_WORK));
         left = dependencyOrder(left, recipeArcs, supplied);
         int work = 0;
         while (!left.isEmpty()) {

@@ -279,8 +279,7 @@ final class ConsumptionIndex<K> {
         private final IntBuf outs, executionCosts, needStart, needKey, useStart, useKey, sideStart, sideKey;
         private final DoubleBuf outAmounts, useAmount;
         private final BoolBuf states;
-        // Only one recipe needs exact duplicate-slot aggregation at a time.
-        private long[] merged = new long[8];
+        private long[] slotTotals = new long[4];
 
         IndexBuilder(PrimaryInputIndex<K> entry, boolean primary, int keys, int patterns, int inputs, int sides) {
             this.entry = entry;
@@ -388,7 +387,10 @@ final class ConsumptionIndex<K> {
             var inputs = pattern.inputs();
             int start = entry == null ? 0 : entry.inputStarts[routePosition];
             int needFrom = needKey.size, useFrom = useKey.size;
-            if (inputs.size() > merged.length) merged = new long[inputs.size()];
+            // Only duplicate slots of this recipe need an exact running sum. Widen
+            // each distinct input once, after saturation, directly into the price table.
+            if (inputs.size() > slotTotals.length)
+                slotTotals = new long[Math.max(inputs.size(), slotTotals.length * 2)];
             boolean wide = inputs.size() > ConsumptionIndex.LINEAR_SLOT_LIMIT;
             var wideNeed = wide && !ordinaryInputs ? new HashSet<Integer>() : null;
             var wideUse = wide ? new HashMap<Integer, Integer>() : null;
@@ -404,10 +406,9 @@ final class ConsumptionIndex<K> {
                 // CraftPattern includes consumed-container remainders in the side outputs.
                 if (ordinaryInputs || !input.returned()) appendUse(inputId, value, useFrom, wideUse);
             }
-            // Widen to double once, after the last saturating addition for this key.
             for (int i = 0; i < useKey.size - useFrom; i++) {
-                if ((i & 1023) == 1023) PlanningCancellation.check();
-                useAmount.add(merged[i]);
+                if ((i & 255) == 255) PlanningCancellation.check();
+                useAmount.add(slotTotals[i]);
             }
             return true;
         }
@@ -434,10 +435,10 @@ final class ConsumptionIndex<K> {
         private void appendUse(int id, long value, int from, HashMap<Integer, Integer> wide) {
             int at = wide == null ? useKey.indexOf(id, from) : wide.getOrDefault(id, -1);
             if (at >= 0) {
-                merged[at - from] = Sat.add(merged[at - from], value);
+                slotTotals[at - from] = Sat.add(slotTotals[at - from], value);
             } else {
                 if (wide != null) wide.put(id, useKey.size);
-                merged[useKey.size - from] = value;
+                slotTotals[useKey.size - from] = value;
                 useKey.add(id);
             }
         }

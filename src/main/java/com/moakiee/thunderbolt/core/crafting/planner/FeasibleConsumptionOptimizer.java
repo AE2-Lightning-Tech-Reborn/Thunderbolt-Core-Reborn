@@ -125,20 +125,19 @@ final class FeasibleConsumptionOptimizer {
             state.propagateStock();
             long netDemand = Math.max(1L, amount - graph.stock(target));
             for (int phase = 0; phase < 3; phase++) {
-                int stockMode = phase;
                 if (phase != 0) {
-                    // Repricing may expose another scarce intermediate on every round. Keep a
-                    // raw-stock-only and a source-only policy as bounded alternatives; exact replay
-                    // still draws any useful real inventory, including partially stocked items.
-                    var limited = new IntBuf();
-                    for (int key = 0; key < state.limits.length; key++) {
-                        if ((key & 255) == 0) PlanningCancellation.check();
-                        state.limits[key] = graph.stock(state.index.keys.get(key));
-                        if (stockMode == 2 || stockMode == 1
-                                && state.index.producerStart[key] != state.index.producerStart[key + 1]) state.limits[key] = 0;
-                        if (state.limits[key] > 0) limited.add(key);
+                    // These pricing policies use nested inventories: all stock, raw leaves,
+                    // then none. Remove keys in place and skip identical policies.
+                    int kept = 0;
+                    for (int i = 0; i < state.limited.length; i++) {
+                        if ((i & 255) == 0) PlanningCancellation.check();
+                        int key = state.limited[i];
+                        if (phase == 1 && state.index.producerStart[key] == state.index.producerStart[key + 1])
+                            state.limited[kept++] = key;
+                        else state.limits[key] = 0;
                     }
-                    state.limited = limited.toArray();
+                    if (kept == state.limited.length) continue;
+                    state.limited = Arrays.copyOf(state.limited, kept);
                     state.global = state.propagate(state.index.fullTopology().patterns(), true);
                 }
                 for (boolean cap : new boolean[] {false, true}) {
@@ -179,7 +178,7 @@ final class FeasibleConsumptionOptimizer {
                         if (raised.size == 0) break;
                     }
                 }
-                if (best != null || phase == 0 && state.limited.length == 0) break;
+                if (best != null || state.limited.length == 0) break;
             }
         } catch (PrimaryWorkLimit | PlanningCancellation.OptionalWorkLimit exhausted) {
             // A completed witness survives optional exhaustion; external cancellation propagates.
@@ -1177,25 +1176,17 @@ final class FeasibleConsumptionOptimizer {
             // The zero-price first round has already been relaxed for the execution bound.
             int[] choice;
             if (free && Double.isInfinite(policyCap)) {
-                choice = global.freeArgmin.clone();
+                // Selection only reads the policy. A finite raise takes its own copy
+                // on the first invalidation, preserving the baseline for other probes.
+                choice = global.freeArgmin;
                 if (cache != null && global.freeCost != null) {
-                    cache.cost = global.freeCost.clone();
-                    cache.choice = choice.clone();
+                    cache.cost = global.freeCost;
+                    cache.choice = choice;
                     cache.settled = global.freeSettled;
                 }
             } else if (cache != null && cache.cost != null && cache.settled && Double.isInfinite(policyCap)
-                    && raisedKeys != null && finiteRaise) {
-                if (relaxIncrementalPriceRaise(price, cache, raisedKeys)) {
-                    choice = cache.choice.clone();
-                } else {
-                    double[] cost = stockCost(price);
-                    choice = new int[n];
-                    Arrays.fill(choice, -1);
-                    boolean settled = relax(global, 1, cost, choice, policyCap);
-                    cache.cost = cost;
-                    cache.choice = choice.clone();
-                    cache.settled = settled;
-                }
+                    && raisedKeys != null && finiteRaise && relaxIncrementalPriceRaise(price, cache, raisedKeys)) {
+                choice = cache.choice;
             } else {
                 double[] cost = stockCost(price);
                 choice = new int[n];
@@ -1203,7 +1194,7 @@ final class FeasibleConsumptionOptimizer {
                 boolean settled = relax(global, 1, cost, choice, policyCap);
                 if (cache != null) {
                     cache.cost = cost;
-                    cache.choice = choice.clone();
+                    cache.choice = choice;
                     cache.settled = settled;
                 }
             }
@@ -1221,6 +1212,8 @@ final class FeasibleConsumptionOptimizer {
                 count++;
             }
             double[] cost = stockCost(price);
+            // Rank repair is a separate proposal, not the basis for the next price raise.
+            choice = new int[n];
             Arrays.fill(choice, -1);
             for (int r = 0; r < count; r++) {
                 PlanningCancellation.check();
@@ -1900,6 +1893,10 @@ final class FeasibleConsumptionOptimizer {
                 exhausted = true;
                 return false;
             }
+            if (!candidate.supported()) {
+                if (TRACE) traceProbes.add("declined");
+                return false;
+            }
             for (var entry : candidate.usedStock().entrySet())
                 if (entry.getValue() < 0 || entry.getValue() > candidateGraph.stock(entry.getKey())) {
                     if (TRACE) traceProbes.add("invalid-stock/" + candidateSummary(candidate));
@@ -2007,18 +2004,15 @@ final class FeasibleConsumptionOptimizer {
                     queue[qt++] = key;
                 }
             }
-            if (readyScratch == null) readyScratch = new IntBuf();
-            var ready = readyScratch;
-            ready.size = 0;
-            for (int li = 0; li < m; li++) if (missing[li] == 0) ready.add(li);
-            int readyAt = 0;
-            while (readyAt < ready.size || qh < qt) {
+            // Each row becomes ready once. FIFO discovery order is also the firing order.
+            int ready = 0;
+            for (int li = 0; li < m; li++) if (missing[li] == 0) prop.order[ready++] = li;
+            while (prop.firedCount < ready || qh < qt) {
                 PlanningCancellation.check();
-                while (readyAt < ready.size) {
-                    int li = ready.data[readyAt++];
+                while (prop.firedCount < ready) {
+                    int li = prop.order[prop.firedCount++];
                     int p = patterns[li];
                     prop.fired[li] = true;
-                    prop.order[prop.firedCount++] = li;
                     int out = index.out[p];
                     prop.produced[out] = true;
                     if (!prop.avail[out]) {
@@ -2027,6 +2021,8 @@ final class FeasibleConsumptionOptimizer {
                         prop.first[out] = p;
                         queue[qt++] = out;
                     }
+                    // A primary policy must supply each input from stock or its own producer.
+                    if (primaryWork) continue;
                     for (int j = index.sideStart[p]; j < index.sideStart[p + 1]; j++) {
                         int side = index.sideKey[j];
                         prop.side[side] = true;
@@ -2040,7 +2036,8 @@ final class FeasibleConsumptionOptimizer {
                 }
                 if (qh < qt) {
                     int key = queue[qh++];
-                    for (int j = head[key]; j < head[key + 1]; j++) if (--missing[consumer[j]] == 0) ready.add(consumer[j]);
+                    for (int j = head[key]; j < head[key + 1]; j++)
+                        if (--missing[consumer[j]] == 0) prop.order[ready++] = consumer[j];
                 }
             }
             int t = index.keyId(target);
@@ -2191,6 +2188,12 @@ final class FeasibleConsumptionOptimizer {
                             if (invalidCount > invalidLimit) return false;
                         }
                     }
+                }
+                if (cost == global.freeCost) {
+                    cache.cost = cost.clone();
+                    cache.choice = choice.clone();
+                    cost = cache.cost;
+                    choice = cache.choice;
                 }
                 for (int i = 0; i < invalidCount; i++) {
                     int v = invalidList[i];

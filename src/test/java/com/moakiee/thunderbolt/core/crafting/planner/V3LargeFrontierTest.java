@@ -142,6 +142,37 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void wholeOrderCanProveACommonRawDeficitBeyondTheScanLimit() {
+        var recipes = CraftGraph.<String>builder()
+                .pattern("X", 2, List.of(of("plate", 1), of("cell", 4)))
+                .pattern("X", 1, List.of(of("plate", 1), of("cell", 3)))
+                .pattern("plate", 1, List.of(of("ore", 1)))
+                .pattern("plate", 1, List.of(of("branch", 1)))
+                .pattern("branch", 1, oversizedInputs("dust"))
+                .stock("X", 1).stock("ore", 10).stock("cell", 7);
+        var graph = recipes.build();
+        var result = CraftPlannerV3.solve(graph, "X", 5);
+        var plan = result.planning().plan();
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, result.status());
+        assertEquals(CraftPlannerV3.Path.CAPACITY, result.path());
+        assertEquals(Map.of("cell", 1L), plan.missing());
+        assertNotNull(CraftPlannerV3.replay(graph.withAdditionalStock(plan.missing()), plan.firings(), "X", 5));
+        assertEquals(result.searchWork(), result.planning().diagnostics().consumedSearchBudget());
+        var partial = new CraftPlannerV3.Session<String>();
+        partial.preparePartial(5);
+        var first = CraftPlannerV3.solve(graph, "X", 5, partial);
+        assertEquals(result.status(), first.status());
+        assertEquals(result.searchWork(), first.searchWork());
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, CraftPlannerV3.solve(graph, "X", 3, partial).status());
+
+        var side = recipes.pattern("plate", 1, List.of(of("ore", 1)), List.of(CraftOutput.of("cell", 2))).build();
+        assertNotEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, CraftPlannerV3.solve(side, "X", 5).status());
+        var bypass = recipes.pattern("X", 1, List.of(of("ore", 1))).build();
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, CraftPlannerV3.solve(bypass, "X", 5).status());
+        assertEquals(5, V3FrontierLimit.upper(graph, "X", 5, new CraftPlannerV3.Budget(4)));
+    }
+
+    @Test
     void oversizedRootUsesOnlyOrdinaryTargetStockUnderATinyBudget() {
         var wide = new CraftPattern<>("X", 1, oversizedInputs("dust"), "wide");
         var graph = CraftGraph.<String>builder().pattern(wide).stock("X", 2).build();

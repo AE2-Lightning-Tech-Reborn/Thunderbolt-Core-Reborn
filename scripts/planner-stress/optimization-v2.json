@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "id": "optimization-v2",
-  "query_count": 78,
+  "query_count": 86,
   "big_query_count": 6,
   "datasets": [
     {
@@ -109,6 +109,20 @@
         {"key": "none/24721/100000", "name": "Glyph of Contingency: Fall", "tier": "P1"},
         {"key": "leaves/15302/1", "name": "Crimson Planks Lower Base Roof", "tier": "P1"},
         {"key": "random20/15302/100000", "name": "Crimson Planks Lower Base Roof", "tier": "P1"}
+      ]
+    },
+    {
+      "dataset": "recipes-wormgate",
+      "awr_sha256": "cc1e627e3cb7d658d19fb50193ca2c63555ea3922b7cf34293935bce005d74a2",
+      "queries": [
+        {"key": "leaves/4670/1", "name": "Brown Fan Dyeing Catalyst (create_connected)", "tier": "P0"},
+        {"key": "leaves/4670/100000", "name": "Brown Fan Dyeing Catalyst (create_connected)", "tier": "P0"},
+        {"key": "random20/4670/1", "name": "Brown Fan Dyeing Catalyst (create_connected)", "tier": "P1"},
+        {"key": "none/4670/1", "name": "Brown Fan Dyeing Catalyst (create_connected)", "tier": "P1"},
+        {"key": "leaves/5642/1", "name": "Fused Quartz Enm Gray (enderio)", "tier": "P1"},
+        {"key": "leaves/5642/100000", "name": "Fused Quartz Enm Gray (enderio)", "tier": "P1"},
+        {"key": "random20/7580/1", "name": "Light Blue Balloon (mekanismadditions)", "tier": "P1"},
+        {"key": "leaves/5205/100000", "name": "Clear Glass Em Gray (enderio)", "tier": "P1"}
       ]
     },
     {

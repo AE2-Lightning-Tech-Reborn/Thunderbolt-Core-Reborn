@@ -77,8 +77,16 @@ final class V3CycleSupply<K> {
         return bound;
     }
 
-    /** Only a stable bound below the target rules out this particular supplement. */
+    /** Certify the original inventory using only the converged physical supply bound. */
+    boolean provesShortage(K target, long amount) {
+        return reject(target, amount, Map.of(), false);
+    }
+
     boolean reject(K target, long amount, Map<K, Long> supplied) {
+        return reject(target, amount, supplied, true);
+    }
+
+    private boolean reject(K target, long amount, Map<K, Long> supplied, boolean checkPrices) {
         PlanningCancellation.check();
         if (amount <= 0 || amount >= Sat.SAT || !index.keys.getFirst().equals(target)
                 || supplied.size() > stock.length) return false;
@@ -101,7 +109,7 @@ final class V3CycleSupply<K> {
         for (int pass = 0; pass < MAX_PASSES; pass++) {
             boolean changed = propagate();
             if (available[0] >= amount) {
-                if (amount == 1 || component[0] < 0 || targetBatch <= 1
+                if (!checkPrices || amount == 1 || component[0] < 0 || targetBatch <= 1
                         || amount <= initialMass[component[0]]) return false;
                 if (!changed) return violatesPriceBound(amount);
             } else if (!changed) {

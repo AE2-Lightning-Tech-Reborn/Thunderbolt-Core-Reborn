@@ -14,6 +14,7 @@ import shlex
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -221,8 +222,8 @@ def external_classpath(cache_dir, env):
         entries = [item for item in cached.read_text(encoding="utf-8").strip().split(os.pathsep) if item]
         if entries and all(Path(item).exists() for item in entries):
             return os.pathsep.join(entries), key
-    init = cp_dir / f"{key}.init.gradle"
-    raw = cp_dir / f"{key}.raw.txt"
+    init = cp_dir / f"{key}.{os.getpid()}.init.gradle"
+    raw = cp_dir / f"{key}.{os.getpid()}.raw.txt"
     init.write_text("""allprojects {
     afterEvaluate { project ->
         if (project == rootProject) {
@@ -237,7 +238,7 @@ def external_classpath(cache_dir, env):
 }
 """, encoding="utf-8")
     wrapper = REPO / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    checked_run([wrapper, "--no-daemon", "-I", init,
+    checked_run([wrapper, "-I", init,
                  "-DawrBenchmark.classpathFile=" + str(raw), "awrBenchmarkExternalClasspath"],
                 cwd=REPO, env=env)
     entries = []
@@ -254,7 +255,7 @@ def external_classpath(cache_dir, env):
     if not entries:
         raise RuntimeError("resolved external classpath is empty")
     joined = os.pathsep.join(entries)
-    tmp = cp_dir / f"{key}.tmp.txt"
+    tmp = cp_dir / f"{key}.{os.getpid()}.tmp.txt"
     tmp.write_text(joined, encoding="utf-8")
     tmp.replace(cached)
     init.unlink(missing_ok=True)
@@ -262,50 +263,52 @@ def external_classpath(cache_dir, env):
     return joined, key
 
 
-def build_cached_classpath(out, cache_dir, javac, java_version, env, extra_sources=()):
-    """Compile src/main/java + extra_sources directly via javac, cached by source/deps/JDK fingerprint."""
-    ext_cp, deps_key = external_classpath(cache_dir, env)
-    extra = [Path(p).resolve() for p in extra_sources]
-    digest = hashlib.sha256()
-    digest.update(b"tb-direct-javac-v1\0")
-    digest.update(tb_source_hash()["sha256"].encode("utf-8") + b"\0")
-    digest.update(deps_key.encode("utf-8") + b"\0")
-    digest.update(java_version.encode("utf-8") + b"\0")
-    for path in extra:
-        digest.update(path.as_posix().encode("utf-8") + b"\0")
-        digest.update(bytes.fromhex(sha256(path)))
-    compile_key = digest.hexdigest()
-    target_dir = cache_dir / "compiled" / compile_key
-    classes_dir = target_dir / "classes"
-    marker = target_dir / "compiled.json"
-    if not (marker.is_file() and classes_dir.is_dir()):
-        target_dir.mkdir(parents=True, exist_ok=True)
-        if classes_dir.exists():
-            import shutil
-            shutil.rmtree(classes_dir)
-        classes_dir.mkdir(parents=True)
-        java_files = sorted((REPO / "src" / "main" / "java").rglob("*.java")) + extra
-        argfile = target_dir / f"sources.{os.getpid()}.txt"
-        argfile.write_text("\n".join(f'"{str(p).replace(chr(92), "/")}"' for p in java_files) + "\n",
-                           encoding="utf-8")
+def compile_cached(cache, key, sources, cp, javac, env):
+    target = cache / key
+    if (target / "compiled.json").is_file() and (target / "classes").is_dir():
+        print(f"Reusing cached compiled classes ({key[:12]})", flush=True)
+        return target / "classes"
+    cache.mkdir(parents=True, exist_ok=True)
+    # Publish only a complete tree. Concurrent runs may compile the same key.
+    with tempfile.TemporaryDirectory(dir=cache) as scratch:
+        staging = Path(scratch) / "output"
+        classes = staging / "classes"
+        classes.mkdir(parents=True)
+        files = list(sources)
+        argfile = Path(scratch) / "sources.txt"
+        argfile.write_text("".join(f'"{p.as_posix()}"\n' for p in files), encoding="utf-8")
+        print(f"Compiling {len(files)} Java sources directly with javac (cache miss)", flush=True)
+        subprocess.run([javac, "--release", "21", "-proc:none", "-encoding", "UTF-8",
+                        "-cp", cp, "-d", classes, f"@{argfile}"], cwd=REPO, env=env, check=True)
+        (staging / "compiled.json").write_text(json.dumps({"compile_key": key, "files": len(files)}) + "\n",
+                                               encoding="utf-8")
         try:
-            print(f"Compiling {len(java_files)} Java sources directly with javac (cache miss)", flush=True)
-            subprocess.run([javac, "--release", "21", "-proc:none", "-encoding", "UTF-8",
-                            "-cp", ext_cp, "-d", classes_dir, f"@{argfile}"],
-                           cwd=REPO, env=env, check=True)
-            marker.write_text(json.dumps({"compile_key": compile_key, "files": len(java_files)}, indent=2) + "\n",
-                              encoding="utf-8")
-        except Exception:
-            import shutil
-            shutil.rmtree(classes_dir, ignore_errors=True)
-            raise
-        finally:
-            argfile.unlink(missing_ok=True)
-    else:
-        print(f"Reusing cached compiled classes ({compile_key[:12]})", flush=True)
-    full_cp = str(classes_dir) + os.pathsep + ext_cp
-    (out / "classpath.txt").write_text(full_cp, encoding="utf-8")
-    return full_cp
+            staging.rename(target)
+        except OSError:
+            if not ((target / "compiled.json").is_file() and (target / "classes").is_dir()):
+                raise
+    return target / "classes"
+
+
+def build_cached_classpath(out, cache_dir, javac, java_version, env, extra_sources=(), source_tree=None):
+    """Share project classes across fixtures. Recompile fixtures whenever their project changes."""
+    ext_cp, deps_key = external_classpath(cache_dir, env)
+    tree = source_tree or tb_source_hash()
+    digest = hashlib.sha256(b"tb-direct-javac-v2\0")
+    for value in (tree["sha256"], deps_key, ext_cp, str(javac), java_version):
+        digest.update(value.encode("utf-8") + b"\0")
+    cache = cache_dir / "compiled"
+    main = compile_cached(cache, digest.hexdigest(), (REPO / "src/main/java").rglob("*.java"), ext_cp, javac, env)
+    cp = str(main) + os.pathsep + ext_cp
+    if extra_sources:
+        extra = [Path(p).resolve() for p in extra_sources]
+        for path in extra:
+            digest.update(path.as_posix().encode("utf-8") + b"\0")
+            digest.update(bytes.fromhex(sha256(path)))
+        fixtures = compile_cached(cache, digest.hexdigest(), extra, cp, javac, env)
+        cp = str(fixtures) + os.pathsep + cp
+    (out / "classpath.txt").write_text(cp, encoding="utf-8")
+    return cp
 
 
 def main():

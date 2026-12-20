@@ -5,7 +5,7 @@ import java.util.Map;
 
 /**
  * A conservative cap on one target's output, derived only from leaf materials
- * that every route must consume. It skips impossible CRAFT_LESS quantity bits.
+ * that every route must consume. It rules out whole orders and CRAFT_LESS quantity bits.
  * It never authorizes a plan or proves the best feasible quantity by itself.
  */
 final class V3FrontierLimit {
@@ -54,7 +54,7 @@ final class V3FrontierLimit {
             PlanningCancellation.check();
             long yield = route.outputAmount();
             if (route.hasStatefulInputs() || !route.executionSlots().isEmpty()
-                    || yield >= Sat.SAT || route.inputs().size() >= budget.remaining()
+                    || !CraftPlannerV3.bounded(route.exactOutputAmount(), yield) || route.inputs().size() >= budget.remaining()
                     || !budget.spend(1 + route.inputs().size())) return null;
             var inputs = new LinkedHashMap<K, Long>();
             int visits = 0;
