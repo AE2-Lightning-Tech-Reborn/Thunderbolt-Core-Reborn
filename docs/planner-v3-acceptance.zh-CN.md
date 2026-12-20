@@ -699,3 +699,15 @@ foreach ($group in 'player','optimization','extended','small') {
     python scripts/planner-stress/run.py @awr @options --planner v2 --output "$out-a2"
 }
 ```
+
+### 本地 V3 合入复测与混合批次补齐
+
+本地合并提交 `35c3208` 后，默认与放宽预算 `full --jobs 4` 各运行 0 预热 / 1 次测量，V3 使用 `-Dthunderbolt.experimentalPlannerV3=true`。默认预算为 65,536 / 262,144，放宽预算为 2,000,000 / 2,000,000。两档各有 630 普通查询（416 可行、208 已证明缺料、6 待定）及 6 个大数查询（5 可行、1 已证明缺料），对比合并前 V3，分类、可行订单成本及大数结果一致。并行回放中少数补料预览的物品明细有差异，分类与可行性未变。
+
+JFR 定位到放宽 `CRAFT_LESS` 大图时，连续数量位会重复枚举宽路线、重新计算供给深度。会话现在把共享预算内的 FRONTIER 路线与层级索引复用于较小数量探测，每次仍独立计算路线选择、库存预留、候选批次数并对原图精确回放。首次整单及首次部分探测保持原有路径。`V3LargeFrontierTest.mixedBatchesOnAnOversizedGraphStillShareTheFixedInput` 覆盖 4 件整单不确定、连续部分探测返回 3 件并经原图回放，游戏端 `Session.gamePlan` 入口有对应验证。
+
+单核合成大图基准在 512 条替代路线、请求 8,192 件时，逐次重跑 SUPPLY 索引的版本分配 4,633,260 B、平均工作量 61,930。复用 FRONTIER 索引后为 2,820,948 B、31,006，减少 39.1% 分配及 50.0% 工作量。相同宽图、请求 3 件时，部分结果从 2 件提升到可执行回放的 3 件。
+
+完整 Gradle 测试 2,234 通过、5 跳过，自适应调度复跑通过。两档全量回放后阻断 8 个 V2 整单入口，各保持 416 可行、214 缺料。JDK 21 标准 `run_micro.py --suite all` 核心与游戏端 74 项每项 30 样本，P0 总耗时 / 分配变化为 -21.55% / -17.05%，P1 为 -48.91% / -30.53%。首次总报告有一项 P0 小幅波动。`game-catalog-128-first` 单项 A/B/B/A、各 2 轮复测中，V2 耗时中位数均值为 3,857.76 ns，V3 为 3,399.37 ns；分配从 13,192 B 降至 12,136 B。Z3 4.15.4 对 5,312 个数量上界的严格 Oracle 全通过，共 71,449 次探测和 39,518 次回放。
+
+合入分支带来的大图 `LargeOrderOracle` 仍在 `WIDE,SHARED,0` 处失败。该检查要求独立整单与首次 `CRAFT_LESS` 探测的工作量一致。独立整单会进入 SUPPLY，首次部分探测按现有测试约定不运行 SUPPLY，当前工作量为 525 对 458，分类均为 `UNRESOLVED_IMPOSSIBLE`。本次未更改 Oracle 的检查口径。

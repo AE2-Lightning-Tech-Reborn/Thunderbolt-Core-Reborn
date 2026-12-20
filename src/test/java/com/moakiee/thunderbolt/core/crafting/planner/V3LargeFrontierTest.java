@@ -50,8 +50,20 @@ class V3LargeFrontierTest {
         var partial = new CraftPlannerV3.Session<String>();
         partial.preparePartial(4);
         var probe = CraftPlannerV3.solve(graph, "X", 4, partial);
-        assertFalse(probe.attempts().contains(CraftPlannerV3.Path.SUPPLY));
-        assertFalse(probe.planning().plan().feasible());
+        assertEquals(CraftPlannerV3.Status.UNRESOLVED, probe.status());
+
+        var first = CraftPlannerV3.solve(graph, "X", 3, partial);
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, first.status());
+        assertNotNull(CraftPlannerV3.replay(graph, first.planning().plan().firings(), "X", 3));
+        assertEquals(3L, partial.certifiedAmountBelow(4));
+
+        var gameSession = new CraftPlannerV3.Session<String>();
+        gameSession.preparePartial(4);
+        assertFalse(gameSession.gamePlan(graph, "X", 4).feasible());
+        var gamePartial = gameSession.gamePlan(graph, "X", 3);
+        assertTrue(gamePartial.feasible());
+        assertNotNull(CraftPlannerV3.replay(graph, gamePartial.firings(), "X", 3));
+        assertEquals(3L, gameSession.certifiedAmountBelow(4));
     }
 
     @Test

@@ -40,24 +40,41 @@ final class V3SupplyProjection<K> {
         }
     }
 
+    // FRONTIER uses a one-batch threshold for every quantity. The ranked routes
+    // belong to the graph snapshot. Reservations and integer columns do not.
+    static final class Index<K> {
+        final Budget budget;
+        private final Map<K, List<CraftPattern<K>>> routes = new LinkedHashMap<>();
+        private Map<K, V3SupplyPool<K>> pools = new LinkedHashMap<>();
+        private final Map<K, Integer> depth = new HashMap<>();
+        private boolean prepared;
+
+        Index(Budget budget) {
+            this.budget = budget;
+        }
+    }
+
     private final CraftGraph<K> graph;
     private final K target;
     private final long amount;
     private final long threshold;
     private final Budget budget;
     private final Scope scope;
-    private final Map<K, List<CraftPattern<K>>> routes = new LinkedHashMap<>();
-    private final Map<K, V3SupplyPool<K>> pools = new LinkedHashMap<>();
-    private final Map<K, Integer> depth = new HashMap<>();
+    private final Map<K, List<CraftPattern<K>>> routes;
+    private final Map<K, V3SupplyPool<K>> pools;
+    private final Map<K, Integer> depth;
     private final List<CraftPattern<K>> columns = new ArrayList<>();
     private final Map<K, Long> expanded = new HashMap<>();
     private final Set<K> visiting = new HashSet<>();
 
-    private V3SupplyProjection(CraftGraph<K> graph, K target, long amount, Budget budget, Scope scope) {
+    private V3SupplyProjection(CraftGraph<K> graph, K target, long amount, Index<K> index, Scope scope) {
         this.graph = graph;
         this.target = target;
         this.amount = amount;
-        this.budget = budget;
+        budget = index.budget;
+        routes = index.routes;
+        depth = index.depth;
+        pools = new LinkedHashMap<>();
         this.scope = scope;
         // A tiny stack may only fund startup for a bulk order. On a partial
         // closure retain even a one-batch seed: the upstream route may be absent.
@@ -76,11 +93,31 @@ final class V3SupplyProjection<K> {
     static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount, Budget budget, Scope scope) {
         PlanningCancellation.check();
         if (!V3LargeFrontier.admits(graph, target, amount) || budget.remaining() == 0) return null;
-        return new V3SupplyProjection<>(graph, target, amount, budget, scope).solve();
+        var projection = new V3SupplyProjection<>(graph, target, amount, new Index<>(budget), scope);
+        return projection.collect() && projection.rank() ? projection.solve() : null;
+    }
+
+    static <K> CraftPlan<K> frontier(CraftGraph<K> graph, K target, long amount, Index<K> index) {
+        PlanningCancellation.check();
+        if (index.budget.refused || index.budget.remaining() == 0) return null;
+        var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER);
+        if (!index.prepared) {
+            if (!projection.collect()) return null;
+            if (!projection.rank()) return null;
+            var snapshot = new LinkedHashMap<K, V3SupplyPool<K>>();
+            for (var entry : projection.pools.entrySet())
+                snapshot.put(entry.getKey(), entry.getValue().copy());
+            index.pools = snapshot;
+            index.prepared = true;
+        }
+        if (index.budget.refused || !index.depth.containsKey(target)) return null;
+        for (var entry : index.pools.entrySet())
+            projection.pools.put(entry.getKey(), entry.getValue().copy());
+        return projection.solve();
     }
 
     private CraftPlan<K> solve() {
-        if (!collect() || !rank() || offer(target, amount) < amount || budget.refused) return null;
+        if (offer(target, amount) < amount || budget.refused) return null;
         // A discarded alternative can leave a complete but unused prefix.
         var kept = new HashSet<K>();
         kept.add(target);
@@ -91,8 +128,10 @@ final class V3SupplyProjection<K> {
             live.add(p);
             for (var in : p.inputs()) kept.add(in.key());
         }
-        pools.keySet().retainAll(kept);
-        if (!pools.isEmpty()) V3SupplyPool.reserve(pools.values(), kept, live);
+        if (!pools.isEmpty()) {
+            pools.keySet().retainAll(kept);
+            V3SupplyPool.reserve(pools.values(), kept, live);
+        }
         if (live.isEmpty()) return restore(Map.of());
         return V3CandidateBalance.allocateSupply(this::available, live, target, amount, budget, this::restore);
     }

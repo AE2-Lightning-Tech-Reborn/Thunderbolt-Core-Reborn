@@ -20,6 +20,15 @@ final class V3SupplyPool<K> {
 
     private V3SupplyPool() {}
 
+    // Partitioning removes shared members and consumes the capacity table.
+    V3SupplyPool<K> copy() {
+        var pool = new V3SupplyPool<K>();
+        pool.direct.addAll(direct);
+        pool.capacity.putAll(capacity);
+        pool.available = available;
+        return pool;
+    }
+
     long available() { return available; }
 
     private static double ratio(CraftPattern<?> p) {

@@ -90,6 +90,7 @@ final class CraftPlannerV3 {
         private boolean stockPruningInspected;
         private boolean scanned;
         private Map<K, List<CraftPattern<K>>> frontier;
+        private V3SupplyProjection.Index<K> frontierSupply;
         private final V3Replenishment.Limits supplyLimits = new V3Replenishment.Limits();
         private long requested;
         private boolean triedQuantity;
@@ -794,12 +795,26 @@ final class CraftPlannerV3 {
         }
 
         private boolean recoverSupply(V3SupplyProjection.Scope scope) {
-            // Do not take work from quantity probes, or replace a proof or a feasible incumbent.
-            if (session.requested != 0 || status != Status.UNRESOLVED || best != null && best.feasible()
+            boolean partial = session.requested != 0;
+            if (partial && (scope != V3SupplyProjection.Scope.FRONTIER || session.requested == amount)
+                    || status != Status.UNRESOLVED || best != null && best.feasible()
                     || shared.remaining < 8_192
                     || !attempts.add(Path.SUPPLY)) return false;
-            var budget = new Budget(shared, Math.min(shared.remaining, MAX_COST_WORK));
-            var plan = V3SupplyProjection.recover(graph, target, amount, budget, scope);
+            Budget budget;
+            CraftPlan<K> plan;
+            if (partial) {
+                // All quantity bits share one supply slice. Reserve work for the ordinary
+                // frontier retries even if the first integer allocation exhausts its slice.
+                if (session.frontierSupply == null) {
+                    int limit = Math.min(shared.remaining / 2, MAX_COST_WORK);
+                    session.frontierSupply = new V3SupplyProjection.Index<>(new Budget(shared, limit));
+                }
+                budget = session.frontierSupply.budget;
+                plan = V3SupplyProjection.frontier(graph, target, amount, session.frontierSupply);
+            } else {
+                budget = new Budget(shared, Math.min(shared.remaining, MAX_COST_WORK));
+                plan = V3SupplyProjection.recover(graph, target, amount, budget, scope);
+            }
             cutoff |= budget.refused;
             if (plan == null) return false;
             best = plan;
