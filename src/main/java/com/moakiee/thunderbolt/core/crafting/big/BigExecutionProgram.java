@@ -43,22 +43,29 @@ public record BigExecutionProgram<K>(
 
     public record Summary<K>(Map<K, BigInteger> required, Map<K, BigInteger> delta) {}
 
+    // The diagnostic graph may carry an abstract durability chain or a private
+    // host seed. Neither has a physical state transition in this executor.
+    static boolean canRepresent(CraftPattern<?> pattern) {
+        if (!pattern.hasStatefulInputs()) return true;
+        for (var input : pattern.inputs()) {
+            if (input.reusableStockSource() != null
+                    || (input.returned() && input.uses() != CraftInput.INFINITE_USES)) return false;
+        }
+        return true;
+    }
+
     /** Per-firing physical pre/post arcs. Unchanged catalysts appear on both sides. */
     public static <K> Summary<K> arcs(CraftPattern<K> p) {
+        if (!canRepresent(p))
+            throw new IllegalArgumentException("Physical exact program requires explicit tool/seed arcs");
         var pre = new LinkedHashMap<K, BigInteger>();
-        var post = new LinkedHashMap<K, BigInteger>();
+        var delta = new LinkedHashMap<K, BigInteger>();
         for (var in : p.inputs()) {
-            if (in.reusableStockSource() != null
-                    || (in.returned() && in.uses() != CraftInput.INFINITE_USES))
-                throw new IllegalArgumentException(
-                        "Physical exact program requires explicit tool/seed arcs");
             pre.merge(in.key(), in.exactAmount(), BigInteger::add);
-            if (in.returned()) post.merge(in.key(), in.exactAmount(), BigInteger::add);
+            if (!in.returned()) delta.merge(in.key(), in.exactAmount().negate(), BigInteger::add);
         }
-        post.merge(p.output(), p.exactOutputAmount(), BigInteger::add);
-        for (var out : p.byproducts()) post.merge(out.key(), out.exactAmount(), BigInteger::add);
-        var delta = new LinkedHashMap<K, BigInteger>(post);
-        pre.forEach((k, n) -> delta.merge(k, n.negate(), BigInteger::add));
+        delta.merge(p.output(), p.exactOutputAmount(), BigInteger::add);
+        for (var out : p.byproducts()) delta.merge(out.key(), out.exactAmount(), BigInteger::add);
         delta.values().removeIf(n -> n.signum() == 0);
         return new Summary<>(Map.copyOf(pre), Map.copyOf(delta));
     }
@@ -185,6 +192,67 @@ public record BigExecutionProgram<K>(
         return new BigExecutionProgram<>(verified, pre, delta);
     }
 
+    /**
+     * Bound physical dispatch, the order's displayed production totals and every escrow prefix.
+     * An int-indexed list of blocks, steps and outputs per step contributes fewer than 2^93
+     * terms per key. Far below the limit, bit lengths alone prove that they and the initial
+     * withdrawal fit, avoiding a second set of large maps for normal orders.
+     */
+    boolean fitsExecutionBounds() {
+        int safeBits = BigAmounts.MAX_BITS - 3 * Integer.SIZE;
+        for (var n : required.values()) {
+            if (n.bitLength() > safeBits) return checkExactBounds();
+        }
+        for (var block : blocks) {
+            for (var step : block.steps()) {
+                PlanningCancellation.check();
+                long bits = (long) step.copies().bitLength() + block.repetitions().bitLength();
+                if (bits + step.recipe().exactOutputAmount().bitLength() > safeBits) return checkExactBounds();
+                for (var side : step.recipe().byproducts()) {
+                    if (bits + side.exactAmount().bitLength() > safeBits) return checkExactBounds();
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean checkExactBounds() {
+        for (var n : required.values()) if (n.bitLength() > BigAmounts.MAX_BITS) return false;
+        var escrow = new HashMap<>(required);
+        var produced = new HashMap<K, BigInteger>();
+        for (var block : blocks) {
+            var change = new HashMap<K, BigInteger>();
+            var peak = new HashMap<K, BigInteger>();
+            for (var step : block.steps()) {
+                PlanningCancellation.check();
+                var recipe = step.recipe();
+                var copies = step.copies().multiply(block.repetitions());
+                if (copies.bitLength() > BigAmounts.MAX_BITS) return false;
+                // The confirmation and progress views accumulate all outputs, including intermediates.
+                produced.merge(recipe.output(), recipe.exactOutputAmount().multiply(copies), BigInteger::add);
+                for (var side : recipe.byproducts()) {
+                    produced.merge(side.key(), side.exactAmount().multiply(copies), BigInteger::add);
+                }
+                // A block containing a physical provider commits individual steps. The same
+                // prefix in each sweep moves linearly by one sweep's net change.
+                for (var entry : arcs(recipe).delta().entrySet()) {
+                    var after = change.merge(entry.getKey(), entry.getValue().multiply(step.copies()), BigInteger::add);
+                    if (after.signum() > 0) peak.merge(entry.getKey(), after, BigInteger::max);
+                }
+            }
+            for (var entry : peak.entrySet()) {
+                K key = entry.getKey();
+                // An increasing balance peaks in the last sweep, a decreasing one in the first.
+                var offset = block.delta().getOrDefault(key, ZERO).subtract(change.get(key)).max(ZERO);
+                var maximum = escrow.getOrDefault(key, ZERO).add(offset).add(entry.getValue());
+                if (maximum.bitLength() > BigAmounts.MAX_BITS) return false;
+            }
+            block.delta().forEach((key, n) -> escrow.merge(key, n, BigInteger::add));
+        }
+        for (var n : produced.values()) if (n.bitLength() > BigAmounts.MAX_BITS) return false;
+        return true;
+    }
+
     public static <K> BigInteger supported(
             Summary<K> s, Map<K, BigInteger> stock, BigInteger limit) {
         if (limit.signum() <= 0) return ZERO;
@@ -235,7 +303,9 @@ public record BigExecutionProgram<K>(
                 });
     }
 
-    private static <K> void applyInPlace(
+    // Simulated stock can contain unused surplus outside the job's escrow. Only committed
+    // block balances and dispatched counts have the storage limit, checked on the final program.
+    static <K> void applyToPlanningStock(
             Map<K, BigInteger> stock, Map<K, BigInteger> delta, BigInteger times) {
         BigAmounts.nonNegative(times);
         if (times.signum() == 0) return;
@@ -244,7 +314,8 @@ public record BigExecutionProgram<K>(
             K k = entry.getKey();
             BigInteger change = single ? entry.getValue() : entry.getValue().multiply(times);
             BigInteger cur = stock.get(k);
-            BigInteger next = BigAmounts.nonNegative(cur == null ? change : cur.add(change));
+            BigInteger next = cur == null ? change : cur.add(change);
+            if (next.signum() < 0) throw new IllegalStateException("Invalid executable prefix proof");
             if (next.signum() == 0) stock.remove(k);
             else stock.put(k, next);
         }
@@ -257,17 +328,25 @@ public record BigExecutionProgram<K>(
      */
     public static <K> Optional<BigExecutionProgram<K>> certify(
             Map<CraftPattern<K>, BigInteger> counts, Map<K, BigInteger> supplied) {
+        return certify(counts, supplied, new IdentityHashMap<>(Math.min(counts.size(), MAX_CERTIFICATE_WORK)));
+    }
+
+    // Seed closure and scheduling share only immutable physical arcs within one attempt.
+    // The final prefix proof rebuilds them from the original recipes in ofRaw.
+    static <K> Optional<BigExecutionProgram<K>> certify(
+            Map<CraftPattern<K>, BigInteger> counts, Map<K, BigInteger> supplied,
+            IdentityHashMap<CraftPattern<K>, Summary<K>> recipeArcs) {
         var left = new LinkedHashMap<CraftPattern<K>, BigInteger>();
         for (var entry : counts.entrySet()) {
-            if (BigAmounts.nonNegative(entry.getValue()).signum() > 0)
-                left.put(entry.getKey(), entry.getValue());
+            var n = entry.getValue();
+            if (n != null && n.signum() > 0 && n.bitLength() > BigAmounts.MAX_BITS) return Optional.empty();
+            if (BigAmounts.nonNegative(n).signum() > 0) {
+                if (!canRepresent(entry.getKey())) return Optional.empty();
+                left.put(entry.getKey(), n);
+            }
         }
         var stock = new LinkedHashMap<K, BigInteger>(supplied);
         var pendingBlocks = new ArrayList<PendingBlock<K>>();
-        // CraftPattern is immutable. Keep physical arcs local to this certificate attempt;
-        // inventory, remaining counts and execution order must never enter this cache.
-        var recipeArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>(
-                Math.min(left.size(), MAX_CERTIFICATE_WORK));
         left = dependencyOrder(left, recipeArcs, supplied);
         int work = 0;
         while (!left.isEmpty()) {
@@ -280,7 +359,7 @@ public record BigExecutionProgram<K>(
                 var n = supported(arcs, stock, e.getValue());
                 if (n.signum() == 0) continue;
                 steps.add(new Step<>(e.getKey(), n));
-                applyInPlace(stock, arcs.delta(), n);
+                applyToPlanningStock(stock, arcs.delta(), n);
                 var remaining = e.getValue().subtract(n);
                 if (remaining.signum() == 0) pending.remove();
                 else e.setValue(remaining);
@@ -305,7 +384,7 @@ public record BigExecutionProgram<K>(
                 var summary = compose(steps, recipeArcs);
                 repeats = supported(summary, stock, repeats);
                 if (repeats.signum() > 0) {
-                    applyInPlace(stock, summary.delta(), repeats);
+                    applyToPlanningStock(stock, summary.delta(), repeats);
                     for (int i = 0, len = steps.size(); i < len; i++) {
                         var step = steps.get(i);
                         var n = left.get(step.recipe()).subtract(step.copies().multiply(repeats));
@@ -322,26 +401,12 @@ public record BigExecutionProgram<K>(
                         MAX_CERTIFICATE_WORK - work);
             }
         }
-        // Rebuild every block from its recipes at the public verification boundary. The cached
-        // arcs and internally assembled summaries above are not trusted by this final proof;
-        // deduplicate physical recipe summaries strictly within this independent verification pass.
-        var pre = new LinkedHashMap<K, BigInteger>();
-        var delta = new LinkedHashMap<K, BigInteger>();
-        var verified = new ArrayList<Block<K>>(pendingBlocks.size());
-        var finalVerifyArcs = new IdentityHashMap<CraftPattern<K>, Summary<K>>();
-        for (int i = 0, len = pendingBlocks.size(); i < len; i++) {
-            var pb = pendingBlocks.get(i);
-            var checked = block(pb.steps(), pb.repetitions(), finalVerifyArcs);
-            verified.add(checked);
-            append(pre, delta, new Summary<>(checked.required(), checked.delta()));
-        }
-        pre.values().removeIf(n -> n.signum() == 0);
-        delta.values().removeIf(n -> n.signum() == 0);
-        var program = new BigExecutionProgram<>(verified, pre, delta);
+        // Rebuild from original steps with an independent physical arc cache.
+        var program = ofRaw(pendingBlocks);
         for (var e : program.required().entrySet())
             if (e.getValue().compareTo(supplied.getOrDefault(e.getKey(), ZERO)) > 0)
                 throw new IllegalStateException("Invalid executable prefix proof");
-        return Optional.of(program);
+        return program.fitsExecutionBounds() ? Optional.of(program) : Optional.empty();
     }
 
     /** A seed can return to its starting state only after several differently ordered sweeps. */
@@ -380,7 +445,7 @@ public record BigExecutionProgram<K>(
             var summary = compose(steps, recipeArcs);
             repetitions = supported(summary, stock, repetitions);
             if (repetitions.signum() == 0) continue;
-            applyInPlace(stock, summary.delta(), repetitions);
+            applyToPlanningStock(stock, summary.delta(), repetitions);
             for (var entry : copies.entrySet()) {
                 var remaining = left.get(entry.getKey()).subtract(entry.getValue().multiply(repetitions));
                 if (remaining.signum() == 0) left.remove(entry.getKey());

@@ -1,0 +1,82 @@
+package com.moakiee.thunderbolt.core.crafting.planner;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * A conservative cap on one target's output, derived only from leaf materials
+ * that every route must consume. It rules out whole orders and CRAFT_LESS quantity bits.
+ * It never authorizes a plan or proves the best feasible quantity by itself.
+ */
+final class V3FrontierLimit {
+    private V3FrontierLimit() {}
+
+    static <K> long upper(CraftGraph<K> graph, K target, long requested, CraftPlannerV3.Budget budget) {
+        if (graph.maySupplyAsSide(target) || graph.stock(target) >= Sat.SAT) return requested;
+        var required = common(graph, target, false, budget);
+        if (required == null || !budget.spend(2 * required.size())) return requested;
+        var leaves = new LinkedHashMap<K, Long>();
+        int visits = 0;
+        for (var slot : required.entrySet()) {
+            if ((++visits & 255) == 0) PlanningCancellation.check();
+            K key = slot.getKey();
+            if (graph.patternsFor(key).isEmpty()) {
+                leaves.merge(key, slot.getValue(), Sat::add);
+            } else if (!budget.refused && graph.stock(key) == 0 && !key.equals(target)) {
+                // Stocked intermediates may satisfy demand without drawing the
+                // material used by their recipes, so only recurse through unstocked keys.
+                var inputs = common(graph, key, true, budget);
+                if (inputs == null || inputs.isEmpty() || !budget.spend(2 * inputs.size())) continue;
+                for (var raw : inputs.entrySet())
+                    leaves.merge(raw.getKey(), Sat.mul(slot.getValue(), raw.getValue()), Sat::add);
+            }
+        }
+        long upper = requested;
+        for (var slot : leaves.entrySet()) {
+            if ((++visits & 255) == 0) PlanningCancellation.check();
+            long stock = graph.stock(slot.getKey());
+            if (stock < Sat.SAT) upper = Math.min(upper, Sat.add(graph.stock(target), stock / slot.getValue()));
+        }
+        return upper;
+    }
+
+    /**
+     * Finds the weakest positive requirement from the same keys shared by all
+     * primary routes. Requiring a key that any route can obtain as a byproduct
+     * would make the resulting stock cap unsound.
+     */
+    private static <K> Map<K, Long> common(CraftGraph<K> graph, K key, boolean leavesOnly,
+            CraftPlannerV3.Budget budget) {
+        Map<K, Long> required = null;
+        var routes = graph.patternsFor(key);
+        if (routes.size() > V3LargePrices.MAX_CHOICES) return null;
+        for (var route : routes) {
+            PlanningCancellation.check();
+            long yield = route.outputAmount();
+            if (route.hasStatefulInputs() || !route.executionSlots().isEmpty()
+                    || !CraftPlannerV3.bounded(route.exactOutputAmount(), yield) || route.inputs().size() >= budget.remaining()
+                    || !budget.spend(1 + route.inputs().size())) return null;
+            var inputs = new LinkedHashMap<K, Long>();
+            int visits = 0;
+            for (var slot : route.inputs()) {
+                if ((++visits & 255) == 0) PlanningCancellation.check();
+                K input = slot.key();
+                if (required != null && !required.containsKey(input)) continue;
+                if (slot.amount() < yield || !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())
+                        || graph.maySupplyAsSide(input)
+                        || leavesOnly && !graph.patternsFor(input).isEmpty()) continue;
+                // Flooring each slot independently weakens the minimum and stays safe
+                // across partial output batches and duplicate ingredient slots.
+                inputs.merge(input, slot.amount() / yield, Sat::add);
+            }
+            if (inputs.isEmpty()) return null;
+            if (required != null) {
+                if (!budget.spend(inputs.size())) return null;
+                var previous = required;
+                inputs.replaceAll((k, units) -> Math.min(units, previous.get(k)));
+            }
+            required = inputs;
+        }
+        return required;
+    }
+}

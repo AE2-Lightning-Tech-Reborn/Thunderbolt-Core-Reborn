@@ -417,6 +417,8 @@ final class LowWidthPartition<K> {
                 List<CraftPattern<K>> outputPatterns = replayPatterns != null
                         ? replayPatterns[itemId]
                         : preparedGraph.patternsByOutput.getOrDefault(output, List.of());
+                // One variable and one last-batch allowance per firing identity.
+                outputPatterns = FixedPatternAllocation.distinctRoutes(outputPatterns);
                 int pLen = outputPatterns.size();
                 if (pLen == 0) continue;
                 if (routeCounts == null) componentPatterns.addAll(outputPatterns);

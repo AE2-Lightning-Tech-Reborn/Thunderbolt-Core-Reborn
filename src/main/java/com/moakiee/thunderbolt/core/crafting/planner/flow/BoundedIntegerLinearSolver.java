@@ -390,14 +390,14 @@ public final class BoundedIntegerLinearSolver {
         for (int row = 0; row < rowCount; row++) {
             ExactConstraint constraint = constraints.get(row);
             boolean needsArtificial = constraint.minimum.signum() > 0;
-            BigInteger sign = needsArtificial ? BigInteger.ONE : BigInteger.ONE.negate();
             for (int column = 0; column < variableCount; column++) {
-                tableau[row][column] = Rational.of(
-                        constraint.coefficients[column].multiply(sign));
+                BigInteger value = constraint.coefficients[column];
+                if (value.signum() != 0)
+                    tableau[row][column] = Rational.of(needsArtificial ? value : value.negate());
             }
             tableau[row][auxiliaryOffset + row] = needsArtificial
                     ? Rational.NEGATIVE_ONE : Rational.ONE;
-            tableau[row][totalVariables] = Rational.of(constraint.minimum.multiply(sign));
+            tableau[row][totalVariables] = Rational.of(constraint.minimum.abs());
             if (needsArtificial) {
                 tableau[row][nextArtificial] = Rational.ONE;
                 basis[row] = nextArtificial;
@@ -826,8 +826,6 @@ public final class BoundedIntegerLinearSolver {
     }
 
     private static final class Rational implements Comparable<Rational> {
-        private static final long PAIR_SAFE = 2_000_000_000L;
-        private static final long MUL_SAFE = 3_000_000_000L;
         private static final Rational ZERO = new Rational(0L, 1L);
         private static final Rational ONE = new Rational(1L, 1L);
         private static final Rational NEGATIVE_ONE = new Rational(-1L, 1L);
@@ -866,7 +864,7 @@ public final class BoundedIntegerLinearSolver {
                     denominator = denominator.divide(g);
                 }
             }
-            if (numerator.bitLength() <= 62 && denominator.bitLength() <= 62) {
+            if (numerator.bitLength() <= 63 && denominator.bitLength() <= 63) {
                 this.num = numerator.longValue();
                 this.den = denominator.longValue();
                 this.bigNum = null;
@@ -917,14 +915,9 @@ public final class BoundedIntegerLinearSolver {
             return a;
         }
 
-        private static boolean pairSafe(long a, long b, long c, long d) {
-            return a >= -PAIR_SAFE && a <= PAIR_SAFE && b <= PAIR_SAFE
-                    && c >= -PAIR_SAFE && c <= PAIR_SAFE && d <= PAIR_SAFE;
-        }
-
-        private static boolean mulSafe(long a, long b, long c, long d) {
-            return a >= -MUL_SAFE && a <= MUL_SAFE && b <= MUL_SAFE
-                    && c >= -MUL_SAFE && c <= MUL_SAFE && d <= MUL_SAFE;
+        /** The high half of a signed product must be the sign extension of the low half. */
+        private static boolean productFits(long a, long b) {
+            return Math.multiplyHigh(a, b) == ((a * b) >> 63);
         }
 
         private BigInteger numeratorBig() {
@@ -938,7 +931,7 @@ public final class BoundedIntegerLinearSolver {
         static Rational of(BigInteger value) {
             int sig = value.signum();
             if (sig == 0) return ZERO;
-            if (value.bitLength() <= 62) {
+            if (value.bitLength() <= 63) {
                 long v = value.longValue();
                 if (v == 1L) return ONE;
                 if (v == -1L) return NEGATIVE_ONE;
@@ -956,8 +949,11 @@ public final class BoundedIntegerLinearSolver {
                     if (((num ^ sum) & (other.num ^ sum)) >= 0L) {
                         return fromLongs(sum, den);
                     }
-                } else if (pairSafe(num, den, other.num, other.den)) {
-                    return fromLongs(num * other.den + other.num * den, den * other.den);
+                } else if (productFits(num, other.den) && productFits(other.num, den) && productFits(den, other.den)) {
+                    long left = num * other.den;
+                    long right = other.num * den;
+                    long result = left + right;
+                    if (((left ^ result) & (right ^ result)) >= 0L) return fromLongs(result, den * other.den);
                 }
             }
             BigInteger bd = denominatorBig(), od = other.denominatorBig();
@@ -979,8 +975,11 @@ public final class BoundedIntegerLinearSolver {
                     if (((num ^ other.num) & (num ^ diff)) >= 0L) {
                         return fromLongs(diff, den);
                     }
-                } else if (pairSafe(num, den, other.num, other.den)) {
-                    return fromLongs(num * other.den - other.num * den, den * other.den);
+                } else if (productFits(num, other.den) && productFits(other.num, den) && productFits(den, other.den)) {
+                    long left = num * other.den;
+                    long right = other.num * den;
+                    long result = left - right;
+                    if (((left ^ right) & (left ^ result)) >= 0L) return fromLongs(result, den * other.den);
                 }
             }
             if (equals(other)) return ZERO;
@@ -1000,7 +999,7 @@ public final class BoundedIntegerLinearSolver {
             if (bigNum == null && other.bigNum == null) {
                 if (other == NEGATIVE_ONE && num != Long.MIN_VALUE) return fromLongs(-num, den);
                 if (this == NEGATIVE_ONE && other.num != Long.MIN_VALUE) return fromLongs(-other.num, other.den);
-                if (mulSafe(num, den, other.num, other.den)) {
+                if (productFits(num, other.num) && productFits(den, other.den)) {
                     return fromLongs(num * other.num, den * other.den);
                 }
             }
@@ -1017,7 +1016,7 @@ public final class BoundedIntegerLinearSolver {
             if (bigNum == null && other.bigNum == null) {
                 if (num == other.num && den == other.den) return ONE;
                 if (other == NEGATIVE_ONE && num != Long.MIN_VALUE) return fromLongs(-num, den);
-                if (mulSafe(num, den, other.num, other.den)) {
+                if (productFits(num, other.den) && productFits(den, other.num)) {
                     return fromLongs(num * other.den, den * other.num);
                 }
             }
@@ -1061,7 +1060,7 @@ public final class BoundedIntegerLinearSolver {
             if (this == other) return 0;
             if (bigNum == null && other.bigNum == null) {
                 if (den == other.den) return Long.compare(num, other.num);
-                if (mulSafe(num, den, other.num, other.den)) {
+                if (productFits(num, other.den) && productFits(den, other.num)) {
                     return Long.compare(num * other.den, other.num * den);
                 }
             }

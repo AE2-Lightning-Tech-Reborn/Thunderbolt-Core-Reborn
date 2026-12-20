@@ -4,6 +4,7 @@ import com.moakiee.thunderbolt.core.crafting.planner.feedback.UnorderedByproduct
 
 import java.math.BigInteger;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -12,17 +13,26 @@ import java.util.Set;
 
 /** Exact count-vector certificate for ordinary material DAGs, including every side output. */
 final class MaterialDagReplay {
+    private enum Mode { DAG, LEAF_MISSING, CONSUMABLES, ALL_ORDERS }
+
     private MaterialDagReplay() {}
 
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             K target, long amount) {
-        return tryPlan(graph, counts, target, amount, false, false);
+        return tryPlan(graph, counts, target, amount, Mode.DAG);
+    }
+
+    /** A consumed container posts its normalized remainder as a side output.
+     * Keep every input edge so even a one-step refill cycle fails the DAG test. */
+    static <K> CraftPlan<K> tryConsumablePlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
+            K target, long amount) {
+        return tryPlan(graph, counts, target, amount, Mode.CONSUMABLES);
     }
 
     /** A complete DAG can diagnose shortages only at original leaves with no selected producer. */
     static <K> CraftPlan<K> tryLeafMissingPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             K target, long amount) {
-        return tryPlan(graph, counts, target, amount, false, true);
+        return tryPlan(graph, counts, target, amount, Mode.LEAF_MISSING);
     }
 
     /** Small cyclic vectors require proof of every enabled order, not one successful schedule. */
@@ -34,11 +44,13 @@ final class MaterialDagReplay {
             if (n < 0 || n > 64-total) return null;
             total += n;
         }
-        return tryPlan(graph, counts, target, amount, true, false);
+        return tryPlan(graph, counts, target, amount, Mode.ALL_ORDERS);
     }
 
     private static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
-            K target, long amount, boolean proveEveryOrder, boolean allowLeafMissing) {
+            K target, long amount, Mode mode) {
+        boolean proveEveryOrder = mode == Mode.ALL_ORDERS;
+        boolean allowRemainders = proveEveryOrder || mode == Mode.CONSUMABLES;
         var demand = new HashMap<K, BigInteger>();
         var produced = new HashMap<K, BigInteger>();
         var minimumPrimaryDemand = new HashMap<K, BigInteger>();
@@ -65,7 +77,7 @@ final class MaterialDagReplay {
             for (var input : pattern.inputs()) {
                 if ((++slotIndex & 255) == 0) PlanningCancellation.check();
                 if (input.returned() || input.reusableStockSource() != null
-                        || (!proveEveryOrder && input.remainder() != null))
+                        || (!allowRemainders && input.remainder() != null))
                     return null;
                 add(demand, input.key(), input.exactAmount().multiply(times));
                 edge(edges, indegree, new ItemNode<>(input.key()), node);
@@ -98,7 +110,8 @@ final class MaterialDagReplay {
                 if (indegree.merge(next, -1, Integer::sum) == 0) ready.addLast(next);
             }
         }
-        if (!proveEveryOrder && visited != indegree.size()) return null;
+        if (visited != indegree.size() && (!proveEveryOrder || !primaryConnected(active.keySet(), target)))
+            return null;
         var used = new HashMap<K, Long>();
         var missing = new HashMap<K, Long>();
         var gross = new HashMap<K, Long>();
@@ -109,7 +122,7 @@ final class MaterialDagReplay {
             BigInteger stock = BigInteger.valueOf(graph.ordinaryStock(key));
             if (needed.compareTo(stock) > 0) {
                 BigInteger deficit = needed.subtract(stock);
-                if (!allowLeafMissing || key.equals(target) || !graph.patternsFor(key).isEmpty()
+                if (mode != Mode.LEAF_MISSING || key.equals(target) || !graph.patternsFor(key).isEmpty()
                         || produced.containsKey(key) || deficit.compareTo(BigInteger.valueOf(Sat.SAT)) > 0)
                     return null;
                 missing.put(key, deficit.longValueExact());
@@ -128,6 +141,30 @@ final class MaterialDagReplay {
                 Map.copyOf(gross), demand.size(), false);
         return !proveEveryOrder || UnorderedByproductSafety.allOrdersFinishSmall(plan, target, amount)
                 ? plan : null;
+    }
+
+    // On a DAG, positive primary demand already traces back to the target. A cycle can
+    // justify its own primary batches while feeding only a side output to the order.
+    // Follow only selected producers, never unused alternatives or side-output edges.
+    private static <K> boolean primaryConnected(Set<CraftPattern<K>> active, K target) {
+        var pending = new ArrayList<>(active); // at most 16 patterns
+        var needed = new HashSet<K>();
+        needed.add(target);
+        int slots = 0;
+        while (!pending.isEmpty()) {
+            int before = pending.size();
+            for (int i = before - 1; i >= 0; i--) {
+                var pattern = pending.get(i);
+                if (!needed.contains(pattern.output())) continue;
+                pending.remove(i);
+                for (var input : pattern.inputs()) {
+                    if ((++slots & 255) == 0) PlanningCancellation.check();
+                    needed.add(input.key());
+                }
+            }
+            if (pending.size() == before) return false;
+        }
+        return true;
     }
 
     private static <K> void add(Map<K, BigInteger> map, K key, BigInteger amount) {

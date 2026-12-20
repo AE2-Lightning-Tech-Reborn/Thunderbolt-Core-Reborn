@@ -25,6 +25,7 @@ import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -96,7 +97,7 @@ public final class CraftPlannerV2<K> {
      * but even linear normalization becomes disruptive on a deliberately enormous reachable graph.
      * Exceeding this bound reports the requested key as missing (Policy A), never feasible.
      */
-    private static final int MAX_REACHABLE_PLANNING_WORK = Math.min(
+    static final int MAX_REACHABLE_PLANNING_WORK = Math.min(
             Integer.MAX_VALUE - 1,
             Math.max(4_096,
                     Integer.getInteger("thunderbolt.maxReachablePlanningWork", 65_536)));
@@ -191,6 +192,8 @@ public final class CraftPlannerV2<K> {
         long conservativeSearchNanos;
         private long missingRefinementNanos;
         private int reachableWorkEstimate;
+        boolean hasStatefulInputs;
+        boolean hasInputFreeProducer;
         private Map<K, Integer> inputDistances;
         private PrimaryInputIndex<K> primaryInputIndex;
         private PrimaryInputIndex.DeterministicOrdinaryDag<K> deterministicOrdinaryDag;
@@ -215,9 +218,35 @@ public final class CraftPlannerV2<K> {
             this.deterministicOrdinaryDag = source.deterministicOrdinaryDag;
             this.scannedPatternCount = source.scannedPatternCount;
             this.scannedInputCount = source.scannedInputCount;
+            this.hasStatefulInputs = source.hasStatefulInputs;
+            this.hasInputFreeProducer = source.hasInputFreeProducer;
             this.cycleAnalysis = source.cycleAnalysis;
             this.structuralIndex = source.structuralIndex;
         }
+
+        PreparedGraph<K> defaultPreparation() {
+            return preparedByOrientation.get(new Orientation<K>(List.of(), false));
+        }
+
+        boolean canRebindSupply() {
+            var prepared = defaultPreparation();
+            return prepared != null && prepared.canRebindStock();
+        }
+
+        /** Only a stock overlay of the original graph may reuse its default orientation. */
+        void prepareSupplyProbe(PlanningSession<K> source, CraftGraph<K> overlay, Map<K, Long> supplied) {
+            shareTopologyFrom(source, overlay, source.target);
+            refinementProbe = new RefinementProbeState<>(source.replenishment, null, supplied);
+            var key = new Orientation<K>(List.of(), false);
+            var prepared = source.defaultPreparation();
+            if (prepared != null && prepared.canRebindStock())
+                preparedByOrientation.put(key, prepared.rebindStock(overlay, supplied));
+        }
+
+        int scannedItems() { return inputDistances == null ? 0 : inputDistances.size(); }
+        int scannedPatterns() { return scannedPatternCount; }
+        int scannedInputs() { return scannedInputCount; }
+        PrimaryInputIndex.DeterministicOrdinaryDag<K> ordinaryDag() { return deterministicOrdinaryDag; }
 
         public PlanningSession() {
         }
@@ -239,6 +268,8 @@ public final class CraftPlannerV2<K> {
                     deterministicOrdinaryDag = scan.deterministicOrdinaryDag();
                     scannedPatternCount = scan.patternCount();
                     scannedInputCount = scan.inputCount();
+                    hasStatefulInputs = scan.hasStatefulInputs();
+                    hasInputFreeProducer = scan.hasInputFreeProducer();
                     consumptionIndex.shareEntryIndex(primaryInputIndex);
                     consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
                             scan.patternCount(), scan.inputCount(), scan.byproductCount());
@@ -253,7 +284,7 @@ public final class CraftPlannerV2<K> {
             return reachableWorkEstimate;
         }
 
-        private FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex() {
+        FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex() {
             FeasibleConsumptionOptimizer.IndexCache<K> index = primaryIndex;
             if (index == null) {
                 index = new FeasibleConsumptionOptimizer.IndexCache<>(true);
@@ -289,7 +320,7 @@ public final class CraftPlannerV2<K> {
                     && index.distancesMapIfCreated() == inputDistances ? index : null;
         }
 
-        private PrimaryInputIndex<K> ensurePrimaryInputIndex() {
+        PrimaryInputIndex<K> ensurePrimaryInputIndex() {
             if (primaryInputIndex == null) {
                 primaryInputIndex = PrimaryInputIndex.build(
                         graph, target, inputDistances == null ? 0 : inputDistances.size());
@@ -320,7 +351,7 @@ public final class CraftPlannerV2<K> {
             return inputDistances;
         }
 
-        private void bind(
+        void bind(
                 CraftGraph<K> candidateGraph,
                 K candidateTarget,
                 int searchLimit,
@@ -423,6 +454,7 @@ public final class CraftPlannerV2<K> {
     /** Idle demand buffers; nested aggregate boundaries borrow separate buffers. */
     private AggregateDemands aggregateDemands;
     private final Set<K> cutOutputs = new LinkedHashSet<>();
+    private boolean preserveCutOrder;
     private final Map<CraftPattern<K>, Set<K>> suppressedPositiveFeedbackOutputs =
             new IdentityHashMap<>(0);
     /** A fact of the original graph/target, independent of stock, quantity and cut orientation. */
@@ -431,6 +463,9 @@ public final class CraftPlannerV2<K> {
     private final Map<CraftPattern<K>, Map<K, Long>> linearContainerBootstrapReserves =
             new IdentityHashMap<>(0);
     private Map<K, Long> reservedSelfSeeds;
+    // Network seeds hidden by the host never enter stockLeft or the byproduct pool.
+    private Map<K, Long> startupHeld;
+    private Map<K, Long> startupPeak;
     /**
      * A narrowly proven two-node startup path for a contracted loop:
      * {@code A -> returned seed B -> net A}. The normal {@code A -> B} converter is also the
@@ -710,10 +745,14 @@ public final class CraftPlannerV2<K> {
                 graph, target, remainderAmount, residualStock, MAX_REACHABLE_PLANNING_WORK);
     }
 
+    static int bigTemplateSearchBudget() {
+        return Math.min(20_000_000, Math.max(MIN_SEARCH_WORK_BUDGET,
+                Integer.getInteger("thunderbolt.maxBigTemplateSearchWork", 20_000_000)));
+    }
+
     static <K> Optional<CraftPlan<K>> planBoundedExactTemplate(
             CraftGraph<K> graph, K target, long templateAmount, Map<K, Long> limits) {
-        int budget = Math.min(20_000_000, Math.max(MIN_SEARCH_WORK_BUDGET,
-                Integer.getInteger("thunderbolt.maxBigTemplateSearchWork", 20_000_000)));
+        int budget = bigTemplateSearchBudget();
         var templateGraph = graph.withStockLimits(limits);
         var session = new PlanningSession<K>();
         session.optimizeFeasible = false;
@@ -766,6 +805,109 @@ public final class CraftPlannerV2<K> {
                 searchWorkBudget, reachableWork, session);
         if (result.plan().feasible()) session.releaseUnusedEntryIndex();
         return PlanSelection.finish(result, session.primaryFallback);
+    }
+
+    enum AllocationOrder { DEFAULT, STOCK_FIRST, PRODUCIBLE }
+
+    /** Shared fixed-order allocator. This factory neither picks retries nor invokes a planner entry point. */
+    private static <K> CraftPlannerV2<K> allocator(PlanningSession<K> session, Orientation<K> key, int visitCap,
+            SearchBudget budget, DiagnosticsCollector diagnostics) {
+        var prepared = session.preparedByOrientation.get(key);
+        var planner = prepared == null
+                ? new CraftPlannerV2<>(session.graph, visitCap, budget, session.lowWidthWorkBudget, diagnostics)
+                : new CraftPlannerV2<>(prepared, visitCap, budget, session.lowWidthWorkBudget, diagnostics);
+        planner.objectiveDistances = session.inputDistances();
+        if (key.producibilityMode() != 0) {
+            planner.producibilityRanked = true;
+            planner.producibilityStockSeeded = key.producibilityMode() == 1;
+            planner.producibilityStructuralIndex = session.structuralIndex();
+            return planner;
+        }
+        planner.planningSession = session;
+        planner.replenishment = session.replenishment;
+        planner.replenishmentCompiled = session.replenishmentCompiled;
+        planner.cutPolicies = session.cutPolicies;
+        return planner;
+    }
+
+    /** One orientation only. Never refine a preview by recursively planning a supplemented order. */
+    static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
+            AllocationOrder order) {
+        return allocateFixed(session, amount, limit, order, false, null, null);
+    }
+
+    @FunctionalInterface
+    interface FailedAllocation<K> {
+        void accept(CraftPlan<K> attempted, CraftPlan<K> baseline, ConservativeReplenishment<K> policy);
+    }
+
+    // Keep the rejected recipes available to the caller without storing an amount-specific
+    // plan on the session or changing the replenishment preview.
+    static <K> PlanningResult<K> allocateFixed(PlanningSession<K> session, long amount, int limit,
+            AllocationOrder order, boolean certifiedShortage, FailedAllocation<K> onFailure,
+            UnaryOperator<CraftPlan<K>> verifyLinear) {
+        if (session.refineMissing) throw new IllegalStateException("fixed allocator cannot replan previews");
+        long started = System.nanoTime();
+        var diagnostics = new DiagnosticsCollector(session.reachableWorkEstimate, session.searchWorkBudget.initial, session);
+        var budget = new SearchBudget(limit, session.searchWorkBudget, diagnostics);
+        var key = new Orientation<K>(List.of(), false, switch (order) {
+            case DEFAULT -> 0;
+            case STOCK_FIRST -> 1;
+            case PRODUCIBLE -> 2;
+        });
+        var planner = allocator(session, key, DEFAULT_VISIT_CAP, budget, diagnostics);
+        planner.certifiedGlobalInfeasible = certifiedShortage;
+        planner.preserveCutOrder = order == AllocationOrder.DEFAULT;
+        var raw = planner.run(session.target, amount, List.of(), session.admittedDagIndex(), verifyLinear);
+        var plan = UnorderedByproductSafety.protect(session.graph, raw, session.target, amount);
+        session.preparedByOrientation.put(key, planner.preparedGraph);
+        if (!plan.feasible() && order == AllocationOrder.DEFAULT && session.isFeasibilityProbeOnly()) {
+            // The caller only needs a witness. Do not compile a new missing-items preview.
+            var probe = session.refinementProbe;
+            if (probe.sharedReplenishment != null) {
+                var ready = probe.sharedReplenishment.plan(session.target, amount, probe.materialDagAdditionalStock);
+                if (ready != null && ready.feasible()) plan = ready;
+            }
+        } else if (!plan.feasible() && order == AllocationOrder.DEFAULT) {
+            var attempted = plan;
+            plan = planner.guaranteeReplenishment(plan, session.target, amount);
+            if (onFailure != null && !plan.feasible())
+                onFailure.accept(attempted, planner.replenishmentBaseline, planner.replenishment);
+            session.replenishment = planner.replenishment;
+            session.replenishmentCompiled = planner.replenishmentCompiled;
+            session.cutPolicies = planner.cutPolicies;
+        }
+        return new PlanningResult<>(plan, diagnostics.finish(started, budget));
+    }
+
+    /**
+     * Try just the first DFS orientation suggested by a failed allocation. The
+     * compiled default and its replenishment policy must survive a failed retry.
+     * Charge analysis and recompilation separately, then use the same work pool
+     * for the fixed allocation. No recursive retries or shortage refinement.
+     */
+    static <K> CraftPlan<K> allocateFirstCut(PlanningSession<K> session, long amount, CraftPlan<K> failed, int limit) {
+        if (session.refineMissing) throw new IllegalStateException("cut retry cannot replan previews");
+        var prepared = session.defaultPreparation();
+        var shared = session.searchWorkBudget;
+        int work = session.reachableWorkEstimate;
+        if (prepared == null || prepared.graph != session.graph || prepared.cutOutputs.isEmpty()
+                || failed == null || failed.missing().isEmpty() || limit <= 0
+                || shared.remaining <= 2L * work || !shared.tryConsume(work)) return null;
+        var frontier = new CycleOrientationFrontier<>(session.graph, session.target, session.inputDistances(),
+                session.cycleAnalysis(), false);
+        frontier.expand(List.of(), failed, prepared, prepared.cutOutputs);
+        if (frontier.size() == 0 || !shared.tryConsume(work)) return null;
+
+        var diagnostics = new DiagnosticsCollector(work, shared.initial, session);
+        var budget = new SearchBudget(Math.min(limit, shared.remaining), shared, diagnostics);
+        var allocator = new CraftPlannerV2<>(session.graph, DEFAULT_VISIT_CAP, budget,
+                session.lowWidthWorkBudget, diagnostics);
+        allocator.objectiveDistances = session.inputDistances();
+        allocator.uncutPositiveFeedbackOutputs = prepared.uncutPositiveFeedbackOutputs;
+        var raw = allocator.run(session.target, amount, frontier.removeFirst(), session.admittedDagIndex());
+        if (!raw.feasible()) return null;
+        return UnorderedByproductSafety.protect(session.graph, raw, session.target, amount);
     }
 
     static <K> PlanningResult<K> planCore(
@@ -831,6 +973,7 @@ public final class CraftPlannerV2<K> {
         // Large byproduct closures pay for feedback analysis even when an ordinary DAG suffices.
         // Pure ordinary graphs retain their established first-pass route and batch choices.
         if (!directGlobalInfeasible && session.optimizeFeasible && graph.hasByproducts()
+                && graph.seedOnlyKeys().isEmpty()
                 && reachableWork > FeasibleConsumptionOptimizer.PRIMARY_MIN_GRAPH_WORK && amount < Sat.SAT) {
             long allowance = Math.min(FeasibleConsumptionOptimizer.PRIMARY_MAX_NANOS - session.primaryPolicyNanos,
                     PlanningCancellation.remainingNanos(Long.MAX_VALUE) / 8);
@@ -893,27 +1036,9 @@ public final class CraftPlannerV2<K> {
         PrimaryInputIndex<K> dagIndex = session.admittedDagIndex();
         Map<Orientation<K>, PreparedGraph<K>> preparedByOrientation = session.preparedByOrientation;
         List<K> firstOrientation = List.of();
-        PreparedGraph<K> firstPrepared =
-                preparedByOrientation.get(new Orientation<>(firstOrientation, false));
-        CraftPlannerV2<K> firstPlanner = firstPrepared == null
-                ? new CraftPlannerV2<>(
-                        graph,
-                        visitCap,
-                        budget,
-                        lowWidthWorkBudget,
-                        diagnostics)
-                : new CraftPlannerV2<>(
-                        firstPrepared,
-                        visitCap,
-                        budget,
-                        lowWidthWorkBudget,
-                        diagnostics);
-        firstPlanner.objectiveDistances = objectiveDistances;
-        firstPlanner.planningSession = session;
+        CraftPlannerV2<K> firstPlanner = allocator(session, new Orientation<>(firstOrientation, false),
+                visitCap, budget, diagnostics);
         firstPlanner.certifiedGlobalInfeasible = directGlobalInfeasible;
-        firstPlanner.replenishment = session.replenishment;
-        firstPlanner.replenishmentCompiled = session.replenishmentCompiled;
-        firstPlanner.cutPolicies = session.cutPolicies;
         CraftPlan<K> rawFirst = firstPlanner.run(target, amount, firstOrientation, dagIndex);
         CraftPlan<K> first = UnorderedByproductSafety.protect(graph, rawFirst, target, amount);
         preparedByOrientation.put(new Orientation<>(firstOrientation, false), firstPlanner.preparedGraph);
@@ -1294,6 +1419,9 @@ public final class CraftPlannerV2<K> {
                     },
                     supplied -> probeReplenishment(supplied, target, amount),
                     count -> diagnostics.missingRefinementImprovements++);
+        } catch (PlanningCancellation.OptionalWorkLimit exhausted) {
+            // Building the supply bound can hit the private deadline before the first probe.
+            return plan;
         } finally {
             long elapsed = Math.max(0L, System.nanoTime() - started);
             session.missingRefinementNanos += elapsed;
@@ -1398,7 +1526,7 @@ public final class CraftPlannerV2<K> {
                 Math.max(MIN_SEARCH_WORK_BUDGET, scaled));
     }
 
-    private static int fallbackWorkBudget(int reachableWork) {
+    static int fallbackWorkBudget(int reachableWork) {
         long scaled = (long) Math.max(1, reachableWork) * FALLBACK_WORK_PER_REACHABLE_UNIT;
         return (int) Math.min(MAX_FALLBACK_WORK_BUDGET, Math.max(64L, scaled));
     }
@@ -1554,6 +1682,11 @@ public final class CraftPlannerV2<K> {
     }
 
     private CraftPlan<K> run(K target, long amount, List<K> priorityRoots, PrimaryInputIndex<K> dagIndex) {
+        return run(target, amount, priorityRoots, dagIndex, null);
+    }
+
+    private CraftPlan<K> run(K target, long amount, List<K> priorityRoots, PrimaryInputIndex<K> dagIndex,
+            UnaryOperator<CraftPlan<K>> verifyLinear) {
         PlanningCancellation.check();
         diagnostics.recordPlanRun();
         if (amount <= 0) {
@@ -1572,7 +1705,7 @@ public final class CraftPlannerV2<K> {
         } else {
             order = preparedGraph.order;
             items = preparedGraph.items;
-            diagnostics.recordCompilationReuse();
+            diagnostics.recordCompilationReuse(preparedGraph);
         }
 
         // Build the same conservative producer-before-consumer schedule for every normalized DAG.
@@ -1592,6 +1725,12 @@ public final class CraftPlannerV2<K> {
         var pass = new LinearPass<>(preparedGraph, bootstrapReserveScratch, capacityOrderScratch);
         CraftPlan<K> linear = pass.plan(replayOrder, target, amount);
         diagnostics.addLinearPassNanos(System.nanoTime() - linearStarted);
+        // An unused alternative can put the closure into ordered-seed mode. Let the
+        // caller certify the selected vector alone before attempting a different allocation.
+        if (linear.feasible() && requiresSeedOrderedPlanning && verifyLinear != null) {
+            var verified = verifyLinear.apply(linear);
+            if (verified != null) return verified;
+        }
         if (linear.feasible() && !requiresSeedOrderedPlanning) {
             return enforceCycleBootstrap(linear, target, amount);
         }
@@ -1818,7 +1957,7 @@ public final class CraftPlannerV2<K> {
         if (!indexedRecursive) {
             for (K x : items) {
                 PlanningCancellation.check();
-                stockLeft.put(x, graph.stock(x));
+                stockLeft.put(x, graph.ordinaryStock(x));
             }
         }
         int recursiveMark = trail.size();
@@ -1968,6 +2107,10 @@ public final class CraftPlannerV2<K> {
     }
 
     private void initializeRecursiveExecution() {
+        if (!graph.seedOnlyKeys().isEmpty()) {
+            startupHeld = new HashMap<>();
+            startupPeak = new HashMap<>();
+        }
         reservedFeedbackSeedOutputs = new HashMap<>();
         reservedFeedbackSeedHostOutputs = new HashMap<>();
         provenDirectConsumableShortfalls = new HashMap<>();
@@ -2219,7 +2362,9 @@ public final class CraftPlannerV2<K> {
                 graph,
                 List.copyOf(order),
                 Set.copyOf(items),
-                Set.copyOf(cutOutputs),
+                // The first deficit-directed retry uses DFS discovery order to break ties.
+                preserveCutOrder && !cutOutputs.isEmpty()
+                        ? Collections.unmodifiableSet(new LinkedHashSet<>(cutOutputs)) : Set.copyOf(cutOutputs),
                 patternsByOutput,
                 orderItems,
                 orderItemToId,
@@ -3186,6 +3331,7 @@ public final class CraftPlannerV2<K> {
                     continue;
                 }
                 if (isSelfReturnedSeed(pattern, input)
+                        || graph.seedOnlyStock(input.key()) > 0
                         || input.reusableStockSource() != null
                         || reachableByproductKeys.contains(input.key())) {
                     return true;
@@ -3566,7 +3712,7 @@ public final class CraftPlannerV2<K> {
         long remaining = demand;
         long inputUnmet = 0L;
         List<CraftPattern<K>> fixedOrder = new ArrayList<>(
-                patternsByOutput.getOrDefault(output, List.of()));
+                FixedPatternAllocation.distinctRoutes(patternsByOutput.getOrDefault(output, List.of())));
         // A self-output gain macro must acquire its seed before an alternative producer's output can
         // be counted as finished target demand. Stable sorting changes only that startup boundary;
         // ordinary patterns retain graph/preference order.
@@ -4691,6 +4837,14 @@ public final class CraftPlannerV2<K> {
             PlanningCancellation.check();
             long amt = in.unitsFor(times); // closed form per flavour
             long unmet;
+            long startup = 0;
+            if (startupHeld != null && in.returned() && in.uses() == CraftInput.INFINITE_USES
+                    && in.reusableStockSource() == null && in.remainder() == null) {
+                startup = borrowStartup(in.key(), amt);
+                if (startup > 0 && !isSelfReturnedSeed(r, in))
+                    bumpGrossDemand(indexedRecursive ? recItemId(in.key()) : -1, in.key(), startup);
+                amt -= startup;
+            }
             ReusableSeedAcquisition reusableAcquisition = null;
             if (in.reusableStockSource() != null) {
                 reusableAcquisition = obtainReusableSeed(r, in, amt, search);
@@ -4721,9 +4875,9 @@ public final class CraftPlannerV2<K> {
             if (search && (inputUnmet > 0 || missingTotal > entryMissing)) {
                 return inputUnmet; // a shortfall appeared; bail early, the caller will roll back
             }
-            if (in.returned() && in.uses() == CraftInput.INFINITE_USES && amt > unmet) {
+            if (in.returned() && in.uses() == CraftInput.INFINITE_USES && (amt > unmet || startup > 0)) {
                 if (seedReturns == null) seedReturns = new ArrayList<>();
-                seedReturns.add(new PendingSeedReturn<>(in, amt - unmet, reusableAcquisition));
+                seedReturns.add(new PendingSeedReturn<>(in, amt - unmet, startup, reusableAcquisition));
             }
         }
         if (seedReturns != null) {
@@ -4747,10 +4901,28 @@ public final class CraftPlannerV2<K> {
         return inputUnmet;
     }
 
-    private record PendingSeedReturn<K>(CraftInput<K> input, long amount, ReusableSeedAcquisition acquisition) {}
+    // Multiple catalysts may overlap during recursive acquisition. Withdraw only
+    // the peak simultaneous demand. Both maps participate in speculative rollback.
+    private long borrowStartup(K key, long amount) {
+        long held = get(startupHeld, key);
+        long draw = Math.min(amount, graph.seedOnlyStock(key) - held);
+        if (draw <= 0) return 0;
+        long next = held + draw;
+        put(startupHeld, key, next);
+        long peak = get(startupPeak, key);
+        if (next > peak) {
+            put(startupPeak, key, next);
+            bumpUsedStock(indexedRecursive ? recItemId(key) : -1, key, next - peak);
+        }
+        return draw;
+    }
+
+    private record PendingSeedReturn<K>(CraftInput<K> input, long amount, long startup,
+            ReusableSeedAcquisition acquisition) {}
 
     private void returnSeed(PendingSeedReturn<K> pending) {
         K key = pending.input().key();
+        if (pending.startup() != 0) put(startupHeld, key, get(startupHeld, key) - pending.startup());
         var source = pending.input().reusableStockSource();
         if (source == null) {
             bumpBpPool(indexedRecursive ? recItemId(key) : -1, key, pending.amount());
@@ -4802,7 +4974,10 @@ public final class CraftPlannerV2<K> {
             }
         }
 
-        long externalExact = 0L;
+        // A host fallback is returned to its logical reusable pool, so keep
+        // the borrowed units out of the general startup pool for this plan.
+        long externalExact = startupHeld == null ? 0 : borrowStartup(input.key(), remaining);
+        remaining -= externalExact;
         if (remaining > 0 && isSelfReturnedSeed(pattern, input)) {
             // A normal-network seed is reserved before ordinary demand can consume the same key.
             // Host stock still has priority; this path is only the fallback when the private host
@@ -4810,7 +4985,7 @@ public final class CraftPlannerV2<K> {
             int inId = indexedRecursive ? recItemId(input.key()) : -1;
             long reserved = drawReservedSelfSeed(inId, input.key(), remaining);
             remaining -= reserved;
-            externalExact = reserved;
+            externalExact += reserved;
         }
         if (remaining > 0 && isFeedbackSeed(pattern, input)) {
             // Cutting the converter's back-edge forbids recursive seed fabrication, not drawing
@@ -5082,7 +5257,7 @@ public final class CraftPlannerV2<K> {
     /** Holds a self-output catalyst aside before ordinary demand can consume it as finished output. */
     private void reserveSelfSeed(int id, K key) {
         if (!hasSelfReturnedSeeds) return;
-        long required = graph.seedOnlyStock(key);
+        long required = 0L;
         var patterns = patternsByOutput.getOrDefault(key, List.of());
         boolean isFixed = !fixedFallbackItems.isEmpty() && fixedFallbackItems.contains(key);
         for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
@@ -5096,6 +5271,7 @@ public final class CraftPlannerV2<K> {
                 }
             }
         }
+        required -= graph.seedOnlyStock(key);
         if (required <= 0L) return;
         long alreadyReserved = getReservedSelfSeed(id, key);
         long additional = Math.max(0L, required - alreadyReserved);
@@ -5330,7 +5506,7 @@ public final class CraftPlannerV2<K> {
             }
             long val = page[o];
             if (val < 0L) {
-                val = graph.stock(key);
+                val = graph.ordinaryStock(key);
                 page[o] = val;
             }
             return val;
@@ -5447,6 +5623,7 @@ public final class CraftPlannerV2<K> {
     private boolean tracksAvailability(Map<?, Long> map) {
         return map == bpPool
                 || map == stockLeft
+                || map == startupHeld
                 || map == reservedSelfSeeds
                 || map == reservedFeedbackSeedOutputs
                 || map == reservedFeedbackSeedHostOutputs
@@ -5724,13 +5901,19 @@ public final class CraftPlannerV2<K> {
 
         private void recordCompilation(PreparedGraph<?> prepared, long nanos) {
             compiledOrientations = increment(compiledOrientations);
+            graphCompileNanos = addNanos(graphCompileNanos, nanos);
+            recordShape(prepared);
+        }
+
+        // Reusing the orientation preserves its alternatives and cuts. A later quantity
+        // probe must see the same topology, while compile work is charged only once.
+        private void recordShape(PreparedGraph<?> prepared) {
             reachableItems = Math.max(reachableItems, prepared.items.size());
             reachablePatterns = Math.max(reachablePatterns, prepared.patternCount);
             inputEdges = Math.max(inputEdges, prepared.inputCount);
             contendedOutputs = Math.max(contendedOutputs, prepared.contendedOutputCount);
             cycleCuts = Math.max(cycleCuts, prepared.cutOutputs.size());
             seedOrdered |= prepared.seedOrdered;
-            graphCompileNanos = addNanos(graphCompileNanos, nanos);
         }
 
         private void recordPrimaryCompilation(FeasibleConsumptionOptimizer.PrimaryResult<?> primary) {
@@ -5758,8 +5941,9 @@ public final class CraftPlannerV2<K> {
             fallbackCutoff |= regional.fallbackCutoff();
         }
 
-        private void recordCompilationReuse() {
+        private void recordCompilationReuse(PreparedGraph<?> prepared) {
             reusedCompilations = increment(reusedCompilations);
+            recordShape(prepared);
         }
 
         private void recordDeterministicOrdinaryDag(
@@ -5978,11 +6162,13 @@ public final class CraftPlannerV2<K> {
     /** Monotonic counter shared by every quantity probe in one planning session. */
     static final class SharedCounterBudget {
         private static final int CANCEL_CHECK_STRIDE = 64;
+        final int initial;
         int remaining;
         private int nextCheck;
 
         SharedCounterBudget(int work) {
-            remaining = Math.max(1, work);
+            initial = Math.max(1, work);
+            remaining = initial;
             nextCheck = remaining;
         }
 

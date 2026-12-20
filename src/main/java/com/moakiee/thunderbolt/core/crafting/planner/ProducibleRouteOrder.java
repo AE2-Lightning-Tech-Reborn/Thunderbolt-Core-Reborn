@@ -103,7 +103,7 @@ final class ProducibleRouteOrder {
             BiPredicate<CraftPattern<K>, CraftInput<K>> dependency) {
         var keys = index.keys;
         int n = keys.size(), m = index.patternCount;
-        int[] output = index.output(), pending = new int[m], starts = new int[m + 1];
+        int[] pending = new int[m], starts = new int[m + 1];
         int[] heads = new int[n + 1], stamps = new int[n];
         int[] inputData = new int[index.inputCount];
         int inputSize = 0;
@@ -154,6 +154,46 @@ final class ProducibleRouteOrder {
             if ((pat & 4095) == 0) PlanningCancellation.check();
             for (int at = starts[pat], end = starts[pat + 1]; at < end; at++) consumers[fill[inputData[at]]++] = pat;
         }
+        return settle(graph, index, stockSeeded, distance, pending, heads, consumers);
+    }
+
+    /** All primary slots participate. Duplicate slots receive matching notifications when
+     * their material settles, so no per-pattern deduplication or route lookups are needed. */
+    static final class PrimaryDependencies<K> {
+        private final PrimaryInputIndex<K> index;
+        private final int[] heads, consumers;
+
+        PrimaryDependencies(PrimaryInputIndex<K> index) {
+            this.index = index;
+            int n = index.keys.size();
+            heads = new int[n + 1];
+            for (int s = 0; s < index.inputCount; s++) {
+                if ((s & 4095) == 0) PlanningCancellation.check();
+                heads[index.inputKeys[s] + 1]++;
+            }
+            for (int k = 0; k < n; k++) heads[k + 1] += heads[k];
+            consumers = new int[index.inputCount];
+            int[] fill = Arrays.copyOf(heads, n);
+            for (int p = 0; p < index.patternCount; p++) {
+                if ((p & 1023) == 0) PlanningCancellation.check();
+                for (int s = index.inputStarts[p]; s < index.inputStarts[p + 1]; s++)
+                    consumers[fill[index.inputKeys[s]]++] = p;
+            }
+        }
+
+        RankedIndexed rank(CraftGraph<K> graph, boolean stockSeeded) {
+            int[] pending = new int[index.patternCount];
+            for (int p = 0; p < pending.length; p++)
+                pending[p] = index.inputStarts[p + 1] - index.inputStarts[p];
+            return settle(graph, index, stockSeeded, index.distances, pending, heads, consumers);
+        }
+    }
+
+    private static <K> RankedIndexed settle(CraftGraph<K> graph, PrimaryInputIndex<K> index,
+            boolean stockSeeded, int[] distance, int[] pending, int[] heads, int[] consumers) {
+        var keys = index.keys;
+        int n = keys.size(), m = index.patternCount;
+        int[] output = index.output();
         var queue = new ReadyQueue(n, distance);
         for (int k = 0; k < n; k++) {
             K key = keys.get(k);
