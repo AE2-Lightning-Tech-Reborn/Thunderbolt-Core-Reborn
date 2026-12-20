@@ -65,7 +65,7 @@ before=build/awr-v3-before
 for sample in extra validation blind nast; do
   python3 -B "$src/replay_samples.py" "$before" "build/$sample-old" \
     --sample "$sample" --planner v3 --partial
-  python3 -B "$src/replay_samples.py" "$run" "build/$sample-new" \
+  python3 -B "$src/replay_samples.py" "$run" "build/partial/$sample" \
     --sample "$sample" --planner v3 --partial --compare "build/$sample-old"
 done
 ```
@@ -81,6 +81,27 @@ counts orders delivering more than the starting target stock. `delivered` in
 the JSONL includes that stock. Timing and allocation are excluded from this check.
 The ordinary replay above uses separate output directories and a wall-clock guard.
 The partial walk has only a shared work counter. Neither models a host rejecting a plan.
+
+## Check independent upper bounds on the 9,984 orders
+
+Use a V3 pass from the comparison above. The optional partial directory has one
+subfolder per sample. The check uses only the Python standard library and the
+same frozen graph and inventory files.
+
+```sh
+python3 -B "$src/verify_sample_bounds.py" build/v2-vs-v3/B1 --partial build/partial
+```
+
+The [integer weights](sample-bounds-20261219.json) are keyed by dataset and
+`stock/target` with one-based handles. Each weight vector is checked against the
+original reachable producers, counting every output. Dividing the initial
+weighted stock by the target weight bounds production. Round down to an
+attainable residue class using the GCD of all net target changes. This bounds
+the final inventory before delivery. It does not prove the limit is achievable.
+The checker fails if a feasible plan or partial delivery exceeds a bound, or a
+V3 infeasibility claim has no independent bound. It reports unresolved orders
+with a certificate separately from those still open. `partial_at_bound` includes
+both full deliveries and partial deliveries at a proven maximum.
 
 ## Verify ordinary shortages
 

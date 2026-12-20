@@ -15,7 +15,7 @@ BENCH = "com.moakiee.thunderbolt.core.crafting.planner.AwrBench"
 PARTIAL = BENCH.removesuffix("AwrBench") + "PartialSampleProbe"
 
 
-def prepare(run, dest, data, sample, dataset, planner):
+def sample_inputs(run, data, sample, dataset):
     original = json.loads((run / dataset / "config.json").read_text(encoding="utf-8"))
     if original["dataset"] != dataset:
         raise ValueError(f"mismatched dataset in {run / dataset}")
@@ -30,20 +30,26 @@ def prepare(run, dest, data, sample, dataset, planner):
     requests = {(s, h, n) for s in stocks for h in handles for n in amounts}
     if len(handles) != 64 or len(amounts) != 4 or len(stocks) != 3 or len(requests) != 768:
         raise ValueError(f"missing or duplicate requests for {dataset}")
+    sizes = ",".join(map(str, amounts))
+    targets = "".join(f"{h}\tItem {h}\t{sizes}\n" for h in handles).encode("utf-8")
+    if hashlib.sha256(targets).hexdigest() != spec["sha256"][sample + "_replay_tsv"]:
+        raise ValueError(f"{dataset} {sample} target list differs from the frozen sample")
+    return original, paths, requests, targets
+
+
+def prepare(run, dest, data, sample, dataset, planner):
+    original, paths, requests, content = sample_inputs(run, data, sample, dataset)
     folder = dest / dataset
     folder.mkdir(parents=True, exist_ok=False)
     targets = folder / "targets.tsv"
-    sizes = ",".join(map(str, amounts))
-    targets.write_bytes("".join(f"{h}\tItem {h}\t{sizes}\n" for h in handles).encode("utf-8"))
-    if hashlib.sha256(targets.read_bytes()).hexdigest() != spec["sha256"][sample + "_replay_tsv"]:
-        raise ValueError(f"{dataset} {sample} target list differs from the frozen sample")
+    targets.write_bytes(content)
     engine = "tb-" + planner
     config = dict(type="config", dataset=dataset, profile=engine, config=engine, request_workers=1,
                   input_path=original["input_path"], targets_path=str(targets), stock_paths=paths,
                   output_path=str(dest / (dataset + ".jsonl")), output_anchors="all",
                   target_stock_policy="additional", warmup_passes=0, repeats=1,
                   time_limit_seconds=data["settings"]["time_limit_seconds"], jvm_arguments=data["settings"]["jvm"],
-                  counts=spec["counts"], sources=original.get("sources", {}))
+                  counts=data["inputs"][dataset]["counts"], sources=original.get("sources", {}))
     path = folder / "config.json"
     path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     return path, requests

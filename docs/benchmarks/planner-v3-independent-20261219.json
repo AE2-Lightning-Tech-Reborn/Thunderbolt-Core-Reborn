@@ -3063,5 +3063,16 @@
       "allocation_pct": -31.0,
       "regressions": 0
     }
+  },
+  "independent_bounds": {
+    "revision": "63f68c0",
+    "certificates": "scripts/planner-v3/sample-bounds-20261219.json",
+    "sha256": "485317d8de31dd77e0215f6a4285eb8831ccb69cb2baf3f81512a66e31b1245a",
+    "unreachable": 4064,
+    "conservation": 628,
+    "unresolved_certified_short": 231,
+    "uncertified_proof": 0,
+    "open": 164,
+    "partial_at_bound": 9600
   }
 }

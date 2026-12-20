@@ -18,6 +18,7 @@ from unittest.mock import patch
 import compare_samples
 import replay_samples as replay
 import verify_independence as independence
+import verify_sample_bounds as bounds
 import verify_shortages as verify
 
 
@@ -232,6 +233,38 @@ class ConditionalCertificateTest(unittest.TestCase):
     # in conditional mode. The 2 boards -> 1 gate neutral route stays available.
     routes = [([(0, 1)], [(1, 1)]), ([(1, 1)], [(0, 2), (2, 4)]), ([(0, 2)], [(1, 1)])]
     entry = dict(graph="sha", via=[2], branches=[{"1": 1, "2": 2}, {"1": 1}])
+
+    def test_independent_bounds_round_net_batches_and_preserve_initial_stock(self):
+        stock = Counter({0: 10, 1: 1})
+        routes = [([(0, 3)], [(1, 3)])]
+        self.assertEqual(bounds.upper_bound(routes, stock, 1, {0: 1, 1: 1}), 10)
+        # The extra route changes the net target by two, not four. Its presence
+        # breaks the multiple-of-three restriction, even if never selected.
+        routes.append(([(0, 2), (1, 1), (1, 1)], [(1, 2), (1, 2)]))
+        self.assertEqual(bounds.upper_bound(routes, stock, 1, {0: 1, 1: 1}), 11)
+        for prices in ({0: 1}, {0: 1, 1: 0}, {1: 1}, {0: 1, 1: True}, {0: 1, 1: 1, 2: -1}):
+            with self.assertRaises(ValueError):
+                bounds.upper_bound(routes, stock, 1, prices)
+
+    def test_independent_bounds_keep_unverified_requests_open_and_catch_overproduction(self):
+        routes = {1: [([(0, 3)], [(1, 3)])]}
+        stocks = {"s": Counter({0: 10, 1: 1})}
+        key = ("s", 2, 10)
+        row = dict(target_stock=1, effective_amount=11, v3_status="UNRESOLVED")
+        cert = {"s/2": {"1": 1, "2": 1}}
+
+        def check(status, proofs, delivered=10):
+            quantities = {key: dict(target_stock=1, delivered=delivered)}
+            return bounds.classify(routes, stocks, {key: dict(row, v3_status=status)}, proofs, quantities)
+
+        self.assertEqual(check("UNRESOLVED", {}), {"open": 1})
+        self.assertEqual(check("PROVEN_INFEASIBLE", {}), {"uncertified_proof": 1})
+        self.assertEqual(check("UNRESOLVED", cert),
+                         {"conservation": 1, "unresolved_certified_short": 1, "partial_at_bound": 1})
+        with self.assertRaisesRegex(AssertionError, "executable order"):
+            check("FEASIBLE", cert)
+        with self.assertRaisesRegex(AssertionError, "partial plan"):
+            check("UNRESOLVED", cert, 11)
 
     def test_batch_reachability_keeps_startup_stock_and_side_outputs_separate(self):
         joint = ([(0, 2)], [(1, 1), (2, 3)])
