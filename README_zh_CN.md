@@ -64,9 +64,9 @@ V2 会在预算内继续优化可行方案，优先减少配方执行次数，�
 .\gradlew.bat publishToMavenLocal
 ```
 
-- 版本：`2.0.5-beta+26.3`
-- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt-reborn:2.0.5-beta+26.3`
-- 可分发 JAR：`build/libs/thunderbolt-2.0.5-beta+26.3.jar`
+- 版本：`2.1.0-alpha+26.3`
+- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt-reborn:2.1.0-alpha+26.3`
+- 可分发 JAR：`build/libs/thunderbolt-2.1.0-alpha+26.3.jar`
 
 问题反馈：[GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 许可证：[GNU LGPL 3.0](LICENSE)

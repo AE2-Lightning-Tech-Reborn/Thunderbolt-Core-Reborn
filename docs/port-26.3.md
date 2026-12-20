@@ -11,7 +11,7 @@ Minecraft 26.3 版本使用 Java 25 和 NeoForge 26.3.0.119，提供 alpha 最�
 .\gradlew.bat -PthunderboltFmlTests=true test
 ```
 
-成品是 `build/libs/thunderbolt-2.0.5-beta+26.3.jar`。客户端与服务端安装此 JAR，以及 AE2 26.3.3-alpha 和 GuideME 26.3.7-alpha。与 LT 一同构建时，两个仓库放在同一父目录，先构建 Core，再构建 LT；LT 默认读取本仓库的 `build/libs`。
+成品是 `build/libs/thunderbolt-2.1.0-alpha+26.3.jar`。客户端与服务端安装此 JAR，以及 AE2 26.3.3-alpha 和 GuideME 26.3.7-alpha。与 LT 一同构建时，两个仓库放在同一父目录，先构建 Core，再构建 LT；LT 默认读取本仓库的 `build/libs`。
 
 ## 原生接口与测试入口
 
