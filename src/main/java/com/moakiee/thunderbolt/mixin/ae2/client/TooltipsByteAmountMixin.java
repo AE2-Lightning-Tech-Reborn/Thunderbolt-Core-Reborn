@@ -7,7 +7,7 @@ import org.spongepowered.asm.mixin.Mixin;
 import appeng.core.localization.Tooltips;
 
 @Mixin(value = Tooltips.class, remap = false)
-public final class TooltipsByteAmountMixin {
+public abstract class TooltipsByteAmountMixin {
     private TooltipsByteAmountMixin() {
     }
 
