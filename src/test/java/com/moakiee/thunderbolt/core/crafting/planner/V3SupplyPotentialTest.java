@@ -39,6 +39,39 @@ class V3SupplyPotentialTest {
     }
 
     @Test
+    void jointAssemblyCountsTheSharedInputOnceAndReplaysTheMinimumRefill() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("target", 1, List.of(of("left", 1), of("right", 1)))
+                .pattern("left", 1, List.of(of("ore", 2)), List.of(CraftOutput.of("right", 1)))
+                .pattern("right", 1, List.of(of("ore", 1)))
+                .stock("ore", 3).stock("target", 1).build();
+        var bound = V3SupplyPotential.assemblyBound(graph, "target", 3, new CraftPlannerV3.Budget(128));
+        assertEquals(new InfeasibilityCertificate.AssemblyBound<>("ore", 1), bound);
+        var result = CraftPlannerV3.solve(graph, "target", 3);
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, result.status());
+        var preview = result.planning().plan();
+        assertEquals(Map.of("ore", 1L), preview.missing());
+        var funded = graph.withAdditionalStock(preview.missing());
+        assertNotNull(CraftPlannerV3.replay(funded, preview.firings(), "target", 3));
+        assertTrue(CraftPlannerV3.plan(funded, "target", 3).feasible());
+        assertNull(V3SupplyPotential.assemblyBound(funded, "target", 3, new CraftPlannerV3.Budget(128)));
+    }
+
+    @Test
+    void duplicateSlotsChargeStockOnceAndAnOutsideSideProducerCanCloseTheGap() {
+        var builder = CraftGraph.<String>builder()
+                .pattern("target", 1, List.of(of("part", 1), of("part", 1)))
+                .pattern("part", 1, List.of(of("raw", 1)))
+                .stock("part", 2).stock("raw", 1);
+        var graph = builder.build();
+        assertNull(V3SupplyPotential.assemblyBound(graph, "target", 2, new CraftPlannerV3.Budget(7)));
+        var bound = V3SupplyPotential.assemblyBound(graph, "target", 2, new CraftPlannerV3.Budget(128));
+        assertEquals(new InfeasibilityCertificate.AssemblyBound<>("raw", 1), bound);
+        var free = builder.pattern("other", 1, List.of(), List.of(CraftOutput.of("part", 1))).build();
+        assertNull(V3SupplyPotential.assemblyBound(free, "target", 2, new CraftPlannerV3.Budget(128)));
+    }
+
+    @Test
     void rejectsStatefulOrUnboundedProducersAndCannotProveFromARouteOverride() {
         var graph = CraftGraph.<String>builder().pattern("target", 1, List.of(of("leaf", 1))).build();
         assertFalse(shortOf(graph.withSinglePatternOverride("target", graph.patternsFor("target"), true, false, false), 2));

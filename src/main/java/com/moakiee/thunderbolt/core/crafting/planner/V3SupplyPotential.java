@@ -1,7 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.ArrayDeque;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -9,7 +9,7 @@ import java.util.Map;
 final class V3SupplyPotential<K> {
     private final CraftGraph<K> graph;
     private final CraftPlannerV3.Budget budget;
-    private final Map<K, Long> weights = new HashMap<>();
+    private final Map<K, Long> weights = new LinkedHashMap<>();
     private final ArrayDeque<K> pending = new ArrayDeque<>();
     private long deficit;
 
@@ -27,9 +27,50 @@ final class V3SupplyPotential<K> {
                 || new V3SupplyPotential<>(graph, budget).prove(target, amount, 1L << 20);
     }
 
+    static <K> InfeasibilityCertificate.AssemblyBound<K> assemblyBound(CraftGraph<K> graph, K target, long amount,
+            CraftPlannerV3.Budget budget) {
+        var roots = graph.patternsFor(target);
+        if (roots.size() != 1 || graph.stock(target) >= amount || amount >= Sat.SAT
+                || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()) return null;
+        var root = roots.getFirst();
+        int inputs = root.inputs().size();
+        if (inputs < 2 || inputs > budget.remaining() / 3 || !budget.spend(3 * inputs)
+                || !V3StockSupport.ordinary(root)) return null;
+        long units = 0;
+        var proof = new V3SupplyPotential<>(graph, budget);
+        // Price the whole bill of materials, including siblings produced together.
+        // Every producer, including the root, must cover all of its weighted outputs.
+        for (var slot : root.inputs()) {
+            PlanningCancellation.check();
+            if (slot.key().equals(target)) return null;
+            units = Sat.add(units, slot.amount());
+            if (proof.weights.putIfAbsent(slot.key(), 1L) == null) proof.pending.add(slot.key());
+        }
+        if (units >= Sat.SAT || units < root.outputAmount()) return null;
+        if (!proof.prove(target, amount, units / root.outputAmount())) return null;
+        long batches = Sat.ceilDiv(amount - graph.stock(target), root.outputAmount());
+        InfeasibilityCertificate.AssemblyBound<K> fallback = null;
+        for (var entry : proof.weights.entrySet()) {
+            K key = entry.getKey();
+            if (!budget.spend()) return null;
+            if (!graph.patternsFor(key).isEmpty() || graph.maySupplyAsSide(key)) continue;
+            long minimum = Sat.ceilDiv(proof.deficit, entry.getValue());
+            // Prefer a refill supporting an integral raw draw per assembly batch.
+            // Only replay can establish that this lower bound is attainable.
+            if ((graph.stock(key) + minimum) % batches == 0)
+                return new InfeasibilityCertificate.AssemblyBound<>(key, minimum);
+            if (fallback == null) fallback = new InfeasibilityCertificate.AssemblyBound<>(key, minimum);
+        }
+        return fallback;
+    }
+
     private boolean prove(K target, long amount, long scale) {
         deficit = Sat.mul(amount - graph.stock(target), scale);
         if (deficit >= Sat.SAT) return false;
+        for (K input : pending) {
+            deficit -= graph.stock(input);
+            if (deficit <= 0) return false;
+        }
         weights.put(target, scale);
         pending.add(target);
         // Raising a weight can only invalidate producers of that key. At quiescence
