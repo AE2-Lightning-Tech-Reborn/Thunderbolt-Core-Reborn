@@ -25,6 +25,7 @@ import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
  */
 final class FastPlannerEngineSession implements PlanningEngineSession {
     private final Probe probe;
+    final boolean retainPartial;
     private final Map<CraftingPlan, Map<ReusableStockUsageKey<AEKey>, Long>> reusableStock =
             new IdentityHashMap<>();
 
@@ -44,6 +45,42 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
             }
 
             @Override
+            public long maximumPartial() {
+                // A bound on the ordinary catalog cannot exclude a host's extra recipes.
+                if (retries != null && !retries.isEmpty()) return 0;
+                return graphSession.maximumPartial(request.requestedAmount());
+            }
+
+            @Override
+            public FastCraftingPlanner.FastAttempt largerBatch(CraftingPlan selected, PlanningAttemptContext context) {
+                if (request.strategy() != CalculationStrategy.CRAFT_LESS) return null;
+                long requested = request.requestedAmount();
+                long amount = graphSession.certifiedAmountBelow(requested);
+                if (amount <= 0 || amount >= requested || ExactPlanReports.isPreview(selected)
+                        || !selected.simulation() && amount <= selected.finalOutput().amount()) return null;
+                long left = context.deadlineNanos() - System.nanoTime();
+                if (left < 1_000_000L) return null;
+                // A co-product can make a larger order feasible after a failed quantity bit.
+                // Convert only an ordinary witness from the same session. Host-specific plans
+                // still need the usual per-host acceptance and byte checks.
+                try (var ignored = PlanningCancellation.limitOptionalWork(Math.min(20_000_000L, left / 4))) {
+                    context.checkpoint();
+                    var candidate = run(graphSession, amount, false);
+                    var plan = candidate.plan();
+                    if (plan != null && plan.finalOutput().amount() == amount && !plan.simulation()
+                            && plan.missingItems().isEmpty() && !usesAnyClosedLoop(plan)) return candidate;
+                } catch (PlanningCancellation.OptionalWorkLimit stop) {
+                    // Keep the result already chosen by the standard probes.
+                } catch (PlanningExitException exit) {
+                    // A budget checkpoint can win the race with the optional deadline.
+                    // Only the monitor can distinguish it from an external cancellation.
+                    if (!(context instanceof PlanningCancellation.CooperativeBudget budget)
+                            || !budget.canReturnAfter(exit)) throw exit;
+                }
+                return null;
+            }
+
+            @Override
             public FastCraftingPlanner.FastAttempt attempt(long amount, boolean simulate) {
                 boolean craftLessProbe = request.strategy() == CalculationStrategy.CRAFT_LESS
                         && amount != request.requestedAmount();
@@ -57,7 +94,8 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                     if (fallback == null || incomplete == null || incomplete.missingItems().isEmpty()) return ordinary;
                     if (retries == null) {
                         retries = fallback.discover(graphSession.graph(), incomplete).stream()
-                                .map(Retry::new).toList();
+                                .map(host -> new Retry(host, graphSession.withPatterns(host.recipes())))
+                                .toList();
                     }
                     if (retries.isEmpty()) return ordinary;
                     if (ExactPlanReports.get(incomplete) != null) {
@@ -88,7 +126,17 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
                     }
                 }
                 if (oversized != null) return oversized;
-                if (reuse) return FastCraftingPlanner.FastAttempt.infeasible(null, Map.of());
+                if (reuse) {
+                    // A host can reject its preferred loop, or its expanded graph can exceed the
+                    // export budget. Neither rules out a smaller order on the original graph.
+                    if (!graphSession.graph().patternsFor(request.output()).isEmpty()) {
+                        var original = run(graphSession, amount, simulate);
+                        var plan = original.plan();
+                        if (plan != null && !plan.simulation() && plan.missingItems().isEmpty()
+                                && !usesAnyClosedLoop(plan)) return original;
+                    }
+                    return FastCraftingPlanner.FastAttempt.infeasible(null, Map.of());
+                }
                 if (craftLessProbe || (preview != null
                         && !needsContractedPreview(preview, graphSession.graph(), previewHost.alternative()))) {
                     return preview != null ? preview : ordinary;
@@ -125,12 +173,13 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
 
             private FastCraftingPlanner.FastAttempt run(FastCraftingPlanner.CalculationSession session,
                     long amount, boolean simulate) {
+                if (request.strategy() == CalculationStrategy.CRAFT_LESS) session.preparePartial(request.requestedAmount());
                 return FastCraftingPlanner.tryAttempt(
                         request.craftingService(), request.networkInventory(), request.level(),
                         request.output(), amount, simulate,
                         request.requester() instanceof CraftingStockPolicy policy ? policy : null, session);
             }
-        });
+        }, graphSession.usesV3());
     }
 
     // Preserve host priority for ties and incomparable shortages (e.g. fluid vs item).
@@ -162,14 +211,19 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
         return false;
     }
 
-    private record Retry(V2LoopFallback.Alternative alternative, FastCraftingPlanner.CalculationSession session) {
-        Retry(V2LoopFallback.Alternative alternative) {
-            this(alternative, FastCraftingPlanner.CalculationSession.withPatterns(alternative.recipes()));
-        }
-    }
+    private record Retry(V2LoopFallback.Alternative alternative, FastCraftingPlanner.CalculationSession session) {}
 
     FastPlannerEngineSession(Probe probe) {
+        this(probe, false);
+    }
+
+    private FastPlannerEngineSession(Probe probe, boolean retainPartial) {
         this.probe = Objects.requireNonNull(probe, "probe");
+        this.retainPartial = retainPartial;
+    }
+
+    long maximumPartial() {
+        return probe.maximumPartial();
     }
 
     @Override
@@ -179,6 +233,11 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
             context.checkpoint();
             result = probe.attempt(amount, simulate);
         } catch (PlanningExitException exit) {
+            // A DECLINE rejects the entire candidate, including completed smaller quantities.
+            if (retainPartial && context instanceof PlanningCancellation.CooperativeBudget budget
+                    && budget.canReturnAfter(exit)) {
+                throw exit;
+            }
             return PlanningAttempt.DECLINE;
         }
         if (!result.handled()) {
@@ -201,12 +260,14 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
 
     @Override
     public ICraftingPlan finish(ICraftingPlan result, PlanningAttemptContext context) {
+        var larger = result instanceof CraftingPlan selected ? probe.largerBatch(selected, context) : null;
+        if (larger != null) result = larger.plan();
         context.report(PlanningDiagnosticSnapshot.phase("finishing"));
         if (result instanceof CraftingPlan craftingPlan) {
             if (craftingPlan.simulation() && !craftingPlan.missingItems().isEmpty()) {
                 probe.onMissingPlan(craftingPlan);
             }
-            var used = reusableStock.get(craftingPlan);
+            var used = larger == null ? reusableStock.get(craftingPlan) : larger.usedReusableStock();
             if (used != null) {
                 PlanningMetadataStore.record(craftingPlan, used);
             }
@@ -222,6 +283,12 @@ final class FastPlannerEngineSession implements PlanningEngineSession {
     @FunctionalInterface
     interface Probe {
         FastCraftingPlanner.FastAttempt attempt(long amount, boolean simulate);
+
+        default long maximumPartial() { return 0; }
+
+        default FastCraftingPlanner.FastAttempt largerBatch(CraftingPlan selected, PlanningAttemptContext context) {
+            return null;
+        }
 
         default void onMissingPlan(CraftingPlan plan) {}
     }
