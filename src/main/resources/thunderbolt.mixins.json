@@ -23,8 +23,6 @@
     "ae2.channel.PathingCalculationCapMixin",
     "ae2.crafting.CraftingCpuLogicBatchMixin",
     "compat.advancedae.AdvCraftingCpuLogicBatchMixin",
-    "ae2.crafting.CraftingCpuLogicAccessor",
-    "compat.advancedae.AdvCraftingCpuAccessor",
     "compat.appliede.AppliedETransmutationModuleBatchMixin",
     "ae2.crafting.ExecutingCraftingJobAccessor",
     "ae2.crafting.ElapsedTimeTrackerAccessor",
