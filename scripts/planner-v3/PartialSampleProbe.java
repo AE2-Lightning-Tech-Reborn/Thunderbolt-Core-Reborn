@@ -20,6 +20,10 @@ public final class PartialSampleProbe {
     private final CraftGraph<Integer> graph;
     private final int target;
     private int work, probes, replays;
+    private int firstWork;
+    private CraftPlannerV3.Status firstStatus;
+    private CraftPlannerV3.Path firstPath;
+    private BigInteger firstCost;
 
     private PartialSampleProbe(AwrBench.InputGraph input, CraftGraph<Integer> graph, int target) {
         this.input = input;
@@ -39,6 +43,11 @@ public final class PartialSampleProbe {
             throw new AssertionError("lost cached witness at " + amount);
         if (plan.feasible() != (result.status() == CraftPlannerV3.Status.FEASIBLE))
             throw new AssertionError("inconsistent status at " + amount);
+        if (probes == 1) {
+            firstWork = result.searchWork();
+            firstStatus = result.status();
+            firstPath = result.path();
+        }
         if (!plan.feasible()) return false;
         if (!plan.supported() || !plan.missing().isEmpty() || !plan.usedReusableStock().isEmpty()
                 || plan.usedStock().entrySet().stream().anyMatch(e -> e.getValue() <= 0
@@ -57,6 +66,7 @@ public final class PartialSampleProbe {
         if (!cost.equals(plan.executionCount())) throw new AssertionError("inconsistent cost at " + amount);
         String replay = AwrBench.replay(input, AwrBench.physicalFirings(plan), plan.usedStock(), target, amount);
         if (!"pass".equals(replay)) throw new AssertionError("replay at " + amount + " returned " + replay);
+        if (probes == 1) firstCost = cost;
         replays++;
         return true;
     }
@@ -120,6 +130,10 @@ public final class PartialSampleProbe {
                 row.addProperty("probes", trial.probes);
                 row.addProperty("replays", trial.replays);
                 row.addProperty("work", trial.work);
+                row.addProperty("first_work", trial.firstWork);
+                row.addProperty("first_status", trial.firstStatus.name());
+                row.addProperty("first_path", trial.firstPath.name());
+                if (trial.firstCost != null) row.addProperty("first_cost", trial.firstCost);
                 out.println(row);
             }
             if (out.checkError()) throw new IOException("could not write results");

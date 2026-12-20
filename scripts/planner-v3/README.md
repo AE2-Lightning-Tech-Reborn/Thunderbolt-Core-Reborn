@@ -54,6 +54,25 @@ The optional independence check above blocks eight whole-order V2 entry points.
 With `--compare-results`, it checks the same seven fields against the original
 single-repeat V3 JSONL, ignoring warmups and timing.
 
+### Check a separate set of real targets
+
+Pass `--holdout` to repeat the comparison for one dataset with different targets.
+For example, compare the build at `63f68c0` to the build at `87b390c` with the
+same AWR v3 inputs and the original full-run target list.
+
+```sh
+python3 -B "$src/compare_samples.py" build/awr-v3-before "$run" build/atm-holdout \
+  --baseline v3 --holdout recipes-atm
+```
+
+The pool contains real item handles appearing in any physical output, including
+side outputs. It excludes the frozen targets and the candidate full run's targets.
+Handles are sorted by the SHA-256 of the UTF-8 string `dataset/handle` before
+selecting 64 per cohort without replacement. The amount lists, stock files and
+budgets are unchanged. ATM has three cohorts (2,304 requests). The `holdout`
+section of `comparison.json` records the actual handles and input digests.
+Keep these results separate from the 9,984 fixed requests.
+
 ## Compare CRAFT_LESS quantities
 
 Use two trusted local full runs built from the same AWR v3 exports. Set `before` to a
@@ -81,6 +100,9 @@ counts orders delivering more than the starting target stock. `delivered` in
 the JSONL includes that stock. Timing and allocation are excluded from this check.
 The ordinary replay above uses separate output directories and a wall-clock guard.
 The partial walk has only a shared work counter. Neither models a host rejecting a plan.
+Each new partial row also records the first probe's status, path, work and, on
+success, its independently counted execution cost. Later probes cannot overwrite
+those fields.
 
 ## Check independent upper bounds on the 9,984 orders
 
@@ -90,7 +112,15 @@ same frozen graph and inventory files.
 
 ```sh
 python3 -B "$src/verify_sample_bounds.py" build/v2-vs-v3/B1 --partial build/partial
+python3 -B "$src/verify_sample_bounds.py" build/v2-vs-v3/B1 --partial build/partial --check-first
 ```
+
+The second command requires partial rows with first-probe data from the same
+V3 build. It checks source fingerprints, graph and stock hashes, request lists,
+JVM arguments and demand policy. A missed standalone success fails the check.
+Differences in path, work, status and cost are reported separately. Only
+jointly feasible full orders participate in the cost comparison. Use the first
+command for historical partial results.
 
 The [integer weights](sample-bounds-20261219.json) are keyed by dataset and
 `stock/target` with one-based handles. Each weight vector is checked against the

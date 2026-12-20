@@ -1,13 +1,40 @@
 """Run the frozen AWR cohorts in A/B/B/A order with a fresh JVM per dataset and pass."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 import math
 from pathlib import Path
 import subprocess
 
-from replay_samples import BENCH, MANIFEST, prepare, verify
+from replay_samples import BENCH, MANIFEST, prepare, target_list, verify
 from verify_independence import RESULT_FIELDS
+from verify_shortages import read_recipes
+
+
+def holdout(run, data, dataset):
+    """Keep the stock and demand distribution, replacing targets before any solver runs."""
+    spec = data["inputs"][dataset]
+    cfg = json.loads((run / dataset / "config.json").read_text(encoding="utf-8"))
+    recipes, digest = read_recipes(Path(cfg["input_path"]))
+    if digest != spec["sha256"]["input"]:
+        raise ValueError(f"{dataset} graph differs from the frozen sample")
+    groups = {k: v for k, v in data["sample_amounts"].items() if k + "_handles" in spec}
+    exclude = {h for group in groups for h in spec[group + "_handles"]}
+    targets = Path(cfg["targets_path"]).read_text(encoding="utf-8").splitlines()
+    exclude.update(int(line.split("\t")[0]) for line in targets if line and not line.startswith("#"))
+    # One-based real item handles only. Any physical output is a valid anchor.
+    pool = [key + 1 for key in recipes if key < spec["counts"]["n_real"] and key + 1 not in exclude]
+    pool.sort(key=lambda h: hashlib.sha256(f"{dataset}/{h}".encode("utf-8")).digest())
+    if len(pool) < 64 * len(groups):
+        raise ValueError(f"too few disjoint targets for {dataset}")
+    hashes = {k: spec["sha256"][k] for k in ["input", *data["sample_stocks"]]}
+    sample = dict(counts=spec["counts"], sha256=hashes)
+    for i, (group, amounts) in enumerate(groups.items()):
+        handles = pool[64 * i:64 * (i + 1)]
+        sample[group + "_handles"] = handles
+        hashes[group + "_replay_tsv"] = hashlib.sha256(target_list(handles, amounts)).hexdigest()
+    return dict(data, inputs={dataset: sample}, sample_amounts=groups)
 
 
 def timing(rows):
@@ -56,14 +83,18 @@ def compare(a1, b1, b2, a2):
                                    for name, keys in groups.items() if keys})
 
 
-def run(before, after, baseline, output):
+def run(before, after, baseline, output, holdout_dataset=None):
     data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    if holdout_dataset:
+        data = holdout(after, data, holdout_dataset)
     output.mkdir(parents=True, exist_ok=False)
     passes = [("A1", before, baseline), ("B1", after, "v3"), ("B2", after, "v3"), ("A2", before, baseline)]
     rows = {tag: {} for tag, _, _ in passes}
     sources = {}
     for sample in data["sample_amounts"]:
-        for dataset in (["recipes-nast"] if sample == "nast" else data["inputs"]):
+        for dataset, spec in data["inputs"].items():
+            if sample + "_handles" not in spec:
+                continue
             for tag, build, planner in passes:
                 print(sample, tag, dataset, flush=True)
                 dest = output / tag / sample
@@ -83,6 +114,8 @@ def run(before, after, baseline, output):
                     rows[tag][full_key] = result
     summary = compare(*rows.values())
     summary["sources"] = sources
+    if holdout_dataset:
+        summary["holdout"] = data["inputs"]
     summary["datasets"] = {ds: compare(*({k: r for k, r in side.items() if k[0] == ds} for side in rows.values()))
                            for ds in data["inputs"]}
     (output / "comparison.json").write_text(json.dumps(summary, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -97,5 +130,7 @@ if __name__ == "__main__":
     parser.add_argument("after", type=Path, help="trusted planner-stress run for V3")
     parser.add_argument("output", type=Path, help="fresh output directory")
     parser.add_argument("--baseline", choices=("v2", "v3"), default="v2")
+    parser.add_argument("--holdout", choices=json.loads(MANIFEST.read_text(encoding="utf-8"))["inputs"].keys(),
+                        help="test disjoint real targets for one frozen dataset")
     args = parser.parse_args()
-    run(args.before, args.after, args.baseline, args.output.resolve())
+    run(args.before, args.after, args.baseline, args.output.resolve(), args.holdout)

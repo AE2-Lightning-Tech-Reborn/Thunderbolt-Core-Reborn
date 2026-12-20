@@ -69,6 +69,38 @@ class SamplesTest(unittest.TestCase):
         results = replay.partial_rows(output, {("stock", 3, n) for n in (3, 4)}, 262_144)
         self.assertEqual([results["stock", 3, n]["delivered"] for n in (3, 4)], [4, 4])
         self.assertEqual(replay.partial_summary(results)["full"], 1)
+        full, short = (results["stock", 3, n] for n in (3, 4))
+        self.assertEqual((full["first_status"], full["first_cost"]), ("FEASIBLE", 9))
+        self.assertEqual(full["first_work"], full["work"])
+        self.assertNotEqual(short["first_status"], "FEASIBLE")
+        self.assertNotIn("first_cost", short)
+        self.assertGreater(short["probes"], 1)
+        self.assertLessEqual(short["first_work"], short["work"])
+
+    def test_first_probe_is_compared_by_order_before_smaller_successful_probes(self):
+        direct = dict(target_stock=4, effective_amount=10, feasible=True, cost=2**66,
+                      v3_status="FEASIBLE", v3_path="FRONTIER", v3_work=22)
+        missing = dict(direct, feasible=False, v3_status="UNRESOLVED", cost=0)
+        full = dict(target_stock=4, delivered=10, probes=1, first_status="FEASIBLE", first_cost=2**66 + 1,
+                    first_work=22, work=22, first_path="FRONTIER")
+        reduced = dict(target_stock=4, delivered=9, probes=4, first_status="UNRESOLVED",
+                       first_work=12, work=22, first_path="CUTOFF")
+        result = bounds.compare_first({1: direct, 2: missing, 3: direct, 4: direct},
+                                      {2: full, 1: reduced, 3: full, 4: dict(full, first_cost=1)})
+        self.assertEqual((result["first_checked"], result["first_missed"], result["first_only"]), (4, 1, 1))
+        self.assertEqual((result["first_costlier"], result["first_cheaper"]), (1, 1))
+        self.assertEqual(result["first_status_changed"], 2)
+        self.assertEqual(result["first_work_changed"], 1)
+        self.assertEqual(result["first_path_changed"], 1)
+        for bad in (dict(full, first_cost=True), dict(full, probes=2), dict(full, first_cost=-1),
+                    dict(full, first_work=21), dict(full, target_stock=5), dict(full, first_path=""),
+                    dict(reduced, first_cost=1), dict(reduced, first_work=23), dict(reduced, delivered=10), {}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "first probe"):
+                bounds.compare_first({1: direct}, {1: bad})
+        with self.assertRaisesRegex(ValueError, "orders"):
+            bounds.compare_first({1: direct}, {2: full})
+        with self.assertRaisesRegex(ValueError, "partial results"):
+            bounds.run(self.root, check_first=True)
 
     def test_all_frozen_samples_rebuild_with_their_own_digest(self):
         all_requests = set()
@@ -99,6 +131,50 @@ class SamplesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "leaves"):
                 replay.prepare(self.root, self.root / "changed", self.data, "extra", dataset, "v2")
         self.assertEqual(len(all_requests), 9984)
+
+    def test_holdout_is_disjoint_reproducible_and_keeps_only_real_produced_items(self):
+        dataset = "recipes-atm"
+        spec = self.data["inputs"][dataset]
+        folder = self.root / dataset
+        folder.mkdir()
+        targets = folder / "targets.tsv"
+        targets.write_text("# handle\tname\n1\tA\n2\tB\n")
+        graph = folder / "normalized.bin"
+        stocks = {}
+        for name in self.data["sample_stocks"]:
+            path = folder / name
+            path.write_bytes(b"")
+            spec["sha256"][name] = hashlib.sha256(b"").hexdigest()
+            stocks[name] = str(path)
+        cfg = dict(dataset=dataset, targets_path=str(targets), input_path=str(graph), stock_paths=stocks)
+        (folder / "config.json").write_text(json.dumps(cfg))
+        spec["counts"]["n_real"] = 600
+        # Output handles 1..500 are real. The last two are synthetic tags.
+        graph.write_bytes(struct.pack(">iiiii", -0x415752, 2, 600, 602, 502) + b"".join(
+            struct.pack(">iqiii", i, 1, 1, 0, 0) for i in [*range(500), 600, 601]))
+        spec["sha256"]["input"] = hashlib.sha256(graph.read_bytes()).hexdigest()
+        original = json.dumps(self.data)
+        draw = compare_samples.holdout(self.root, self.data, dataset)
+        self.assertEqual(draw, compare_samples.holdout(self.root, self.data, dataset))
+        self.assertEqual(json.dumps(self.data), original)
+        self.assertEqual(list(draw["inputs"]), [dataset])
+        self.assertEqual(set(draw["sample_amounts"]), {"extra", "validation", "blind"})
+        seen = {1, 2}
+        for name in draw["sample_amounts"]:
+            seen.update(spec[name + "_handles"])
+        for name in draw["sample_amounts"]:
+            _, _, requests, _ = replay.sample_inputs(self.root, draw, name, dataset)
+            selected = {h for _, h, _ in requests}
+            self.assertEqual(len(selected), 64)
+            self.assertFalse(seen & selected)
+            self.assertTrue(selected <= set(range(1, 501)))
+            seen.update(selected)
+        targets.write_text("".join(f"{h}\tA\n" for h in range(1, 501)))
+        with self.assertRaisesRegex(ValueError, "too few"):
+            compare_samples.holdout(self.root, self.data, dataset)
+        spec["sha256"]["input"] = "changed"
+        with self.assertRaisesRegex(ValueError, "differs"):
+            compare_samples.holdout(self.root, self.data, dataset)
 
     def test_order_validation_rejects_wrong_engine_duplicates_and_bad_replay(self):
         output = self.root / "pack.jsonl"

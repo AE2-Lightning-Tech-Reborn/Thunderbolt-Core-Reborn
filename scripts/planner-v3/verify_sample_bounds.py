@@ -5,7 +5,7 @@ import json
 from math import gcd
 from pathlib import Path
 
-from replay_samples import MANIFEST, partial_rows, sample_inputs, verify
+from replay_samples import MANIFEST, check_baseline, partial_rows, sample_inputs, verify
 from verify_shortages import read_recipes, read_stock, reachable, reachable_targets, valid, value
 
 CERTIFICATES = Path(__file__).with_name("sample-bounds-20261219.json")
@@ -77,7 +77,39 @@ def classify(recipes, stocks, records, certificates, quantities=None):
     return counts
 
 
-def run(root, partial=None):
+def compare_first(records, quantities):
+    """Only the first probe can satisfy the original request. Compare before counting smaller probes."""
+    if not records or records.keys() != quantities.keys():
+        raise ValueError("different first-probe orders")
+    counts = Counter(first_checked=len(records), first_missed=0, first_only=0, first_status_changed=0,
+                     first_path_changed=0, first_work_changed=0, first_cheaper=0, first_costlier=0)
+    for key, direct in records.items():
+        probe = quantities[key]
+        work, status, path = (probe.get("first_" + name) for name in ("work", "status", "path"))
+        full = status == "FEASIBLE"
+        if (status not in ("FEASIBLE", "UNRESOLVED", "PROVEN_INFEASIBLE")
+                or not isinstance(path, str) or not path or type(work) is not int or not 0 <= work <= probe["work"]
+                or probe["probes"] == 1 and work != probe["work"]
+                or probe["target_stock"] != direct["target_stock"]
+                or full != (probe["delivered"] == direct["effective_amount"])
+                or full and (probe["probes"] != 1 or type(probe.get("first_cost")) is not int
+                             or probe["first_cost"] < 0)
+                or not full and "first_cost" in probe):
+            raise ValueError(f"missing or inconsistent first probe for {key}")
+        counts["first_missed"] += direct["feasible"] and not full
+        counts["first_only"] += full and not direct["feasible"]
+        counts["first_status_changed"] += status != direct["v3_status"]
+        counts["first_path_changed"] += path != direct["v3_path"]
+        counts["first_work_changed"] += work != direct["v3_work"]
+        if direct["feasible"] and full:
+            counts["first_cheaper"] += probe["first_cost"] < int(direct["cost"])
+            counts["first_costlier"] += probe["first_cost"] > int(direct["cost"])
+    return counts
+
+
+def run(root, partial=None, check_first=False):
+    if check_first and not partial:
+        raise ValueError("first-probe comparison requires partial results")
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     certificates = json.loads(CERTIFICATES.read_text(encoding="utf-8"))
     budget = manifest["settings"]["search"]
@@ -95,21 +127,34 @@ def run(root, partial=None):
             filename = dataset + ".jsonl"
             records.update(verify(folder / filename, orders, "v3", budget))
             if partial:
+                if check_first:
+                    other, _, _, _ = sample_inputs(partial / sample, manifest, sample, dataset)
+                    check_baseline(partial / sample, folder / dataset / "config.json")
+                    source = config["sources"]["tb_source_tree"]
+                    if not source or source != other["sources"]["tb_source_tree"]:
+                        raise ValueError(f"first probe uses a different build for {dataset} in {sample}")
                 quantities.update(partial_rows(partial / sample / filename, orders, budget))
         # sample_inputs has pinned the same graph and inventories for every cohort.
         recipes, _ = read_recipes(Path(config["input_path"]))
         stocks = {name: read_stock(Path(path)) for name, path in paths.items()}
         result = classify(recipes, stocks, records, certificates[dataset], quantities)
+        if check_first:
+            result.update(compare_first(records, quantities))
         print(dataset, len(records), dict(result))
         counts.update(result)
     print("total", dict(counts))
     if counts["uncertified_proof"]:
         raise SystemExit("some V3 shortage proofs lack an independent bound")
+    if counts["first_missed"]:
+        raise SystemExit("first probes missed feasible standalone orders")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pass_dir", type=Path, help="V3 pass such as comparison/B1")
     parser.add_argument("--partial", type=Path, help="optional root with one partial results folder per sample")
+    parser.add_argument("--check-first", action="store_true", help="compare first probes from the same V3 build")
     args = parser.parse_args()
-    run(args.pass_dir, args.partial)
+    if args.check_first and not args.partial:
+        parser.error("--check-first requires --partial")
+    run(args.pass_dir, args.partial, args.check_first)

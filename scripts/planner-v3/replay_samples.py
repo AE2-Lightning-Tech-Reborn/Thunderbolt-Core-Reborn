@@ -15,6 +15,11 @@ BENCH = "com.moakiee.thunderbolt.core.crafting.planner.AwrBench"
 PARTIAL = BENCH.removesuffix("AwrBench") + "PartialSampleProbe"
 
 
+def target_list(handles, amounts):
+    sizes = ",".join(map(str, amounts))
+    return "".join(f"{h}\tItem {h}\t{sizes}\n" for h in handles).encode("utf-8")
+
+
 def sample_inputs(run, data, sample, dataset):
     original = json.loads((run / dataset / "config.json").read_text(encoding="utf-8"))
     if original["dataset"] != dataset:
@@ -30,8 +35,7 @@ def sample_inputs(run, data, sample, dataset):
     requests = {(s, h, n) for s in stocks for h in handles for n in amounts}
     if len(handles) != 64 or len(amounts) != 4 or len(stocks) != 3 or len(requests) != 768:
         raise ValueError(f"missing or duplicate requests for {dataset}")
-    sizes = ",".join(map(str, amounts))
-    targets = "".join(f"{h}\tItem {h}\t{sizes}\n" for h in handles).encode("utf-8")
+    targets = target_list(handles, amounts)
     if hashlib.sha256(targets).hexdigest() != spec["sha256"][sample + "_replay_tsv"]:
         raise ValueError(f"{dataset} {sample} target list differs from the frozen sample")
     return original, paths, requests, targets
