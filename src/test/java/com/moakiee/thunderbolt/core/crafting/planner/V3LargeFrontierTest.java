@@ -482,6 +482,28 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void firstBlockedProbeSharesTheStandaloneProofAndPreservesExistingStock() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1), of("branch", 1)))
+                .pattern("X", 1, List.of(of("B", 1)))
+                .pattern("branch", 1, oversizedInputs("dust"))
+                .stock("X", 1).build();
+        var direct = CraftPlannerV3.solve(graph, "X", 4);
+        var session = new CraftPlannerV3.Session<String>();
+        session.preparePartial(4);
+        var first = CraftPlannerV3.solve(graph, "X", 4, session);
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, first.status());
+        assertEquals(direct.searchWork(), first.searchWork());
+        assertEquals(direct.planning().plan().missing(), first.planning().plan().missing());
+        var two = CraftPlannerV3.solve(graph, "X", 2, session);
+        assertFalse(two.planning().plan().feasible());
+        assertEquals(0, two.searchWork());
+        var one = CraftPlannerV3.solve(graph, "X", 1, session);
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, one.status());
+        assertEquals(Map.of("X", 1L), one.planning().plan().usedStock());
+    }
+
+    @Test
     void lastQuantityBitCanSpendTheRemainingJointSearchAllowance() {
         assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var graph = CraftGraph.<String>builder()

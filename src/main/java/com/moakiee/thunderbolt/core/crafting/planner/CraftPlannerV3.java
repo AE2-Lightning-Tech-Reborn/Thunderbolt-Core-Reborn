@@ -427,8 +427,12 @@ final class CraftPlannerV3 {
                 return (graph.hasByproducts() || compact) && !cache.hasInputFreeProducer;
             // Even with a seed, recolouring and other conversions cannot necessarily
             // replenish every consumed unit. Use only the full, uncut inventory here.
-            if (!compact || amount <= 1 || graph.hasByproducts() || !graph.hasTagConversions()
-                    || shared.remaining < 8 * work) return false;
+            if (amount <= 1 || !graph.hasTagConversions()) return false;
+            if (!compact) {
+                return work <= MAX_DUAL_ALLOCATION_WORK && shared.remaining >= 2L * work
+                        && V3SupplyPotential.provesShortage(graph, target, amount, new Budget(shared, 2_048));
+            }
+            if (graph.hasByproducts() || shared.remaining < 8 * work) return false;
             var index = cache.ensurePrimaryInputIndex();
             if (!V3ProducibilityOrientationSearch.mayContainCycle(index) || !shared.tryConsume(work)) return false;
             attempts.add(Path.CAPACITY);
@@ -732,10 +736,12 @@ final class CraftPlannerV3 {
 
         private boolean blockedSupply() {
             if (status == Status.PROVEN_INFEASIBLE) return true;
-            if (checkedBlockedSupply || reused || session.requested != 0 || shared.remaining < 4_096) return false;
+            if (checkedBlockedSupply || reused || shared.remaining < 4_096) return false;
             checkedBlockedSupply = true;
             attempts.add(Path.CAPACITY);
             if (!V3BlockedSupply.prove(graph, target, amount, new Budget(shared, 1_024))) return false;
+            // No producer can start, even for a smaller probe. Only existing stock is deliverable.
+            session.upper = graph.ordinaryStock(target);
             status = Status.PROVEN_INFEASIBLE;
             path = Path.CAPACITY;
             return true;
