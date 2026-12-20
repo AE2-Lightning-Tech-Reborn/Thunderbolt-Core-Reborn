@@ -931,7 +931,8 @@ final class CraftPlannerV3 {
                 best = supply.refine(graph, target, amount, preview, policy, this::region,
                         assemblyBound, session.requested == 0, reversible, cycleSupply);
                 if (ordinary && session.requested == 0 && !best.feasible() && graph.hasTagConversions())
-                    best = supply.recheckTags(graph, target, amount, preview, best, status != Status.PROVEN_INFEASIBLE);
+                    best = supply.recheckTags(graph, target, amount, preview, best, baseline,
+                            status == Status.PROVEN_INFEASIBLE);
             } else best = preview;
             if (best.feasible()) path = Path.REGION;
             else if (status != Status.PROVEN_INFEASIBLE) {

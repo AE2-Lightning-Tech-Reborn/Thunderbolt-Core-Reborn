@@ -133,7 +133,7 @@ final class V3Replenishment<K> {
 
     // A smaller supply can expose a different set of competing physical tag inputs.
     CraftPlan<K> recheckTags(CraftGraph<K> graph, K target, long amount, CraftPlan<K> preview,
-            CraftPlan<K> reduced, boolean retry) {
+            CraftPlan<K> reduced, CraftPlan<K> baseline, boolean provenShortage) {
         var shared = cache.searchWorkBudget;
         if (work > MAX_WORK || shared.remaining < 2 || compact && allocation.cycleCuts() == 0) return reduced;
         var budget = new CraftPlannerV3.Budget(shared, Math.min(16_384, shared.remaining / 2));
@@ -141,11 +141,35 @@ final class V3Replenishment<K> {
         // request. The previous preview may have asked for the full tag demand.
         if (compact) return V3TagPreview.shorten(graph, target, amount, reduced,
                 cache.ensurePrimaryInputIndex().keys, budget, true);
-        if (retry && reduced != preview) {
+        if (!provenShortage && reduced != preview) {
             var ready = V3TagRepair.tryPlan(graph, target, amount, reduced, budget, cache.lowWidthWorkBudget);
             if (ready != null) return ready;
         }
-        return V3TagPreview.choose(graph, target, amount, preview, reduced, cache.ensurePrimaryInputIndex().keys, budget);
+        var current = V3TagPreview.choose(graph, target, amount, preview, reduced,
+                cache.ensurePrimaryInputIndex().keys, budget);
+        if (!provenShortage || allocation.cycleCuts() == 0 || baseline == null || shared.remaining < 2L * work)
+            return current;
+        return preferStablePreview(graph, target, amount, current, baseline, new CraftPlannerV3.Budget(shared, 2 * work));
+    }
+
+    // A proof can stop the fixed allocator at its first cut. With many competing
+    // inputs, that cut can be expensive and hard to reproduce once stock changes.
+    // Recheck the stable policy after refinement, including actual tag members.
+    static <K> CraftPlan<K> preferStablePreview(CraftGraph<K> graph, K target, long amount,
+            CraftPlan<K> current, CraftPlan<K> stable, CraftPlannerV3.Budget budget) {
+        var extra = stable.missing();
+        if (extra.isEmpty() || extra.size() >= current.missing().size() || extra.containsKey(target)
+                || !stable.usedReusableStock().isEmpty() || !current.usedReusableStock().isEmpty()
+                || !budget.spend(current.firings().size() + stable.firings().size())
+                || stable.executionCount().compareTo(current.executionCount()) >= 0) return current;
+        for (var route : stable.firings().keySet()) {
+            PlanningCancellation.check();
+            if (!budget.spend(1 + route.inputs().size() + route.byproducts().size())) return current;
+        }
+        if (!V3TagPreview.safeBindings(graph, target, amount, stable.firings(), extra, budget)) return current;
+        var funded = graph.withAdditionalOrdinaryStock(extra);
+        var ready = CraftPlannerV3.replay(funded, stable.firings(), target, amount);
+        return ready == null ? current : MissingRefinement.suppliedPlan(graph, current, extra, ready);
     }
 
     // The alternate orientation may draw intermediates. Verify its exact stock overlay
