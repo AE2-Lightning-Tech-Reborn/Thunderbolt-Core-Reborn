@@ -37,6 +37,53 @@ class V3BlockedSupplyTest {
     }
 
     @Test
+    void oneLongInputCannotHideAnUnstartedSibling() {
+        var builder = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("a0", 1), of("loop", 1)))
+                .pattern("loop", 1, List.of(of("fuel", 1)))
+                .pattern("fuel", 1, List.of(of("loop", 1)));
+        for (int i = 0; i < 40; i++)
+            builder.pattern("a" + i, 1, List.of(of("a" + (i + 1), 1)));
+        var graph = builder.stock("a40", 1).build();
+        var budget = new CraftPlannerV3.Budget(64);
+        assertTrue(V3BlockedSupply.prove(graph, "X", 1, budget));
+        assertTrue(budget.used < 64);
+        assertFalse(budget.refused);
+        var seeded = graph.withAdditionalStock(Map.of("fuel", 1L));
+        assertFalse(V3BlockedSupply.prove(seeded, "X", 1, new CraftPlannerV3.Budget(64)));
+        assertTrue(CraftPlannerV3.plan(seeded, "X", 1).feasible());
+    }
+
+    @Test
+    void repeatedInputDoesNotReserveWorkForAnIdenticalBranch() {
+        var builder = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("a0", 1), of("a0", 3)));
+        for (int i = 0; i < 14; i++)
+            builder.pattern("a" + i, 1, List.of(of("a" + (i + 1), 1)));
+        var graph = builder.build();
+        assertTrue(V3BlockedSupply.prove(graph, "X", 1, new CraftPlannerV3.Budget(48)));
+        assertFalse(V3BlockedSupply.prove(graph.withAdditionalStock(Map.of("a14", 4L)),
+                "X", 1, new CraftPlannerV3.Budget(48)));
+    }
+
+    @Test
+    void sideProducersCountAgainstTheSameStartupProof() {
+        var builder = CraftGraph.<String>builder().pattern("X", 1, List.of(of("raw", 1)));
+        for (int i = 0; i < 600; i++)
+            builder.pattern("Y" + i, 1, List.of(of("fuel" + i, 1)), List.of(CraftOutput.of("X", 1)));
+        var graph = builder.build();
+        int limit = V3BlockedSupply.workLimit(graph, "X", 16_384);
+        assertTrue(limit > 1_024 && limit <= 4_096);
+        assertTrue(V3BlockedSupply.workLimit(graph, "X", 4_096) <= 1_024);
+        var small = new CraftPlannerV3.Budget(1_024);
+        assertFalse(V3BlockedSupply.prove(graph, "X", 1, small));
+        assertTrue(small.used < 10);
+        assertTrue(V3BlockedSupply.prove(graph, "X", 1, new CraftPlannerV3.Budget(limit)));
+        assertFalse(V3BlockedSupply.prove(graph.withAdditionalStock(Map.of("fuel599", 1L)),
+                "X", 1, new CraftPlannerV3.Budget(limit)));
+    }
+
+    @Test
     void failedAssumptionsAreRolledBackAndAllSideProducersRemainVisible() {
         var builder = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("A", 1), of("B", 1)))

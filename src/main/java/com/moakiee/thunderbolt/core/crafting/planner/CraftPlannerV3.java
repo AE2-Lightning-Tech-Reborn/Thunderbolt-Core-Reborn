@@ -788,7 +788,8 @@ final class CraftPlannerV3 {
             if (checkedBlockedSupply || reused || shared.remaining < 4_096) return false;
             checkedBlockedSupply = true;
             attempts.add(Path.CAPACITY);
-            if (!V3BlockedSupply.prove(graph, target, amount, new Budget(shared, 1_024))) return false;
+            int limit = V3BlockedSupply.workLimit(graph, target, shared.remaining);
+            if (!V3BlockedSupply.prove(graph, target, amount, new Budget(shared, limit))) return false;
             // No producer can start, even for a smaller probe. Only existing stock is deliverable.
             session.upper = graph.ordinaryStock(target);
             status = Status.PROVEN_INFEASIBLE;
