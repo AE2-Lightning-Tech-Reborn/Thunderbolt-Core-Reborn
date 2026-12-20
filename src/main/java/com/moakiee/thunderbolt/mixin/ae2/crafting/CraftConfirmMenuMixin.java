@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.mixin.ae2.crafting;
 
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Future;
 import java.math.BigInteger;
 import java.util.concurrent.ExecutionException;
@@ -42,6 +44,7 @@ import com.moakiee.thunderbolt.api.crafting.CraftingAmountMenu;
 import com.moakiee.thunderbolt.api.crafting.ExactCraftingBackend;
 import com.moakiee.thunderbolt.api.crafting.ExactCraftingPlan;
 import com.moakiee.thunderbolt.api.crafting.ICraftingPlanningService;
+import com.moakiee.thunderbolt.ae2.crafting.ExactPlanReport;
 import com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports;
 import com.moakiee.thunderbolt.core.storage.big.BigAmounts;
 import com.moakiee.thunderbolt.ae2.crafting.ThunderboltCraftingPlanSummary;
@@ -255,7 +258,17 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
                 && !com.moakiee.thunderbolt.ae2.crafting.ExactPlanReports.isPreview(result)) {
             return original.call(grid, source, result);
         }
-        return ThunderboltCraftingPlanSummary.fromPlan(result);
+        var summary = ThunderboltCraftingPlanSummary.fromPlan(result);
+        var report = ExactPlanReports.get(summary);
+        if (report == null || report.fitsPacket(getPlayer().level().registryAccess())) return summary;
+        // AE2 has already stored the executable result. Never let an empty or
+        // truncated display authorize it. Auto-start jobs bypass this summary.
+        this.result = null;
+        thunderbolt$requestError = Component.translatable("gui.thunderbolt.exact_plan.report_too_large");
+        getPlayer().sendSystemMessage(thunderbolt$requestError);
+        var unavailable = new CraftingPlanSummary(summary.getUsedBytes(), true, List.of());
+        ExactPlanReports.attach(unavailable, new ExactPlanReport(report.bytes(), Map.of(), true, true));
+        return unavailable;
     }
 
     @Inject(method = "removed", at = @At("HEAD"))

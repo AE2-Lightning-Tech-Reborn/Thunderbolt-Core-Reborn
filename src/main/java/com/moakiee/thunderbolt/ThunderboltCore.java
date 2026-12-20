@@ -23,7 +23,7 @@ import com.moakiee.thunderbolt.config.ThunderboltCommonConfig;
 import com.moakiee.thunderbolt.core.crafting.algorithm.CraftingPlanningService;
 import com.moakiee.thunderbolt.core.crafting.algorithm.ThunderboltMenus;
 import com.moakiee.thunderbolt.core.crafting.planner.CpSatPlanningEngine;
-import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltV2PlanningEngine;
+import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltPlanningEngine;
 import com.moakiee.thunderbolt.core.eject.EjectEndpointIndex;
 import com.moakiee.thunderbolt.core.eject.ThunderboltBlockEntities;
 import com.moakiee.thunderbolt.core.storage.cell.IndexedCellStorageRegistry;
@@ -63,8 +63,7 @@ public final class ThunderboltCore {
             com.moakiee.thunderbolt.compat.OptionalBatchProviders.register();
             StorageCells.addCellHandler(IndexedStorageCellHandler.INSTANCE);
             GridServices.register(ICraftingPlanningService.class, CraftingPlanningService.class);
-            CraftingPlanningEngines.register(
-                    ThunderboltV2PlanningEngine.INSTANCE, 1_000, false);
+            ThunderboltPlanningEngine.register();
             if (ThunderboltCommonConfig.enableCpSatPlanner()) {
                 LOGGER.info("[Thunderbolt Core Reborn] CP-SAT enabled; preparing native runtime");
                 var cacheRoot = FMLPaths.GAMEDIR.get()

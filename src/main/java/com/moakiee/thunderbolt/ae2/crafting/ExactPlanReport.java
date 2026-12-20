@@ -6,6 +6,8 @@ import java.util.Map;
 import java.util.Objects;
 
 import appeng.api.stacks.AEKey;
+import io.netty.buffer.Unpooled;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 
 /** Exact display data. Only previewOnly reports prohibit submission of the associated plan. */
@@ -32,22 +34,36 @@ public record ExactPlanReport(BigInteger bytes, Map<AEKey, Amounts> entries,
         }
     }
 
+    /** Count actual key payloads using the same registry and entry encoder as the packet. */
+    public boolean fitsPacket(RegistryAccess registries) {
+        if (entries.size() > MAX_ENTRIES) return false;
+        var buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), registries);
+        try {
+            return writeEntries(buffer);
+        } finally {
+            buffer.release();
+        }
+    }
+
     public void write(RegistryFriendlyByteBuf buffer) {
+        if (entries.size() > MAX_ENTRIES) throw new IllegalArgumentException("Too many exact report entries");
         writeAmount(buffer, bytes);
         buffer.writeBoolean(incomplete);
         buffer.writeBoolean(previewOnly);
         buffer.writeVarInt(entries.size());
+        if (!writeEntries(buffer)) throw new IllegalArgumentException("Exact report exceeds packet budget");
+    }
+
+    private boolean writeEntries(RegistryFriendlyByteBuf buffer) {
         int start = buffer.writerIndex();
-        if (entries.size() > MAX_ENTRIES) throw new IllegalArgumentException("Too many exact report entries");
         for (var entry : entries.entrySet()) {
             AEKey.writeKey(buffer, entry.getKey());
             writeAmount(buffer, entry.getValue().stored());
             writeAmount(buffer, entry.getValue().missing());
             writeAmount(buffer, entry.getValue().crafting());
-            if (buffer.writerIndex() - start > MAX_PACKET_BYTES) {
-                throw new IllegalArgumentException("Exact report exceeds packet budget");
-            }
+            if (buffer.writerIndex() - start > MAX_PACKET_BYTES) return false;
         }
+        return true;
     }
 
     public static ExactPlanReport read(RegistryFriendlyByteBuf buffer) {
