@@ -6,12 +6,14 @@ import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +41,7 @@ import appeng.crafting.inv.CraftingSimulationState;
 import appeng.crafting.pattern.AECraftingPattern;
 
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
+import com.moakiee.thunderbolt.api.crafting.PlanningEngineSession;
 import com.moakiee.thunderbolt.core.crafting.loop.ClosedLoopPatternDetails;
 import com.moakiee.thunderbolt.core.crafting.loop.ReusableSeedPattern;
 import com.moakiee.thunderbolt.core.crafting.pattern.CraftingStockPolicy;
@@ -56,6 +59,9 @@ import com.moakiee.thunderbolt.core.crafting.support.CraftingProviderRevision;
  * concrete; an execution manifest preserves them without replacing registered CPU patterns.
  * Durability, late-bound variants and contracted loops retain their own execution semantics.
  *
+ * <p>V3 is the default. Both solvers share graph export, exact diagnostics and AE2 plan
+ * conversion. A calculation selects its ordinary solver once, including loop retries.
+ *
  * <p>Feasibility requires material and startup/execution checks, not aggregate balance alone.
  * Unmodeled recipes and exhausted searches produce conservative missing reports, not feasibility
  * proofs. Byte accounting follows AE2 over the memoized DAG.
@@ -64,6 +70,8 @@ public final class FastCraftingPlanner {
     private static final int MULTIPLE_PATHS = 1;
     private static final int ALTERNATIVE_PATTERN_SOURCES = 2;
     private static final int FUZZY_INPUT_SLOTS = 4;
+    private static final int SLOT_REPLAY = 8;
+    private static final int CLOSED_LOOP = 16;
     private static final PlanningDiagnosticSnapshot GRAPH_EXPORT_DIAGNOSTIC =
             PlanningDiagnosticSnapshot.phase("graph_export");
     private static final PlanningDiagnosticSnapshot PLANNING_DIAGNOSTIC =
@@ -86,6 +94,16 @@ public final class FastCraftingPlanner {
     private FastCraftingPlanner() {
     }
 
+    /** Only an ordinary V3 session can finish a previous amount after a cooperative budget exit. */
+    public static boolean canRetainPartial(PlanningEngineSession session) {
+        return session instanceof FastPlannerEngineSession fast && fast.retainPartial;
+    }
+
+    /** A proven ordinary maximum still requires the normal per-amount AE2 checks. */
+    public static long maximumPartial(PlanningEngineSession session) {
+        return session instanceof FastPlannerEngineSession fast && fast.retainPartial ? fast.maximumPartial() : 0;
+    }
+
     /**
      * Single-threaded state for every amount probe made by one AE2 crafting calculation. The
      * inventory/pattern graph is immutable for that calculation, so it is compiled once while the
@@ -94,11 +112,13 @@ public final class FastCraftingPlanner {
     public static final class CalculationSession {
         private enum SolverKind {
             V2,
+            V3,
             CP_SAT
         }
 
         private ICraftingService craftingService;
         private CraftingSimulationState networkInv;
+        private ChildCraftingSimulationState snapshot;
         private Level level;
         private AEKey output;
         private CraftingStockPolicy reservedStock;
@@ -107,16 +127,29 @@ public final class FastCraftingPlanner {
         private Map<AEKey, List<IPatternDetails>> extraPatterns = Map.of();
         private boolean contractLoops;
 
-        static CalculationSession withPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
-            var session = new CalculationSession();
-            session.extraPatterns = Map.copyOf(patterns);
-            return session;
+        boolean usesV3() {
+            return v3Session != null;
         }
 
-        static CalculationSession withContractedPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
-            var session = withPatterns(patterns);
-            session.contractLoops = true;
-            return session;
+        void preparePartial(long requested) {
+            if (v3Session != null) v3Session.preparePartial(requested);
+        }
+
+        long certifiedAmountBelow(long requested) {
+            return v3Session == null ? 0 : v3Session.certifiedAmountBelow(requested);
+        }
+
+        long maximumPartial(long requested) {
+            if (v3Session == null || compiledGraph == null || !compiledGraph.emittable.isEmpty()
+                    || !compiledGraph.durability.isEmpty()
+                    || (compiledGraph.pathFlags & (FUZZY_INPUT_SLOTS | SLOT_REPLAY | CLOSED_LOOP)) != 0) return 0;
+            return v3Session.maximumBelow(requested);
+        }
+
+        CalculationSession withPatterns(Map<AEKey, List<IPatternDetails>> patterns) {
+            var retry = new CalculationSession(solverKind, requireNative);
+            retry.extraPatterns = Map.copyOf(patterns);
+            return retry;
         }
 
         CraftGraph<AEKey> graph() {
@@ -125,11 +158,12 @@ public final class FastCraftingPlanner {
 
         /** Reuse the captured inputs but keep the loop contracted when diagnosing shortages. */
         CalculationSession loopPreview() {
+            var preview = withPatterns(extraPatterns);
             if (compiledGraph == null) {
-                return withContractedPatterns(extraPatterns);
+                preview.contractLoops = true;
+            } else {
+                preview.compiledGraph = contract(compiledGraph, extraPatterns);
             }
-            var preview = new CalculationSession();
-            preview.compiledGraph = contract(compiledGraph, extraPatterns);
             return preview;
         }
 
@@ -161,26 +195,49 @@ public final class FastCraftingPlanner {
                 if (!patterns.isEmpty()) routes.put(key, patterns);
             }
             return new CompiledGraph(source.graph.withPatterns(routes), source.pathFlags,
-                    source.durability, source.patternSources, source.emittable);
+                    source.durability, source.patternSources, source.emittable, source.forcedInputs);
         }
         private final SolverKind solverKind;
+        private final boolean requireNative;
         @Nullable
-        private final CraftPlannerV2.PlanningSession<AEKey> plannerSession;
-        private final CpSatRankedFlowSolver.PlanningSession cpSatSession = new CpSatRankedFlowSolver.PlanningSession();
+        private CraftPlannerV2.PlanningSession<AEKey> plannerSession;
+        @Nullable
+        private final CraftPlannerV3.Session<AEKey> v3Session;
+        private final CpSatRankedFlowSolver.PlanningSession cpSatSession;
+        private ExactCraftPlan<AEKey> exactPreview;
+        private long exactAmount;
 
         public CalculationSession() {
-            this(SolverKind.V2);
+            this(CraftPlannerV3.enabled() ? SolverKind.V3 : SolverKind.V2, false);
         }
 
-        private CalculationSession(SolverKind solverKind) {
+        private CalculationSession(SolverKind solverKind, boolean requireNative) {
             this.solverKind = solverKind;
-            this.plannerSession = solverKind == SolverKind.V2
-                    ? new CraftPlannerV2.PlanningSession<>()
-                    : null;
+            this.requireNative = requireNative;
+            this.v3Session = solverKind == SolverKind.V3 ? new CraftPlannerV3.Session<>() : null;
+            this.cpSatSession = solverKind == SolverKind.CP_SAT ? new CpSatRankedFlowSolver.PlanningSession() : null;
+        }
+
+        static CalculationSession v2() {
+            return new CalculationSession(SolverKind.V2, false);
+        }
+
+        static CalculationSession v3() {
+            return v3(false);
+        }
+
+        static CalculationSession v3(boolean requireNative) {
+            return new CalculationSession(SolverKind.V3, requireNative);
+        }
+
+        // V3 uses this session only for the existing exact display path.
+        private CraftPlannerV2.PlanningSession<AEKey> v2OrExactSession() {
+            if (plannerSession == null) plannerSession = new CraftPlannerV2.PlanningSession<>();
+            return plannerSession;
         }
 
         public static CalculationSession cpSat() {
-            return new CalculationSession(SolverKind.CP_SAT);
+            return new CalculationSession(SolverKind.CP_SAT, false);
         }
 
         private void bind(
@@ -280,10 +337,14 @@ public final class FastCraftingPlanner {
         Objects.requireNonNull(session, "session");
         session.bind(craftingService, networkInv, level, output, reservedStock);
 
-        // Snapshot inventory the same way AE2 does: a child view that ignores the requested output
-        // (existing output stock is never consumed; the full amount is always crafted).
-        ChildCraftingSimulationState snapshot = new ChildCraftingSimulationState(networkInv);
-        snapshot.ignore(output);
+        // bind fixes the parent inventory and output for this calculation. All probes only
+        // simulate extractions, so they can share AE2's filtered view and its fuzzy cache.
+        if (session.snapshot == null) {
+            var view = new ChildCraftingSimulationState(networkInv);
+            view.ignore(output);
+            session.snapshot = view;
+        }
+        var snapshot = session.snapshot;
 
         CompiledGraph compiled = session.compiledGraph;
         if (compiled == null) {
@@ -291,10 +352,9 @@ public final class FastCraftingPlanner {
             compiled = compileGraph(
                     craftingService,
                     snapshot,
-                    new ChildCraftingSimulationState(networkInv),
                     level,
                     output,
-                    reservedStock, session.extraPatterns);
+                    reservedStock, session);
             if (session.contractLoops && !session.extraPatterns.isEmpty()) {
                 compiled = CalculationSession.contract(compiled, session.extraPatterns);
             }
@@ -303,10 +363,10 @@ public final class FastCraftingPlanner {
 
         PlanningCancellation.report(PLANNING_DIAGNOSTIC);
         boolean multi = (compiled.pathFlags & MULTIPLE_PATHS) != 0;
-        boolean v2 = session.solverKind == CalculationSession.SolverKind.V2;
+        boolean exactPreview = session.solverKind != CalculationSession.SolverKind.CP_SAT;
         CraftPlan<AEKey> plan = null;
         long bytes;
-        if (amount >= Sat.SAT && v2) {
+        if (amount >= Sat.SAT && exactPreview) {
             bytes = Long.MAX_VALUE;
         } else {
             if (session.solverKind == CalculationSession.SolverKind.CP_SAT) {
@@ -317,27 +377,42 @@ public final class FastCraftingPlanner {
                     return FastAttempt.decline();
                 }
                 plan = solved.plan();
+            } else if (session.v3Session != null) {
+                plan = session.v3Session.gamePlan(compiled.graph, output, amount);
             } else {
                 PlanningResult<AEKey> planning = CraftPlannerV2.planDetailed(
                         compiled.graph, output, amount,
-                        Objects.requireNonNull(session.plannerSession));
+                        session.v2OrExactSession());
                 plan = planning.plan();
             }
             if (!plan.supported()) {
                 return FastAttempt.decline();
             }
             boolean needsExact = ExactPlanPreview.needsExact(plan);
-            plan = IdOnlyInputGroups.project(plan);
-            bytes = v2 && needsExact ? Long.MAX_VALUE
-                    : computeBytes(plan, compiled.durability, compiled.patternSources,
-                            (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0,
-                            (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0);
+            plan = projectInputs(plan, session.usesV3(), compiled.graph.hasTagConversions());
+            boolean alternativeSources = (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0;
+            boolean fuzzyInputs = (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0;
+            if (exactPreview && needsExact) {
+                bytes = Long.MAX_VALUE;
+            } else if (session.usesV3() && fuzzyInputs) {
+                bytes = computeBytes(plan, plan.grossDemand(), 0, compiled.durability,
+                        compiled.patternSources, alternativeSources, FuzzyNodes.PER_SLOT);
+            } else {
+                bytes = computeBytes(plan, compiled.durability, compiled.patternSources, alternativeSources, fuzzyInputs);
+            }
         }
-        if (v2 && bytes == Long.MAX_VALUE) {
-            var exact = CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
-                    BigInteger.valueOf(amount), session.plannerSession, compiled.emittable);
+        if (exactPreview && bytes == Long.MAX_VALUE) {
+            var exact = session.exactPreview;
+            if (exact == null || amount != session.exactAmount) {
+                exact = IdOnlyInputGroups.project(CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
+                        BigInteger.valueOf(amount), session.v2OrExactSession(), compiled.emittable));
+                if (session.usesV3()) {
+                    session.exactPreview = exact;
+                    session.exactAmount = amount;
+                }
+            }
             return FastAttempt.handled(ExactPlanPreview.create(output, amount, multi,
-                    IdOnlyInputGroups.project(exact), compiled.durability, compiled.emittable,
+                    exact, compiled.durability, compiled.emittable,
                     key -> usableStock(snapshot, key, reservedStock)), Map.of());
         }
         // Emittable shortfalls are supplied by emitters, not crafted, so they don't make a plan
@@ -346,7 +421,37 @@ public final class FastCraftingPlanner {
         var converted = toAe2Plan(output, amount, plan, multi, missing, compiled.durability,
                 bytes, compiled.emittable, snapshot, reservedStock);
         if ((compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0) {
-            chargeAvailableFuzzyStock(converted.patternTimes(), converted.usedItems(), snapshot, reservedStock, level);
+            chargeAvailableFuzzyStock(converted.patternTimes(), converted.usedItems(), snapshot, reservedStock, level,
+                    compiled.forcedInputs);
+        }
+        // A single flexible input can compete with a fixed slot in a later pattern.
+        // Reserving strict slots within one operation cannot protect that later demand.
+        if (session.usesV3() && !missing && (compiled.pathFlags & (FUZZY_INPUT_SLOTS | SLOT_REPLAY)) != 0
+                && compiled.durability.isEmpty() && plan.usedReusableStock().isEmpty()
+                && !NativeSlotReplay.independentStock(converted, level)) {
+            var checked = NativeSlotReplay.reconcile(plan, converted, level,
+                    key -> usableStock(snapshot, key, reservedStock), session.requireNative);
+            if (checked == null) {
+                // This particular withdrawal fails native extraction. Do not discard a valid
+                // smaller result, or invent a shortage to display. If no probe succeeds,
+                // the full simulation still declines so the next engine can diagnose it.
+                if (!simulate && session.v3Session.allowsPartial())
+                    return FastAttempt.infeasible(null, Map.of());
+                return FastAttempt.decline();
+            }
+            if (checked.grossDemand() != plan.grossDemand() || checked.containerDelta() != 0) {
+                bytes = computeBytes(plan, checked.grossDemand(), checked.containerDelta(),
+                        compiled.durability, compiled.patternSources,
+                        (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0, FuzzyNodes.PER_SLOT);
+                if (bytes == Long.MAX_VALUE) return FastAttempt.decline();
+                converted = new CraftingPlan(converted.finalOutput(), bytes, false, multi,
+                        converted.usedItems(), converted.emittedItems(), converted.missingItems(), converted.patternTimes());
+            }
+            // Check before accepting this amount. Finishing can run after a later probe has
+            // exhausted the budget, at which point no new extraction work is permitted.
+            if (!session.requireNative && NativeSlotReplay.blocksNative(converted, level)) {
+                PlanningMetadataStore.blockNative(converted);
+            }
         }
         if (missing && !simulate) {
             // AE2 asks for this exact amount again with simulate=true to build the missing-material
@@ -357,14 +462,17 @@ public final class FastCraftingPlanner {
         return FastAttempt.handled(converted, plan.usedReusableStock());
     }
 
+    static CraftPlan<AEKey> projectInputs(CraftPlan<AEKey> plan, boolean v3, boolean hasTags) {
+        return v3 && !hasTags ? plan : IdOnlyInputGroups.project(plan);
+    }
+
     private static CompiledGraph compileGraph(
             ICraftingService craftingService,
             ChildCraftingSimulationState snapshot,
-            ChildCraftingSimulationState reusableSeedSnapshot,
             Level level,
             AEKey output,
             @Nullable CraftingStockPolicy reservedStock,
-            Map<AEKey, List<IPatternDetails>> extraPatterns) {
+            CalculationSession session) {
         // A durability item can occasionally be used under incompatible semantics in the same
         // reachable graph. Rediscover only those items using conservative whole-item semantics.
         Set<Item> conservativeDurabilityItems = new HashSet<>();
@@ -373,16 +481,19 @@ public final class FastCraftingPlanner {
         PrimaryIdentityCraftables primaryIdentityCraftables = new PrimaryIdentityCraftables(
                 craftingService, exportBudget);
         GraphBuild graphBuild;
+        Map<IPatternDetails, BitSet> forcedInputs = session.requireNative ? new IdentityHashMap<>() : null;
         try {
             while (true) {
                 exportBudget.consume();
                 primaryIdentityCraftables.beginPass();
                 graphBuild = new GraphBuild();
+                if (forcedInputs != null) forcedInputs.clear();
                 GraphBuildDiscovery discovery = buildGraph(
-                        craftingService, snapshot, reusableSeedSnapshot, level, output,
+                        craftingService, snapshot, session.networkInv, level, output,
                         graphBuild.builder, graphBuild.pathFlags, graphBuild.durability,
                         graphBuild.patternSources, graphBuild.emittable, conservativeDurabilityItems,
-                        forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock, extraPatterns);
+                        forcedRequirementModes, primaryIdentityCraftables, exportBudget, reservedStock, session.extraPatterns,
+                        session.usesV3(), forcedInputs);
                 boolean durabilityChanged = conservativeDurabilityItems.addAll(
                         discovery.durabilityConflicts());
                 boolean requirementChanged = mergeForcedRequirementModes(
@@ -400,7 +511,7 @@ public final class FastCraftingPlanner {
                 graphBuild.pathFlags[0],
                 graphBuild.durability,
                 graphBuild.patternSources,
-                graphBuild.emittable);
+                graphBuild.emittable, forcedInputs);
     }
 
     private static final class GraphBuild {
@@ -417,23 +528,25 @@ public final class FastCraftingPlanner {
         private final Map<AEKey, DurabilityChain<AEKey>> durability;
         private final Map<AEKey, Set<IPatternDetails>> patternSources;
         private final Set<AEKey> emittable;
+        private final @Nullable Map<IPatternDetails, BitSet> forcedInputs;
 
         private CompiledGraph(
                 CraftGraph<AEKey> graph,
                 int pathFlags,
                 Map<AEKey, DurabilityChain<AEKey>> durability,
                 Map<AEKey, Set<IPatternDetails>> patternSources,
-                Set<AEKey> emittable) {
+                Set<AEKey> emittable, @Nullable Map<IPatternDetails, BitSet> forcedInputs) {
             this.graph = graph;
             this.pathFlags = pathFlags;
             this.durability = Map.copyOf(durability);
             this.patternSources = Map.copyOf(patternSources);
             this.emittable = Set.copyOf(emittable);
+            this.forcedInputs = forcedInputs;
         }
 
         private static CompiledGraph empty() {
             return new CompiledGraph(
-                    CraftGraph.<AEKey>builder().build(), 0, Map.of(), Map.of(), Set.of());
+                    CraftGraph.<AEKey>builder().build(), 0, Map.of(), Map.of(), Set.of(), null);
         }
     }
 
@@ -492,7 +605,7 @@ public final class FastCraftingPlanner {
      */
     private static GraphBuildDiscovery buildGraph(ICraftingService craftingService,
                                       ChildCraftingSimulationState snapshot,
-                                      ChildCraftingSimulationState reusableSeedSnapshot,
+                                      CraftingSimulationState networkInv,
                                       Level level,
                                       AEKey root,
                                       CraftGraph.Builder<AEKey> builder,
@@ -505,7 +618,9 @@ public final class FastCraftingPlanner {
                                       PrimaryIdentityCraftables primaryIdentityCraftables,
                                       GraphExportBudget exportBudget,
                                       @Nullable CraftingStockPolicy reservedStock,
-                                      Map<AEKey, List<IPatternDetails>> extraPatterns) {
+                                      Map<AEKey, List<IPatternDetails>> extraPatterns,
+                                      boolean mixedTagUnits, @Nullable Map<IPatternDetails, BitSet> forcedInputs) {
+        ChildCraftingSimulationState reusableSeedSnapshot = null;
         Set<AEKey> seen = new HashSet<>();
         Deque<AEKey> queue = new ArrayDeque<>();
         // Memoized network availability ranks fuzzy substitutes before the bounded route set.
@@ -589,13 +704,18 @@ public final class FastCraftingPlanner {
                 // slots, since AE2 also charges for siblings with no usable input combination.
                 if (firstSource == null) {
                     firstSource = details;
-                } else if (details != firstSource) {
+                } else if (details == firstSource) {
+                    // Expand one source once per output view. Duplicate references would create
+                    // independent routes and could pay twice for a single byproduct batch.
+                    continue;
+                } else {
                     if (alternatives == null) {
                         alternatives = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
                         alternatives.add(firstSource);
                     }
-                    alternatives.add(details);
+                    if (!alternatives.add(details)) continue;
                 }
+                if (details instanceof ClosedLoopPatternDetails) pathFlags[0] |= CLOSED_LOOP;
                 GenericStack[] outputs = details.getOutputs();
                 GenericStack primary = null;
                 List<CraftOutput<AEKey>> byproducts = new ArrayList<>(Math.max(0, outputs.length - 1));
@@ -647,6 +767,9 @@ public final class FastCraftingPlanner {
                     long selfSeedRequired = seeded.reusableStockRequirements()
                             .getOrDefault(key, 0L);
                     if (selfSeedRequired > 0) {
+                        if (reusableSeedSnapshot == null) {
+                            reusableSeedSnapshot = new ChildCraftingSimulationState(networkInv);
+                        }
                         long supplemental = ReusableStockFallback.supplementalSelfSeedStock(
                                 selfSeedRequired,
                                 usableStock(reusableSeedSnapshot, key, reservedStock),
@@ -666,6 +789,12 @@ public final class FastCraftingPlanner {
                         ? op
                         : null;
                 boolean craftingPattern = isCraftingPattern(providerDetails);
+                var forced = forcedInputs != null && NativeSlotDependencies.ordinaryPattern(details)
+                        ? NativeForcedInputs.forPlanning(inputs, level, snapshot, primaryIdentityCraftables) : null;
+                // Keep strict processing inputs flat until a slot actually needs alternatives.
+                boolean simple = mixedTagUnits && !craftingPattern && overloadView == null
+                        && conservativeDurabilityItems.isEmpty() && linkOwner.isEmpty() && outputScale == 1;
+                List<CraftInput<AEKey>> direct = simple ? new ArrayList<>(inputs.length) : null;
                 List<List<SlotChoice>> slotOptions = new ArrayList<>(inputs.length);
                 List<RequirementMode> slotRequirementModes = new ArrayList<>(inputs.length);
                 int firstDeferredSlot = -1;
@@ -708,10 +837,33 @@ public final class FastCraftingPlanner {
                     boolean sameIdClosure = overloadView != null
                             && overloadView.acceptsSameIdVariants(slot);
                     List<GenericStack> templates = inputTemplates(
-                            in, snapshot, primaryIdentityCraftables, level, exportBudget, pathFlags);
+                            in, snapshot, primaryIdentityCraftables, level, exportBudget, pathFlags, mixedTagUnits);
                     templates = addConservativeDurabilityTemplates(
                             in, templates, craftingService, snapshot, level,
                             conservativeDurabilityItems, exportBudget);
+                    if (templates.size() > 1) pathFlags[0] |= SLOT_REPLAY;
+                    if (direct != null) {
+                        if (templates.size() == 1 && in.getRemainingKey(templates.get(0).what()) == null) {
+                            exportBudget.consume();
+                            var template = templates.get(0);
+                            itemUnitKeys.add(template.what());
+                            var input = CraftInput.of(template.what(), template.amount());
+                            long multiplier = Math.max(1, in.getMultiplier());
+                            direct.add(multiplier == 1 && input.amount() <= Sat.SAT ? input : input.scaled(multiplier));
+                            continue;
+                        }
+                        for (var input : direct) {
+                            slotOptions.add(List.of(new SlotChoice(List.of(input))));
+                            slotRequirementModes.add(RequirementMode.STRICT);
+                        }
+                        direct = null;
+                    }
+                    if (forced != null && forced.get(slot) && templates.size() > 1
+                            && templates.get(0).equals(in.getPossibleInputs()[0])) {
+                        templates = List.of(templates.get(0));
+                        forcedInputs.computeIfAbsent(details, ignored -> new BitSet()).set(slot);
+                        pathFlags[0] |= MULTIPLE_PATHS;
+                    }
                     List<CraftInput<AEKey>> opts = new ArrayList<>(templates.size());
                     boolean allowGrouping = true;
                     boolean hasBundledRemainder = false;
@@ -821,6 +973,22 @@ public final class FastCraftingPlanner {
                                 }, exportBudget::consume);
                     } else if (opts.size() > 1 && !sameIdClosure && allowGrouping) {
                         long slotUnits = Math.max(1, in.getMultiplier());
+                        // A Cartesian expansion can omit every executable binding when
+                        // substitutes cost different amounts. V3 keeps each member's
+                        // actual bundle on its own zero-cost conversion edge.
+                        if (mixedTagUnits && NativeSlotDependencies.ordinaryPattern(details)) {
+                            if (idOnlyGroups == null) idOnlyGroups = new IdOnlyInputGroups();
+                            var group = idOnlyGroups.registerMixedTag(opts, slotUnits, builder, candidate -> {
+                                requirementModes.require(candidate, RequirementMode.STRICT);
+                                if (seen.add(candidate)) queue.add(candidate);
+                            }, exportBudget::consume);
+                            if (group != null) {
+                                slotOptions.add(List.of(new SlotChoice(List.of(group))));
+                                slotRequirementModes.add(RequirementMode.STRICT);
+                                pathFlags[0] |= MULTIPLE_PATHS;
+                                continue;
+                            }
+                        }
                         int slotIndex = slotOptions.size();
                         slotOptions.add(null);
                         slotRequirementModes.add(RequirementMode.STRICT);
@@ -849,6 +1017,16 @@ public final class FastCraftingPlanner {
                 }
                 if (patternUnsatisfiable) {
                     continue; // skip this recipe; if nothing else makes `key` it surfaces as missing
+                }
+                if (direct != null) {
+                    exportBudget.consume();
+                    for (var input : direct) {
+                        requirementModes.require(input.key(), RequirementMode.STRICT);
+                        if (seen.add(input.key())) queue.add(input.key());
+                    }
+                    builder.pattern(new CraftPattern<>(key, primary.amount(), direct, byproducts, details));
+                    registeredForKey++;
+                    continue;
                 }
                 if (firstDeferredSlot >= 0) {
                     if (extraDeferredTagSlots == null && combos <= 1) {
@@ -957,9 +1135,32 @@ public final class FastCraftingPlanner {
             PrimaryIdentityCraftables craftableIndex,
             Level level,
             GraphExportBudget exportBudget,
-            int[] pathFlags) {
+            int[] pathFlags, boolean compact) {
         GenericStack[] possible = in.getPossibleInputs();
         if (possible.length > 1) pathFlags[0] |= FUZZY_INPUT_SLOTS;
+        if (compact && possible.length == 1 && possible[0] != null && possible[0].what() != null) {
+            var template = possible[0];
+            var key = template.what();
+            exportBudget.consume();
+            // A single declared key can still expand to stocked or craftable variants.
+            boolean valid = in.isValid(key, level);
+            LinkedHashMap<AEKey, GenericStack> expanded = null;
+            for (int pass = 0; pass < 2; pass++) {
+                var variants = pass == 0 ? snapshot.findFuzzyTemplates(key) : craftableIndex.get(key.dropSecondary());
+                for (var variant : variants) {
+                    exportBudget.consume();
+                    if (variant == null || key.equals(variant) || expanded != null && expanded.containsKey(variant)
+                            || !in.isValid(variant, level)) continue;
+                    if (expanded == null) {
+                        expanded = new LinkedHashMap<>();
+                        if (valid) expanded.put(key, template);
+                    }
+                    expanded.put(variant, new GenericStack(variant, template.amount()));
+                }
+            }
+            if (expanded != null) return new ArrayList<>(expanded.values());
+            return valid ? List.of(template) : List.of();
+        }
         return expandInputTemplates(
                 in,
                 possible,
@@ -1583,7 +1784,7 @@ public final class FastCraftingPlanner {
     /**
      * Emit up to {@link #FUZZY_NONCYCLE_STEPS} {@link CraftPattern}s for the per-slot substitute options,
      * choosing the lowest rank-sum (most-available-first) combinations when the full cartesian product
-     * exceeds the budget. All share the same {@code source} {@link IPatternDetails}; the v2 planner
+     * exceeds the budget. All share the same {@code source} {@link IPatternDetails}. The planner
      * treats them as competing recipes and picks per availability. Runtime input allocation belongs
      * to the executing CPU; exported tasks retain their registered pattern identities.
      */
@@ -1806,11 +2007,17 @@ public final class FastCraftingPlanner {
             KeyCounter usedItems,
             ChildCraftingSimulationState snapshot,
             @Nullable CraftingStockPolicy reservedStock,
-            Level level) {
+            Level level, @Nullable Map<IPatternDetails, BitSet> forcedInputs) {
         for (var sourceEntry : patternTimes.entrySet()) {
             PlanningCancellation.check();
             long times = sourceEntry.getValue();
-            for (IPatternDetails.IInput slot : sourceEntry.getKey().getInputs()) {
+            var slots = sourceEntry.getKey().getInputs();
+            var forced = forcedInputs == null ? null : forcedInputs.get(sourceEntry.getKey());
+            for (int i = 0; i < slots.length; i++) {
+                // A mandatory first choice may itself be crafted. Padding this slot
+                // with a stocked alternative would withdraw an unusable extra item.
+                if (forced != null && forced.get(i)) continue;
+                var slot = slots[i];
                 GenericStack[] possible = slot.getPossibleInputs();
                 if (possible.length <= 1) continue;
                 // Stock-first padding is only meaningful for ordinary consumable slots. Tool uses
@@ -1858,8 +2065,19 @@ public final class FastCraftingPlanner {
                                      Map<AEKey, Set<IPatternDetails>> patternSources,
                                      boolean hasAlternativeSources,
                                      boolean hasFuzzyInputs) {
+        return computeBytes(plan, plan.grossDemand(), 0, durability, patternSources, hasAlternativeSources,
+                hasFuzzyInputs ? FuzzyNodes.LEGACY : FuzzyNodes.NONE);
+    }
+
+    private static long computeBytes(CraftPlan<AEKey> plan,
+                                     Map<AEKey, Long> grossDemand,
+                                     long containerDelta,
+                                     Map<AEKey, DurabilityChain<AEKey>> durability,
+                                     Map<AEKey, Set<IPatternDetails>> patternSources,
+                                     boolean hasAlternativeSources,
+                                     FuzzyNodes fuzzyNodes) {
         double bytes = 0;
-        for (Map.Entry<AEKey, Long> e : plan.grossDemand().entrySet()) {
+        for (Map.Entry<AEKey, Long> e : grossDemand.entrySet()) {
             PlanningCancellation.check();
             int amountPerByte = Math.max(1, e.getKey().getType().getAmountPerByte());
             // AE2 charges a node request for every requested input unit. A durability carrier is
@@ -1879,9 +2097,12 @@ public final class FastCraftingPlanner {
                 }
             }
         }
-        long nodeCount = plan.grossDemand().size();
-        if (hasFuzzyInputs) {
-            nodeCount -= fuzzyNodeReduction(plan);
+        // The same provider pattern can resolve to a different number of returning
+        // inputs after native extraction. Keep its original firing count.
+        bytes += containerDelta;
+        long nodeCount = grossDemand.size();
+        if (fuzzyNodes != FuzzyNodes.NONE) {
+            nodeCount -= fuzzyNodeReduction(plan, grossDemand, fuzzyNodes);
         }
         if (hasAlternativeSources) {
             nodeCount = Sat.add(nodeCount, unusedAlternativeNodeCount(plan, patternSources));
@@ -1922,24 +2143,40 @@ public final class FastCraftingPlanner {
         return extra;
     }
 
-    private static long fuzzyNodeReduction(CraftPlan<AEKey> plan) {
+    private enum FuzzyNodes { NONE, LEGACY, PER_SLOT }
+
+    /**
+     * V2 and CP-SAT collapse alternatives independently in each slot. V3 charges one node per
+     * flexible slot and keeps any physical node also required by a strict sibling.
+     */
+    private static long fuzzyNodeReduction(CraftPlan<AEKey> plan, Map<AEKey, Long> grossDemand, FuzzyNodes mode) {
+        Set<IPatternDetails> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<AEKey> union = mode == FuzzyNodes.PER_SLOT ? new HashSet<>() : null;
+        Set<AEKey> strict = mode == FuzzyNodes.PER_SLOT ? new HashSet<>() : null;
         long reduction = 0;
-        Set<IPatternDetails> visited = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (CraftPattern<AEKey> pattern : plan.firings().keySet()) {
             PlanningCancellation.check();
             IPatternDetails source = (IPatternDetails) pattern.source();
             if (!visited.add(source)) continue;
             for (IPatternDetails.IInput slot : source.getInputs()) {
-                GenericStack[] possibleInputs = slot.getPossibleInputs();
-                if (possibleInputs.length < 2) continue;
-                Set<AEKey> present = new HashSet<>();
-                for (GenericStack possible : possibleInputs) {
-                    if (plan.grossDemand().containsKey(possible.what())) {
-                        present.add(possible.what());
-                    }
+                GenericStack[] options = slot.getPossibleInputs();
+                if (options.length < 2) {
+                    if (strict != null && options.length == 1) strict.add(options[0].what());
+                    continue;
                 }
-                reduction += Math.max(0, present.size() - 1L);
+                var members = union != null ? union : new HashSet<AEKey>();
+                boolean present = false;
+                for (GenericStack option : options) {
+                    if (!grossDemand.containsKey(option.what())) continue;
+                    members.add(option.what());
+                    present = true;
+                }
+                if (present) reduction += union == null ? members.size() - 1L : -1L;
             }
+        }
+        if (union != null) {
+            union.removeAll(strict);
+            reduction += union.size();
         }
         return reduction;
     }

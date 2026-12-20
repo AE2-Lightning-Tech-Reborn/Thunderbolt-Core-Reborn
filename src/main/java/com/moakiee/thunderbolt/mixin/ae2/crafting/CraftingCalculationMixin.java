@@ -46,6 +46,8 @@ import com.moakiee.thunderbolt.core.crafting.algorithm.PlanningCandidateExecutor
 import com.moakiee.thunderbolt.core.crafting.algorithm.PlanningCandidateDeclinedException;
 import com.moakiee.thunderbolt.core.crafting.algorithm.PlanningFailurePlans;
 import com.moakiee.thunderbolt.core.crafting.plan.LoopCraftingPlan;
+import com.moakiee.thunderbolt.core.crafting.planner.FastCraftingPlanner;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
 import com.moakiee.thunderbolt.core.crafting.planner.PlanningMetadataStore;
 
 /**
@@ -345,24 +347,10 @@ public abstract class CraftingCalculationMixin implements CraftingPlanningContro
             PlanningAttempt first = thunderbolt$probe(session, context, false, requestedAmount);
             CraftingPlan result = first.plan();
             CraftingPlan fullSimulationFallback = first.simulationFallback();
+            // Keep a complete first-probe simulation if the budget expired as it returned.
             if (result == null && strategy == CalculationStrategy.CRAFT_LESS
                     && !thunderbolt$budgetExpired(context)) {
-                long crafted = 0L;
-                CraftingPlan smaller = null;
-                for (long bit = Long.highestOneBit(requestedAmount); bit > 0L; bit /= 2L) {
-                    long amount = crafted + bit;
-                    if (amount < requestedAmount) {
-                        var attempt = thunderbolt$probe(session, context, false, amount);
-                        if (attempt.plan() != null) {
-                            crafted = amount;
-                            smaller = attempt.plan();
-                            if (thunderbolt$budgetExpired(context)) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                result = smaller;
+                result = thunderbolt$craftLess(session, context);
             }
             if (result == null) {
                 result = fullSimulationFallback != null
@@ -383,6 +371,50 @@ public abstract class CraftingCalculationMixin implements CraftingPlanningContro
     }
 
     @Unique
+    private @Nullable CraftingPlan thunderbolt$craftLess(
+            PlanningEngineSession session, PlanningAttemptContext context) {
+        boolean retain = FastCraftingPlanner.canRetainPartial(session);
+        long crafted = 0L;
+        CraftingPlan smaller = null;
+        try {
+            long maximum = FastCraftingPlanner.maximumPartial(session);
+            if (maximum > 0 && maximum < requestedAmount) {
+                var plan = thunderbolt$probe(session, context, false, maximum).plan();
+                if (thunderbolt$executablePartial(plan, maximum)) return plan;
+            }
+            for (long bit = Long.highestOneBit(requestedAmount); bit > 0L; bit /= 2L) {
+                long amount = crafted + bit;
+                if (amount >= requestedAmount) continue;
+                if (retain && thunderbolt$budgetExpired(context)) break;
+                var plan = thunderbolt$probe(session, context, false, amount).plan();
+                // A larger bit can switch to a recipe whose exact totals are display-only.
+                // Keep the previous executable amount and continue testing the lower bits.
+                if (retain ? thunderbolt$executablePartial(plan, amount) : plan != null) {
+                    crafted = amount;
+                    smaller = plan;
+                    if (thunderbolt$budgetExpired(context)) break;
+                }
+            }
+            if (!retain || !thunderbolt$budgetExpired(context)) return smaller;
+            context.checkpoint();
+        } catch (PlanningExitException exit) {
+            if (!retain || smaller == null || !(context instanceof PlanningCancellation.CooperativeBudget budget)
+                    || !budget.canReturnAfter(exit)) throw exit;
+        }
+        // No new probes or missing-material simulation after a cooperative timeout.
+        if (!thunderbolt$executablePartial(smaller, crafted)) {
+            throw new PlanningCandidateDeclinedException();
+        }
+        return smaller;
+    }
+
+    @Unique
+    private static boolean thunderbolt$executablePartial(@Nullable CraftingPlan plan, long amount) {
+        return plan != null && !plan.simulation() && plan.finalOutput().amount() == amount
+                && plan.missingItems().isEmpty();
+    }
+
+    @Unique
     private PlanningAttempt thunderbolt$probe(
             PlanningEngineSession session,
             PlanningAttemptContext context,
@@ -395,6 +427,11 @@ public abstract class CraftingCalculationMixin implements CraftingPlanningContro
         }
         thunderbolt$handledAttempts.incrementAndGet();
         if (attempt.plan() == null && attempt.simulationFallback() == null) {
+            if (!simulate && strategy == CalculationStrategy.CRAFT_LESS && amount < requestedAmount
+                    && FastCraftingPlanner.canRetainPartial(session)) {
+                context.checkpoint();
+                return attempt;
+            }
             if (thunderbolt$budgetExpired(context)) {
                 throw new PlanningCandidateDeclinedException();
             }

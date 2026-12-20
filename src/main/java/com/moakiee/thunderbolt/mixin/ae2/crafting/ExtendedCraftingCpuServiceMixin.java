@@ -52,6 +52,7 @@ import com.moakiee.thunderbolt.compat.gtl.GtlCompat;
 import com.moakiee.thunderbolt.core.crafting.cpu.CraftingCpuSelectionOrder;
 import com.moakiee.thunderbolt.core.crafting.cpu.DynamicCraftingCpuClusterIndex;
 import com.moakiee.thunderbolt.core.crafting.plan.LoopCraftingPlan;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningMetadataStore;
 
 @Mixin(value = CraftingService.class, remap = false)
 public abstract class ExtendedCraftingCpuServiceMixin implements ExtendedCraftingCpuInsertBridge {
@@ -221,30 +222,26 @@ public abstract class ExtendedCraftingCpuServiceMixin implements ExtendedCraftin
             }
         }
 
-        if (!(job instanceof CraftingPlan)) {
-            if (target != null) {
-                if (job instanceof LoopCraftingPlan) {
-                    // Restricted loop plans execute only on Thunderbolt's extended CPUs: vanilla
-                    // and GTLCore CPUs accept any ICraftingPlan and would charge the reusable
-                    // seed inputs every cycle, or stall the job while holding the CPU.
+        // An explicit third-party target may still be claimed by its own submit hook.
+        // Check the actual native destination below, after those hooks have run.
+        if (target != null) {
+            if (!(job instanceof CraftingPlan)) {
+                if (job instanceof LoopCraftingPlan || !GtlCompat.isCraftingHandoverActive()) {
                     cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE);
-                    return;
                 }
-                if (GtlCompat.isCraftingHandoverActive()) {
-                    // Unknown plan types go to GTLCore's transfinite submit instead.
-                    return;
-                }
-                cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE);
-                return;
             }
+            return;
+        }
+        if (!(job instanceof CraftingPlan) || PlanningMetadataStore.blocksNative(job)) {
             var cluster = thunderbolt$findSuitableExtendedCpuCluster(
                     job, prioritizePower, src, new MutableObject<>());
             if (cluster != null) {
                 cir.setReturnValue(cluster.submitJob(this.grid, job, src, requestingMachine));
                 return;
             }
-            if (job instanceof LoopCraftingPlan || !GtlCompat.isCraftingHandoverActive()) {
-                // A loop plan without a compatible extended CPU has nowhere correct to run;
+            if (job instanceof LoopCraftingPlan || PlanningMetadataStore.blocksNative(job)
+                    || !GtlCompat.isCraftingHandoverActive()) {
+                // A loop or native-blocked plan without a compatible extended CPU has nowhere correct to run;
                 // outside the handover every unknown plan type is rejected as before.
                 cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE);
                 return;

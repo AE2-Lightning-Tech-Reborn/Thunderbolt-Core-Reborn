@@ -13,12 +13,12 @@ import org.slf4j.LoggerFactory;
 
 import net.minecraft.resources.ResourceLocation;
 
-import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
 import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
 import com.moakiee.thunderbolt.api.crafting.PlanningExitException;
+import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
 
 /** Generic per-candidate computation budget, staged cancellation and diagnostics. */
-final class PlanningAttemptMonitor implements PlanningAttemptContext, AutoCloseable {
+final class PlanningAttemptMonitor implements PlanningCancellation.CooperativeBudget, AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger("thunderbolt-crafting-planning");
 
     private static final long DEFAULT_WARN_MS = Math.max(0L, Long.getLong(
@@ -65,6 +65,7 @@ final class PlanningAttemptMonitor implements PlanningAttemptContext, AutoClosea
     private volatile boolean timeoutObserved;
     private volatile boolean interruptObserved;
     private volatile boolean isolationObserved;
+    private PlanningExitException budgetExit;
 
     private PlanningAttemptMonitor(
             ResourceLocation engineId,
@@ -165,11 +166,20 @@ final class PlanningAttemptMonitor implements PlanningAttemptContext, AutoClosea
         }
         if (current == EXIT_REQUESTED || now - deadlineNanos >= 0L) {
             expireBudget();
-            throw new PlanningExitException("planning candidate must exit: " + engineId);
+            var exit = new PlanningExitException("planning candidate must exit: " + engineId);
+            if (Thread.currentThread() == calculationThread) budgetExit = exit;
+            throw exit;
         }
         if (interrupted) {
             throw new CancellationException("crafting calculation interrupted");
         }
+    }
+
+    @Override
+    public boolean canReturnAfter(PlanningExitException exit) {
+        return Thread.currentThread() == calculationThread && exit != null && exit == budgetExit
+                && state.get() == EXIT_REQUESTED && !externalExitRequested
+                && !calculationThread.isInterrupted() && System.nanoTime() - interruptDeadlineNanos < 0L;
     }
 
     /** Atomically accepts a completed result during the grace period and closes its deadlines. */

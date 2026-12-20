@@ -13,6 +13,7 @@
     "ae2.crafting.Ae2CraftingTreeCompatibilityMixin",
     "ae2.crafting.CraftingLinkNexusMixin",
     "ae2.crafting.ExtendedCraftingCpuServiceMixin",
+    "ae2.crafting.NativeCraftingSubmitGuardMixin",
     "ae2.crafting.CraftingServiceAccessor",
     "ae2.crafting.NetworkCraftingProvidersRevisionMixin",
     "ae2.crafting.AEPatternInputIdentityMixin",

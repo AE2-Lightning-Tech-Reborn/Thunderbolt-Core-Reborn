@@ -12,9 +12,11 @@
   "gui.thunderbolt.algorithm_provider.algorithm_priority.vanilla": "Declared algorithm priority: vanilla fallback",
   "gui.thunderbolt.algorithm_provider.algorithm_priority.unknown": "Declared algorithm priority: unknown algorithm",
   "algorithm.thunderbolt.ae2_vanilla": "AE2 Native Planner",
-  "algorithm.thunderbolt.v2": "Thunderbolt Planner",
+  "algorithm.thunderbolt.v2": "TB v2",
+  "algorithm.thunderbolt.v3": "TB v3",
   "algorithm.thunderbolt.cp_sat": "Thunderbolt CP-SAT Planner (Experimental)",
   "algorithm.thunderbolt.all_failed": "All Failed",
   "gui.thunderbolt.crafting_plan.algorithm": "%1$s [%2$s]",
+  "gui.thunderbolt.exact_plan.report_too_large": "The crafting report is too large to display. Split the order and try again.",
   "gui.thunderbolt.exact_plan.preview": "Preview only: amount exceeds execution range"
 }
