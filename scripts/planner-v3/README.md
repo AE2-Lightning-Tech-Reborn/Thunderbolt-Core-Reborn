@@ -1,11 +1,15 @@
-# V2 and experimental V3 comparison
+# TB v2 and TB v3 comparison
 
-The [independent V3 comparison](../../docs/planner-v3-independent.zh-CN.md) covers mixed
-batches, startup stock and the real-order cohorts below. See also the [acceptance
-runs](../../docs/planner-v3-acceptance.zh-CN.md), [scheduling and presolve](../../docs/planner-v3-scheduling.zh-CN.md),
-[assembly quantities](../../docs/planner-v3-checkpoint.zh-CN.md), [Wormgate cycle](../../docs/planner-v3-wormgate.zh-CN.md)
-and [reproduction tools](wormgate/README.md), [earlier results](../../docs/planner-v3-tuning.zh-CN.md)
-and [component screen](../../docs/planner-v3-portfolio.zh-CN.md).
+Start with the [workload suite](../planner-stress/README.md) to compare ordinary orders.
+The [independent comparison](../../docs/planner-v3-independent.zh-CN.md) covers mixed
+batches, startup stock and the real orders below.
+
+| Check | Instructions |
+| --- | --- |
+| AE2 service routing, submission and CPU execution | [NeoForge probe](neo-probe/README.md) |
+| Maximum craftable quantity | [Bounds](quantity-oracle.md) · [Large orders](large-quantity.md) · [Adapter](adapter-quantity.md) · [Adapter oracle](adapter-oracle.md) |
+| Joint outputs, tags and physical execution | [Joint components](joint-components.md) · [Tags](tag-oracle.md) · [Execution](execution-oracle.md) |
+| Recipe data and inventory | [Dye and replenishment](dye.md) · [Wormgate tools](wormgate/README.md) · [Wormgate results](../../docs/planner-v3-wormgate.zh-CN.md) |
 
 ## Replay the December 19 AWR samples
 
@@ -248,7 +252,7 @@ The independence check recompiles just the V2 class into a temporary directory w
 
 ## Replenishment check
 
-Run this on the original machine with the ordinary V3 JSONL, normalized inputs and cached classes from a completed single-repeat full run. Keep the original JVM limits for each dataset. The example assumes the expanded settings used in the [tuning report](../../docs/planner-v3-tuning.zh-CN.md).
+Run this on the original machine with the ordinary V3 JSONL, normalized inputs and cached classes from a completed single-repeat full run. Keep the original JVM limits for each dataset. The example assumes the expanded settings used in the [workload guide](../../docs/planner-complex-workloads.zh-CN.md).
 
 ```sh
 run=build/v3-bench/measured

@@ -32,14 +32,23 @@ server.
 - optional compatibility hooks for Advanced AE, NeoECO, AE2 Crafting Tree,
   and ExtendedAE Plus; hooks load only when the corresponding mod is present
 
+## Planner selection
+
+In AE2 Lightning Tech, open **CPU Algorithm Selection** from the Tianshu controller
+sidebar. Use the arrows to switch between **TB v2** and **TB v3**. The controller saves
+the selection and applies it to new requests. New controllers default to TB v3.
+Existing controllers keep their saved selection.
+
+TB v3 compares routes and available stock within the search budget to reduce recipe executions.
+For `CRAFT_LESS` orders, it reuses quantities already verified in the same calculation.
+
+Both versions support automatic loop handling and exact large orders. When multiple
+providers are online, the higher player priority wins. TB v3 takes precedence over
+TB v2 at equal priority.
+
 ## Configuration
 
-V2 improves feasible plans by preferring fewer recipe executions and may use different
-available inventory to shorten a route. At equal execution counts, it only accepts
-material savings without increasing another material's draw. This optimization is bounded
-by the planning budget; it does not guarantee a globally optimal plan.
-
-Common options are written to `config/thunderbolt-common.toml`:
+Common options are stored in `config/thunderbolt-common.toml`.
 
 - `planning.enableCpSatPlanner`: enables the experimental OR-Tools CP-SAT
   planner (default: `false`). When enabled, Thunderbolt downloads and verifies
@@ -75,21 +84,18 @@ executions. Thunderbolt's bounded proposals retain its own inventory and executi
 
 ## Development
 
-Build the distributable JAR:
+Use JDK 21 to build the mod. Run the second command to publish it to your local Maven repository.
 
 ```powershell
 .\gradlew.bat build
-```
-
-Publish it to the local Maven repository:
-
-```powershell
 .\gradlew.bat publishToMavenLocal
 ```
 
-- Version: `2.0.0-beta.2`
-- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt:2.0.0-beta.2`
-- Distributable JAR: `build/libs/thunderbolt-2.0.0-beta.2.jar`
+The default version comes from `mod_version` in [gradle.properties](gradle.properties).
+The distributable JAR is `build/libs/thunderbolt-<version>.jar`. The Maven coordinate
+is `com.moakiee.thunderbolt:thunderbolt-reborn:<version>`.
+
+[Developer guide (Chinese)](docs/README.md) · [Planner benchmarks](scripts/planner-stress/README.md) · [Changelog (Chinese)](CHANGELOG.md)
 
 Issues: [GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 License: [GNU LGPL 3.0](LICENSE)

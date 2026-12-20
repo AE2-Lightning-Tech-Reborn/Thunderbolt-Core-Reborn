@@ -1,6 +1,6 @@
 # V3 星门归途循环配方验证 · 2026-12-17
 
-本轮在 `experiment/planner-v3` 上继续验证光辉石状态循环、光石种子来源和末期化学品的大量合成。V2 保留，默认仍为 V2。V3 通过 `-Dthunderbolt.experimentalPlannerV3=true` 选择，公开 API 没有改动。
+使用星门归途 1.1.0 导出数据对照 TB v2 和 TB v3，验证光辉石状态循环、光石种子来源和末期化学品的大量合成。复现步骤见[星门配方导入与回放](../scripts/planner-v3/wormgate/README.md)。
 
 ## 本轮实现
 
@@ -67,9 +67,3 @@ V2、V3 全部未解出。V2 约 144–164 ms，耗尽预算。V3 约 50–56 ms
 - 数量 1 和 33 经真实 `CraftingCpuHelper.extractPatternInputs` 按正反顺序逐次执行。制造种子只调用一次光石路线，8 精华产出 12 粉，种子消耗 3 粉，剩余 9 粉。百万数量验证规划及计数，没有游戏内逐次执行百万次，也没有覆盖实际 Mekanism chemical-key 集成。
 - 导入器和执行见证的 11 个 Python 测试通过，包含 500 组独立有限执行对照和十亿轮种子、原料校验。Java AWR adapter 回归通过，Python adapter 使用实际 awrlib 的 4 项测试通过。
 - 从同一外部导出重新运行转换和库存生成，graph、四种 stock/target 清单和 witness JSON 与原测试数据逐字节一致。复现入口另以 V2/V3、all/first 四个独立 JVM 完成冒烟检查。
-
-## 默认版本与后续验收
-
-继续默认 V2，V3 保持实验开关。本轮说明 V3 已能处理这个 all-output 模型中的大量循环合成。此前四库对照仍有成本和逐单性能回退，详见[进度检查点](planner-v3-checkpoint.zh-CN.md)。本轮没有重跑全部历史配方库，也没有消除那些已知回退。
-
-上线前仍需使用玩家的真实编码样板、实际库存和整包环境验证 chemical-key 适配、种子保留以及供应器交付。同时需要扩大有预算余量的真实模型覆盖。完整复现步骤见 [`scripts/planner-v3/wormgate/README.md`](../scripts/planner-v3/wormgate/README.md)。

@@ -1,6 +1,6 @@
 # AE2 service probe for the V3 quantity search
 
-From the Thunderbolt checkout, set `JAVA_HOME` to JDK 21 and run with Python 3.9+ on macOS or Linux.
+From the Thunderbolt checkout, set `JAVA_HOME` to JDK 21 and run with Python 3.9+ on Windows, macOS or Linux.
 
 ```sh
 python3 -B scripts/planner-v3/neo-probe/run.py
@@ -26,10 +26,10 @@ python3 -B scripts/planner-v3/neo-probe/verify.py build/planner-v3-neoforge/run-
 
 - Real FML, Mixin, AE2 keys and processing pattern encoding, provider installation and removal, TB grid policy,
   `CraftingService.beginCraftingCalculation`, the AE2 worker pool and the selected engine reported to the confirmation UI.
-- Each JVM compares the vanilla route and the private `thunderbolt:v2` route. The latter retains its public identifier
-  when V3 is enabled. The matrix requires each requested route. The CPU suite also exercises an explicit
+- The two JVMs compare vanilla with `thunderbolt:v2` and `thunderbolt:v3` respectively.
+  The matrix requires each requested route. The CPU suite also exercises an explicit
   fallback with no spare bucket.
-- Data runs skip common setup, so the probe registers the production engine at its normal priority and visibility.
+- Data runs skip common setup, so the probe registers both engines with their production priorities and visibility.
   The grid, storage and node are in memory. The level uses the data run's registries and rejects world access.
   A helper grants time to the registered AE2 job with `simulateFor` in place of server ticks. This uses the
   version-specific private `TickHandler.craftingJobs` queue.

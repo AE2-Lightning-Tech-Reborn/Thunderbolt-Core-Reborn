@@ -2,7 +2,7 @@
 
 These tools import deterministic recipes from a Wormgate Homeward 1.1.0 runtime export, generate explicit external inventories with physical execution witnesses, and compare V2 and V3 in isolated JVMs. Read the [Chinese results and validation limits](../../../docs/planner-v3-wormgate.zh-CN.md) before interpreting the measurements.
 
-V2 remains the default production planner. These scripts select the ordinary V2 or V3 solver explicitly. They do not start Minecraft, alter a player's save, install a modpack, or exercise machine throughput.
+These scripts select the ordinary V2 or V3 solver explicitly. They do not start Minecraft, alter a player's save, install a modpack, or exercise machine throughput.
 
 ## External inputs
 

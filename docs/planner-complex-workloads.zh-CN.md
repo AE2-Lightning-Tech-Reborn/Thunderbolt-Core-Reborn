@@ -1,8 +1,15 @@
-# TB V2 / V3 规划器场景与优化基准套件
+# TB v2 和 TB v3 规划器测试套件
 
-本套件用于离线验证和评估 **Thunderbolt V2 / V3** 规划器（统一调用 `CraftPlannerV2.planDetailed`、`CraftPlannerV3.solve`、精确大数 `BigCraftingPlanner.plan` 与游戏端 `FastCraftingPlanner.tryAttempt` 入口），以 [TB v2 后续整体优化方向、玩家场景与验收标准](tbv2-optimization-roadmap-and-acceptance.zh-CN.md) 中的玩家实际合成场景为核心覆盖基准。文中的 **AWR v1 / AWR v3** 表示 `.awr` 配方数据的文件格式版本，与规划器版本分别记录。
+用 `smoke` 快速检查求解和回放，用 `player` 比较常见合成订单的成功率、成本和耗时。首次运行请先[准备输入](#准备输入与运行指南)，已有数据可直接使用[抽测命令](#抽测命令)。
 
-测试入口位于 `scripts/planner-stress/`，复用 `scripts/awr-benchmark/` 的 AWR 适配器与微测夹具（普通离线请求走 `AwrBench.java`，超 `long` 精确请求走 `AwrBigBench.java`，核心与游戏端交互微测走 `run_micro.py` 驱动 `CommonOrdersBench.java` 与 `GamePlanConversionBench.java`）。
+| 使用场景 | 选择方式 | 默认值 |
+| --- | --- | --- |
+| 游戏内的天枢控制器 | [CPU 算法选择](README.md#规划器选择) | 新设备选 TB v3，已有设备读取存档 |
+| `run.py` 普通请求 | `--planner v2` 或 `--planner v3` | TB v2 对照组 |
+| `run.py` 超出 `long` 的大数请求 | `--jvm-arg=-Dthunderbolt.experimentalPlannerV3=false` 可关闭 V3 大数模板 | 开启 V3 模板 |
+| `run_micro.py` 核心和游戏端微测 | 为测试进程设置 `JAVA_TOOL_OPTIONS=-Dthunderbolt.experimentalPlannerV3=false` 可测 TB v2 | TB v3 |
+
+`--planner` 仅选择普通请求的求解器。对照两版时，大数请求默认共用同一设置。AWR v1 和 AWR v3 指配方文件格式。
 
 完整离线输入由以下四部分组成，共 **630 笔普通请求 + 6 笔大数请求**：
 1. **4 类玩家常见场景图（26 普通 + 5 大数请求）**：直接映射 [玩家实际合成场景](tbv2-optimization-roadmap-and-acceptance.zh-CN.md#2-玩家实际游玩中的合成场景) 第 2.1–2.12 节，作为 `P0` 核心优化门禁；
@@ -10,7 +17,7 @@
 3. **S1–S4 大型工业整合包模拟图（256 普通 + 1 笔 S3 大数请求）**；
 4. **6 类结构化压力图（108 普通请求）**。
 
-## 运行档位（v2 玩家导向分层清单）
+## 运行档位
 
 | 档位 | 请求数 | 默认预热 / 测量 | 覆盖范围与用途 |
 | --- | ---: | --- | --- |
@@ -127,21 +134,43 @@ python scripts/planner-v3/wormgate/test_model.py
 | 快速微测 | `run_micro.py --quick` | 默认两套并发独立 JVM（各 1 轮，保留 500 ms 预热），仅限同协议快速对比 | `REVIEW` |
 | **正式验收门禁** | `--jobs 1` 独立 JVM A/B/B/A + 标准 `run_micro.py` | 固定 P-core 亲和性、关闭 JFR、完整大数单与独立 JVM 隔离 | **`PASS`** |
 
+### 抽测命令
+
+将 `JAVA_HOME` 指向 JDK 21。如果输入文件已经生成，直接从仓库根目录在同一个 PowerShell 窗口中运行下面两段命令。
+
 ```powershell
+$awrCorpus = 'recipes'
+$awBench = 'build/planner-stress-reader'
 $plannerBenchArgs = @(
     '--suite', 'build/planner-player-scenarios', 'build/planner-stress-suite', 'build/planner-modpack-universal', 'build/planner-modpack-s4-inputs',
     '--awrlib', "$awBench/awrlib.py",
     '--corpus-dir', $awrCorpus,
     '--baseline-plans', 'build/planner-stress-baseline-plans',
-    '--java-home', 'C:/JAVA/jdk-21'
+    '--java-home', $env:JAVA_HOME
 )
 $limits = @('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=65536',
             '--jvm-arg=-Dthunderbolt.maxCraftSearchWork=262144')
 $expanded = @('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=2000000',
               '--jvm-arg=-Dthunderbolt.maxCraftSearchWork=2000000')
+```
 
-# A. 快速正确性检查（smoke 15+1 与默认/放宽两档 full 630+6）
-python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile smoke --jobs 4 --output build/planner-compare/smoke
+`smoke` 交错运行两版。`player` 用独立进程先跑 TB v2，再用 TB v3 对照。两组命令均采用游戏默认的图遍历和搜索上限。
+
+```powershell
+python scripts/planner-stress/run.py @plannerBenchArgs @limits --profile smoke --interleave --repeats 3 `
+    --output build/planner-compare/smoke
+python scripts/planner-stress/run.py @plannerBenchArgs @limits --profile player --planner v2 `
+    --output build/planner-compare/player-v2
+python scripts/planner-stress/run.py @plannerBenchArgs @limits --profile player --planner v3 `
+    --compare build/planner-compare/player-v2/summary.json --output build/planner-compare/player-v3
+```
+
+查看 `player-v3/comparison.md` 中的逐单变化。先核对已有可行单是否丢失、成本是否上升以及回放是否通过，再检查 P0 耗时与分配回退。遇到星门等单项回退时，用 `--dataset recipes-wormgate --jobs 1` 在同一预算下复测两版。
+
+### 完整验证与性能对照
+
+```powershell
+# A. 两档工作量上限下的完整正确性检查
 python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @limits --output build/planner-compare/full-default
 python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @expanded --output build/planner-compare/full-expanded
 
@@ -174,9 +203,9 @@ foreach ($pair in @(1, 2)) {
 }
 
 # D. 微测：日常快速筛查与标准独立 JVM 对照
-python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-21 --quick --output build/planner-compare/micro-quick
-python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-21 --output build/planner-compare/micro-before
-python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-21 --output build/planner-compare/micro-after `
+python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOME --quick --output build/planner-compare/micro-quick
+python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOME --output build/planner-compare/micro-before
+python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOME --output build/planner-compare/micro-after `
     --compare build/planner-compare/micro-before/micro-summary.json
 ```
 
@@ -235,8 +264,11 @@ python scripts/planner-stress/run_micro.py --suite all --java-home C:/JAVA/jdk-2
 | `scripts/awr-benchmark/TestAwrBench.java` | Java 适配器与回放独立测试 |
 | `scripts/planner-v3/run_oracles.py` | 复用分层编译缓存的 V3 独立 Oracle 并行运行入口 |
 
-相关文档：
-- [规划器测试与基准框架提速实测记录](planner-harness-benchmark.zh-CN.md)
+## 相关文档
+
+- [独立求解与尽量合成的对照结果](planner-v3-independent.zh-CN.md)
+- [星门归途 1.1.0 循环配方验证](planner-v3-wormgate.zh-CN.md)
+- [NeoForge 下的 AE2 下单和 CPU 执行探针](../scripts/planner-v3/neo-probe/README.md)
 - [V3 独立校验与 Oracle 使用说明](../scripts/planner-v3/README.md)
 - [TB v2 后续整体优化方向、玩家场景与验收标准](tbv2-optimization-roadmap-and-acceptance.zh-CN.md)
 - [TB v2 规划器优化汇总报告（2026-12-11）](tbv2-optimization-final-summary.zh-CN.md)
