@@ -1,13 +1,42 @@
 package com.moakiee.thunderbolt.ae2.crafting;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+
+import appeng.menu.me.crafting.CraftingPlanSummary;
+import com.moakiee.thunderbolt.mixin.ae2.client.CraftConfirmScreenMixin;
+import net.minecraft.network.chat.Component;
 import org.junit.jupiter.api.Test;
 
 final class CraftConfirmPlanningCompositionContractTest {
+    @Test
+    void previewShowsSyncedFailureWithoutReplacingNormalCpuStatus() throws Exception {
+        var select = CraftConfirmScreenMixin.class.getDeclaredMethod("thunderbolt$confirmationStatus",
+                CraftingPlanSummary.class, Component.class, Component.class);
+        select.setAccessible(true);
+        var status = Component.literal("CPU ready");
+        var error = Component.translatable("gui.thunderbolt.exact_plan.report_too_large");
+        var preview = Component.translatable("gui.thunderbolt.exact_plan.preview");
+        var plan = new CraftingPlanSummary(1, true, List.of());
+        assertSame(status, select.invoke(null, null, status, error));
+        assertSame(status, select.invoke(null, plan, status, error));
+        ExactPlanReports.attach(plan, new ExactPlanReport(BigInteger.ONE, Map.of(), true, true));
+        assertEquals(preview, select.invoke(null, plan, status, null));
+        assertEquals(preview, select.invoke(null, plan, status, Component.empty()));
+        assertSame(error, select.invoke(null, plan, status, error));
+        var executable = new CraftingPlanSummary(1, false, List.of());
+        ExactPlanReports.attach(executable, new ExactPlanReport(BigInteger.ONE, Map.of(), false, false));
+        assertSame(status, select.invoke(null, executable, status, error));
+    }
+
     @Test
     void calculationTrackingComposesWithOtherPlannerHooks() throws Exception {
         String source = Files.readString(Path.of(

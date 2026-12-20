@@ -147,6 +147,8 @@ dependencies {
     testImplementation platform("org.junit:junit-bom:5.10.2")
     testImplementation "org.junit.jupiter:junit-jupiter"
     testRuntimeOnly "org.junit.platform:junit-platform-launcher"
+    // CraftingCalculationProbe loads the unwoven mixin with its original method signatures.
+    testRuntimeOnly "io.github.llamalad7:mixinextras-neoforge:0.5.0"
     // AE2 API types exercised directly by unit tests (e.g. ByteTracker's AEKeyType);
     // compileOnly deps are absent from the test runtime classpath otherwise.
     testRuntimeOnly "org.appliedenergistics:appliedenergistics2:26.1.14-beta"
@@ -164,6 +166,13 @@ sourceSets.test.runtimeClasspath += sourceSets.main.runtimeClasspath
 
 test {
     useJUnitPlatform()
+    // Separate JVMs isolate Minecraft registries and planner system properties.
+    def processors = Runtime.runtime.availableProcessors()
+    maxParallelForks = providers.gradleProperty('testForks').map { it.toInteger() }
+            .getOrElse(Math.max(1, Math.min(4, processors.intdiv(4))))
+    if (maxParallelForks > 1) {
+        jvmArgs "-XX:ActiveProcessorCount=${Math.max(1, processors.intdiv(maxParallelForks))}"
+    }
     def fmlClasses = [
             'AEFluidKeyComponentPatchTest', 'AEItemKeyComponentPatchTest',
             'AppliedEModuleBatchSupportTest', 'BigIndexedStorageTest',
