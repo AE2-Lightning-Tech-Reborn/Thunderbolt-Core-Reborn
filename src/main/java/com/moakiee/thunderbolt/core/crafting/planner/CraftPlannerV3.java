@@ -253,12 +253,7 @@ final class CraftPlannerV3 {
             boolean ordinary = ordinary();
             if (ordinary && session.requested == 0 && shortageBeforeSearch()) {
                 prepareReversibleBounds();
-                path = Path.CAPACITY;
-                attempts.add(path);
-                status = Status.PROVEN_INFEASIBLE;
-                allocate();
-                if (best == null) finishPreview(true);
-                return finish();
+                return provenShortage();
             }
             CraftPlan<K> pricedAlternative = null;
             if (ordinary && !graph.hasByproducts() && graph.hasTagConversions()
@@ -325,7 +320,9 @@ final class CraftPlannerV3 {
             }
             if (ordinary && best == null && prepareReversibleBounds() && shared.tryConsume(work)) {
                 attempts.add(Path.MATERIAL_BALANCE);
-                if (!reversible.impossible(Map.of())) {
+                if (reversible.impossible(Map.of())) {
+                    if (session.requested == 0) return provenShortage();
+                } else {
                     accept(Path.MATERIAL_BALANCE, reversible.replayMinimum(graph, target, amount));
                     if (best != null) return finish();
                 }
@@ -379,6 +376,15 @@ final class CraftPlannerV3 {
             return finish();
         }
 
+        private CraftPlan<K> provenShortage() {
+            path = Path.CAPACITY;
+            attempts.add(path);
+            status = Status.PROVEN_INFEASIBLE;
+            allocate();
+            if (best == null) finishPreview(true);
+            return finish();
+        }
+
         private boolean shortageBeforeSearch() {
             boolean compact = work <= V3MaterialSearch.MAX_GRAPH_WORK;
             if (graph.hasSameOrdinaryStock(Map.of()))
@@ -408,8 +414,7 @@ final class CraftPlannerV3 {
         }
 
         private boolean prepareReversibleBounds() {
-            if (graph.hasByproducts() || graph.hasTagConversions() || work > V3MaterialSearch.MAX_GRAPH_WORK
-                    || shared.remaining < 8 * work) return false;
+            if (work > V3MaterialSearch.MAX_GRAPH_WORK || shared.remaining < 8 * work) return false;
             var index = cache.ensurePrimaryInputIndex();
             if (!V3ProducibilityOrientationSearch.mayContainCycle(index) || !shared.tryConsume(work)) return false;
             reversible = V3SupplyBounds.compile(graph, index, amount, true);

@@ -46,10 +46,13 @@ final class V3SupplyBounds<K> {
                 || amount <= 0 || amount >= Sat.SAT) return null;
         int terms = index.inputCount + index.patternCount;
         if ((long) terms + index.keys.size() > V3MaterialSearch.MAX_GRAPH_WORK) return null;
-        if (graph.hasByproducts()) {
+        // A catalogue may contain unrelated tags or side outputs. Only the admitted
+        // closure determines whether signed, single-output batches are applicable.
+        if (graph.hasByproducts() || exactBatches && graph.hasTagConversions()) {
             for (K key : index.keys) {
                 PlanningCancellation.check();
                 for (var route : graph.patternsFor(key)) {
+                    if (exactBatches && (route.executionCost() == 0 || !route.byproducts().isEmpty())) return null;
                     if (route.byproducts().size() > V3MaterialSearch.MAX_GRAPH_WORK - terms) return null;
                     terms += route.byproducts().size();
                 }
