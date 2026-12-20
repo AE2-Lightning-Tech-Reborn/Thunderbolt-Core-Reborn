@@ -164,6 +164,47 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void aSourceOnlyFrontierPolicyCompetesWithStockOnTheFullRequest() {
+        for (boolean expensive : new boolean[]{true, false}) {
+            var graph = CraftGraph.<String>builder()
+                    .pattern("X", 1, List.of(of("A", 1), of("B", 1)), List.of(CraftOutput.of("slag", 1)))
+                    .pattern("B", 1, List.of())
+                    .pattern("B", 1, List.of(of("huge", 1)))
+                    .pattern("huge", 1, oversizedInputs("dust"))
+                    .stock("ore", 8)
+                    .pattern(CraftPattern.weighted("source", 1, List.of(), List.of(), "source", 40))
+                    .pattern(CraftPattern.weighted("A", 1, expensive ? List.of(of("source", 1)) : List.of(),
+                            List.of(), "synthesize", 1))
+                    .pattern(CraftPattern.weighted("A", 1, List.of(of("plate", 1)), List.of(), "ingot", 2))
+                    .pattern("plate", 1, List.of(of("ore", 1))).build();
+            var direct = CraftPlannerV3.solve(graph, "X", 8);
+            var session = new CraftPlannerV3.Session<String>();
+            session.preparePartial(8);
+            var first = CraftPlannerV3.solve(graph, "X", 8, session);
+            assertEquals(direct.searchWork(), first.searchWork());
+            for (var answer : List.of(direct, first)) {
+                assertEquals(CraftPlannerV3.Status.FEASIBLE, answer.status());
+                var plan = answer.planning().plan();
+                assertEquals(BigInteger.valueOf(expensive ? 40 : 24), plan.executionCount());
+                assertEquals(expensive ? Map.of("ore", 8L) : Map.of(), plan.usedStock());
+                assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 8));
+                assertTrue(answer.attempts().contains(CraftPlannerV3.Path.SUPPLY));
+                assertEquals(expensive ? CraftPlannerV3.Path.SUPPLY : CraftPlannerV3.Path.FRONTIER, answer.path());
+            }
+            var game = new CraftPlannerV3.Session<String>();
+            game.preparePartial(8);
+            assertEquals(direct.planning().plan().firings(), game.gamePlan(graph, "X", 8).firings());
+
+            // If no comparison fits, keep the valid source policy.
+            var small = CraftPlannerV3.solve(graph, "X", 8, new CraftPlannerV3.Session<>(4_096));
+            assertTrue(small.searchWork() <= 4_096);
+            assertEquals(CraftPlannerV3.Status.FEASIBLE, small.status());
+            assertEquals(BigInteger.valueOf(expensive ? 344 : 24), small.planning().plan().executionCount());
+            assertNotNull(CraftPlannerV3.replay(graph, small.planning().plan().firings(), "X", 8));
+        }
+    }
+
+    @Test
     void directStockCanHideACheaperBulkRouteEvenWithoutATag() {
         var direct = new CraftPattern<>("X", 1, List.of(of("ingot", 1)), "direct");
         var batch = new CraftPattern<>("X", 7, List.of(of("plate", 1)), "batch");
@@ -896,6 +937,33 @@ class V3LargeFrontierTest {
                 .stock("ore", 1).build();
         var prices = new V3LargePrices<>(graph, 1, new CraftPlannerV3.Budget(5_000));
         assertNull(prices.tryPlan("X", ignored -> null));
+    }
+
+    @Test
+    void aSingleRepriceCanSkipSeveralDirectReturnsWithoutAssumingTheirSeeds() {
+        for (boolean hasSafeRoute : new boolean[]{true, false}) {
+            var recipes = CraftGraph.<String>builder().pattern("X", 1, List.of(of("A", 1)));
+            for (int i = 1; i <= 4; i++) {
+                String seed = "seed" + i;
+                recipes.pattern(CraftPattern.weighted("A", 1, List.of(of("feed", 1), of(seed, 1)),
+                        List.of(CraftOutput.of("residue", 1), CraftOutput.of(seed, 1)), i, i))
+                        .stock(seed, 4);
+            }
+            var safe = CraftPattern.weighted("A", 1, List.of(of("feed", 1)), List.of(), "safe", 5);
+            if (hasSafeRoute) recipes.pattern(safe);
+            var graph = recipes.stock("feed", 4).build();
+            var prices = new V3LargePrices<>(graph, 4, new CraftPlannerV3.Budget(5_000));
+            var plan = prices.tryPlan("X", ignored -> null);
+            if (!hasSafeRoute) {
+                assertNull(plan);
+                continue;
+            }
+            assertNotNull(plan);
+            assertEquals(Map.of(graph.patternsFor("X").getFirst(), 4L, safe, 4L), plan.firings());
+            assertEquals(Map.of("feed", 4L), plan.usedStock());
+            assertEquals(BigInteger.valueOf(24), plan.executionCount());
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 4));
+        }
     }
 
     @Test

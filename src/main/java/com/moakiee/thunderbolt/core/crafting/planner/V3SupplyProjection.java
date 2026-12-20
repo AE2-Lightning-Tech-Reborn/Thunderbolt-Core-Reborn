@@ -190,21 +190,11 @@ final class V3SupplyProjection<K> {
     private boolean usable(CraftPattern<K> p) {
         if (!V3StockSupport.ordinary(p)) return false;
         // This module builds a DAG. Feedback requires a separate startup proof.
-        Set<K> sideKeys = null;
-        if (p.byproducts().size() > 1 && p.inputs().size() > 1) {
-            sideKeys = new HashSet<>();
-            for (var side : p.byproducts()) sideKeys.add(side.key());
-        }
         for (var in : p.inputs()) {
             if (p.output().equals(in.key()) || graph.patternsFor(in.key()).isEmpty()
                     && graph.ordinaryStock(in.key()) < in.amount()) return false;
-            if (sideKeys != null) {
-                if (sideKeys.contains(in.key())) return false;
-            } else {
-                for (var side : p.byproducts()) if (side.key().equals(in.key())) return false;
-            }
         }
-        return true;
+        return !V3StockSupport.returnsInput(p);
     }
 
     private boolean stocked(CraftInput<K> input) {

@@ -777,7 +777,7 @@ final class CraftPlannerV3 {
                 if (preview != null && !preview.feasible() && !preview.firings().isEmpty() && session.frontier == null)
                     rememberFrontier(preview);
                 accept(Path.FRONTIER, preview);
-                if (best == null) recoverSupply(V3SupplyProjection.Scope.FRONTIER);
+                if (best == null || compareFrontierSupply()) recoverSupply(V3SupplyProjection.Scope.FRONTIER);
                 if (best != null) return finishFrontier();
             }
             return shortFrontier();
@@ -825,11 +825,21 @@ final class CraftPlannerV3 {
             if (session.plannedAmount == upper) session.maximum = upper;
         }
 
+        private boolean compareFrontierSupply() {
+            // A multi-step policy built entirely from source recipes can miss
+            // a much cheaper stocked input. Compare only on the full request.
+            return (session.requested == 0 || session.requested == amount)
+                    && graph.hasByproducts() && best.firings().size() > 1
+                    && best.usedStock().isEmpty() && best.usedReusableStock().isEmpty()
+                    && !graph.hasSameOrdinaryStock(Map.of());
+        }
+
         private boolean recoverSupply(V3SupplyProjection.Scope scope) {
             boolean partial = session.requested != 0;
+            boolean comparing = best != null && best.feasible();
             // The first probe is the only chance to deliver the full request.
             if (partial && session.requested != amount && scope != V3SupplyProjection.Scope.FRONTIER
-                    || status != Status.UNRESOLVED || best != null && best.feasible()
+                    || status != Status.UNRESOLVED || comparing && scope != V3SupplyProjection.Scope.FRONTIER
                     || shared.remaining < 8_192
                     || !attempts.add(Path.SUPPLY)) return false;
             Budget budget;
@@ -850,6 +860,10 @@ final class CraftPlannerV3 {
             }
             cutoff |= budget.refused;
             if (plan == null) return false;
+            if (comparing) {
+                accept(Path.SUPPLY, plan);
+                return best == plan;
+            }
             best = plan;
             path = Path.SUPPLY;
             return true;

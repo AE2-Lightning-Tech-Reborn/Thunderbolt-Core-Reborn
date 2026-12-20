@@ -164,6 +164,26 @@ final class V3StockSupport<K> {
         return patterns;
     }
 
+    /** A direct return through a side output needs a seed-aware solver, even
+     * when the primary-only projection looks acyclic. */
+    static <K> boolean returnsInput(CraftPattern<K> pattern) {
+        var sides = pattern.byproducts();
+        var inputs = pattern.inputs();
+        if (sides.isEmpty() || inputs.isEmpty()) return false;
+        if (sides.size() == 1) {
+            K side = sides.getFirst().key();
+            for (var in : inputs) if (side.equals(in.key())) return true;
+        } else if (inputs.size() == 1) {
+            K key = inputs.getFirst().key();
+            for (var side : sides) if (key.equals(side.key())) return true;
+        } else {
+            var keys = new HashSet<K>();
+            for (var side : sides) keys.add(side.key());
+            for (var in : inputs) if (keys.contains(in.key())) return true;
+        }
+        return false;
+    }
+
     @SuppressWarnings("deprecation")
     static boolean ordinary(CraftPattern<?> pattern) {
         if (pattern.hasStatefulInputs() || !pattern.executionSlots().isEmpty()

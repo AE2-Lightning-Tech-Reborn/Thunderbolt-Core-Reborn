@@ -26,6 +26,7 @@ final class V3LargePrices<K> {
     private final int limit;
     private final IdentityHashMap<CraftPattern<K>, CraftPattern<K>> originals = new IdentityHashMap<>();
     private final HashMap<K, List<CraftPattern<K>>> retained = new HashMap<>();
+    private final List<CraftPattern<K>> directReturns = new ArrayList<>();
     private int width = 1, patterns, slots;
 
     private record Key<K>(K key, int rank, int sequence) {}
@@ -133,6 +134,7 @@ final class V3LargePrices<K> {
         if (route.byproducts().isEmpty()) return route;
         var primary = route.projectMaterials(route.inputs(), List.of());
         originals.put(primary, route);
+        if (V3StockSupport.returnsInput(route)) directReturns.add(primary);
         return primary;
     }
 
@@ -212,6 +214,20 @@ final class V3LargePrices<K> {
             if (options == null || !budget.spend(options.size())) return false;
             changed |= options.removeIf(candidate -> originals.get(candidate) == source);
             if (options.isEmpty()) retained.remove(route.output());
+        }
+        // If the first policy used a direct return, repricing can simply pick
+        // the same feedback through a different ingredient. Keep the original
+        // shortlist until this point: dropping routes while collecting it
+        // changes which other dependencies fit. Only prune this DAG retry.
+        if (changed && directReturns.stream().anyMatch(proposal.firings()::containsKey)) {
+            for (var invalid : directReturns) {
+                PlanningCancellation.check();
+                var options = retained.get(invalid.output());
+                if (options == null) continue;
+                if (!budget.spend(options.size())) return false;
+                options.remove(invalid);
+                if (options.isEmpty()) retained.remove(invalid.output());
+            }
         }
         return changed;
     }
