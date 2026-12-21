@@ -23,6 +23,7 @@ final class CraftPlannerV3 {
     private static final int MAX_COST_AMOUNT = 32_768;
     private static final int MAX_COST_WORK = 65_536;
     private static final int MAX_DUAL_ALLOCATION_WORK = 65_536;
+    private static final long LARGE_CANDIDATE_NANOS = 2 * FeasibleConsumptionOptimizer.PRIMARY_MAX_NANOS;
     private static final int WIDE_ASSEMBLY_INPUTS = 16;
 
     enum Status { FEASIBLE, PROVEN_INFEASIBLE, UNRESOLVED }
@@ -611,8 +612,12 @@ final class CraftPlannerV3 {
             boolean large = work > MAX_DUAL_ALLOCATION_WORK;
             var seed = best;
             boolean trim = large && graph.hasByproducts();
-            var frontier = large ? largeCandidate(this::frontierCandidate) : null;
-            var reduced = trim ? largeCandidate(this::trimPaidBatches) : null;
+            // A seed beyond the regional limit cannot be trimmed. Let the frontier
+            // spend that slice on binding and replay under the same overall deadline.
+            boolean skipSeedTrim = trim && seed.firings().size() > FeasibleConsumptionOptimizer.MAX_REGION_PATTERNS;
+            var frontier = large ? largeCandidate(this::frontierCandidate,
+                    skipSeedTrim ? 2 * LARGE_CANDIDATE_NANOS : LARGE_CANDIDATE_NANOS) : null;
+            var reduced = trim && !skipSeedTrim ? largeCandidate(this::trimPaidBatches) : null;
             // If even one probe per active pattern would exceed a pass, improve the
             // cheaper policy in small regions. Shorter plans retain their distinct
             // orientation, which can uncover a better combination than the price alone.
@@ -650,8 +655,12 @@ final class CraftPlannerV3 {
         }
 
         private CraftPlan<K> largeCandidate(Supplier<CraftPlan<K>> probe) {
+            return largeCandidate(probe, LARGE_CANDIDATE_NANOS);
+        }
+
+        private CraftPlan<K> largeCandidate(Supplier<CraftPlan<K>> probe, long capNanos) {
             if (shared.remaining <= 0) return null;
-            long allowance = Math.min(2 * FeasibleConsumptionOptimizer.PRIMARY_MAX_NANOS, optimizationAllowance());
+            long allowance = Math.min(capNanos, optimizationAllowance());
             if (allowance <= 0) return null;
             long started = System.nanoTime();
             try (var ignored = PlanningCancellation.limitOptionalWork(allowance)) {
