@@ -31,13 +31,20 @@ final class V3FrontierLimit {
                     leaves.merge(raw.getKey(), Sat.mul(slot.getValue(), raw.getValue()), Sat::add);
             }
         }
-        long upper = requested;
+        long upper = Sat.SAT;
         for (var slot : leaves.entrySet()) {
             if ((++visits & 255) == 0) PlanningCancellation.check();
             long stock = graph.stock(slot.getKey());
             if (stock < Sat.SAT) upper = Math.min(upper, Sat.add(graph.stock(target), stock / slot.getValue()));
         }
-        return upper;
+        var routes = graph.patternsFor(target);
+        // For a single primary producer the achievable increase is bounded
+        // by whole batches. Round the capacity, never the requested quantity.
+        if (upper < Sat.SAT && routes.size() == 1) {
+            long batch = routes.getFirst().outputAmount();
+            upper -= (upper - graph.stock(target)) % batch;
+        }
+        return Math.min(requested, upper);
     }
 
     /**

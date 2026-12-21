@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 
@@ -112,10 +113,16 @@ final class FeasibleConsumptionOptimizer {
      */
     static <K> PrimaryResult<K> primaryPlan(CraftGraph<K> graph, K target, long amount,
             IndexCache<K> cache, IntPredicate spendWork) {
+        return primaryPlan(graph, target, amount, cache, spendWork, null);
+    }
+
+    static <K> PrimaryResult<K> primaryPlan(CraftGraph<K> graph, K target, long amount,
+            IndexCache<K> cache, IntPredicate spendWork, Consumer<boolean[]> restricted) {
         if (amount <= 0 || amount >= Sat.SAT) return null;
         var empty = new CraftPlan<K>(true, true, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, false);
         var state = new Search<K>(graph, target, amount, empty, 0, ignored -> null, cache, spendWork);
         state.primaryWork = true;
+        boolean restrictedStock = false;
         CraftPlan<K> best = null;
         boolean directStock = false;
         var union = new HashMap<K, List<CraftPattern<K>>>();
@@ -138,6 +145,7 @@ final class FeasibleConsumptionOptimizer {
                         else state.limits[key] = 0;
                     }
                     if (kept == state.limited.length) continue;
+                    restrictedStock = true;
                     state.limited = Arrays.copyOf(state.limited, kept);
                     state.global = state.propagate(state.index.fullTopology().patterns(), true, state.global);
                 }
@@ -181,6 +189,9 @@ final class FeasibleConsumptionOptimizer {
                 }
                 if (best != null || state.limited.length == 0) break;
             }
+            // Only the final completed policy owns the recycled reachability
+            // arrays. A projection can use them to rank stock-dependent routes.
+            if (restrictedStock && restricted != null) restricted.accept(state.global.avail);
         } catch (PrimaryWorkLimit | PlanningCancellation.OptionalWorkLimit exhausted) {
             // A completed witness survives optional exhaustion; external cancellation propagates.
         }
@@ -306,6 +317,12 @@ final class FeasibleConsumptionOptimizer {
                 compiled = true;
             }
             return index;
+        }
+
+        // Repricing reads this snapshot only for the same compiled projection.
+        // Per-probe restrictions always operate on separate arrays.
+        long[] ordinaryInventory(ConsumptionIndex<K> requested) {
+            return requested != null && index == requested && graph.seedOnlyKeys().isEmpty() ? inventory : null;
         }
 
         private long[] inventory(CraftGraph<K> source, ConsumptionIndex<K> requested) {

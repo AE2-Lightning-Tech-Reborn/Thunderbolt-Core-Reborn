@@ -174,6 +174,12 @@ public final class LargeOrderOracle {
             throw new AssertionError("negative proof on an incomplete graph");
         switch (result.path()) {
             case FRONTIER, CUTOFF, REUSED, SKIPPED, STOCK -> {}
+            case SUPPLY -> {
+                if (!result.attempts().contains(CraftPlannerV3.Path.FRONTIER)
+                        || !result.attempts().contains(CraftPlannerV3.Path.SUPPLY)
+                        || !result.planning().plan().feasible())
+                    throw new AssertionError("supply result without a frontier witness");
+            }
             case OPTIMIZED -> {
                 if (!result.attempts().contains(CraftPlannerV3.Path.FRONTIER)
                         || !result.planning().plan().feasible())

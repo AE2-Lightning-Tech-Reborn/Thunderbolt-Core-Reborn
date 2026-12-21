@@ -77,6 +77,21 @@ public final class TestAwrBench {
                 new Recipe(2, 1, 1, new long[0][], new long[][]{{1, 1}}));
         check(AwrBench.replay(loss, counts, Map.of(0, many.longValue(), 2, 1L), 1, 1)
                 .equals("stuck_inconclusive"), "nonnegative final balance cannot fund last two-unit prefix");
+        // Before the terminal draw, the seed doubles modulo the order's
+        // lot size. A fixed-length prefix need not align with that period.
+        // The independent replay may defer the sink, but must pay its last lot.
+        var competing = read(false,
+                new Recipe(1, 1, 1, new long[0][], new long[][]{{0, 11}}),
+                new Recipe(0, 2, 1, new long[0][], new long[][]{{0, 1}, {2, 1}}));
+        var fuel = many.multiply(BigInteger.valueOf(11));
+        var paid = Map.of(0, many, 1, fuel);
+        check(AwrBench.replay(competing, paid, Map.of(0, 1L, 2, fuel.longValue()), 1, many.longValue())
+                .equals("pass"), "defer a competing downstream withdrawal");
+        check(AwrBench.replay(competing, paid, Map.of(0, 1L, 2, fuel.longValue() - 1), 1, many.longValue())
+                .equals("stuck_inconclusive"), "deferral never fabricates missing upstream fuel");
+        check(AwrBench.replay(competing, Map.of(0, many.add(BigInteger.ONE), 1, fuel),
+                Map.of(0, 1L, 2, fuel.longValue()), 1, many.longValue() + 1)
+                .equals("stuck_inconclusive"), "a deferred withdrawal is still mandatory");
         var freeInput = read(false, new Recipe(1, 2, 3, new long[][]{{2, 1}}, new long[0][]));
         check(AwrBench.replay(freeInput, Map.of(0, BigInteger.ONE), Map.of(), 2, 1).equals("pass"),
                 "zero-input multi-output recipe");

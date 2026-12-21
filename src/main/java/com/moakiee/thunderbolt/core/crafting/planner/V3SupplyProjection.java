@@ -211,6 +211,8 @@ final class V3SupplyProjection<K> {
             PlanningCancellation.check();
             for (var p : entry.getValue()) {
                 PlanningCancellation.check();
+                // Stock or a ready route settles this key. Keep all routes for quoting.
+                if (depth.containsKey(entry.getKey())) break;
                 int missing = 0;
                 for (var in : p.inputs()) {
                     if (stocked(in) || pools.containsKey(in.key())) continue;

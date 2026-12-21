@@ -77,6 +77,37 @@ budgets are unchanged. ATM has three cohorts (2,304 requests). The `holdout`
 section of `comparison.json` records the actual handles and input digests.
 Keep these results separate from the 9,984 fixed requests.
 
+### Replay the supply experiments
+
+Use the same physical replay adapter for both revisions. The comparison accepts
+the original manifest digest or the updated terminal-product replay digest. It
+rejects a mixture even if both versions accept every order. For a V3 baseline
+at `e6fa9b7`, build its original production sources with the updated benchmark
+adapter on the classpath for both runs.
+
+The `--targets` files supply only item handles and per-group TSV digests. The
+frozen manifest still controls graph and inventory hashes, quantities, budgets
+and JVM arguments. Development and validation each contain 9,984 requests.
+Audit uses the last 64 unused vanilla outputs in its first group and skips the
+two other vanilla groups, for 8,448 requests. The confirmation set has 7,680
+requests from ATM, NAST and Small. Omitted groups stay excluded.
+
+```sh
+before=build/awr-v3-before
+for cohort in development validation audit confirmation; do
+  targets="docs/benchmarks/planner-v3-supply-$cohort-20261221.json"
+  python3 -B "$src/compare_samples.py" "$before" "$run" "build/supply-$cohort" \
+    --baseline v3 --targets "$targets"
+  for sample in extra validation blind nast; do
+    dest="build/supply-$cohort-quantity/$sample"
+    python3 -B "$src/replay_samples.py" "$before" "$dest-before" \
+      --sample "$sample" --targets "$targets" --planner v3 --partial
+    python3 -B "$src/replay_samples.py" "$run" "$dest-after" \
+      --sample "$sample" --targets "$targets" --planner v3 --partial --compare "$dest-before"
+  done
+done
+```
+
 ## Compare CRAFT_LESS quantities
 
 Use two trusted local full runs built from the same AWR v3 exports. Set `before` to a
@@ -136,6 +167,15 @@ The checker fails if a feasible plan or partial delivery exceeds a bound, or a
 V3 infeasibility claim has no independent bound. It reports unresolved orders
 with a certificate separately from those still open. `partial_at_bound` includes
 both full deliveries and partial deliveries at a proven maximum.
+
+The frozen-order checker also derives `whole_batches` limits directly from the
+original graph. It starts with stock at leaves and propagates integer capacities
+through materials having a single physical producer. Each ingredient limits
+whole batches by integer division. A second producer, including a side output,
+prevents this inference. Shared stock can be credited in full to each consumer
+for an optimistic bound. An unknown input remains unbounded. A stricter
+derived limit can reduce the maximum partial delivery without changing the
+classification of an order already excluded by conservation.
 
 ## Verify ordinary shortages
 

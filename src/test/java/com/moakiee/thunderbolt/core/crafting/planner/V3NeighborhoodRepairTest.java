@@ -220,6 +220,10 @@ class V3NeighborhoodRepairTest {
             builder.pattern(step);
             attempted.put(step, 4L);
         }
+        // Keep a real decision at each step. With only one producer the
+        // chain is mandatory and can now be discovered without a second preview.
+        for (int i = 0; i < 6; i++)
+            builder.pattern("m" + i, 1, List.of(of("empty" + i, 1)));
         var graph = builder.build();
         var preview = CraftPlannerV3.replay(graph, Map.of(finish, 1L, a, 4L, b, 4L), "X", 1, true);
         var rejected = CraftPlannerV3.replay(graph, attempted, "X", 1, true);
@@ -257,5 +261,55 @@ class V3NeighborhoodRepairTest {
         var preview = CraftPlannerV3.replay(graph, Map.of(ordinary, 2L), "X", 2, true);
         assertNotNull(preview);
         assertNull(V3NeighborhoodRepair.tryPlan(graph, "X", 2, preview, null, new CraftPlannerV3.Budget(4096)));
+    }
+
+    @Test
+    void aDifferentAllocationCanExhaustAnAlreadyDrawnInputFarFromTheShortage() {
+        var direct = new CraftPattern<>("X", 1, List.of(of("gold", 1)), null);
+        var viaSilver = new CraftPattern<>("X", 1, List.of(of("m0", 1)), null);
+        var refine = new CraftPattern<>("m6", 1, List.of(of("ore", 2)), null);
+        var builder = CraftGraph.<String>builder().pattern(direct).pattern(viaSilver).pattern(refine)
+                .stock("gold", 1).stock("m6", 1).stock("ore", 1);
+        var counts = new HashMap<>(Map.of(direct, 2L, viaSilver, 1L));
+        for (int i = 0; i < 6; i++) {
+            var step = new CraftPattern<>("m" + i, 1, List.of(of("m" + (i + 1), 1)), null);
+            builder.pattern(step);
+            counts.put(step, 1L);
+        }
+        var shortGraph = builder.build();
+        var preview = CraftPlannerV3.replay(shortGraph, counts, "X", 3, true);
+        assertNotNull(preview);
+        assertEquals(Map.of("gold", 1L), preview.missing());
+        assertNull(V3NeighborhoodRepair.tryPlan(shortGraph, "X", 3, preview, null, new CraftPlannerV3.Budget(4096)));
+        var graph = builder.stock("ore", 1).build();
+        var funded = CraftPlannerV3.replay(graph, counts, "X", 3, true);
+        assertNotNull(funded);
+        var plan = V3NeighborhoodRepair.tryPlan(graph, "X", 3, funded, null, new CraftPlannerV3.Budget(4096));
+        assertNotNull(plan);
+        assertEquals(1L, plan.firings().get(refine));
+        assertEquals(2L, plan.firings().get(viaSilver));
+        assertEquals(Map.of("gold", 1L, "m6", 1L, "ore", 2L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+    }
+
+    @Test
+    void forcedConversionsNeedNoPreviousAllocationRegardlessOfChainLength() {
+        var primary = new CraftPattern<>("X", 1, List.of(of("raw", 1)), null);
+        var other = new CraftPattern<>("X", 2, List.of(of("m0", 1)), null);
+        for (int depth : List.of(6, 17, 35)) {
+            var builder = CraftGraph.<String>builder().pattern(primary).pattern(other).stock("raw", 1);
+            for (int i = 0; i < depth; i++)
+                builder.pattern("m" + i, 1, List.of(of("m" + (i + 1), 1)));
+            var graph = builder.stock("m" + depth, 1).build();
+            var preview = CraftPlannerV3.replay(graph, Map.of(primary, 3L), "X", 3, true);
+            assertNotNull(preview);
+            var small = new CraftPlannerV3.Budget(depth);
+            assertNull(V3NeighborhoodRepair.tryPlan(graph, "X", 3, preview, null, small));
+            var plan = V3NeighborhoodRepair.tryPlan(graph, "X", 3, preview, null, new CraftPlannerV3.Budget(16_384));
+            assertNotNull(plan);
+            assertEquals(Map.of("raw", 1L, "m" + depth, 1L), plan.usedStock());
+            assertEquals(1L, plan.firings().get(other));
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+        }
     }
 }

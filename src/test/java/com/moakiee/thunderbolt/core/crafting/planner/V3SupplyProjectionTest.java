@@ -238,4 +238,25 @@ class V3SupplyProjectionTest {
         assertNull(V3SupplyProjection.frontier(graph, "X", 1, index));
         assertEquals(remainingAfterFirst, budget.remaining());
     }
+
+    @Test
+    void earliestReadyLayerDoesNotHideDeeperSuppliersFromLargerProbes() {
+        var graph = CraftGraph.<String>builder().stock("wire", 1).stock("ore", 3)
+                .pattern("X", 1, List.of(of("wire", 1)))
+                .pattern("X", 1, List.of(of("part", 1)))
+                .pattern("part", 1, List.of(of("ore", 1))).build();
+        var budget = new CraftPlannerV3.Budget(4_096);
+        var index = new V3SupplyProjection.Index<String>(budget);
+        for (long amount : new long[]{1, 4, 5, 4}) {
+            var plan = V3SupplyProjection.frontier(graph, "X", amount, index);
+            if (amount == 5) {
+                assertNull(plan);
+                continue;
+            }
+            assertNotNull(plan);
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", amount));
+            if (amount == 4) assertEquals(Map.of("wire", 1L, "ore", 3L), plan.usedStock());
+        }
+        assertFalse(budget.refused);
+    }
 }

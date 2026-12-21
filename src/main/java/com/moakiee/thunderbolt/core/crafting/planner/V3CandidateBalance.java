@@ -26,7 +26,7 @@ final class V3CandidateBalance<K> {
     private static final int CELLS_PER_WORK = 128;
     private static final double MIN_TOLERANCE = 1e-7;
     private static final double MAX_TOLERANCE = 1e-4;
-    private static final double MAX_INPUT = 0x1.0p50;
+    static final long MAX_INPUT = 1L << 50;
     private static final double MAX_ENTRY = 1e80;
 
     private final List<CraftPattern<K>> patterns;
@@ -36,6 +36,7 @@ final class V3CandidateBalance<K> {
     private final int verificationWork;
     private final int[] pivotColumns;
     private final double tolerance;
+    private Map<CraftPattern<K>, Long> fixed = Map.of();
     private enum Branching { FRACTIONAL, REDISTRIBUTE, BATCH_FIRST, MIXED_BATCHES }
 
     private final Branching branching;
@@ -93,10 +94,29 @@ final class V3CandidateBalance<K> {
         return search(available, patterns, target, amount, List.of(), budget, verifier, Branching.BATCH_FIRST);
     }
 
+    /** Solve on the selected feedback support, letting independent suppliers remain optional. */
+    static <K> CraftPlan<K> joined(CraftGraph<K> graph, List<CraftPattern<K>> patterns, int support,
+            K target, long amount, List<V3BatchPresolve.Band<K>> bands, CraftPlannerV3.Budget budget) {
+        if (support <= 0 || support > patterns.size() || patterns.size() > V3ResidualProof.MAX_RECIPES) return null;
+        return search(graph::ordinaryStock, patterns, target, amount, List.of(), budget, counts -> {
+            var ordered = new LinkedHashMap<CraftPattern<K>, Long>();
+            for (var p : patterns) if (counts.containsKey(p)) ordered.put(p, counts.get(p));
+            return MaterialDagReplay.tryFeedbackPlan(graph, ordered, target, amount, budget);
+        }, Branching.MIXED_BATCHES, support, bands);
+    }
+
     private static <K> CraftPlan<K> search(ToLongFunction<K> available,
             List<CraftPattern<K>> patterns, K target, long amount,
             List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
             Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier, Branching branching) {
+        return search(available, patterns, target, amount, quotas, budget, verifier, branching, 0, List.of());
+    }
+
+    private static <K> CraftPlan<K> search(ToLongFunction<K> available,
+            List<CraftPattern<K>> patterns, K target, long amount,
+            List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
+            Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier, Branching branching, int required,
+            List<V3BatchPresolve.Band<K>> bands) {
         PlanningCancellation.check();
         if (patterns.isEmpty() || patterns.size() > MAX_PATTERNS || amount <= 0 || amount > MAX_INPUT) return null;
         var keys = new LinkedHashMap<K, Integer>();
@@ -125,7 +145,7 @@ final class V3CandidateBalance<K> {
             if (p.outputAmount() > 1 && (!compact || producers[anchors.get(p.output())] > 1)) auxiliaries++;
         int nKeys = keys.size();
         int variables = patterns.size() + auxiliaries;
-        int rows = 1 + nKeys + anchors.size() + auxiliaries + quotas.size();
+        int rows = 1 + nKeys + anchors.size() + auxiliaries + quotas.size() + required + bands.size() * 2;
         long cells = (long) rows * (variables + 1);
         if (nKeys > MAX_KEYS || cells > MAX_TABLE_CELLS || !spendCells(budget, cells)) return null;
         var table = new double[rows][variables + 1];
@@ -185,6 +205,14 @@ final class V3CandidateBalance<K> {
                 table[lastBatchRow++][z] = 1;
             }
         }
+        for (int i = 0; i < required; i++) {
+            table[lastBatchRow][0] = -1;
+            table[lastBatchRow++][i + 1] = 1;
+        }
+        for (var band : bands) {
+            if (!band.write(table[lastBatchRow], table[lastBatchRow + 1], columns)) return null;
+            lastBatchRow += 2;
+        }
         for (var quota : quotas) {
             table[lastBatchRow][0] = 1;
             for (var p : quota) {
@@ -195,6 +223,10 @@ final class V3CandidateBalance<K> {
         }
         var run = new V3CandidateBalance<>(patterns, variables, 8 * (slots + nKeys + 1), budget, verifier,
                 scale, branching);
+        if (!bands.isEmpty()) {
+            run.fixed = new IdentityHashMap<>();
+            if (!V3BatchPresolve.reduce(table, patterns, run.fixed, budget)) return null;
+        }
         run.liveCells = cells + 2L * rows + variables;
         return run.search(new Table(table, basic, nonbasic, null), 0);
     }
@@ -256,6 +288,9 @@ final class V3CandidateBalance<K> {
                     if (n > 0) counts.put(patterns.get(id), n);
                 }
             }
+            fixed.forEach((route, count) -> {
+                if (count > 0) counts.put(route, count);
+            });
             var verified = verifier.apply(counts);
             if (verified != null || depth == MAX_DEPTH || ++rejections > MAX_REJECTIONS) return verified;
             // A material-feasible integer point can still have an unfunded cycle or
@@ -263,6 +298,7 @@ final class V3CandidateBalance<K> {
             // least one original variable. This remains bounded candidate generation.
             for (int direction = 0; direction < 2; direction++) {
                 for (int id = 0; id < patterns.size(); id++) {
+                    if (fixed.containsKey(patterns.get(id))) continue;
                     long n = counts.getOrDefault(patterns.get(id), 0L);
                     if (direction == 0 && n == 0 || direction == 1 && n >= MAX_INPUT) continue;
                     var child = child(table, id, direction == 0 ? n - 1 : n + 1, direction == 1);

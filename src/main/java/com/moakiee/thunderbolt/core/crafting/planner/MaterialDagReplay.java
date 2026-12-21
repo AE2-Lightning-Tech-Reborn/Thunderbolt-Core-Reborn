@@ -13,13 +13,23 @@ import java.util.Set;
 
 /** Exact count-vector certificate for ordinary material DAGs, including every side output. */
 final class MaterialDagReplay {
-    private enum Mode { DAG, LEAF_MISSING, CONSUMABLES, ALL_ORDERS }
+    private enum Mode { DAG, PRIMARY_ONLY, LEAF_MISSING, CONSUMABLES, ALL_ORDERS, FEEDBACK }
 
     private MaterialDagReplay() {}
 
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             K target, long amount) {
         return tryPlan(graph, counts, target, amount, Mode.DAG);
+    }
+
+    /**
+     * Require a complete DAG even if every side output is discarded. This mode
+     * never spends a returned item, even on a later firing of its own producer.
+     * Every stall in the physical plan would therefore also stall this DAG.
+     */
+    static <K> CraftPlan<K> tryPrimaryPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
+            K target, long amount) {
+        return tryPlan(graph, counts, target, amount, Mode.PRIMARY_ONLY);
     }
 
     /** A consumed container posts its normalized remainder as a side output.
@@ -47,10 +57,34 @@ final class MaterialDagReplay {
         return tryPlan(graph, counts, target, amount, Mode.ALL_ORDERS);
     }
 
+    // Only a verified plan may escape this entry. Gross balance and primary
+    // justification alone do not establish startup or arbitrary dispatch safety.
+    static <K> CraftPlan<K> tryFeedbackPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
+            K target, long amount, CraftPlannerV3.Budget budget) {
+        if (counts.isEmpty() || counts.size() > V3ResidualProof.MAX_RECIPES || amount <= 0 || amount >= Sat.SAT) return null;
+        int slots = 0;
+        for (var e : counts.entrySet()) {
+            var p = e.getKey();
+            if (e.getValue() <= 0 || e.getValue() >= Sat.SAT
+                    || p.inputs().size() > V3ResidualProof.MAX_SLOTS
+                    || p.byproducts().size() > V3ResidualProof.MAX_SLOTS) return null;
+            var registered = graph.patternsFor(p.output());
+            if (!budget.spend(1 + registered.size() / 8) || !registered.contains(p)) return null;
+            slots += 1 + p.inputs().size() + p.byproducts().size();
+            if (slots > V3ResidualProof.MAX_SLOTS || !budget.spend(1 + p.inputs().size() + p.byproducts().size())
+                    || !V3StockSupport.ordinary(p)) return null;
+        }
+        if (!CraftPlannerV3.boundedOutputs(counts)) return null;
+        var plan = tryPlan(graph, counts, target, amount, Mode.FEEDBACK);
+        if (plan == null) return null;
+        for (long demand : plan.grossDemand().values()) if (demand >= Sat.SAT) return null;
+        return V3ResidualProof.certify(counts, plan, slots, budget) ? plan : null;
+    }
+
     private static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             K target, long amount, Mode mode) {
-        boolean proveEveryOrder = mode == Mode.ALL_ORDERS;
-        boolean allowRemainders = proveEveryOrder || mode == Mode.CONSUMABLES;
+        boolean proveEveryOrder = mode == Mode.ALL_ORDERS || mode == Mode.FEEDBACK;
+        boolean allowRemainders = mode == Mode.ALL_ORDERS || mode == Mode.CONSUMABLES;
         var demand = new HashMap<K, BigInteger>();
         var produced = new HashMap<K, BigInteger>();
         var minimumPrimaryDemand = new HashMap<K, BigInteger>();
@@ -82,6 +116,7 @@ final class MaterialDagReplay {
                 add(demand, input.key(), input.exactAmount().multiply(times));
                 edge(edges, indegree, new ItemNode<>(input.key()), node);
             }
+            if (mode == Mode.PRIMARY_ONLY) continue;
             for (var output : pattern.byproducts()) {
                 if ((++slotIndex & 255) == 0) PlanningCancellation.check();
                 add(produced, output.key(), output.exactAmount().multiply(times));
@@ -131,7 +166,7 @@ final class MaterialDagReplay {
             // A cyclic vector may need startup stock even when its net balance is zero. Draw only
             // available stock, bounded by the selected recipes' gross consumption. No missing or
             // invented stock is permitted, and all-order execution below must certify this draw.
-            if (proveEveryOrder) needed = entry.getValue().min(BigInteger.valueOf(graph.ordinaryStock(key)));
+            if (proveEveryOrder) needed = entry.getValue().min(stock);
             if (needed.signum() > 0) used.put(key, needed.longValueExact());
             gross.put(key, entry.getValue().min(BigInteger.valueOf(Sat.SAT)).longValueExact());
         }
@@ -139,7 +174,7 @@ final class MaterialDagReplay {
         // the earliest unfinished producer has no unfinished supplier and therefore has its inputs.
         var plan = new CraftPlan<>(true, missing.isEmpty(), Map.copyOf(active), Map.copyOf(used), Map.of(), Map.copyOf(missing),
                 Map.copyOf(gross), demand.size(), false);
-        return !proveEveryOrder || UnorderedByproductSafety.allOrdersFinishSmall(plan, target, amount)
+        return mode != Mode.ALL_ORDERS || UnorderedByproductSafety.allOrdersFinishSmall(plan, target, amount)
                 ? plan : null;
     }
 
@@ -147,7 +182,7 @@ final class MaterialDagReplay {
     // justify its own primary batches while feeding only a side output to the order.
     // Follow only selected producers, never unused alternatives or side-output edges.
     private static <K> boolean primaryConnected(Set<CraftPattern<K>> active, K target) {
-        var pending = new ArrayList<>(active); // at most 16 patterns
+        var pending = new ArrayList<>(active);
         var needed = new HashSet<K>();
         needed.add(target);
         int slots = 0;

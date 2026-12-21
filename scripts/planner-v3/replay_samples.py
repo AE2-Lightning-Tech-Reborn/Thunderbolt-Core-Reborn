@@ -1,4 +1,4 @@
-"""Replay the December 19 orders on a matching local planner-stress build and AWR export."""
+"""Replay frozen orders on a matching local planner-stress build and AWR export."""
 import argparse
 import hashlib
 import json
@@ -18,6 +18,42 @@ PARTIAL = BENCH.removesuffix("AwrBench") + "PartialSampleProbe"
 def target_list(handles, amounts):
     sizes = ",".join(map(str, amounts))
     return "".join(f"{h}\tItem {h}\t{sizes}\n" for h in handles).encode("utf-8")
+
+
+def samples(targets=None):
+    """Use a different set of real targets without importing JVM arguments or changing inventory."""
+    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    if targets is None:
+        return data
+    groups = json.loads(targets.read_text(encoding="utf-8"))
+    if not groups or not groups.keys() <= data["inputs"].keys():
+        raise ValueError("different datasets in target list")
+    data["inputs"] = {ds: spec for ds, spec in data["inputs"].items() if ds in groups}
+    for dataset, spec in data["inputs"].items():
+        expected = {s for s in data["sample_amounts"] if s + "_handles" in spec}
+        selected = groups[dataset].keys()
+        if not selected or not selected <= expected:
+            raise ValueError(f"unexpected target groups for {dataset}")
+        # An export with few distinct outputs may run out of fresh targets.
+        # Omitted groups must not accidentally replay the original orders.
+        for name in expected - selected:
+            del spec[name + "_handles"]
+            del spec["sha256"][name + "_replay_tsv"]
+        seen = set()
+        for name, group in groups[dataset].items():
+            handles = group["handles"]
+            if (len(handles) != 64 or any(type(h) is not int or not 1 <= h <= spec["counts"]["n_real"]
+                                          for h in handles) or len(set(handles)) != 64 or seen.intersection(handles)):
+                raise ValueError(f"invalid or duplicate targets in {dataset}/{name}")
+            seen.update(handles)
+            digest = hashlib.sha256(target_list(handles, data["sample_amounts"][name])).hexdigest()
+            if digest != group["sha256"]:
+                raise ValueError(f"target list mismatch for {dataset}/{name}")
+            spec[name + "_handles"] = handles
+            spec["sha256"][name + "_replay_tsv"] = digest
+    if any(not any(name in group for group in groups.values()) for name in data["sample_amounts"]):
+        raise ValueError("missing target group across all datasets")
+    return data
 
 
 def sample_inputs(run, data, sample, dataset):
@@ -182,17 +218,18 @@ def main():
     parser.add_argument("output", type=Path, help="new results directory")
     parser.add_argument("--sample", choices=("extra", "validation", "blind", "nast"), required=True)
     parser.add_argument("--planner", choices=("v2", "v3"), required=True)
+    parser.add_argument("--targets", type=Path, help="optional target lists for the same graphs, amounts and stocks")
     parser.add_argument("--partial", action="store_true", help="walk CRAFT_LESS quantities in one V3 session per order")
     parser.add_argument("--compare", type=Path, help="matching earlier --partial output, fail on any smaller result")
     args = parser.parse_args()
     if (args.partial and args.planner != "v3") or (args.compare and not args.partial):
         parser.error("--partial requires --planner v3 and --compare requires --partial")
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    data = samples(args.targets)
     cp = (args.run / "classpath.txt").read_text(encoding="utf-8").strip()
     dest = args.output.resolve()
     dest.mkdir(parents=True, exist_ok=False)
     (dest / "classpath.txt").write_text(cp + "\n", encoding="utf-8")
-    datasets = ["recipes-nast"] if args.sample == "nast" else data["inputs"]
+    datasets = [ds for ds, spec in data["inputs"].items() if args.sample + "_handles" in spec]
     configs = {ds: prepare(args.run, dest, data, args.sample, ds, args.planner) for ds in datasets}
     if args.partial:
         run_partial(cp, data["settings"], configs, dest, args.compare)
