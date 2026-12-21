@@ -454,6 +454,43 @@ public final class AwrBench {
         return result;
     }
 
+    /**
+     * Postpone downstream batches while their suppliers still need material
+     * circulating upstream. Peel a pending recipe if no pending input uses its
+     * outputs. Removing it can expose further sinks. No deferred output can
+     * enable any retained recipe. This changes only the physical replay order.
+     */
+    private static Set<Integer> suppliers(InputGraph input, Set<Integer> pending) {
+        var consumers = new HashMap<Integer, Integer>();
+        var producers = new HashMap<Integer, List<Integer>>();
+        for (int j : pending) {
+            var recipe = input.originals.get(j);
+            for (var slot : recipe.inputs) consumers.merge(slot.key(), 1, Integer::sum);
+            for (var out : recipe.outputs)
+                producers.computeIfAbsent(out.key(), ignored -> new ArrayList<>()).add(j);
+        }
+        var outstanding = new HashMap<Integer, Integer>();
+        var sinks = new ArrayDeque<Integer>();
+        for (int j : pending) {
+            int used = 0;
+            for (var out : input.originals.get(j).outputs) if (consumers.containsKey(out.key())) used++;
+            if (used == 0) sinks.add(j);
+            else outstanding.put(j, used);
+        }
+        while (!sinks.isEmpty()) {
+            for (var slot : input.originals.get(sinks.remove()).inputs) {
+                if (consumers.merge(slot.key(), -1, Integer::sum) != 0) continue;
+                for (int j : producers.getOrDefault(slot.key(), List.of())) {
+                    if (outstanding.merge(j, -1, Integer::sum) == 0) {
+                        outstanding.remove(j);
+                        sinks.add(j);
+                    }
+                }
+            }
+        }
+        return outstanding.keySet();
+    }
+
     // Independent enabled-firing replay using only the plan's actually consumed stock.
     // Greedy failure is inconclusive: another schedule can avoid the observed contention.
     static String replay(InputGraph input, Map<Integer, BigInteger> firings,
@@ -464,14 +501,24 @@ public final class AwrBench {
         long visits = 0;
         int passes = 0;
         ReplayBlock block = null;
+        Set<Integer> upstream = null;
+        int lastSize = -1;
         while (!pending.isEmpty()) {
             // Keep ordinary replay for short plans. A long-running token cycle can have
             // millions of identical executable prefixes even with very few active recipes.
-            if (++passes > 32 && pending.size() <= 256 && block == null) block = new ReplayBlock();
+            if (++passes > 32 && pending.size() <= 256 && block == null) {
+                if (pending.size() != lastSize) {
+                    upstream = suppliers(input, pending.keySet());
+                    lastSize = pending.size();
+                }
+                block = new ReplayBlock();
+            }
             boolean progress = false;
             for (var it = pending.entrySet().iterator(); it.hasNext();) {
                 if (++visits > 10_000_000L) return "replay_budget";
-                var entry = it.next(); var original = input.originals.get(entry.getKey());
+                var entry = it.next();
+                if (upstream != null && !upstream.isEmpty() && !upstream.contains(entry.getKey())) continue;
+                var original = input.originals.get(entry.getKey());
                 BigInteger enabled = entry.getValue();
                 for (var ingredient : original.inputs) enabled = enabled.min(
                         pool.getOrDefault(ingredient.key(), BigInteger.ZERO).divide(ingredient.exactAmount()));
@@ -492,6 +539,10 @@ public final class AwrBench {
                 }
                 if (enabled.equals(entry.getValue())) it.remove(); else entry.setValue(entry.getValue().subtract(enabled));
                 progress = true;
+            }
+            if (upstream != null && pending.size() != lastSize) {
+                block = null;
+                upstream = null;
             }
             if (!progress) return "stuck_inconclusive";
             if (block != null && ++block.passes == 12) {

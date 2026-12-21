@@ -28,7 +28,7 @@ public final class ComponentProbe {
             if (!V3LargeFrontier.admits(graph, target, amount)) throw new Unsupported();
             if (method == Method.FRONTIER) return V3LargeFrontier.tryPlan(graph, target, amount, budget);
             if (method == Method.FRONTIER_SUPPLY)
-                return V3SupplyProjection.frontier(graph, target, amount, new V3SupplyProjection.Index<>(budget));
+                return V3SupplyProjection.frontier(graph, target, amount, new V3SupplyProjection.Index<>(graph, target, budget));
             return V3SupplyProjection.recover(graph, target, amount, budget, V3SupplyProjection.Scope.LOCAL);
         }
         if (index == null) throw new Unsupported();

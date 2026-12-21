@@ -30,7 +30,52 @@ def upper_bound(routes, stock, target, weights):
     return initial if not unit else initial + (ceiling - initial) // unit * unit
 
 
-def classify(recipes, stocks, records, certificates, quantities=None):
+def batch_limits(recipes, stock, targets):
+    """Bound gross supply through unique producers, independently of V3.
+
+    Start at materials with no producer. A finite bound on even one input
+    limits the number of whole batches. Keep the tightest incoming bound.
+    All output anchors are present, so a side supplier invalidates uniqueness.
+    Inputs shared by multiple consumers are deliberately credited in full to
+    each. Never assume that a cycle, or an unbounded input, supplies zero.
+    """
+    pending = list(targets)
+    seen = set(pending)
+    limits = {}
+    users = {}
+    for item in pending:
+        routes = recipes.get(item, ())
+        if not routes:
+            limits[item] = stock[item]
+        elif len(routes) == 1:
+            inputs, outputs = routes[0]
+            gain = sum(amount for key, amount in outputs if key == item)
+            bill = Counter()
+            for key, amount in inputs:
+                bill[key] += amount
+            for key, units in bill.items():
+                users.setdefault(key, []).append((item, units, gain))
+                if key not in seen:
+                    seen.add(key)
+                    pending.append(key)
+    # A simple path uses at most len(seen) materials. Avoid iterating
+    # a lossy cycle once per item of a potentially huge initial inventory.
+    ready = set(limits)
+    for _ in range(len(seen)):
+        if not ready:
+            break
+        changes = {}
+        for key in ready:
+            for item, units, gain in users.get(key, ()):
+                high = stock[item] + limits[key] // units * gain
+                if item not in limits or high < limits[item]:
+                    changes[item] = min(high, changes.get(item, high))
+        limits.update(changes)
+        ready = changes.keys()
+    return {item: limits[item] for item in targets if item in limits}
+
+
+def classify(recipes, stocks, records, certificates, quantities=None, *, derive_batches=False):
     targets = {name: {t - 1 for s, t, _ in records if s == name} for name in stocks}
     produced = {name: {k for _, outputs in reachable_targets(recipes, stock, targets[name]) for k, _ in outputs}
                 for name, stock in stocks.items()}
@@ -44,6 +89,12 @@ def classify(recipes, stocks, records, certificates, quantities=None):
         stock = stocks[name]
         bounds[name, target] = upper_bound(reachable(recipes, stock, target), stock, target, weights)
 
+    derived = {}
+    if derive_batches:
+        for name, handles in targets.items():
+            for item, cap in batch_limits(recipes, stocks[name], handles).items():
+                derived[name, item] = cap
+
     counts = Counter()
     for key, row in records.items():
         name, handle, amount = key
@@ -53,6 +104,12 @@ def classify(recipes, stocks, records, certificates, quantities=None):
         if initial != row["target_stock"] or goal != row["effective_amount"]:
             raise ValueError(f"order does not match stock: {key}")
         cap = bounds.get((name, target))
+        method = "conservation"
+        batch = derived.get((name, target))
+        if batch is not None and (cap is None or batch < cap):
+            if cap is None or cap >= goal:
+                method = "whole_batches"
+            cap = batch
         if target not in produced[name]:
             cap = initial
         short = cap is not None and cap < goal
@@ -62,7 +119,7 @@ def classify(recipes, stocks, records, certificates, quantities=None):
                 raise AssertionError(f"executable order above independent upper bound: {key}")
             counts["feasible"] += 1
         elif short:
-            counts["unreachable" if target not in produced[name] else "conservation"] += 1
+            counts["unreachable" if target not in produced[name] else method] += 1
             if status == "UNRESOLVED":
                 counts["unresolved_certified_short"] += 1
         else:
@@ -137,7 +194,7 @@ def run(root, partial=None, check_first=False):
         # sample_inputs has pinned the same graph and inventories for every cohort.
         recipes, _ = read_recipes(Path(config["input_path"]))
         stocks = {name: read_stock(Path(path)) for name, path in paths.items()}
-        result = classify(recipes, stocks, records, certificates[dataset], quantities)
+        result = classify(recipes, stocks, records, certificates[dataset], quantities, derive_batches=True)
         if check_first:
             result.update(compare_first(records, quantities))
         print(dataset, len(records), dict(result))

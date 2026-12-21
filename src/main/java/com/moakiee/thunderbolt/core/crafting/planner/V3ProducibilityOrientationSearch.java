@@ -18,13 +18,22 @@ final class V3ProducibilityOrientationSearch {
 
     /** A necessary O(E) cycle precheck: every directed cycle has an edge to the same/earlier BFS layer. */
     static boolean mayContainCycle(PrimaryInputIndex<?> index) {
-        for (int keyId = 0; keyId < index.keys.size(); keyId++) {
-            if ((keyId & 255) == 0) PlanningCancellation.check();
-            int outputDistance = index.distances[keyId];
-            for (int patternId = index.patternStarts[keyId]; patternId < index.patternStarts[keyId + 1]; patternId++) {
-                for (int inputAt = index.inputStarts[patternId]; inputAt < index.inputStarts[patternId + 1]; inputAt++) {
-                    if (index.distances[index.inputKeys[inputAt]] <= outputDistance) return true;
-                }
+        return mayContainCycle(index, null);
+    }
+
+    static boolean mayContainCycle(PrimaryInputIndex<?> index, CraftPlannerV3.Budget budget) {
+        if (index.hasKnownCycle()) return true;
+        for (int key = 0; key < index.keys.size(); key++) {
+            if ((key & 255) == 0) PlanningCancellation.check();
+            if (budget != null && !budget.spend()) return false;
+            int end = index.inputStarts[index.patternStarts[key + 1]];
+            for (int at = index.inputStarts[index.patternStarts[key]]; at < end; at++) {
+                if ((at & 255) == 0) PlanningCancellation.check();
+                if (budget != null && !budget.spend()) return false;
+                int input = index.inputKeys[at];
+                // A shared leaf may be nearer to the root but has no edge back.
+                if (index.distances[input] <= index.distances[key]
+                        && index.patternStarts[input] != index.patternStarts[input + 1]) return true;
             }
         }
         return false;

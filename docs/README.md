@@ -27,4 +27,4 @@
 
 - [场景与基准套件](planner-complex-workloads.zh-CN.md)列出输入准备步骤和各档命令。快速检查用 `smoke`，比较玩家常见订单用 `player`。
 - [能力参考测试](planner-capability-reference-tests.zh-CN.md)检查规划器的材料语义。[NeoForge 探针](../scripts/planner-v3/neo-probe/README.md)通过 AE2 服务验证引擎选择、提交和 CPU 执行。
-- [独立求解与尽量合成](planner-v3-independent.zh-CN.md)和[星门循环配方](planner-v3-wormgate.zh-CN.md)记录特定版本的配方输入、结果和复现方法。复测时使用报告指定的图、库存和预算。
+- [独立求解与尽量合成](planner-v3-independent.zh-CN.md)、[整批补给与派发证明](planner-v3-supply.zh-CN.md)和[星门循环配方](planner-v3-wormgate.zh-CN.md)记录特定版本的配方输入、结果和复现方法。复测时使用报告指定的图、库存和预算。

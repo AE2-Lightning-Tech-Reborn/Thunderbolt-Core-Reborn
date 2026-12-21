@@ -7,9 +7,25 @@ import math
 from pathlib import Path
 import subprocess
 
-from replay_samples import BENCH, MANIFEST, prepare, target_list, verify
+from replay_samples import BENCH, MANIFEST, prepare, samples, target_list, verify
 from verify_independence import RESULT_FIELDS
 from verify_shortages import read_recipes
+
+
+# The expanded physical replay processes terminal products after their cyclic suppliers.
+SUPPLY_ADAPTER_SHA256 = "980993c64beb58168dc99ee0ad24c1215448a3a64670e6872ca8a7eee58f46ff"
+
+
+def adapter_digests(data):
+    """Map the runner's raw source hashes to the frozen LF identities."""
+    known = {data["adapter"]["sha256"], SUPPLY_ADAPTER_SHA256}
+    aliases = {digest: digest for digest in known}
+    source = MANIFEST.parents[2] / data["adapter"]["file"]
+    lf = source.read_bytes().replace(b"\r\n", b"\n")
+    digest = hashlib.sha256(lf).hexdigest()
+    if digest in known:
+        aliases[hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest()] = digest
+    return aliases
 
 
 def holdout(run, data, dataset):
@@ -83,8 +99,12 @@ def compare(a1, b1, b2, a2):
                                    for name, keys in groups.items() if keys})
 
 
-def run(before, after, baseline, output, holdout_dataset=None):
-    data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+def run(before, after, baseline, output, holdout_dataset=None, targets=None):
+    data = samples(targets)
+    # The original frozen adapter and the current checkout have different
+    # physical replay orders. Require one identical adapter on every pass.
+    adapters = adapter_digests(data)
+    adapter = None
     if holdout_dataset:
         data = holdout(after, data, holdout_dataset)
     output.mkdir(parents=True, exist_ok=False)
@@ -101,8 +121,10 @@ def run(before, after, baseline, output, holdout_dataset=None):
                 cfg, requests = prepare(build, dest, data, sample, dataset, planner)
                 source = json.loads(cfg.read_text(encoding="utf-8"))["sources"]
                 tree = source["tb_source_tree"]
-                if (sources.setdefault(tag[0], tree) != tree
-                        or source["adapter_java"]["sha256"] != data["adapter"]["sha256"]):
+                digest = adapters.get(source["adapter_java"]["sha256"])
+                if adapter is None:
+                    adapter = digest
+                if digest is None or digest != adapter or sources.setdefault(tag[0], tree) != tree:
                     raise ValueError(f"inconsistent source or adapter in {cfg}")
                 cp = (build / "classpath.txt").read_text(encoding="utf-8").strip()
                 subprocess.run(["java", *data["settings"]["jvm"], "-cp", cp, BENCH, cfg], check=True)
@@ -114,6 +136,9 @@ def run(before, after, baseline, output, holdout_dataset=None):
                     rows[tag][full_key] = result
     summary = compare(*rows.values())
     summary["sources"] = sources
+    summary["adapter_sha256"] = adapter
+    if targets:
+        summary["targets_sha256"] = hashlib.sha256(targets.read_bytes()).hexdigest()
     if holdout_dataset:
         summary["holdout"] = data["inputs"]
     summary["datasets"] = {ds: compare(*({k: r for k, r in side.items() if k[0] == ds} for side in rows.values()))
@@ -130,7 +155,9 @@ if __name__ == "__main__":
     parser.add_argument("after", type=Path, help="trusted planner-stress run for V3")
     parser.add_argument("output", type=Path, help="fresh output directory")
     parser.add_argument("--baseline", choices=("v2", "v3"), default="v2")
-    parser.add_argument("--holdout", choices=json.loads(MANIFEST.read_text(encoding="utf-8"))["inputs"].keys(),
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--targets", type=Path, help="alternative target lists from the same AWR exports")
+    selection.add_argument("--holdout", choices=json.loads(MANIFEST.read_text(encoding="utf-8"))["inputs"].keys(),
                         help="test disjoint real targets for one frozen dataset")
     args = parser.parse_args()
-    run(args.before, args.after, args.baseline, args.output.resolve(), args.holdout)
+    run(args.before, args.after, args.baseline, args.output.resolve(), args.holdout, args.targets)

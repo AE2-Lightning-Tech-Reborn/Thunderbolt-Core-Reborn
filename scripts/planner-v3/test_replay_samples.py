@@ -132,6 +132,67 @@ class SamplesTest(unittest.TestCase):
                 replay.prepare(self.root, self.root / "changed", self.data, "extra", dataset, "v2")
         self.assertEqual(len(all_requests), 9984)
 
+    def test_alternative_targets_are_disjoint_and_only_change_targets(self):
+        def keys(data):
+            return {(ds, h) for ds, spec in data["inputs"].items()
+                    for field, handles in spec.items() if field.endswith("_handles") for h in handles}
+
+        used = keys(replay.samples())
+        for name, size in (("development", 832), ("validation", 832), ("audit", 704)):
+            path = replay.MANIFEST.with_name(f"planner-v3-supply-{name}-20261221.json")
+            data = replay.samples(path)
+            selected = keys(data)
+            self.assertEqual(len(selected), size)
+            if name == "audit":
+                for group in ("validation", "blind"):
+                    self.assertNotIn(group + "_handles", data["inputs"]["recipes-vanilla"])
+            self.assertTrue(used.isdisjoint(selected))
+            used.update(selected)
+            self.assertEqual(data["settings"], self.data["settings"])
+            for ds, spec in data["inputs"].items():
+                for field in ["input", *data["sample_stocks"]]:
+                    self.assertEqual(spec["sha256"][field], self.data["inputs"][ds]["sha256"][field])
+        broken = json.loads(path.read_text(encoding="utf-8"))
+        del broken["recipes-vanilla"]
+        subset = self.root / "subset.json"
+        subset.write_text(json.dumps(broken))
+        self.assertEqual(replay.samples(subset)["inputs"].keys(), broken.keys())
+        group = broken["recipes-atm"]["extra"]
+        group["handles"].reverse()
+        bad = self.root / "broken.json"
+        bad.write_text(json.dumps(broken))
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            replay.samples(bad)
+        group["handles"][0] = 0
+        bad.write_text(json.dumps(broken))
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            replay.samples(bad)
+
+    def test_comparison_rejects_an_unrecognized_or_changed_replay_adapter(self):
+        original = self.data["adapter"]["sha256"]
+        current = compare_samples.SUPPLY_ADAPTER_SHA256
+        adapter = replay.MANIFEST.parents[2] / self.data["adapter"]["file"]
+        lf = adapter.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(lf).hexdigest(), current)
+        aliases = compare_samples.adapter_digests(self.data)
+        for content in (lf, lf.replace(b"\n", b"\r\n")):
+            self.assertEqual(aliases[hashlib.sha256(content).hexdigest()], current)
+            self.assertNotIn(hashlib.sha256(content + b" ").hexdigest(), aliases)
+        self.assertNotEqual(current, original)
+        for i, pair in enumerate([("unrecognized",), (original, current), (current, original)]):
+            def prepare(*args):
+                cfg = self.root / "adapter.json"
+                digest = next(digests)
+                cfg.write_text(json.dumps({"sources": {"adapter_java": {"sha256": digest}, "tb_source_tree": {}}}))
+                return cfg, set()
+
+            digests = iter(pair)
+            (self.root / "classpath.txt").write_text("stub")
+            with patch.object(compare_samples, "prepare", side_effect=prepare), \
+                    patch.object(compare_samples.subprocess, "run"), patch.object(compare_samples, "verify", return_value={}), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "adapter"):
+                compare_samples.run(self.root, self.root, "v3", self.root / f"out{i}")
+
     def test_holdout_is_disjoint_reproducible_and_keeps_only_real_produced_items(self):
         dataset = "recipes-atm"
         spec = self.data["inputs"][dataset]
@@ -322,6 +383,19 @@ class ConditionalCertificateTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bounds.upper_bound(routes, stock, 1, prices)
 
+    def test_unique_producers_round_whole_batches_and_include_all_outputs(self):
+        pack = ([(0, 2), (0, 1)], [(1, 2), (1, 1)])
+        finish = ([(1, 3), (4, 1)], [(2, 3)])
+        unlimited = ([], [(4, 1)])
+        stock = Counter({0: 10, 1: 2, 2: 7})
+        recipes = {1: [pack], 2: [finish], 4: [unlimited]}
+        self.assertEqual(bounds.batch_limits(recipes, stock, {2}), {2: 16})
+        recipes[1].append(([], [(3, 1), (1, 1)]))
+        self.assertEqual(bounds.batch_limits(recipes, stock, {2}), {})
+        # A circular bill without a bounded feed gives no bound at all.
+        recipes[1] = [([(2, 2)], [(1, 2)])]
+        self.assertEqual(bounds.batch_limits(recipes, stock, {2}), {})
+
     def test_independent_bounds_keep_unverified_requests_open_and_catch_overproduction(self):
         routes = {1: [([(0, 3)], [(1, 3)])]}
         stocks = {"s": Counter({0: 10, 1: 1})}
@@ -399,7 +473,8 @@ class ConditionalCertificateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
-    parser.add_argument("--run", type=Path, help="trusted planner-stress run with classpath.txt")
+    parser.add_argument("--run", type=Path, default=os.getenv("PLANNER_STRESS_RUN"),
+                        help="trusted planner-stress run with classpath.txt (default PLANNER_STRESS_RUN)")
     options, remaining = parser.parse_known_args()
     SamplesTest.run_path = options.run
     unittest.main(argv=[sys.argv[0], *remaining])

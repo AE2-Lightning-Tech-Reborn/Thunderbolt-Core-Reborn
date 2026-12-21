@@ -66,6 +66,15 @@ JSON item handles are **1-based**, matching AW manifests; recipe IDs are **0-bas
 
 The independent validator first checks that every stock draw is nonnegative and within the original inventory, and that every firing uses an original graph projection with a positive count and the correct physical source identity. Replay then starts with only `used_stock`, consumes each enabled physical recipe's inputs once, produces every output once, and checks the final effective target. `pass` is a concrete order witness. `stuck_inconclusive` or `replay_budget` does not prove the plan impossible; another order may work. Invalid stock, firings, weighted cost, or a proved final balance failure mark the row `invalid` and `feasible: false`; `planner_feasible` retains the planner's original declaration. Replay time is separate from `plan_ms`; query rows also contain the `timeout` boolean and `target_name` expected by AW's summarizer. No global optimality claim is made: use the actual costs, feasibility, replay status, and `budget_exhausted` when comparing with AW results from the same normalized inputs and stock convention.
 
+For long replays with at most 256 pending recipes, the validator temporarily
+defers downstream recipes whose outputs cannot help a pending cycle. It peels
+sinks using the physical inputs and outputs and recomputes the set when a
+recipe finishes. This stops final withdrawals from repeatedly draining the
+upstream seed. Every skipped withdrawal still has to execute. A repeated block
+must fund its worst input prefix before receiving any outputs. The visit limit
+remains ten million. This ordering is local to the benchmark and supplies one
+executable trace. The planner separately checks dispatch safety.
+
 The adapter preserves prepared multi-output material columns, execution costs, tags, and target-stock semantics for this entry point. It does not alter AW's existing benchmark scripts or its engine settings, and it does not establish cross-engine agreement on every cyclic graph or replenishment policy.
 
 ## Small regression checks

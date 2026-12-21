@@ -41,6 +41,13 @@ final class V3QuantityProjection {
         return checked == null ? null : new V3QuantitySearch.Batch<>(result.amount(), checked);
     }
 
+    // Two passes to order the keys, two to construct the projection and a
+    // minimum solve. Only reserve work for a projection that would fit.
+    static int orderingWork(PrimaryInputIndex<?> index, int available) {
+        long width = (long) index.keys.size() + index.patternCount + index.inputCount;
+        return 4 * width + 4_096 <= available ? (int) (2 * width) : 0;
+    }
+
     static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,
             PrimaryInputIndex<K> index, CraftPlannerV3.Budget budget) {
         return largest(graph, target, amount, index, budget, null);
@@ -53,12 +60,10 @@ final class V3QuantityProjection {
                 || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
                 || amount <= 0 || amount >= Sat.SAT || !target.equals(index.keys.getFirst())) return null;
         int size = index.keys.size();
-        long work = (long) size + index.patternCount + index.inputCount;
-        // Require room for the entire projection. A cycle stops after the two
-        // topological passes, before constructing or replaying a reduced graph.
-        if (4 * work + 4_096 > budget.remaining() || !budget.spend((int) (2 * work))) return null;
+        int scan = orderingWork(index, budget.remaining());
+        if (scan == 0 || index.hasKnownCycle() || !budget.spend(scan)) return null;
         var order = V3MaterialSearch.topologicalOrder(index);
-        if (order == null || !budget.spend((int) (2 * work))) return null;
+        if (order == null || !budget.spend(scan)) return null;
         var keep = new BitSet(size);
         keep.set(0);
         boolean relevant = false;
