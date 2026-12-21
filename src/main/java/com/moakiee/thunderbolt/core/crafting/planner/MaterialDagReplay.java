@@ -136,12 +136,8 @@ final class MaterialDagReplay {
         long remaining = (long) materials.size() + active.size();
         while (!ready.isEmpty()) {
             PlanningCancellation.check();
-            var node = ready.removeFirst();
+            ready.removeFirst().releaseSuccessors(ready);
             remaining--;
-            for (var edge = node.outgoing; edge != null; edge = edge.next) {
-                if ((++topologyIndex & 255) == 0) PlanningCancellation.check();
-                if (--edge.to.indegree == 0) ready.addLast(edge.to);
-            }
         }
         if (remaining != 0 && (!proveEveryOrder || !primaryConnected(active.keySet(), target)))
             return null;
@@ -213,6 +209,14 @@ final class MaterialDagReplay {
         void link(Node to) {
             outgoing = new Edge(to, outgoing);
             to.indegree++;
+        }
+
+        void releaseSuccessors(ArrayDeque<Node> ready) {
+            int visited = 0;
+            for (var edge = outgoing; edge != null; edge = edge.next) {
+                if ((++visited & 127) == 0) PlanningCancellation.check();
+                if (--edge.to.indegree == 0) ready.addLast(edge.to);
+            }
         }
     }
 

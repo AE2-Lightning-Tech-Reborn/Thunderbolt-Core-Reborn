@@ -2,10 +2,13 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
+import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
+import java.util.function.Supplier;
 import org.junit.jupiter.api.Test;
 
 class MaterialDagReplayCancellationTest {
@@ -27,7 +30,7 @@ class MaterialDagReplayCancellationTest {
 
     private static void checkCancellation(boolean publicEntry, boolean topology) {
         int width = 4096;
-        var probe = new Probe(width, topology);
+        var probe = new Probe(width);
         var target = new Key(-1, probe);
         var product = new Key(-2, probe);
         var intermediate = new Key(-3, probe);
@@ -47,22 +50,34 @@ class MaterialDagReplayCancellationTest {
                 .pattern(reverse).pattern(producer).pattern(root).build();
         var firings = Map.of(producer, 1L, root, 1L);
         var expectedStock = Map.of(rawA, 1L, rawB, 1L, intermediate, 1L);
-        var healthy = publicEntry ? CraftPlannerV2.plan(graph, target, 1)
+        Supplier<CraftPlan<Key>> solve = () -> publicEntry ? CraftPlannerV2.plan(graph, target, 1)
                 : MaterialDagReplay.tryPlan(graph, firings, target, 1);
+        var fanout = new FanoutProbe();
+        CraftPlan<Key> healthy;
+        try (var ignored = PlanningCancellation.bind(fanout)) {
+            healthy = solve.get();
+        }
         assertNotNull(healthy);
         assertTrue(healthy.feasible());
         assertEquals(firings, healthy.firings());
         assertEquals(expectedStock, healthy.usedStock());
 
-        probe.armed = true;
         try {
-            assertThrows(CancellationException.class, () -> {
-                if (publicEntry) CraftPlannerV2.plan(graph, target, 1);
-                else MaterialDagReplay.tryPlan(graph, firings, target, 1);
-            });
-            assertTrue(probe.triggered, "the public route must actually enter the material certificate");
-            assertTrue(probe.distinct > 0 && probe.distinct < 256,
-                    () -> "visited " + probe.distinct + " side-output keys after cancellation");
+            if (topology) {
+                assertTrue(fanout.checks >= width / 128, "a wide node must check throughout its edge list");
+                fanout.checks = 0;
+                fanout.armed = true;
+                try (var ignored = PlanningCancellation.bind(fanout)) {
+                    assertThrows(CancellationException.class, solve::get);
+                }
+                assertEquals(2, fanout.checks, "the next checkpoint must still be inside the fanout");
+            } else {
+                probe.armed = true;
+                assertThrows(CancellationException.class, solve::get);
+                assertTrue(probe.triggered, "the public route must actually enter the material certificate");
+                assertTrue(probe.distinct > 0 && probe.distinct < 256,
+                        () -> "visited " + probe.distinct + " side-output keys after cancellation");
+            }
         } finally {
             probe.armed = false;
             Thread.interrupted();
@@ -71,31 +86,35 @@ class MaterialDagReplayCancellationTest {
         assertEquals(expectedStock, healthy.usedStock());
     }
 
+    // Topology now follows direct node links and never hashes the item keys.
+    private static final class FanoutProbe implements PlanningAttemptContext {
+        private final StackWalker walker = StackWalker.getInstance();
+        int checks;
+        boolean armed;
+
+        public void checkpoint() {
+            boolean inFanout = walker.walk(frames -> frames.anyMatch(f ->
+                    f.getClassName().endsWith("MaterialDagReplay$Node") && f.getMethodName().equals("releaseSuccessors")));
+            if (inFanout) checks++;
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+            if (armed && inFanout) Thread.currentThread().interrupt();
+        }
+
+        public long deadlineNanos() { return Long.MAX_VALUE; }
+        public void report(PlanningDiagnosticSnapshot snapshot) {}
+    }
+
     private static final class Probe {
         final boolean[] visited;
-        final boolean topology;
         boolean armed, triggered;
         int distinct;
 
-        Probe(int width, boolean topology) { visited = new boolean[width]; this.topology = topology; }
+        Probe(int width) { visited = new boolean[width]; }
 
         void observe(int id) {
             if (!armed || id < 0) return;
-            if (!triggered && (topology || id == 0) && StackWalker.getInstance().walk(frames -> {
-                boolean merging = false;
-                var iterator = frames.iterator();
-                while (iterator.hasNext()) {
-                    var frame = iterator.next();
-                    merging |= frame.getClassName().equals("java.util.HashMap") && frame.getMethodName().equals("merge");
-                    if (!frame.getClassName().endsWith("MaterialDagReplay")) continue;
-                    // Topology uses merge directly. Ignore merges in balance/edge construction;
-                    // HashSet encounter order also means the first successor need not have id 0.
-                    if (topology && (frame.getMethodName().equals("add") || frame.getMethodName().equals("edge")))
-                        return false;
-                    if (frame.getMethodName().equals("tryPlan")) return !topology || merging;
-                }
-                return false;
-            })) {
+            if (!triggered && id == 0 && StackWalker.getInstance().walk(frames -> frames.anyMatch(f ->
+                    f.getClassName().endsWith("MaterialDagReplay") && f.getMethodName().equals("tryPlan")))) {
                 triggered = true;
                 Thread.currentThread().interrupt();
             }
