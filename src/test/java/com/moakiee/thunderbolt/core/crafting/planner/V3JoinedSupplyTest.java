@@ -65,6 +65,32 @@ class V3JoinedSupplyTest {
     }
 
     @Test
+    void aSharedRawLeafCannotCloseAPrimaryCycle() {
+        var builder = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("part", 1), of("raw", 1)))
+                .pattern("part", 1, List.of(of("raw", 1)), List.of(CraftOutput.of("other", 1)));
+        var index = PrimaryInputIndex.build(builder.build(), "X");
+        var budget = new CraftPlannerV3.Budget(index.keys.size() + index.inputCount);
+        assertFalse(V3ProducibilityOrientationSearch.mayContainCycle(index, budget));
+        assertFalse(budget.refused);
+        assertEquals(0, budget.remaining());
+        var cycle = builder.pattern("raw", 1, List.of(of("part", 1))).build();
+        assertTrue(V3ProducibilityOrientationSearch.mayContainCycle(PrimaryInputIndex.build(cycle, "X")));
+    }
+
+    @Test
+    void noBindingSearchForAProvenShortageOrAnUnrelatedReturn() {
+        var builder = CraftGraph.<String>builder().pattern(CraftPattern.tagConversion("red", "ink", null))
+                .pattern("part", 1, List.of(of("ink", 1)), List.of(CraftOutput.of("red", 1)))
+                .pattern("X", 1, List.of(of("part", 1)));
+        var shortOrder = CraftPlannerV3.solve(builder.build(), "part", 10);
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, shortOrder.status());
+        assertFalse(shortOrder.attempts().contains(CraftPlannerV3.Path.RETURNED_MEMBER));
+        var other = CraftPlannerV3.solve(builder.stock("red", 10).build(), "X", 10);
+        assertFalse(other.attempts().contains(CraftPlannerV3.Path.RETURNED_MEMBER));
+    }
+
+    @Test
     void failedMemberBindingIsVisibleInDiagnostics() {
         var graph = CraftGraph.<String>builder().stock("red", 1)
                 .pattern(CraftPattern.tagConversion("red", 2, "ink", null))

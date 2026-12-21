@@ -94,7 +94,7 @@ final class CraftPlannerV3 {
         private boolean triedFrontierQuantity;
         private int frontierWork;
         private V3SupplyProjection.Index<K> frontierSupply;
-        private final V3Replenishment.Limits supplyLimits = new V3Replenishment.Limits();
+        private V3Replenishment.Limits supplyLimits;
         private long requested;
         private boolean triedQuantity;
         private long plannedAmount;
@@ -107,15 +107,18 @@ final class CraftPlannerV3 {
         /** The game adapter consumes the plan directly. A DAG needs neither search budgets nor diagnostics. */
         CraftPlan<K> gamePlan(CraftGraph<K> graph, K target, long amount) {
             cache.reachableWork(graph, target);
-            if (cache.ordinaryDag() != null && graph.seedOnlyKeys().isEmpty()) {
-                if (amount == lastDagAmount && lastDagPlan != null) return lastDagPlan;
-                var plan = OrdinaryDagPlanner.tryPlan(graph, target, amount, cache.ordinaryDag());
-                if (plan != null) {
-                    lastDagAmount = amount;
-                    lastDagPlan = plan;
-                    return plan;
-                }
-            } else if (cache.scannedPatterns() > 0 && graph.ordinaryStock(target) == 0
+            if (lastDagPlan != null && amount == lastDagAmount) return lastDagPlan;
+            var dag = cache.ordinaryDag();
+            if (dag == null || !graph.seedOnlyKeys().isEmpty()) return gameAlternatives(graph, target, amount);
+            var plan = OrdinaryDagPlanner.tryPlan(graph, target, amount, dag);
+            if (plan == null) return new Request<>(graph, target, amount, this).plan();
+            lastDagAmount = amount;
+            lastDagPlan = plan;
+            return plan;
+        }
+
+        private CraftPlan<K> gameAlternatives(CraftGraph<K> graph, K target, long amount) {
+            if (cache.scannedPatterns() > 0 && graph.ordinaryStock(target) == 0
                     && graph.seedOnlyKeys().isEmpty() && !graph.hasHostFeedbackSeeds()) {
                 var direct = V3StockInputs.tryPlan(graph, target, amount);
                 if (direct != null) return direct;
@@ -289,7 +292,6 @@ final class CraftPlannerV3 {
                     return finish();
                 }
             }
-            prepareReturnedSupply();
             boolean ordinary = ordinary();
             if (ordinary && session.requested == 0 && work > MAX_DUAL_ALLOCATION_WORK
                     && V3LargeFrontier.admits(graph, target, amount) && mandatoryLimit() < amount) {
@@ -306,6 +308,9 @@ final class CraftPlannerV3 {
                 prepareReversibleBounds();
                 return provenShortage(null);
             }
+            // A proven shortage needs no binding search. A stateful alternative
+            // elsewhere in the closure does not invalidate an ordinary bundle.
+            if (graph.hasTagConversions() && graph.hasByproducts()) prepareReturnedSupply();
             CraftPlan<K> pricedAlternative = null;
             if (ordinary && !graph.hasByproducts() && graph.hasTagConversions()
                     && work > V3MaterialSearch.MAX_GRAPH_WORK && shared.remaining >= work / 2) {
@@ -953,8 +958,10 @@ final class CraftPlannerV3 {
         }
 
         private void prepareReturnedSupply() {
-            if (graph.hasTagConversions() && graph.hasByproducts()
-                    && (session.requested == 0 || session.requested == amount) && shared.remaining > 0) {
+            if ((session.requested == 0 || session.requested == amount) && shared.remaining > 0
+                    && V3LargeFrontier.admits(graph, target, amount)) {
+                var roots = graph.patternsFor(target);
+                if (roots.size() == 1 && roots.getFirst().byproducts().isEmpty()) return;
                 attempts.add(Path.RETURNED_MEMBER);
                 supplyAlternative = V3TokenLoop.returnedMember(graph, target, amount,
                         new Budget(shared, Math.min(work, shared.remaining / 2)));
@@ -968,7 +975,8 @@ final class CraftPlannerV3 {
         private CraftPlan<K> shortFrontier() {
             // On a truncated graph, give the reusable supply index priority.
             // A scan of the final bill cannot help later quantity probes.
-            if (status != Status.PROVEN_INFEASIBLE && amount <= session.upper) prepareReturnedSupply();
+            if (status != Status.PROVEN_INFEASIBLE && amount <= session.upper
+                    && graph.hasTagConversions() && graph.hasByproducts()) prepareReturnedSupply();
             cutoff = true;
             long drawn = amount < Sat.SAT ? graph.ordinaryStock(target) : 0;
             best = preview != null ? preview : new CraftPlan<>(true, false, Map.of(),
@@ -1088,6 +1096,7 @@ final class CraftPlannerV3 {
                     comparePreviews();
                     if (best != null) return;
                 }
+                if (session.supplyLimits == null) session.supplyLimits = new V3Replenishment.Limits();
                 supply = new V3Replenishment<>(session.supplyLimits, cache, allocation, work);
                 // Do not let optional missing-item refinement absorb work
                 // saved by the quantity search on this probe.
@@ -1732,11 +1741,14 @@ final class CraftPlannerV3 {
                 // After a failed price or sparse allocation, try joining returns.
                 // Allow one pass in each direction and keep two for fixed regions.
                 var joined = new Budget(shared, Math.min(shared.remaining - 2 * work, 2 * work));
-                attempts.add(Path.JOINED_SUPPLY);
-                supplyAlternative = V3JoinedSupply.solve(graph, target, amount, joined);
-                if (supplyAlternative != null) {
-                    supplyPath = Path.RING;
-                    attempts.add(supplyPath);
+                // Every extension closes a primary-input path back to its anchor.
+                if (V3ProducibilityOrientationSearch.mayContainCycle(cache.ensurePrimaryInputIndex(), joined)) {
+                    attempts.add(Path.JOINED_SUPPLY);
+                    supplyAlternative = V3JoinedSupply.solve(graph, target, amount, joined);
+                    if (supplyAlternative != null) {
+                        supplyPath = Path.RING;
+                        attempts.add(supplyPath);
+                    }
                 }
             }
             if (primary == null) return;
