@@ -86,8 +86,8 @@ final class MaterialDagReplay {
         var demand = new HashMap<K, BigInteger>();
         var produced = new HashMap<K, BigInteger>();
         var minimumPrimaryDemand = new HashMap<K, BigInteger>();
-        var edges = new HashMap<Object, Set<Object>>();
-        var indegree = new HashMap<Object, Integer>();
+        var materials = new HashMap<K, Material>();
+        var ready = new ArrayDeque<Node>();
         var active = new IdentityHashMap<CraftPattern<K>, Long>();
         add(demand, target, BigInteger.valueOf(amount));
         int slotIndex = 0;
@@ -96,7 +96,7 @@ final class MaterialDagReplay {
             long firings = entry.getValue();
             if (firings <= 0) continue;
             var pattern = entry.getKey();
-            var node = new PatternNode(active.size());
+            var node = new Node();
             active.put(pattern, firings);
             var times = BigInteger.valueOf(firings);
             var outputAmount = pattern.exactOutputAmount();
@@ -105,20 +105,21 @@ final class MaterialDagReplay {
             // Surplus within that final batch is allowed; extra byproduct-only batches are not.
             add(minimumPrimaryDemand, pattern.output(),
                     outputAmount.multiply(times.subtract(BigInteger.ONE)).add(BigInteger.ONE));
-            edge(edges, indegree, node, new ItemNode<>(pattern.output()));
+            materials.computeIfAbsent(pattern.output(), k -> new Material()).producedBy(node);
             for (var input : pattern.inputs()) {
                 if ((++slotIndex & 255) == 0) PlanningCancellation.check();
                 if (input.returned() || input.reusableStockSource() != null
                         || (!allowRemainders && input.remainder() != null))
                     return null;
                 add(demand, input.key(), input.exactAmount().multiply(times));
-                edge(edges, indegree, new ItemNode<>(input.key()), node);
+                materials.computeIfAbsent(input.key(), k -> new Material()).consumedBy(node);
             }
+            if (node.indegree == 0) ready.addLast(node);
             if (mode == Mode.PRIMARY_ONLY) continue;
             for (var output : pattern.byproducts()) {
                 if ((++slotIndex & 255) == 0) PlanningCancellation.check();
                 add(produced, output.key(), output.exactAmount().multiply(times));
-                edge(edges, indegree, node, new ItemNode<>(output.key()));
+                materials.computeIfAbsent(output.key(), k -> new Material()).producedBy(node);
             }
         }
         for (var entry : minimumPrimaryDemand.entrySet()) {
@@ -127,23 +128,22 @@ final class MaterialDagReplay {
         }
         // Use a bipartite graph so a recipe with many inputs and outputs still costs O(V+E).
         // The original input arcs remain present: a self-returning seed is not a material DAG.
-        var ready = new ArrayDeque<Object>();
         int topologyIndex = 0;
-        for (var entry : indegree.entrySet()) {
+        for (var item : materials.values()) {
             if ((++topologyIndex & 255) == 0) PlanningCancellation.check();
-            if (entry.getValue() == 0) ready.addLast(entry.getKey());
+            if (item.indegree == 0) ready.addLast(item);
         }
-        int visited = 0;
+        long remaining = (long) materials.size() + active.size();
         while (!ready.isEmpty()) {
             PlanningCancellation.check();
-            Object node = ready.removeFirst();
-            visited++;
-            for (Object next : edges.getOrDefault(node, Set.of())) {
+            var node = ready.removeFirst();
+            remaining--;
+            for (var edge = node.outgoing; edge != null; edge = edge.next) {
                 if ((++topologyIndex & 255) == 0) PlanningCancellation.check();
-                if (indegree.merge(next, -1, Integer::sum) == 0) ready.addLast(next);
+                if (--edge.to.indegree == 0) ready.addLast(edge.to);
             }
         }
-        if (visited != indegree.size() && (!proveEveryOrder || !primaryConnected(active.keySet(), target)))
+        if (remaining != 0 && (!proveEveryOrder || !primaryConnected(active.keySet(), target)))
             return null;
         var used = new HashMap<K, Long>();
         var missing = new HashMap<K, Long>();
@@ -204,14 +204,32 @@ final class MaterialDagReplay {
         map.merge(key, amount, BigInteger::add);
     }
 
-    private static void edge(Map<Object, Set<Object>> edges, Map<Object, Integer> indegree,
-            Object from, Object to) {
-        indegree.putIfAbsent(from, 0);
-        indegree.putIfAbsent(to, 0);
-        if (edges.computeIfAbsent(from, ignored -> new HashSet<>()).add(to))
-            indegree.merge(to, 1, Integer::sum);
+    private record Edge(Node to, Edge next) {}
+
+    private static class Node {
+        int indegree;
+        Edge outgoing;
+
+        void link(Node to) {
+            outgoing = new Edge(to, outgoing);
+            to.indegree++;
+        }
     }
 
-    private record ItemNode<K>(K key) {}
-    private record PatternNode(int index) {}
+    // We process all slots of one recipe together. Remembering that recipe in
+    // each direction deduplicates topology edges without losing self-returns.
+    private static final class Material extends Node {
+        private Node producer;
+        private Node consumer;
+
+        void producedBy(Node recipe) {
+            if (producer != recipe) recipe.link(this);
+            producer = recipe;
+        }
+
+        void consumedBy(Node recipe) {
+            if (consumer != recipe) link(recipe);
+            consumer = recipe;
+        }
+    }
 }
