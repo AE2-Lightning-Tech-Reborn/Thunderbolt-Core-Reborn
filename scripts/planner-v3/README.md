@@ -79,7 +79,13 @@ Keep these results separate from the 9,984 fixed requests.
 
 ### Replay the supply experiments
 
-Use the same physical replay adapter for both revisions. The comparison accepts
+Use the same physical replay adapter for both revisions. The comparison maps
+the checked-out adapter's LF and CRLF hashes to its frozen LF hash. Graphs,
+stock files and target lists keep their byte-for-byte checks. Set `PLANNER_STRESS_RUN`
+to a trusted run directory or pass `--run <dir>` to `test_replay_samples.py` to
+include the Java probe in all 17 tests.
+
+The comparison accepts
 the original manifest digest or the updated terminal-product replay digest. It
 rejects a mixture even if both versions accept every order. For a V3 baseline
 at `e6fa9b7`, build its original production sources with the updated benchmark
