@@ -13,6 +13,44 @@ import org.junit.jupiter.api.Test;
 
 class V3CandidateBalanceTest {
     @Test
+    void variableDemandReleasesTheLastBatchAnchorAndKeepsAnIntegerWitness() {
+        var route = new CraftPattern<>("X", 3, List.of(of("ore", 2)), null);
+        for (int stock = 1; stock <= 20; stock++) {
+            var graph = CraftGraph.<String>builder().stock("ore", stock).pattern(route).build();
+            var batch = V3CandidateBalance.partialSupply(graph::ordinaryStock, List.of(route), "X", 1_000_000,
+                    new CraftPlannerV3.Budget(8_192),
+                    (counts, amount) -> CraftPlannerV3.replay(graph, counts, "X", amount));
+            if (stock < 2) {
+                assertNull(batch);
+                continue;
+            }
+            assertNotNull(batch, "stock=" + stock);
+            assertFalse(batch.maximum());
+            assertEquals(3L * (stock / 2), batch.amount());
+            assertEquals(Map.of(route, (long) (stock / 2)), batch.plan().firings());
+            assertEquals(Map.of("ore", 2L * (stock / 2)), batch.plan().usedStock());
+        }
+    }
+
+    @Test
+    void reducedDemandsStillRequireAnExactVerifierAndAnIndependentBudget() {
+        var route = new CraftPattern<>("X", 1, List.of(of("ore", 1)), null);
+        var graph = CraftGraph.<String>builder().stock("ore", 10).pattern(route).build();
+        var rejected = new AtomicInteger();
+        assertNull(V3CandidateBalance.partialSupply(graph::ordinaryStock, List.of(route), "X", 1_000,
+                new CraftPlannerV3.Budget(8_192), (counts, amount) -> {
+                    assertTrue(amount > 0 && amount <= 10);
+                    rejected.incrementAndGet();
+                    return null;
+                }));
+        assertTrue(rejected.get() > 0);
+        var tiny = new CraftPlannerV3.Budget(1);
+        assertNull(V3CandidateBalance.partialSupply(graph::ordinaryStock, List.of(route), "X", 1_000,
+                tiny, (counts, amount) -> fail("budget exhausted")));
+        assertTrue(tiny.refused);
+    }
+
+    @Test
     void sparseSubstitutionsLeaveWorkForExactVerificationOnLongChains() {
         var builder = CraftGraph.<Integer>builder().stock(128, 1_000_000);
         var patterns = new ArrayList<CraftPattern<Integer>>();
@@ -70,6 +108,14 @@ class V3CandidateBalanceTest {
                         new CraftPlannerV3.Budget(262_144), mixed);
                 checkCounts(patterns, possible, goal, r, s, sample, projected);
             }
+            int exact = goal;
+            while (exact > 0 && !enumerate(patterns, new long[4], 0, exact, r, s)) exact--;
+            var partial = V3CandidateBalance.partialSupply(graph::ordinaryStock, patterns, "target", goal,
+                    new CraftPlannerV3.Budget(65_536),
+                    (counts, amount) -> MaterialDagReplay.tryPlan(graph, counts, "target", amount));
+            assertEquals(exact, partial == null ? 0 : partial.amount(), "sample=" + sample);
+            checkCounts(patterns, exact > 0, exact, r, s, sample, partial == null ? null : partial.plan());
+            if (partial != null) assertFalse(partial.maximum());
         }
     }
 

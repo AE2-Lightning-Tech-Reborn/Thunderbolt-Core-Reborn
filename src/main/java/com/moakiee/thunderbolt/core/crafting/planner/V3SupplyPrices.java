@@ -306,10 +306,13 @@ final class V3SupplyPrices<K> {
     private CraftPlan<K> extend(K target, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget) {
         if (price(Double.POSITIVE_INFINITY, budget)) return allocate(target, budget);
         if (budget.refused) return null;
+        // Do not spend the last stock scan chasing missing suppliers when
+        // the host also accepts a reduced order. Unused work stays shared.
+        int reserve = partial == null ? 0 : Math.min(stock.length, budget.remaining() / 2);
         var added = V3PriceClosure.connect(graph, target, key -> {
             int i = index.keyId(key);
             return i >= 0 && settled[i] ? prices[i] : Double.POSITIVE_INFINITY;
-        }, budget);
+        }, reserve == 0 ? budget : budget.slice(budget.remaining() - reserve));
         if (added == null) return null;
 
         long quantity = amount;

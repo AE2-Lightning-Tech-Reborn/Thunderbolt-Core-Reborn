@@ -40,6 +40,46 @@ class V3SupplyProjectionTest {
     }
 
     @Test
+    void partialRepricesSharedStockWithoutChangingTheIndexedFixedQuantityProbe() {
+        var graph = CraftGraph.<String>builder().stock("ore", 17).stock("X", 2)
+                .pattern("X", 1, List.of(of("a", 1), of("b", 1)))
+                .pattern("a", 1, List.of(of("ore", 2)))
+                .pattern("b", 1, List.of(of("ore", 1))).build();
+        var budget = new CraftPlannerV3.Budget(65_536);
+        var index = new V3SupplyProjection.Index<String>(budget);
+        assertNull(V3SupplyProjection.partial(graph, "X", 100, index, budget));
+        assertNull(V3SupplyProjection.frontier(graph, "X", 100, index));
+        assertTrue(index.canReuse("X"));
+        var tiny = budget.slice(1);
+        assertNull(V3SupplyProjection.partial(graph, "X", 100, index, tiny));
+        assertTrue(tiny.refused);
+        assertFalse(budget.refused);
+        var batch = V3SupplyProjection.partial(graph, "X", 100, index, budget);
+        assertNotNull(batch);
+        assertEquals(7, batch.amount());
+        assertFalse(batch.maximum());
+        assertEquals(Map.of("ore", 15L, "X", 2L), batch.plan().usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, batch.plan().firings(), "X", 7));
+        assertNull(V3SupplyProjection.frontier(graph, "X", 8, index));
+        assertNotNull(V3SupplyProjection.frontier(graph, "X", 7, index));
+    }
+
+    @Test
+    void partialReservationsRespectOverlappingTagMembersAndPhysicalStock() {
+        var graph = members("metal", 3)
+                .pattern("X", 1, List.of(of("metal", 1), of("m0", 1))).build();
+        var budget = new CraftPlannerV3.Budget(65_536);
+        var index = new V3SupplyProjection.Index<String>(budget);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 100, index));
+        var batch = V3SupplyProjection.partial(graph, "X", 100, index, budget);
+        assertNotNull(batch);
+        assertEquals(3, batch.amount());
+        assertEquals(3L, batch.plan().usedStock().get("m0"));
+        assertEquals(4, batch.plan().usedStock().size());
+        assertNotNull(CraftPlannerV3.replay(graph, batch.plan().firings(), "X", batch.amount()));
+    }
+
+    @Test
     void cachedFrontierRecomputesMemberReservationsAndDoesNotRememberFailedQuantities() {
         var graph = members("metal", 3)
                 .pattern("X", 1, List.of(of("metal", 1), of("m0", 1))).build();

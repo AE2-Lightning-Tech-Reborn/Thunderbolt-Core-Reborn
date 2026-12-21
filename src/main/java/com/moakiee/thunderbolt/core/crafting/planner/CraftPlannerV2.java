@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 import java.util.function.UnaryOperator;
 
@@ -6170,6 +6171,20 @@ public final class CraftPlannerV2<K> {
             initial = Math.max(1, work);
             remaining = initial;
             nextCheck = remaining;
+        }
+
+        /** Limit every nested consumer, including allocators holding this same counter. */
+        <T> T withLimit(int allowance, Supplier<T> action) {
+            if (allowance >= remaining) return action.get();
+            int held = remaining - Math.max(0, allowance);
+            remaining -= held;
+            try {
+                return action.get();
+            } finally {
+                remaining += held;
+                // A smaller counter may have moved the cancellation threshold below the reserve.
+                nextCheck = remaining;
+            }
         }
 
         boolean tryConsumeOne() {

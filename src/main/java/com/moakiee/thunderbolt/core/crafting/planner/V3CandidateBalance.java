@@ -6,6 +6,7 @@ import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
@@ -44,16 +45,18 @@ final class V3CandidateBalance<K> {
     private int pivots;
     private int rejections;
     private long liveCells;
+    private final Demand<K> delivery;
 
     private V3CandidateBalance(List<CraftPattern<K>> patterns, int variables, int verificationWork,
             CraftPlannerV3.Budget budget, Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier,
-            double scale, Branching branching) {
+            double scale, Branching branching, Demand<K> delivery) {
         this.patterns = patterns;
         this.variables = variables;
         this.pivotColumns = new int[variables + 1];
         this.verificationWork = verificationWork;
         this.budget = budget;
         this.verifier = verifier;
+        this.delivery = delivery;
         // Subtracting two large material balances can leave several ulps of the
         // original RHS even if the new RHS is near zero. These tolerances affect
         // proposals only. Every rounded vector still needs exact verification.
@@ -86,6 +89,36 @@ final class V3CandidateBalance<K> {
                 mixed ? Branching.MIXED_BATCHES : Branching.BATCH_FIRST);
     }
 
+    // The last tableau column tracks the response to reducing demand by one.
+    // It is a parameter, never a recipe or a candidate entering variable.
+    private static final class Demand<K> {
+        long amount;
+        long best;
+        CraftPlan<K> witness;
+
+        CraftPlan<K> remember(CraftPlan<K> plan) {
+            if (plan != null && amount > best) {
+                best = amount;
+                witness = plan;
+            }
+            return plan;
+        }
+
+        Demand(long amount) {
+            this.amount = amount;
+        }
+    }
+
+    static <K> V3QuantitySearch.Batch<K> partialSupply(ToLongFunction<K> available, List<CraftPattern<K>> patterns,
+            K target, long amount, CraftPlannerV3.Budget budget,
+            BiFunction<Map<CraftPattern<K>, Long>, Long, CraftPlan<K>> verifier) {
+        var demand = new Demand<K>(amount);
+        search(available, patterns, target, amount, List.of(), budget,
+                counts -> demand.remember(verifier.apply(counts, demand.amount)), Branching.BATCH_FIRST, 0, List.of(), demand);
+        // A restricted projection can only establish an attainable amount.
+        return demand.witness == null ? null : new V3QuantitySearch.Batch<>(demand.best, demand.witness);
+    }
+
     // Inventory aggregates are bounds for this model only. The verifier must expand
     // them into the individual original recipes and replay the unmodified snapshot.
     static <K> CraftPlan<K> allocateSupply(ToLongFunction<K> available, List<CraftPattern<K>> patterns,
@@ -102,21 +135,21 @@ final class V3CandidateBalance<K> {
             var ordered = new LinkedHashMap<CraftPattern<K>, Long>();
             for (var p : patterns) if (counts.containsKey(p)) ordered.put(p, counts.get(p));
             return MaterialDagReplay.tryFeedbackPlan(graph, ordered, target, amount, budget);
-        }, Branching.MIXED_BATCHES, support, bands);
+        }, Branching.MIXED_BATCHES, support, bands, null);
     }
 
     private static <K> CraftPlan<K> search(ToLongFunction<K> available,
             List<CraftPattern<K>> patterns, K target, long amount,
             List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
             Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier, Branching branching) {
-        return search(available, patterns, target, amount, quotas, budget, verifier, branching, 0, List.of());
+        return search(available, patterns, target, amount, quotas, budget, verifier, branching, 0, List.of(), null);
     }
 
     private static <K> CraftPlan<K> search(ToLongFunction<K> available,
             List<CraftPattern<K>> patterns, K target, long amount,
             List<List<CraftPattern<K>>> quotas, CraftPlannerV3.Budget budget,
             Function<Map<CraftPattern<K>, Long>, CraftPlan<K>> verifier, Branching branching, int required,
-            List<V3BatchPresolve.Band<K>> bands) {
+            List<V3BatchPresolve.Band<K>> bands, Demand<K> delivery) {
         PlanningCancellation.check();
         if (patterns.isEmpty() || patterns.size() > MAX_PATTERNS || amount <= 0 || amount > MAX_INPUT) return null;
         var keys = new LinkedHashMap<K, Integer>();
@@ -144,7 +177,7 @@ final class V3CandidateBalance<K> {
         for (var p : patterns)
             if (p.outputAmount() > 1 && (!compact || producers[anchors.get(p.output())] > 1)) auxiliaries++;
         int nKeys = keys.size();
-        int variables = patterns.size() + auxiliaries;
+        int variables = patterns.size() + auxiliaries + (delivery == null ? 0 : 1);
         int rows = 1 + nKeys + anchors.size() + auxiliaries + quotas.size() + required + bands.size() * 2;
         long cells = (long) rows * (variables + 1);
         if (nKeys > MAX_KEYS || cells > MAX_TABLE_CELLS || !spendCells(budget, cells)) return null;
@@ -222,10 +255,17 @@ final class V3CandidateBalance<K> {
             lastBatchRow++;
         }
         var run = new V3CandidateBalance<>(patterns, variables, 8 * (slots + nKeys + 1), budget, verifier,
-                scale, branching);
+                scale, branching, delivery);
         if (!bands.isEmpty()) {
             run.fixed = new IdentityHashMap<>();
             if (!V3BatchPresolve.reduce(table, patterns, run.fixed, budget)) return null;
+        }
+        if (delivery != null) {
+            // A smaller order frees target inventory but also reduces the
+            // primary demand justifying a last batch. Update both constraints.
+            table[1][variables] = 1;
+            var anchor = anchors.get(target);
+            if (anchor != null) table[1 + nKeys + anchor][variables] = -1;
         }
         run.liveCells = cells + 2L * rows + variables;
         return run.search(new Table(table, basic, nonbasic, null), 0);
@@ -325,9 +365,16 @@ final class V3CandidateBalance<K> {
         if (child == null) return null;
         long parentCells = liveCells;
         liveCells += branchCells(child.values.length);
+        long starting = delivery == null ? 0 : delivery.amount;
         try {
-            return search(child, depth + 1);
+            var result = search(child, depth + 1);
+            // A witness for a reduced quantity cannot exclude a better
+            // solution on the sibling. Only a matching amount closes the node.
+            if (delivery != null && delivery.best < starting) return null;
+            return result;
         } finally {
+            // The sibling inherits the frozen parent, including its demand.
+            if (delivery != null) delivery.amount = starting;
             liveCells = parentCells;
         }
     }
@@ -363,6 +410,27 @@ final class V3CandidateBalance<K> {
         return new Table(values, basic, parent.nonbasic.clone(), parent.values);
     }
 
+    // No entering column can fund this row at the current quantity. Use
+    // its sensitivity to move straight to the first smaller integer quantity
+    // that can clear the deficit, keeping the basis and all branch constraints.
+    private boolean reduceDemand(Table table, int leaving) {
+        if (delivery == null) return false;
+        var row = table.values[leaving];
+        double slope = row[variables];
+        if (slope <= 1e-9) return false;
+        long loss = Math.max(1L, (long) Math.ceil((-row[0] - tolerance) / slope));
+        if (loss >= delivery.amount - delivery.best || !spendCells(budget, 2L * table.values.length)) return false;
+        for (int i = 0; i < table.values.length; i++) {
+            if (table.values[i][variables] == 0) continue;
+            var line = writable(table, i);
+            if (line == null) return false;
+            line[0] += line[variables] * loss;
+            if (!finite(line[0])) return false;
+        }
+        delivery.amount -= loss;
+        return true;
+    }
+
     private boolean relax(Table table) {
         var a = table.values;
         while (true) {
@@ -376,7 +444,8 @@ final class V3CandidateBalance<K> {
             if (leaving < 0) return true;
             int entering = 0;
             double best = Double.POSITIVE_INFINITY;
-            for (int column = 1; column <= variables; column++) {
+            int choices = delivery == null ? variables : variables - 1;
+            for (int column = 1; column <= choices; column++) {
                 if (a[leaving][column] <= 1e-9) continue;
                 double ratio = Math.max(0, a[0][column]) / a[leaving][column];
                 if (ratio < best - 1e-10 || Math.abs(ratio - best) <= 1e-10
@@ -385,11 +454,15 @@ final class V3CandidateBalance<K> {
                     entering = column;
                 }
             }
+            if (entering == 0) {
+                if (!reduceDemand(table, leaving)) return false;
+                continue;
+            }
             // A recipe usually touches just a few materials. Normalize the pivot once,
             // then visit only the nonzero columns of rows affected by this substitution.
             // Pay for both scans and every changed row before mutating it. No tolerance
             // is applied to the sparsity test, even tiny coefficients stay in the basis.
-            if (entering == 0 || ++pivots > MAX_PIVOTS
+            if (++pivots > MAX_PIVOTS
                     || !spendCells(budget, a.length + variables + 1L)) return false;
             var source = writable(table, leaving);
             if (source == null) return false;

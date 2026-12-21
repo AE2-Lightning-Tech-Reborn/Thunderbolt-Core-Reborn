@@ -23,6 +23,51 @@ class CraftPlannerV3Test {
     }
 
     @Test
+    void nestedProbeLimitsReturnUnspentWorkEvenAfterCancellation() {
+        var shared = new CraftPlannerV2.SharedCounterBudget(100);
+        var existing = new CraftPlannerV3.Budget(shared, 100);
+        assertThrows(CancellationException.class, () -> shared.withLimit(40, () -> {
+            assertTrue(existing.spend(9));
+            shared.withLimit(7, () -> {
+                assertTrue(shared.tryConsume(7));
+                assertFalse(shared.tryConsumeOne());
+                return null;
+            });
+            assertEquals(24, existing.remaining());
+            throw new CancellationException();
+        }));
+        assertEquals(84, shared.remaining);
+        assertEquals(84, existing.remaining());
+        assertEquals(0, shared.withLimit(0, () -> {
+            assertFalse(shared.tryConsumeOne());
+            return shared.remaining;
+        }).intValue());
+        assertTrue(shared.tryConsume(84));
+        assertFalse(shared.tryConsumeOne());
+    }
+
+    @Test
+    void intermediateQuantityProbesShareOneCounterWithTheirNestedAllocators() {
+        var builder = CraftGraph.<String>builder().stock("ore", 500);
+        for (int i = 0; i < 2_000; i++)
+            builder.pattern("X", 1, List.of(of("ore", 1), of("absent" + i, 1)));
+        var graph = builder.build();
+        var session = new CraftPlannerV3.Session<String>(12_000);
+        session.preparePartial(4_096);
+        int remaining = 12_000;
+        for (long amount = 2_048; amount > 0; amount >>>= 1) {
+            var result = CraftPlannerV3.solve(graph, "X", amount, session);
+            assertFalse(result.planning().plan().feasible());
+            int bits = 1 + Long.numberOfTrailingZeros(amount);
+            assertTrue(result.searchWork() >= 0);
+            assertTrue(result.searchWork() <= remaining / (Integer.SIZE - Integer.numberOfLeadingZeros(bits)));
+            assertEquals(result.searchWork(), result.planning().diagnostics().consumedSearchBudget());
+            remaining -= result.searchWork();
+        }
+        assertTrue(remaining < 12_000);
+    }
+
+    @Test
     void wideUncutCertificateCountsSupplyFromEveryAlternative() {
         var builder = CraftGraph.<String>builder().stock("ore", 3)
                 .pattern("X", 1, List.of(of("part", 1)))

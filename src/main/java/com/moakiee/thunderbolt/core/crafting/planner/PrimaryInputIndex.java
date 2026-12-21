@@ -30,6 +30,9 @@ final class PrimaryInputIndex<K> {
     final int inputCount;
     final int[] patternStarts, inputStarts, inputKeys;
     final boolean hasStatefulInputs;
+    // A completed SCC pass can rule out DAG-only projections on this exact
+    // index, even if a later allocation uses a different stock overlay.
+    private boolean knownCycle;
     private int[] output;
     private Map<K, Integer> distancesMap;
     private Map<K, Integer> unmodifiableKeyIds;
@@ -607,7 +610,13 @@ final class PrimaryInputIndex<K> {
                 }
             }
         }
+        knownCycle = nextComponent > 0;
         return componentIds;
+    }
+
+    /** False also covers indexes for which no SCC analysis has run. */
+    boolean hasKnownCycle() {
+        return knownCycle;
     }
 
     /** Materializes frozen per-SCC membership sets from compact component ids. */

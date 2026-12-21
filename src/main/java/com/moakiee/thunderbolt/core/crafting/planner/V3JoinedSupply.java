@@ -26,21 +26,31 @@ final class V3JoinedSupply<K> {
     private final CraftPlannerV3.Budget budget;
     private final Map<K, Boolean> refundReachable = new HashMap<>();
 
-    static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount, boolean assembly,
+    static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount,
             CraftPlannerV3.Budget budget) {
         if (!V3LargeFrontier.admits(graph, target, amount) || graph.ordinaryStock(target) >= amount) return null;
         var search = new V3JoinedSupply<>(graph, target, amount, budget);
         var plan = search.find(target, null);
-        if (plan != null || !assembly || budget.refused) return plan;
+        if (plan != null || budget.refused) return plan;
         for (var product : graph.patternsFor(target)) {
             if (!search.charge(product)) return null;
             if (product.inputs().size() < 2 || !V3StockSupport.ordinary(product)) continue;
-            // Existing target inventory is outside the assembly. A funded
-            // ingredient needs no feedback search of its own.
+            // Assembly feedback needs two distinct short inputs. Merge duplicate
+            // slots before charging inventory, including stock of the final product.
             long batches = Sat.ceilDiv(amount - graph.ordinaryStock(target), product.outputAmount());
-            for (var input : V3BatchPresolve.bill(product).entrySet()) {
-                if (Sat.mul(batches, input.getValue()) <= graph.ordinaryStock(input.getKey())) continue;
-                plan = search.find(input.getKey(), product);
+            var bill = V3BatchPresolve.bill(product);
+            bill.entrySet().removeIf(e -> Sat.mul(batches, e.getValue()) <= graph.ordinaryStock(e.getKey()));
+            if (bill.size() < 2) continue;
+
+            // ReturnDemand stops at stocked inputs. The return must reach an
+            // unstocked sibling outside the feedback component. This restriction
+            // belongs to that projection alone, never to the full recipe graph.
+            int unstocked = 0;
+            for (K key : bill.keySet()) if (graph.ordinaryStock(key) == 0) unstocked++;
+            if (unstocked == 0) continue;
+            for (K key : bill.keySet()) {
+                if (unstocked == 1 && graph.ordinaryStock(key) == 0) continue;
+                plan = search.find(key, product);
                 if (plan != null || budget.refused) return plan;
             }
         }
@@ -64,6 +74,8 @@ final class V3JoinedSupply<K> {
     private CraftPlan<K> find(K start, CraftPattern<K> assembly) {
         var queue = new ArrayDeque<Step<K>>();
         var seen = new HashSet<K>();
+        // The finished assembly may not itself belong to the feedback component.
+        if (assembly != null) seen.add(target);
         queue.add(new Step<>(start, List.of(), null, 1));
         seen.add(start);
         while (!queue.isEmpty()) {
@@ -140,6 +152,7 @@ final class V3JoinedSupply<K> {
         var queue = new PriorityQueue<>(Comparator.<Link<K>>comparingInt(v -> v.path.size())
                 .thenComparingDouble(v -> -v.fundedBatches));
         var depth = new HashMap<K, Integer>();
+        if (assembly != null) depth.put(target, 0);
         for (var p : support) for (var in : p.inputs()) {
             if (!outputs.contains(in.key()) && depth.putIfAbsent(in.key(), 0) == null)
                 queue.add(new Link<>(in.key(), List.of(), (double) graph.ordinaryStock(in.key()) / in.amount()));

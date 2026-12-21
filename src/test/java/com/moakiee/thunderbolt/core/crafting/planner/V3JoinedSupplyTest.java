@@ -38,22 +38,48 @@ class V3JoinedSupplyTest {
     }
 
     @Test
+    void aReturnNeedsAnUnstockedSiblingOutsideTheFeedbackComponent() {
+        for (int stock : List.of(0, 1)) {
+            var graph = CraftGraph.<String>builder().stock("sibling", 1)
+                    .pattern("X", 1, List.of(of("feed", 1), of("sibling", 1), of("sibling", 1)));
+            if (stock != 0) graph.stock("feed", stock);
+            // A stocked sibling is a boundary of the return projection even
+            // when it cannot pay for the whole order. Do not expand feed.
+            for (int i = 0; i < 80; i++)
+                graph.pattern("feed", 1, List.of(of("branch" + i, 1)));
+            var budget = new CraftPlannerV3.Budget(32);
+            assertNull(V3JoinedSupply.solve(graph.build(), "X", 100, budget));
+            assertFalse(budget.refused);
+        }
+    }
+
+    @Test
+    void aRepeatedInputIsNotItsOwnReturnConsumer() {
+        var graph = CraftGraph.<String>builder().pattern("X", 1, List.of(of("feed", 1), of("feed", 2)));
+        for (int i = 0; i < 80; i++)
+            graph.pattern("feed", 1, List.of(of("branch" + i, 1)));
+        var budget = new CraftPlannerV3.Budget(32);
+        assertNull(V3JoinedSupply.solve(graph.build(), "X", 100, budget));
+        assertFalse(budget.refused);
+    }
+
+    @Test
     void twoMaterialReturnNeedsRealStartupAndACompleteNonGrowingComponent() {
         var graph = joined(6, 20_000, false);
-        var plan = V3JoinedSupply.solve(graph, "product", 10_000, false, new CraftPlannerV3.Budget(4_096));
+        var plan = V3JoinedSupply.solve(graph, "product", 10_000, new CraftPlannerV3.Budget(4_096));
         assertNotNull(plan);
         assertEquals(6, plan.usedStock().get("feed"));
         assertTrue(plan.usedStock().get("starter") > 0);
         assertTrue(plan.firings().containsKey(graph.patternsFor("starter").getFirst()));
-        assertNull(V3JoinedSupply.solve(joined(3, 20_000, false), "product", 10_000, false,
+        assertNull(V3JoinedSupply.solve(joined(3, 20_000, false), "product", 10_000,
                 new CraftPlannerV3.Budget(4_096)));
-        assertNull(V3JoinedSupply.solve(graph, "product", 10_000, false, new CraftPlannerV3.Budget(2)));
+        assertNull(V3JoinedSupply.solve(graph, "product", 10_000, new CraftPlannerV3.Budget(2)));
     }
 
     @Test
     void reservesTheCostOfTheLastPackBeforeItsRefund() {
         var graph = joined(1_000, 2_000, true);
-        var plan = V3JoinedSupply.solve(graph, "X", 1_000, true, new CraftPlannerV3.Budget(8_192));
+        var plan = V3JoinedSupply.solve(graph, "X", 1_000, new CraftPlannerV3.Budget(8_192));
         assertNotNull(plan);
         var counts = plan.firings();
         var pack = graph.patternsFor("block").getFirst();
@@ -153,7 +179,7 @@ class V3JoinedSupplyTest {
         for (int i = 0; i < 80; i++)
             graph.pattern("feed", 1, List.of(of("branch" + i, 1)));
         var budget = new CraftPlannerV3.Budget(32);
-        assertNull(V3JoinedSupply.solve(graph.build(), "X", 1_000_005, true, budget));
+        assertNull(V3JoinedSupply.solve(graph.build(), "X", 1_000_005, budget));
         assertFalse(budget.refused);
     }
 
@@ -168,7 +194,7 @@ class V3JoinedSupplyTest {
                 .pattern("c", 1, List.of(of("b", 1)))
                 .pattern("b", 1, List.of(of("a", 1)))
                 .pattern("a", 1, List.of(of("raw", 1))).build();
-        var plan = V3JoinedSupply.solve(graph, "product", 10_000, false, new CraftPlannerV3.Budget(8_192));
+        var plan = V3JoinedSupply.solve(graph, "product", 10_000, new CraftPlannerV3.Budget(8_192));
         assertNotNull(plan);
         assertTrue(plan.usedStock().get("raw") > 0);
     }
@@ -206,7 +232,7 @@ class V3JoinedSupplyTest {
             for (int lot : new int[]{1, 3, 5}) {
                 var graph = joined(1_000, 2_000, true, lot, links);
                 var budget = new CraftPlannerV3.Budget(32_768);
-                var plan = V3JoinedSupply.solve(graph, "X", 1_020, true, budget);
+                var plan = V3JoinedSupply.solve(graph, "X", 1_020, budget);
                 assertNotNull(plan, "lot " + lot + " links " + links + " work " + budget.used);
                 assertEquals(510, plan.firings().get(graph.patternsFor("fluid").getFirst()));
                 assertEquals(2_040 / lot, plan.firings().get(graph.patternsFor("block").getFirst()));
@@ -242,7 +268,7 @@ class V3JoinedSupplyTest {
         for (int i = 0; i < 80; i++)
             graph.pattern("m" + i, 1, List.of(of("m" + (i + 1), 1)));
         var budget = new CraftPlannerV3.Budget(32);
-        assertNull(V3JoinedSupply.solve(graph.build(), "X", 1_000_005, true, budget));
+        assertNull(V3JoinedSupply.solve(graph.build(), "X", 1_000_005, budget));
         assertFalse(budget.refused);
     }
 }
