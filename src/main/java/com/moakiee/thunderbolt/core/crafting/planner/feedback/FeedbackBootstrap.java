@@ -28,6 +28,8 @@ public final class FeedbackBootstrap<K> {
     private final List<K> replayOrder;
     private final List<ConservativeFeedbackAnalysis.Component<K>> components;
     private final List<ConservativeFeedbackAnalysis.FallbackComponent<K>> fallbacks;
+    private K cachedDistanceTarget;
+    private Map<K, Integer> cachedDistances;
 
     public FeedbackBootstrap(CraftGraph<K> graph, List<K> replayOrder,
             List<ConservativeFeedbackAnalysis.Component<K>> components,
@@ -59,18 +61,27 @@ public final class FeedbackBootstrap<K> {
         Map<K, Long> missing = new HashMap<>(plan.missing());
         Set<Set<K>> handled = new java.util.HashSet<>();
 
-        for (CraftPattern<K> consumer : plan.firings().keySet()) {
-            if (plan.firings().getOrDefault(consumer, 0L) <= 0) continue;
-            for (CraftInput<K> transition : consumer.inputs()) {
+        for (Map.Entry<CraftPattern<K>, Long> entry : plan.firings().entrySet()) {
+            if (entry.getValue() <= 0) continue;
+            CraftPattern<K> consumer = entry.getKey();
+            if (!consumer.hasStatefulInputs()) continue;
+            var transitions = consumer.inputs();
+            for (int ti = 0, tLen = transitions.size(); ti < tLen; ti++) {
+                CraftInput<K> transition = transitions.get(ti);
                 K remainder = transition.remainder();
                 if (remainder == null) continue;
                 if (transition.key().equals(remainder)) continue;
 
                 long refillRequirement = Long.MAX_VALUE;
-                for (CraftPattern<K> refill : firedByOutput.getOrDefault(transition.key(), List.of())) {
-                    for (CraftInput<K> refillInput : refill.inputs()) {
-                        if (remainder.equals(refillInput.key())) {
-                            refillRequirement = Math.min(refillRequirement, refillInput.amount());
+                var refills = firedByOutput.get(transition.key());
+                if (refills != null) {
+                    for (int ri = 0, rLen = refills.size(); ri < rLen; ri++) {
+                        var refillInputs = refills.get(ri).inputs();
+                        for (int ii = 0, iLen = refillInputs.size(); ii < iLen; ii++) {
+                            CraftInput<K> refillInput = refillInputs.get(ii);
+                            if (remainder.equals(refillInput.key())) {
+                                refillRequirement = Math.min(refillRequirement, refillInput.amount());
+                            }
                         }
                     }
                 }
@@ -141,12 +152,23 @@ public final class FeedbackBootstrap<K> {
     private Set<K> enforceSelectedFeedbackPrefixes(CraftPlan<K> plan, K target, long amount,
                                                  Map<K, Long> used, Map<K, Long> missing,
                                                  Set<K> alreadyScheduled) {
-        if (plan.firings().keySet().stream().noneMatch(p -> !p.byproducts().isEmpty())) return Set.of();
+        boolean hasByproduct = false;
+        for (CraftPattern<K> p : plan.firings().keySet()) {
+            if (!p.byproducts().isEmpty()) {
+                hasByproduct = true;
+                break;
+            }
+        }
+        if (!hasByproduct) return Set.of();
         Set<K> seedShortfalls = new LinkedHashSet<>();
-        var active = new ArrayList<CraftPattern<K>>();
-        for (K item : replayOrder) {
-            for (CraftPattern<K> pattern : graph.patternsFor(item))
-                if (plan.firings().getOrDefault(pattern, 0L) > 0) active.add(pattern);
+        var active = new ArrayList<CraftPattern<K>>(plan.firings().size());
+        var firings = plan.firings();
+        for (int ri = 0, rLen = replayOrder.size(); ri < rLen; ri++) {
+            var routes = graph.patternsFor(replayOrder.get(ri));
+            for (int pi = 0, pLen = routes.size(); pi < pLen; pi++) {
+                CraftPattern<K> pattern = routes.get(pi);
+                if (firings.getOrDefault(pattern, 0L) > 0) active.add(pattern);
+            }
         }
         for (Set<K> states : ConservativeFeedbackAnalysis.cyclicComponents(active)) {
             if (alreadyScheduled.containsAll(states)) {
@@ -159,24 +181,54 @@ public final class FeedbackBootstrap<K> {
             }
             var internal = new ArrayList<CraftPattern<K>>();
             boolean ordinary = true;
-            for (CraftPattern<K> pattern : active) {
-                boolean consumes = pattern.inputs().stream().anyMatch(input -> states.contains(input.key()));
-                boolean produces = states.contains(pattern.output()) || pattern.byproducts().stream()
-                        .anyMatch(output -> states.contains(output.key()));
-                if (!consumes || !produces) continue;
-                ordinary &= pattern.inputs().stream().noneMatch(input -> input.returned()
-                        || input.reusableStockSource() != null);
+            for (int ai = 0, aLen = active.size(); ai < aLen; ai++) {
+                CraftPattern<K> pattern = active.get(ai);
+                var inputs = pattern.inputs();
+                boolean consumes = false;
+                for (int si = 0, sLen = inputs.size(); si < sLen; si++) {
+                    if (states.contains(inputs.get(si).key())) {
+                        consumes = true;
+                        break;
+                    }
+                }
+                if (!consumes) continue;
+                boolean produces = states.contains(pattern.output());
+                if (!produces) {
+                    var byproducts = pattern.byproducts();
+                    for (int bi = 0, bLen = byproducts.size(); bi < bLen; bi++) {
+                        if (states.contains(byproducts.get(bi).key())) {
+                            produces = true;
+                            break;
+                        }
+                    }
+                }
+                if (!produces) continue;
+                if (ordinary && pattern.hasStatefulInputs()) {
+                    for (int si = 0, sLen = inputs.size(); si < sLen; si++) {
+                        CraftInput<K> input = inputs.get(si);
+                        if (input.returned() || input.reusableStockSource() != null) {
+                            ordinary = false;
+                            break;
+                        }
+                    }
+                }
                 internal.add(pattern);
             }
             if (!ordinary || internal.isEmpty()) continue; // Dedicated tool/private-host semantics.
-            var order = new ArrayList<K>();
-            for (K key : replayOrder) if (states.contains(key)) order.add(key);
-            for (K key : states) if (!order.contains(key)) order.add(key);
-            var options = ConservativeFeedbackAnalysis.fixedCountSchedules(states, internal, plan.firings());
+            var order = new ArrayList<K>(states.size());
+            for (int ri = 0, rLen = replayOrder.size(); ri < rLen; ri++) {
+                K key = replayOrder.get(ri);
+                if (states.contains(key)) order.add(key);
+            }
+            if (order.size() < states.size()) {
+                for (K key : states) if (!order.contains(key)) order.add(key);
+            }
+            var options = ConservativeFeedbackAnalysis.fixedCountSchedules(states, internal, firings);
             var required = chooseFeedbackRequirement(states, order, internal, options,
-                    plan.firings(), target, amount);
+                    firings, target, amount);
             if (required == null) throw new IllegalStateException("selected feedback has no prefix");
-            for (K key : order) {
+            for (int oi = 0, oLen = order.size(); oi < oLen; oi++) {
+                K key = order.get(oi);
                 long current = Sat.add(used.getOrDefault(key, 0L), missing.getOrDefault(key, 0L));
                 long need = Math.max(current, required.getOrDefault(key, 0L));
                 long drawn = Math.min(need, graph.stock(key));
@@ -279,7 +331,14 @@ public final class FeedbackBootstrap<K> {
                 states, componentPatterns, fired);
         Map<K, BigInteger> externalDemand = externalFeedbackDemand(
                 states, componentPatterns, fired, target, targetAmount);
-        Map<K, Integer> distances = shortestInputDistances(graph, target);
+        Map<K, Integer> distances;
+        if (cachedDistances != null && target.equals(cachedDistanceTarget)) {
+            distances = cachedDistances;
+        } else {
+            distances = shortestInputDistances(graph, target);
+            cachedDistanceTarget = target;
+            cachedDistances = distances;
+        }
         FeedbackRequirement<K> best = null;
         for (ConservativeFeedbackAnalysis.ScheduleOption<K> option : options) {
             Map<K, Long> amounts = new LinkedHashMap<>();
@@ -413,14 +472,22 @@ public final class FeedbackBootstrap<K> {
             CraftPattern<K> pattern = entry.getKey();
             long times = entry.getValue();
             if (times <= 0 || internal.contains(pattern)) continue;
-            boolean consumesState = pattern.inputs().stream()
-                    .anyMatch(input -> states.contains(input.key()));
+            boolean consumesState = false;
+            var inputs = pattern.inputs();
+            for (int si = 0, sLen = inputs.size(); si < sLen; si++) {
+                if (states.contains(inputs.get(si).key())) {
+                    consumesState = true;
+                    break;
+                }
+            }
             if (consumesState) continue;
 
             if (states.contains(pattern.output())) {
                 mergeProduct(result, pattern.output(), pattern.outputAmount(), times);
             }
-            for (CraftOutput<K> output : pattern.byproducts()) {
+            var byproducts = pattern.byproducts();
+            for (int bi = 0, bLen = byproducts.size(); bi < bLen; bi++) {
+                CraftOutput<K> output = byproducts.get(bi);
                 if (states.contains(output.key())) {
                     mergeProduct(result, output.key(), output.amount(), times);
                 }
@@ -445,7 +512,9 @@ public final class FeedbackBootstrap<K> {
             CraftPattern<K> pattern = entry.getKey();
             long times = entry.getValue();
             if (times <= 0L || internal.contains(pattern)) continue;
-            for (CraftInput<K> input : pattern.inputs()) {
+            var inputs = pattern.inputs();
+            for (int si = 0, sLen = inputs.size(); si < sLen; si++) {
+                CraftInput<K> input = inputs.get(si);
                 if (!states.contains(input.key())) continue;
                 result.merge(input.key(), BigInteger.valueOf(input.unitsFor(times)), BigInteger::add);
             }

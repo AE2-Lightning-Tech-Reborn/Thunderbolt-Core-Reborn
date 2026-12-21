@@ -129,15 +129,22 @@ class ByproductScheduleMetadataTest {
         var multi = new CraftPattern<>("P2", 1, List.of(CraftInput.of("R", 1)),
                 List.of(CraftOutput.of("B1", 1), CraftOutput.of("B2", 1), CraftOutput.of(new String("B1"), 1)),
                 "multi");
-        var graph = CraftGraph.<String>builder().pattern(singleDup).pattern(multi).build();
-        var result = schedule(graph, List.of("B1", "B2", "P1", "P2", "R"));
+        var triple = new CraftPattern<>("P3", 1, List.of(CraftInput.of("R", 1)),
+                List.of(CraftOutput.of("B1", 1), CraftOutput.of("B2", 1),
+                        CraftOutput.of("B3", 1), CraftOutput.of(new String("B2"), 2)),
+                "triple");
+        var graph = CraftGraph.<String>builder().pattern(singleDup).pattern(multi).pattern(triple).build();
+        var result = schedule(graph, List.of("B1", "B2", "B3", "P1", "P2", "P3", "R"));
 
         Set<String> s1 = result.reusable().get(singleDup);
         Set<String> s2 = result.reusable().get(multi);
+        Set<String> s3 = result.reusable().get(triple);
         assertEquals(Set.of("B1"), s1);
         assertEquals(Set.of("B1", "B2"), s2);
+        assertEquals(Set.of("B1", "B2", "B3"), s3);
         assertThrows(UnsupportedOperationException.class, () -> s1.add("X"));
         assertThrows(UnsupportedOperationException.class, () -> s2.add("X"));
+        assertThrows(UnsupportedOperationException.class, () -> s3.add("X"));
         assertThrows(UnsupportedOperationException.class, () -> result.reusable().put(singleDup, Set.of()));
     }
 

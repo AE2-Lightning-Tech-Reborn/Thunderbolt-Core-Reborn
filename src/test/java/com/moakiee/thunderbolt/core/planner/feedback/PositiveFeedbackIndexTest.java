@@ -326,6 +326,67 @@ class PositiveFeedbackIndexTest {
         assertSuppressedEquals(oracle(allPatterns, cut, graph), afterCut, "cut-fast-and-scratch");
     }
 
+    @Test
+    void wideRecipesAboveEightSlotsReuseScratchTablesWithoutStaleEntries() {
+        var c1Inputs = new ArrayList<CraftInput<String>>();
+        var c1Sides = new ArrayList<CraftOutput<String>>();
+        var c2Inputs = new ArrayList<CraftInput<String>>();
+        var c2Sides = new ArrayList<CraftOutput<String>>();
+        var extraRefills = new ArrayList<CraftPattern<String>>();
+        for (int i = 0; i < 11; i++) {
+            c1Inputs.add(CraftInput.of("I" + i, 2));
+            c1Sides.add(CraftOutput.of("B" + i, 1));
+            c2Inputs.add(CraftInput.of("J" + i, 3));
+            c2Sides.add(CraftOutput.of("C" + i, 1));
+        }
+        // Duplicate slots to exercise KeyLongTable.merge saturation and accumulation.
+        c1Inputs.add(CraftInput.of("I0", 1));
+        c1Sides.add(CraftOutput.of("B0", 1));
+        c2Sides.add(CraftOutput.of("C2", 2));
+
+        // Refills with >8 inputs to exercise refillTable() reuse across multiple output buckets.
+        var refillI0Inputs = new ArrayList<CraftInput<String>>();
+        var refillJ2Inputs = new ArrayList<CraftInput<String>>();
+        for (int i = 0; i < 10; i++) {
+            refillI0Inputs.add(CraftInput.of("PAD_A" + i, 1));
+            refillJ2Inputs.add(CraftInput.of("PAD_B" + i, 1));
+        }
+        refillI0Inputs.add(CraftInput.of("B0", 1)); // B0=2 vs I0=3, out=2 -> recovered 4 > 3 (gain!)
+        refillI0Inputs.add(CraftInput.of("B1", 1)); // B1=1 vs I0=3, out=2 -> recovered 2 <= 3 (no gain)
+        refillJ2Inputs.add(CraftInput.of("C2", 2)); // C2=3 vs J2=3, out=3 -> recovered 9 > 6 (gain!)
+        var refillI0 = new CraftPattern<>("I0", 2, refillI0Inputs, "refill-i0");
+        var refillJ2 = new CraftPattern<>("J2", 3, refillJ2Inputs, "refill-j2");
+        extraRefills.add(refillI0);
+        extraRefills.add(refillJ2);
+
+        var c1 = new CraftPattern<>("OUT1", 1, c1Inputs, c1Sides, "wide-c1");
+        var c2 = new CraftPattern<>("OUT2", 1, c2Inputs, c2Sides, "wide-c2");
+        var root = new CraftPattern<>("ROOT", 1,
+                List.of(CraftInput.of("OUT1", 1), CraftInput.of("OUT2", 1)), "root");
+
+        var allPatterns = new ArrayList<CraftPattern<String>>();
+        allPatterns.addAll(List.of(c1, c2, root));
+        allPatterns.addAll(extraRefills);
+        var builder = CraftGraph.<String>builder();
+        allPatterns.forEach(builder::pattern);
+        var graph = builder.build();
+
+        var uncut = suppressed(graph, Map.of(), "ROOT", false);
+        assertEquals(Set.of("B0"), uncut.get(c1));
+        assertEquals(Set.of("C2"), uncut.get(c2));
+        assertSuppressedEquals(oracle(allPatterns, null, graph), uncut, "wide-uncut");
+
+        Map<String, List<CraftPattern<String>>> cut = Map.of(
+                "ROOT", List.of(root),
+                "OUT1", List.of(c1),
+                "OUT2", List.of(c2),
+                "J2", List.of(refillJ2));
+        var afterCut = suppressed(graph, cut, "ROOT", true);
+        assertNull(afterCut.get(c1));
+        assertEquals(Set.of("C2"), afterCut.get(c2));
+        assertSuppressedEquals(oracle(allPatterns, cut, graph), afterCut, "wide-cut");
+    }
+
     private static <K> void assertSuppressedEquals(Map<CraftPattern<K>, Set<K>> expected,
             Map<CraftPattern<K>, Set<K>> actual, String label) {
         assertEquals(expected.size(), actual.size(), label);

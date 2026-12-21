@@ -63,8 +63,12 @@ record ByproductSchedule<K>(
         if (existing.contains(key)) {
             return false;
         }
-        HashSet<K> upgraded = HashSet.newHashSet(4);
-        upgraded.add(existing.iterator().next());
+        if (existing.size() == 1) {
+            map.put(pattern, Set.of(existing.iterator().next(), key));
+            return false;
+        }
+        HashSet<K> upgraded = HashSet.newHashSet(existing.size() + 2);
+        upgraded.addAll(existing);
         upgraded.add(key);
         map.put(pattern, upgraded);
         return true;
@@ -75,7 +79,7 @@ record ByproductSchedule<K>(
         if (mutable.isEmpty()) return Map.of();
         if (needsFreeze) {
             mutable.replaceAll((pattern, keys) -> keys instanceof HashSet<K>
-                    ? (keys.size() == 1 ? Set.of(keys.iterator().next()) : Set.copyOf(keys))
+                    ? java.util.Collections.unmodifiableSet(keys)
                     : keys);
         }
         return java.util.Collections.unmodifiableMap(mutable);

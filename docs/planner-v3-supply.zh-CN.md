@@ -151,3 +151,20 @@ Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`
   - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败）：`full` 默认预算 421/578 零差异，总中位耗时相对第 1 轮由 58.57 s 降至 **50.20 s（-14.3%，相对 `ef1c929` 52.67 s 仍低 4.7%）**；`full` 放宽预算 423/578，总中位耗时相对第 1 轮由 253.74 s 降至 **243.85 s（-3.9%）**，并行下 `industrial-pack-s1::warehouse/1030/4096` 出现的单次冷态墙钟抖动经 `--jobs 1 --warmup 1 --repeats 2` 复测确认稳定复现 `OPTIMIZED (1,120,443)`。
   - `extended --interleave --skip-big` 相对 `ef1c929`：P0 分配 -6.7%（258.95 → 241.60 MB）、耗时 -5.7%；P1 分配 -9.6%（3,176.48 → 2,872.45 MB），`recipes-wormgate` 耗时 -25.4%（2,213.8 → 1,650.7 ms）；GTO 10/10 全解。
   - 74 项微测（P-core 单核 `--quick` 串行对照 `ef1c929`）：P0（69 项）合计中位耗时 305.57 → **242.43 µs（-20.66%）**、分配 -1.66%；P1（5 项）分配 -0.67%。
+
+### 第 3 轮：反馈回放原始长整型快路径、零装箱表复用与候选平衡池化
+
+- **动机**：在完成第 2 轮基础结构优化后，放宽预算与高环图（GTO `industrial-real`、`recipes-wormgate`、`industrial-pack-s1/s3`）的 JFR 热点集中到回流分析与候选求解层：`ConservativeFeedbackAnalysis` 在固定次数回放和增量统计中全程使用 `BigInteger` 并为检查点反复复制 `balance/remaining` 数组；`PositiveFeedbackIndex` 对 `>4` 副产物或 `>8` 输入配方每配方新建 `HashMap<K, Long>` 装箱聚合；`ByproductSchedule` 在 2 键升级和冻结阶段反复创建/复制 `HashSet`；`V3CandidateBalance` 在 `MAX_KEYS` 超过 512 行时放弃行池化；`FeedbackBootstrap` 跨强连通分量重复计算最短输入距离。
+- **通用改动**：
+  - `ConservativeFeedbackAnalysis`：为 `compileFallbackPatterns`、`fallbackDeltaLong` 与 `replayFallbackLong` 增加精确 `long[]` 原始快路径及可变探针 `LongCheckpoint`（命中检查点时零数组克隆），任一算术溢出时透明回退至原有 `BigInteger` 精确路径。
+  - `PositiveFeedbackIndex`：在 `PositiveFeedbackScratch` 内新增可 O(size) 清空复用的开放寻址 `KeyLongTable`（无装箱）服务 `>8` 槽输入/副产物与 `feedbackRefills`，并将小数组快路径阈值由 4 提高到 8；`visitReachable` 改用 `HashSet`；掩码化 `PlanningCancellation.check()` 检查（`(r & 63) == 0`）。
+  - `ByproductSchedule`：2 键副产物集合直接使用 `Set.of(first, key)`，`freezeByproductMap` 对 `HashSet` 直接包装 `Collections.unmodifiableSet` 避免 `Set.copyOf` 二次拷贝。
+  - `V3CandidateBalance` 与 `FeedbackBootstrap`：取消 `copiedRows` 的 512 行池化上限并在 `child()` 中复用 `borrowRow()`，预分配映射容量与索引遍历；`FeedbackBootstrap` 跨分量缓存 `shortestInputDistances(graph, target)`。
+- **复现与实测（对比 `ef1c929` 与第 2 轮，JDK 21.0.11）**：
+  - 定向单测：`.\\gradlew.bat test --tests '*FeedbackFiringVectorTest*' --tests '*PositiveFeedbackIndexTest*' --tests '*ByproductScheduleMetadataTest*' --tests '*V3DeepFrontierTest*' --tests '*CandidateBalance*'` 全部通过（含新增 `long` 溢出回退 `BigInteger`、超宽表复用无脏数据、2/3 键集合不可变性 3 组单测）。
+  - `industrial-real`（P-core 单核 `--jobs 1`）：默认预算保持 **20/20**、72.10 MiB（较 `ef1c929` -39.2%）；放宽预算保持 **20/20**、0 涨本，合计分配由第 2 轮 1,840.01 MiB 降至 **1,510.55 MiB（单轮 -17.9% / -329.5 MiB）**，合计中位耗时由 9,815.25 ms 降至 **9,250.97 ms（-5.7%，较 `ef1c929` -6.9%）**。
+  - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败/涨本）：
+    - `full` 默认预算：421/578，合计分配由 `ef1c929` 的 5,241.3 MiB（第 2 轮 4,799.7 MiB）降至 **4,632.1 MiB（较 `ef1c929` -11.6% / -609.2 MiB）**，其中 `WG(48)` 3.97→3.48 s（-12.3%）、`S1(56)` 17.14→14.64 s（-14.6%）、`GTO(36)` 分配 329.0→182.9 MiB（-44.4%）。
+    - `full` 放宽预算：423/578，合计分配由 `ef1c929` 的 30,212.3 MiB（第 2 轮 29,179.0 MiB）降至 **28,079.4 MiB（单轮 -1,100 MiB，较 `ef1c929` -2,132.9 MiB）**，总中位耗时 243.85 → **236.38 s（低于 `ef1c929` 的 238.06 s 且多解 6 笔难单）**，`GTO(36)` 较第 1 轮耗时 33.88→29.01 s（-14.4%）、分配 4,705.7→3,669.7 MiB（-22.0%）。
+  - `extended --interleave --skip-big` 对比 `ef1c929` 与第 2 轮：P0（34 笔）耗时 2,082.5→1,962.9→**1,856.6 ms（-10.8%）**、分配 258.95→241.60→**225.97 MB（-12.74%，单轮 -6.47%）**；P1（44 笔）分配 3,176.48→2,872.45→**2,684.67 MB（-15.48%，单轮 -6.54%）**；GTO 单笔减配 24–58 MB；P2 中 `industrial-pack-s4/frontier/38925/1000000` 因搜索提速在 600 ms 时限内由 `ef1c929` 的 4 次探测提升为跑满 32 次探测并达成 1 次降本。
+  - 74 项微测（P-core 单核 `--quick` 对照 `ef1c929`）：P0 分配 1,067.07 → **1,046.21 KiB（-1.95%）**、P1 分配 96.28 → **93.14 KiB（-3.26%）**；Game P0（48 项）复测耗时 248.80 → **212.12 µs（-14.74%）**。

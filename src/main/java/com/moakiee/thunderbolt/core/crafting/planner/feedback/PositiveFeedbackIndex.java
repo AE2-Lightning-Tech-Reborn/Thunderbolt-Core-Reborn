@@ -11,7 +11,7 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +44,11 @@ public final class PositiveFeedbackIndex<K> {
         long[] inAmts;
         Object[] retKeys;
         long[] retAmts;
+        Object[] refillKeys;
+        long[] refillAmts;
+        KeyLongTable bpTable;
+        KeyLongTable inTable;
+        KeyLongTable refillTable;
 
         void ensureInputs() {
             if (inKeys == null) {
@@ -54,9 +59,118 @@ public final class PositiveFeedbackIndex<K> {
 
         void ensureByproducts() {
             if (retKeys == null) {
-                retKeys = new Object[4];
-                retAmts = new long[4];
+                retKeys = new Object[8];
+                retAmts = new long[8];
             }
+        }
+
+        void ensureRefillInputs() {
+            if (refillKeys == null) {
+                refillKeys = new Object[8];
+                refillAmts = new long[8];
+            }
+        }
+
+        KeyLongTable bpTable() {
+            if (bpTable == null) bpTable = new KeyLongTable(32);
+            else bpTable.clear();
+            return bpTable;
+        }
+
+        KeyLongTable inTable() {
+            if (inTable == null) inTable = new KeyLongTable(32);
+            else inTable.clear();
+            return inTable;
+        }
+
+        KeyLongTable refillTable() {
+            if (refillTable == null) refillTable = new KeyLongTable(32);
+            else refillTable.clear();
+            return refillTable;
+        }
+    }
+
+    /** Reusable open-addressed key -> saturated long accumulator cleared in O(size) without allocation. */
+    private static final class KeyLongTable {
+        Object[] keys;
+        long[] values;
+        int[] usedSlots;
+        int size;
+        private int threshold;
+
+        KeyLongTable(int capacity) {
+            int cap = Integer.highestOneBit(Math.max(16, capacity) - 1) << 1;
+            this.keys = new Object[cap];
+            this.values = new long[cap];
+            this.usedSlots = new int[cap];
+            this.threshold = (cap * 3) >>> 2;
+        }
+
+        void clear() {
+            if (size == 0) return;
+            Object[] ks = keys;
+            int[] used = usedSlots;
+            for (int i = 0, n = size; i < n; i++) ks[used[i]] = null;
+            size = 0;
+        }
+
+        void merge(Object key, long amount) {
+            Object[] ks = keys;
+            int mask = ks.length - 1;
+            int pos = RefillIndex.spread(key.hashCode()) & mask;
+            while (true) {
+                Object existing = ks[pos];
+                if (existing == null) {
+                    ks[pos] = key;
+                    values[pos] = amount;
+                    usedSlots[size++] = pos;
+                    if (size > threshold) grow();
+                    return;
+                }
+                if (existing == key || existing.equals(key)) {
+                    values[pos] = Sat.add(values[pos], amount);
+                    return;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        long getOrDefault(Object key) {
+            if (size == 0) return 0L;
+            Object[] ks = keys;
+            int mask = ks.length - 1;
+            int pos = RefillIndex.spread(key.hashCode()) & mask;
+            while (true) {
+                Object existing = ks[pos];
+                if (existing == null) return 0L;
+                if (existing == key || existing.equals(key)) return values[pos];
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        private void grow() {
+            Object[] oldKeys = keys;
+            long[] oldVals = values;
+            int[] oldUsed = usedSlots;
+            int oldSize = size;
+            int newCap = oldKeys.length << 1;
+            int mask = newCap - 1;
+            Object[] newKeys = new Object[newCap];
+            long[] newVals = new long[newCap];
+            int[] newUsed = new int[newCap];
+            for (int i = 0; i < oldSize; i++) {
+                int oldSlot = oldUsed[i];
+                Object k = oldKeys[oldSlot];
+                int pos = RefillIndex.spread(k.hashCode()) & mask;
+                while (newKeys[pos] != null) pos = (pos + 1) & mask;
+                newKeys[pos] = k;
+                newVals[pos] = oldVals[oldSlot];
+                newUsed[i] = pos;
+            }
+            keys = newKeys;
+            values = newVals;
+            usedSlots = newUsed;
+            threshold = (newCap * 3) >>> 2;
         }
     }
 
@@ -80,7 +194,7 @@ public final class PositiveFeedbackIndex<K> {
     private void visitReachable(K target) {
         Map<K, RefillIndex<K>> refillsByInput = new HashMap<>();
         PositiveFeedbackScratch scratch = new PositiveFeedbackScratch();
-        Set<K> seen = new LinkedHashSet<>();
+        Set<K> seen = new HashSet<>();
         Deque<K> queue = new ArrayDeque<>();
         seen.add(target);
         queue.add(target);
@@ -91,21 +205,32 @@ public final class PositiveFeedbackIndex<K> {
             var routes = graph.patternsFor(output);
             for (int r = 0, rSize = routes.size(); r < rSize; r++) {
                 CraftPattern<K> consumer = routes.get(r);
-                PlanningCancellation.check();
+                if ((r & 63) == 0) PlanningCancellation.check();
                 var inputs = consumer.inputs();
                 for (int s = 0, sSize = inputs.size(); s < sSize; s++) {
-                    PlanningCancellation.check();
-                    if (seen.add(inputs.get(s).key())) queue.add(inputs.get(s).key());
+                    if ((s & 255) == 255) PlanningCancellation.check();
+                    K inKey = inputs.get(s).key();
+                    if (seen.add(inKey)) queue.add(inKey);
                 }
                 var byproducts = consumer.byproducts();
                 for (int s = 0, sSize = byproducts.size(); s < sSize; s++) {
-                    PlanningCancellation.check();
-                    if (seen.add(byproducts.get(s).key())) queue.add(byproducts.get(s).key());
+                    if ((s & 255) == 255) PlanningCancellation.check();
+                    K bpKey = byproducts.get(s).key();
+                    if (seen.add(bpKey)) queue.add(bpKey);
                 }
 
                 identifyPositiveFeedbackReturns(consumer, refillsByInput, scratch);
             }
         }
+    }
+
+    private RefillIndex<K> refillsFor(K key, Map<K, RefillIndex<K>> refillsByInput, PositiveFeedbackScratch scratch) {
+        RefillIndex<K> refills = refillsByInput.get(key);
+        if (refills == null) {
+            refills = feedbackRefills(key, scratch);
+            refillsByInput.put(key, refills);
+        }
+        return refills;
     }
 
     private void identifyPositiveFeedbackReturns(CraftPattern<K> consumer,
@@ -117,13 +242,11 @@ public final class PositiveFeedbackIndex<K> {
         int inputCount = inputs.size();
         // Zero-allocation fast path: single ordinary input + single byproduct.
         if (inputCount == 1 && bpCount == 1) {
-            PlanningCancellation.check();
             CraftInput<K> input = inputs.get(0);
             if (input.returned() || input.remainder() != null) return;
             long consumedAmount = input.amount();
             if (consumedAmount <= 0) return;
-            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
-                    input.key(), this::feedbackRefills);
+            RefillIndex<K> refills = refillsFor(input.key(), refillsByInput, scratch);
             if (refills.isEmpty()) return;
             CraftOutput<K> outputEntry = byproducts.get(0);
             long returnedAmount = outputEntry.amount();
@@ -141,7 +264,7 @@ public final class PositiveFeedbackIndex<K> {
                     byproducts, bpCount);
             return;
         }
-        identifyPositiveFeedbackReturnsWide(consumer, refillsByInput, inputs, inputCount, byproducts, bpCount);
+        identifyPositiveFeedbackReturnsWide(consumer, refillsByInput, scratch, inputs, inputCount, byproducts, bpCount);
     }
 
     private void identifyPositiveFeedbackReturnsSmall(CraftPattern<K> consumer,
@@ -152,7 +275,6 @@ public final class PositiveFeedbackIndex<K> {
         long[] inAmts = scratch.inAmts;
         int inSize = 0;
         for (int s = 0; s < inputCount; s++) {
-            PlanningCancellation.check();
             CraftInput<K> input = inputs.get(s);
             if (!input.returned() && input.remainder() == null) {
                 K k = input.key();
@@ -166,7 +288,7 @@ public final class PositiveFeedbackIndex<K> {
         }
         if (inSize == 0) return;
         if (bpCount == 1) {
-            checkSingleByproductSmall(consumer, refillsByInput, inKeys, inAmts, inSize, byproducts.get(0));
+            checkSingleByproductSmall(consumer, refillsByInput, scratch, inKeys, inAmts, inSize, byproducts.get(0));
             return;
         }
         checkMultiByproductSmall(consumer, refillsByInput, scratch, inKeys, inAmts, inSize,
@@ -175,18 +297,17 @@ public final class PositiveFeedbackIndex<K> {
 
     @SuppressWarnings("unchecked")
     private void checkSingleByproductSmall(CraftPattern<K> consumer,
-            Map<K, RefillIndex<K>> refillsByInput, Object[] inKeys, long[] inAmts, int inSize,
-            CraftOutput<K> outputEntry) {
+            Map<K, RefillIndex<K>> refillsByInput, PositiveFeedbackScratch scratch,
+            Object[] inKeys, long[] inAmts, int inSize, CraftOutput<K> outputEntry) {
         K byproduct = outputEntry.key();
         long returnedAmount = outputEntry.amount();
+        if (returnedAmount <= 0) return;
         for (int idx = 0; idx < inSize; idx++) {
-            PlanningCancellation.check();
             K consumedKey = (K) inKeys[idx];
             long consumedAmount = inAmts[idx];
             if (consumedAmount <= 0) continue;
-            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
-                    consumedKey, this::feedbackRefills);
-            if (refills.isEmpty() || returnedAmount <= 0) continue;
+            RefillIndex<K> refills = refillsFor(consumedKey, refillsByInput, scratch);
+            if (refills.isEmpty()) continue;
             int slot = refills.findSlot(byproduct);
             if (slot >= 0) {
                 checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
@@ -201,28 +322,25 @@ public final class PositiveFeedbackIndex<K> {
         Object[] retKeys = null;
         long[] retAmts = null;
         int retSize = 0;
-        Map<K, Long> returnedMap = null;
+        KeyLongTable returnedTable = null;
         for (int idx = 0; idx < inSize; idx++) {
-            PlanningCancellation.check();
             K consumedKey = (K) inKeys[idx];
             long consumedAmount = inAmts[idx];
             if (consumedAmount <= 0) continue;
-            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
-                    consumedKey, this::feedbackRefills);
+            RefillIndex<K> refills = refillsFor(consumedKey, refillsByInput, scratch);
             if (refills.isEmpty()) continue;
-            if (retKeys == null && returnedMap == null) {
-                if (bpCount <= 4) {
+            if (retKeys == null && returnedTable == null) {
+                if (bpCount <= 8) {
                     scratch.ensureByproducts();
                     retKeys = scratch.retKeys;
                     retAmts = scratch.retAmts;
                     retSize = aggregateSmallByproducts(byproducts, bpCount, retKeys, retAmts);
                 } else {
-                    returnedMap = aggregateWideByproducts(byproducts, bpCount);
+                    returnedTable = aggregateWideByproducts(byproducts, bpCount, scratch);
                 }
             }
             if (retKeys != null) {
                 for (int bIdx = 0; bIdx < retSize; bIdx++) {
-                    PlanningCancellation.check();
                     K byproduct = (K) retKeys[bIdx];
                     long returnedAmount = retAmts[bIdx];
                     if (returnedAmount <= 0) continue;
@@ -231,7 +349,7 @@ public final class PositiveFeedbackIndex<K> {
                     checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
                 }
             } else {
-                checkPositiveFeedbackReturnsMap(consumer, consumedAmount, returnedMap, refills);
+                checkPositiveFeedbackReturnsTable(consumer, consumedAmount, returnedTable, refills);
             }
         }
     }
@@ -240,7 +358,6 @@ public final class PositiveFeedbackIndex<K> {
             Object[] retKeys, long[] retAmts) {
         int retSize = 0;
         for (int s = 0; s < bpCount; s++) {
-            PlanningCancellation.check();
             CraftOutput<K> outputEntry = byproducts.get(s);
             K bk = outputEntry.key();
             int at = -1;
@@ -253,68 +370,69 @@ public final class PositiveFeedbackIndex<K> {
         return retSize;
     }
 
-    private Map<K, Long> aggregateWideByproducts(List<CraftOutput<K>> byproducts, int bpCount) {
-        Map<K, Long> returnedMap = new LinkedHashMap<>();
+    private KeyLongTable aggregateWideByproducts(List<CraftOutput<K>> byproducts, int bpCount,
+            PositiveFeedbackScratch scratch) {
+        KeyLongTable table = scratch.bpTable();
         for (int s = 0; s < bpCount; s++) {
-            PlanningCancellation.check();
+            if ((s & 255) == 255) PlanningCancellation.check();
             CraftOutput<K> outputEntry = byproducts.get(s);
-            returnedMap.merge(outputEntry.key(), outputEntry.amount(), Sat::add);
+            table.merge(outputEntry.key(), outputEntry.amount());
         }
-        return returnedMap;
+        return table;
     }
 
+    @SuppressWarnings("unchecked")
     private void identifyPositiveFeedbackReturnsWide(CraftPattern<K> consumer,
-            Map<K, RefillIndex<K>> refillsByInput, List<CraftInput<K>> inputs, int inputCount,
-            List<CraftOutput<K>> byproducts, int bpCount) {
-        // Aggregate once: scanning the whole input list again for every key makes a wide
-        // root quadratic, even when there is no feedback edge to inspect.
-        Map<K, Long> ordinaryInputs = new LinkedHashMap<>();
+            Map<K, RefillIndex<K>> refillsByInput, PositiveFeedbackScratch scratch,
+            List<CraftInput<K>> inputs, int inputCount, List<CraftOutput<K>> byproducts, int bpCount) {
+        // Aggregate once into reusable scratch tables to avoid quadratic rescans and per-recipe maps.
+        KeyLongTable ordinaryInputs = scratch.inTable();
         for (int s = 0; s < inputCount; s++) {
-            PlanningCancellation.check();
+            if ((s & 255) == 255) PlanningCancellation.check();
             CraftInput<K> input = inputs.get(s);
             if (!input.returned() && input.remainder() == null)
-                ordinaryInputs.merge(input.key(), input.amount(), Sat::add);
+                ordinaryInputs.merge(input.key(), input.amount());
         }
-        Map<K, Long> returnedOutputs = new LinkedHashMap<>();
-        for (int s = 0; s < bpCount; s++) {
-            PlanningCancellation.check();
-            CraftOutput<K> outputEntry = byproducts.get(s);
-            returnedOutputs.merge(outputEntry.key(), outputEntry.amount(), Sat::add);
-        }
-        for (var consumed : ordinaryInputs.entrySet()) {
-            PlanningCancellation.check();
-            K consumedKey = consumed.getKey();
-            long consumedAmount = consumed.getValue();
+        if (ordinaryInputs.size == 0) return;
+        KeyLongTable returnedOutputs = null;
+        int[] inSlots = ordinaryInputs.usedSlots;
+        Object[] inKeys = ordinaryInputs.keys;
+        long[] inVals = ordinaryInputs.values;
+        for (int i = 0, n = ordinaryInputs.size; i < n; i++) {
+            if ((i & 63) == 63) PlanningCancellation.check();
+            int slot = inSlots[i];
+            long consumedAmount = inVals[slot];
             if (consumedAmount <= 0) continue;
-            RefillIndex<K> refills = refillsByInput.computeIfAbsent(
-                    consumedKey, this::feedbackRefills);
-            // Join only the smaller key set. Wide multi-output recipes often have few
-            // actual refill edges; walking every side output per input is quadratic.
-            // Suppression is a membership set, so intersection traversal order is immaterial.
+            RefillIndex<K> refills = refillsFor((K) inKeys[slot], refillsByInput, scratch);
             if (refills.isEmpty()) continue;
-            checkPositiveFeedbackReturnsMap(consumer, consumedAmount, returnedOutputs, refills);
+            if (returnedOutputs == null) returnedOutputs = aggregateWideByproducts(byproducts, bpCount, scratch);
+            checkPositiveFeedbackReturnsTable(consumer, consumedAmount, returnedOutputs, refills);
         }
     }
 
     @SuppressWarnings("unchecked")
-    private void checkPositiveFeedbackReturnsMap(CraftPattern<K> consumer, long consumedAmount,
-            Map<K, Long> returnedOutputs, RefillIndex<K> refills) {
-        if (refills.size < returnedOutputs.size()) {
+    private void checkPositiveFeedbackReturnsTable(CraftPattern<K> consumer, long consumedAmount,
+            KeyLongTable returnedOutputs, RefillIndex<K> refills) {
+        if (refills.size < returnedOutputs.size) {
             Object[] ks = refills.keys;
             for (int slot = 0, len = ks.length; slot < len; slot++) {
                 K byproduct = (K) ks[slot];
                 if (byproduct == null) continue;
-                PlanningCancellation.check();
-                long returnedAmount = returnedOutputs.getOrDefault(byproduct, 0L);
+                if ((slot & 255) == 255) PlanningCancellation.check();
+                long returnedAmount = returnedOutputs.getOrDefault(byproduct);
                 if (returnedAmount <= 0) continue;
                 checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
             }
         } else {
-            for (var entry : returnedOutputs.entrySet()) {
-                PlanningCancellation.check();
-                long returnedAmount = entry.getValue();
+            int[] used = returnedOutputs.usedSlots;
+            Object[] rKeys = returnedOutputs.keys;
+            long[] rVals = returnedOutputs.values;
+            for (int i = 0, n = returnedOutputs.size; i < n; i++) {
+                if ((i & 255) == 255) PlanningCancellation.check();
+                int idx = used[i];
+                long returnedAmount = rVals[idx];
                 if (returnedAmount <= 0) continue;
-                K byproduct = entry.getKey();
+                K byproduct = (K) rKeys[idx];
                 int slot = refills.findSlot(byproduct);
                 if (slot < 0) continue;
                 checkPositiveFeedbackGain(consumer, byproduct, consumedAmount, returnedAmount, refills, slot);
@@ -361,7 +479,7 @@ public final class PositiveFeedbackIndex<K> {
     }
 
     @SuppressWarnings("unchecked")
-    private RefillIndex<K> feedbackRefills(K output) {
+    private RefillIndex<K> feedbackRefills(K output, PositiveFeedbackScratch scratch) {
         var routes = patternsByOutput == null
                 ? graph.patternsFor(output) : patternsByOutput.getOrDefault(output, List.of());
         int rSize = routes.size();
@@ -382,12 +500,11 @@ public final class PositiveFeedbackIndex<K> {
         long[] smallAmts = null;
         for (int r = 0; r < rSize; r++) {
             CraftPattern<K> pattern = routes.get(r);
-            PlanningCancellation.check();
+            if ((r & 63) == 0) PlanningCancellation.check();
             var inputs = pattern.inputs();
             int inputCount = inputs.size();
             long outAmt = pattern.outputAmount();
             if (inputCount == 1) {
-                PlanningCancellation.check();
                 CraftInput<K> input = inputs.get(0);
                 if (!input.returned() && input.remainder() == null) {
                     long amount = Sat.add(0L, input.amount());
@@ -395,12 +512,12 @@ public final class PositiveFeedbackIndex<K> {
                 }
             } else if (inputCount <= 8) {
                 if (smallKeys == null) {
-                    smallKeys = new Object[8];
-                    smallAmts = new long[8];
+                    scratch.ensureRefillInputs();
+                    smallKeys = scratch.refillKeys;
+                    smallAmts = scratch.refillAmts;
                 }
                 int size = 0;
                 for (int s = 0; s < inputCount; s++) {
-                    PlanningCancellation.check();
                     CraftInput<K> input = inputs.get(s);
                     if (!input.returned() && input.remainder() == null) {
                         K key = input.key();
@@ -419,18 +536,22 @@ public final class PositiveFeedbackIndex<K> {
                     index.add((K) smallKeys[i], amount, outAmt);
                 }
             } else {
-                var amounts = new HashMap<K, Long>();
+                KeyLongTable amounts = scratch.refillTable();
                 for (int s = 0; s < inputCount; s++) {
-                    PlanningCancellation.check();
+                    if ((s & 255) == 255) PlanningCancellation.check();
                     CraftInput<K> input = inputs.get(s);
                     if (!input.returned() && input.remainder() == null)
                         // The former per-key scan saturated from zero, including its first slot.
-                        amounts.merge(input.key(), Sat.add(0L, input.amount()), Sat::add);
+                        amounts.merge(input.key(), Sat.add(0L, input.amount()));
                 }
-                for (var entry : amounts.entrySet()) {
-                    long amount = entry.getValue();
+                int[] used = amounts.usedSlots;
+                Object[] aKeys = amounts.keys;
+                long[] aVals = amounts.values;
+                for (int i = 0, n = amounts.size; i < n; i++) {
+                    int slot = used[i];
+                    long amount = aVals[slot];
                     if (amount <= 0) continue;
-                    index.add(entry.getKey(), amount, outAmt);
+                    index.add((K) aKeys[slot], amount, outAmt);
                 }
             }
         }
@@ -559,7 +680,7 @@ public final class PositiveFeedbackIndex<K> {
             this.threshold = (newCap * 3) >>> 2;
         }
 
-        private static int spread(int h) {
+        static int spread(int h) {
             return h ^ (h >>> 16);
         }
     }

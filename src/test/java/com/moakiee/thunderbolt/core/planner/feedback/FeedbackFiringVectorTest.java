@@ -74,6 +74,31 @@ class FeedbackFiringVectorTest {
         assertTrue(checkpoints[0] >= 1000);
     }
 
+    @Test
+    void largeCountsThatOverflowLongArithmeticFallBackToExactBigIntegerReplay() {
+        long halfMax = Long.MAX_VALUE / 2L;
+        var makeB = new CraftPattern<>("B", 3, List.of(CraftInput.of("A", 5)), null);
+        var makeA = new CraftPattern<>("A", 3, List.of(CraftInput.of("B", 3)), null);
+        var schedules = ConservativeFeedbackAnalysis.fixedCountSchedules(
+                Set.of("A", "B"), List.of(makeB, makeA), Map.of(makeB, halfMax, makeA, halfMax));
+        assertFalse(schedules.isEmpty());
+        // Starting from A->B: each (makeB, makeA) round nets -2 A, needing 2*(halfMax-1) + 5 = 2*halfMax + 3 A.
+        BigInteger expectedA = BigInteger.valueOf(halfMax).multiply(BigInteger.TWO).add(BigInteger.valueOf(3));
+        assertEquals(Map.of("A", expectedA), schedules.getFirst().required());
+
+        // Single pattern whose repeated same-key input slots overflow signed 64-bit during compilation.
+        var hugeIn = new CraftPattern<>("B", 1,
+                List.of(CraftInput.of("A", halfMax), CraftInput.of("A", halfMax), CraftInput.of("A", 10)), null);
+        var hugeBack = new CraftPattern<>("A", 1, List.of(CraftInput.of("B", 1)), null);
+        var overflowCompiled = ConservativeFeedbackAnalysis.fixedCountSchedules(
+                Set.of("A", "B"), List.of(hugeIn, hugeBack), Map.of(hugeIn, 2L, hugeBack, 1L));
+        assertFalse(overflowCompiled.isEmpty());
+        BigInteger oneIn = BigInteger.valueOf(halfMax).multiply(BigInteger.TWO).add(BigInteger.TEN);
+        // 2 firings of hugeIn + 1 firing of hugeBack returns 1 A between them: 2*oneIn - 1.
+        assertEquals(Map.of("A", oneIn.multiply(BigInteger.TWO).subtract(BigInteger.ONE)),
+                overflowCompiled.getFirst().required());
+    }
+
     private static Method method(String name) throws Exception {
         var method = ConservativeFeedbackAnalysis.class.getDeclaredMethod(name, List.class);
         method.setAccessible(true);
