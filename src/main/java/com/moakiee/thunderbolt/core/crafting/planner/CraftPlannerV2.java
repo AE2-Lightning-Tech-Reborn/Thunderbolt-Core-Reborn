@@ -252,6 +252,32 @@ public final class CraftPlannerV2<K> {
         public PlanningSession() {
         }
 
+        /** One complete entry scan can serve a game DAG without allocating search state. */
+        static final class Admission<K> {
+            private final CraftGraph<K> graph;
+            private final K target;
+            private final Thread owner = Thread.currentThread();
+            final PrimaryInputIndex.EntryScan<K> scan;
+
+            Admission(CraftGraph<K> graph, K target) {
+                this.graph = graph;
+                this.target = target;
+                scan = PrimaryInputIndex.scanReachable(graph, target, MAX_REACHABLE_PLANNING_WORK);
+            }
+
+            void check(CraftGraph<K> candidate, K key) {
+                PlanningCancellation.check();
+                requireOwner(owner, graph, target, candidate, key);
+            }
+        }
+
+        PlanningSession(Admission<K> entry) {
+            this.graph = entry.graph;
+            this.target = entry.target;
+            this.owner = entry.owner;
+            publishScan(graph, target, entry.scan);
+        }
+
         int reachableWork(CraftGraph<K> candidateGraph, K candidateTarget) {
             validateOwner(candidateGraph, candidateTarget);
             return compileReachableGraph(candidateGraph, candidateTarget);
@@ -261,28 +287,32 @@ public final class CraftPlannerV2<K> {
             if (reachableWorkEstimate == 0) {
                 var scan = PrimaryInputIndex.scanReachable(
                         candidateGraph, candidateTarget, MAX_REACHABLE_PLANNING_WORK);
-                int work = scan.work();
-                // Publish only a completed admitted traversal; small/acyclic graphs keep no edge tables.
-                if (work <= MAX_REACHABLE_PLANNING_WORK) {
-                    inputDistances = scan.distances();
-                    primaryInputIndex = scan.index();
-                    deterministicOrdinaryDag = scan.deterministicOrdinaryDag();
-                    scannedPatternCount = scan.patternCount();
-                    scannedInputCount = scan.inputCount();
-                    hasStatefulInputs = scan.hasStatefulInputs();
-                    hasInputFreeProducer = scan.hasInputFreeProducer();
-                    consumptionIndex.shareEntryIndex(primaryInputIndex);
-                    consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
-                            scan.patternCount(), scan.inputCount(), scan.byproductCount());
-                    if (primaryIndex != null) {
-                        primaryIndex.shareEntryIndex(primaryInputIndex);
-                        primaryIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
-                                scan.patternCount(), scan.inputCount(), 0);
-                    }
-                }
-                reachableWorkEstimate = work;
+                publishScan(candidateGraph, candidateTarget, scan);
             }
             return reachableWorkEstimate;
+        }
+
+        private void publishScan(CraftGraph<K> candidateGraph, K candidateTarget, PrimaryInputIndex.EntryScan<K> scan) {
+            int work = scan.work();
+            // Publish only a completed admitted traversal; small/acyclic graphs keep no edge tables.
+            if (work <= MAX_REACHABLE_PLANNING_WORK) {
+                inputDistances = scan.distances();
+                primaryInputIndex = scan.index();
+                deterministicOrdinaryDag = scan.deterministicOrdinaryDag();
+                scannedPatternCount = scan.patternCount();
+                scannedInputCount = scan.inputCount();
+                hasStatefulInputs = scan.hasStatefulInputs();
+                hasInputFreeProducer = scan.hasInputFreeProducer();
+                consumptionIndex.shareEntryIndex(primaryInputIndex);
+                consumptionIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
+                        scan.patternCount(), scan.inputCount(), scan.byproductCount());
+                if (primaryIndex != null) {
+                    primaryIndex.shareEntryIndex(primaryInputIndex);
+                    primaryIndex.expectSize(candidateGraph, candidateTarget, inputDistances.size(),
+                            scan.patternCount(), scan.inputCount(), 0);
+                }
+            }
+            reachableWorkEstimate = work;
         }
 
         FeasibleConsumptionOptimizer.IndexCache<K> primaryIndex() {
@@ -372,14 +402,18 @@ public final class CraftPlannerV2<K> {
 
         private void validateOwner(CraftGraph<K> candidateGraph, K candidateTarget) {
             PlanningCancellation.check();
-            Thread current = Thread.currentThread();
             if (graph == null) {
                 graph = candidateGraph;
                 target = candidateTarget;
-                owner = current;
+                owner = Thread.currentThread();
                 return;
             }
-            if (owner != current) {
+            requireOwner(owner, graph, target, candidateGraph, candidateTarget);
+        }
+
+        private static <K> void requireOwner(Thread owner, CraftGraph<K> graph, K target,
+                CraftGraph<K> candidateGraph, K candidateTarget) {
+            if (owner != Thread.currentThread()) {
                 throw new IllegalStateException("planning session cannot move between threads");
             }
             if (graph != candidateGraph || !Objects.equals(target, candidateTarget)) {

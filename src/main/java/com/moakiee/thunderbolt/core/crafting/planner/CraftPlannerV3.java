@@ -80,7 +80,8 @@ final class CraftPlannerV3 {
 
     static final class Session<K> {
         // No stock-dependent plan may escape its graph, target and calculation thread.
-        private final CraftPlannerV2.PlanningSession<K> cache = new CraftPlannerV2.PlanningSession<>();
+        private CraftPlannerV2.PlanningSession<K> cache;
+        private CraftPlannerV2.PlanningSession.Admission<K> admission;
         private final int limit;
         private V3MaterialSearch<K> search;
         private boolean inspected;
@@ -106,9 +107,8 @@ final class CraftPlannerV3 {
 
         /** The game adapter consumes the plan directly. A DAG needs neither search budgets nor diagnostics. */
         CraftPlan<K> gamePlan(CraftGraph<K> graph, K target, long amount) {
-            cache.reachableWork(graph, target);
+            var dag = gameDag(graph, target);
             if (lastDagPlan != null && amount == lastDagAmount) return lastDagPlan;
-            var dag = cache.ordinaryDag();
             if (dag == null || !graph.seedOnlyKeys().isEmpty()) return gameAlternatives(graph, target, amount);
             var plan = OrdinaryDagPlanner.tryPlan(graph, target, amount, dag);
             if (plan == null) return new Request<>(graph, target, amount, this).plan();
@@ -117,8 +117,19 @@ final class CraftPlannerV3 {
             return plan;
         }
 
+        private PrimaryInputIndex.DeterministicOrdinaryDag<K> gameDag(CraftGraph<K> graph, K target) {
+            if (cache != null) {
+                cache.reachableWork(graph, target);
+                return cache.ordinaryDag();
+            }
+            if (admission == null) admission = new CraftPlannerV2.PlanningSession.Admission<>(graph, target);
+            else admission.check(graph, target);
+            return admission.scan.deterministicOrdinaryDag();
+        }
+
         private CraftPlan<K> gameAlternatives(CraftGraph<K> graph, K target, long amount) {
-            if (cache.scannedPatterns() > 0 && graph.ordinaryStock(target) == 0
+            int patterns = cache == null ? admission.scan.patternCount() : cache.scannedPatterns();
+            if (patterns > 0 && graph.ordinaryStock(target) == 0
                     && graph.seedOnlyKeys().isEmpty() && !graph.hasHostFeedbackSeeds()) {
                 var direct = V3StockInputs.tryPlan(graph, target, amount);
                 if (direct != null) return direct;
@@ -156,8 +167,18 @@ final class CraftPlannerV3 {
 
         Session(int limit) {
             this.limit = Math.max(1, Math.min(limit, CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET));
-            cache.refineMissing = false;
-            cache.optimizeFeasible = false;
+        }
+
+        private CraftPlannerV2.PlanningSession<K> searchCache(CraftGraph<K> graph, K target) {
+            if (cache == null) {
+                if (admission != null) admission.check(graph, target);
+                cache = admission == null ? new CraftPlannerV2.PlanningSession<>()
+                        : new CraftPlannerV2.PlanningSession<>(admission);
+                admission = null;
+                cache.refineMissing = false;
+                cache.optimizeFeasible = false;
+            }
+            return cache;
         }
     }
 
@@ -226,7 +247,7 @@ final class CraftPlannerV3 {
             this.target = target;
             this.amount = amount;
             this.session = session;
-            cache = session.cache;
+            cache = session.searchCache(graph, target);
             work = cache.reachableWork(graph, target);
             fallback = CraftPlannerV2.fallbackWorkBudget(work);
             cache.bind(graph, target, session.limit, fallback, fallback);

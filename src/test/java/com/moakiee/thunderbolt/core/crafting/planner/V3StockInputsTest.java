@@ -6,10 +6,37 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.FutureTask;
 
 import org.junit.jupiter.api.Test;
 
 class V3StockInputsTest {
+    @Test
+    void gameAdmissionKeepsItsOwnerWhenPromotedToFullSearch() throws Exception {
+        var graph = CraftGraph.<String>builder().pattern("X", 1, List.of(of("ore", 1))).stock("ore", 1).build();
+        var overlay = graph.withAdditionalStock(Map.of("ore", 1L));
+        var session = new CraftPlannerV3.Session<String>();
+        var first = session.gamePlan(graph, "X", 1);
+        assertTrue(first.feasible());
+        for (int pass = 0; pass < 2; pass++) {
+            assertSame(first, session.gamePlan(graph, new String("X"), 1));
+            assertThrows(IllegalArgumentException.class, () -> session.gamePlan(overlay, "X", 1));
+            assertThrows(IllegalArgumentException.class, () -> CraftPlannerV3.solve(graph, "ore", 1, session));
+            var foreign = new FutureTask<>(() -> assertThrows(IllegalStateException.class,
+                    () -> session.gamePlan(graph, "X", 1)));
+            Thread.startVirtualThread(foreign);
+            foreign.get();
+            Thread.currentThread().interrupt();
+            try {
+                assertThrows(CancellationException.class, () -> session.gamePlan(graph, "X", 1));
+            } finally {
+                Thread.interrupted();
+            }
+            assertEquals(Map.of("ore", 1L), CraftPlannerV3.solve(graph, "X", 2, session).planning().plan().missing());
+        }
+    }
+
     @Test
     void dagQuantityProbesKeepEachLeafDeficitAndDirectGrossDemand() {
         for (boolean catalyst : List.of(false, true)) {
