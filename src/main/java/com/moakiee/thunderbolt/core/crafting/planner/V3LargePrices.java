@@ -34,6 +34,12 @@ final class V3LargePrices<K> {
     private final List<CraftPattern<K>> directReturns = new ArrayList<>();
     private Map<K, Long> tagStock;
     private LinkedHashMap<K, List<CraftPattern<K>>> readyExtras;
+    private PriorityQueue<Choice<K>> legacyHeapScratch;
+    private PriorityQueue<Choice<K>> readyHeapScratch;
+    private IdentityHashMap<CraftPattern<K>, Boolean> legacyActiveScratch;
+    private IdentityHashMap<CraftPattern<K>, Boolean> readyActiveScratch;
+    private final ArrayList<CraftPattern<K>> candidatesScratch = new ArrayList<>(MAX_CHOICES);
+    private final ArrayList<Choice<K>> choiceOrderScratch = new ArrayList<>(MAX_CHOICES);
     private K rootTarget;
     private int width = 1, patterns, slots;
     private boolean shortlisted;
@@ -150,75 +156,10 @@ final class V3LargePrices<K> {
         }
         // Append stocked wide-key shortcuts after the BFS cutoff so they never steal frontier
         // width or evict deeper multi-hop bulk chains during expansion.
-        if (readyExtras != null) {
-            int extraWidth = 0;
-            outer: for (var entry : readyExtras.entrySet()) {
-                var existing = retained.get(entry.getKey());
-                if (existing == null) continue;
-                var extras = entry.getValue();
-                for (int i = 0, n = extras.size(); i < n; i++) {
-                    var option = extras.get(i);
-                    var inList = option.inputs();
-                    int inputs = inList.size();
-                    long size = 1L + inputs + option.byproducts().size();
-                    if (extraWidth + size + inputs > MAX_READY_EXTRA_WIDTH
-                            || width + size + inputs >= budget.remaining() / 2) break outer;
-                    extraWidth += (int) size;
-                    width += (int) size;
-                    patterns++;
-                    slots += inputs;
-                    existing.add(primary(option));
-                    for (int si = 0; si < inputs; si++) {
-                        K inKey = inList.get(si).key();
-                        if (seen.add(inKey)) {
-                            extraWidth++;
-                            width++;
-                        }
-                        if (graph.hasTagConversions() && !retained.containsKey(inKey)
-                                && graph.ordinaryStock(inKey) < inList.get(si).amount()) {
-                            var inRoutes = graph.patternsFor(inKey);
-                            if (!inRoutes.isEmpty() && inRoutes.getFirst().executionCost() == 0) {
-                                queue.add(new Key<>(inKey, Integer.MAX_VALUE, seen.size()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        if (readyExtras != null) appendReadyExtras(queue, seen);
         // Connect unpopped 0-cost tag keys sitting at the frontier edge directly to their best
         // stocked member so a reached tag does not appear unproducible merely due to width cutoff.
-        if (graph.hasTagConversions() && !queue.isEmpty()) {
-            while (!queue.isEmpty() && budget.remaining() > 0) {
-                K pending = queue.remove().key;
-                if (retained.containsKey(pending)) continue;
-                var routes = graph.patternsFor(pending);
-                int rLen = routes.size();
-                if (rLen == 0 || routes.getFirst().executionCost() != 0) continue;
-                if (rLen > budget.remaining() / 8 || !budget.spend(Math.ceilDiv(rLen, 4))) break;
-                CraftPattern<K> bestTag = null;
-                long bestAvail = 0L;
-                for (int i = 0; i < rLen; i++) {
-                    var conv = routes.get(i);
-                    if (conv.executionCost() != 0 || conv.outputAmount() != 1 || conv.inputs().size() != 1
-                            || !conv.byproducts().isEmpty() || !V3StockSupport.ordinary(conv)) continue;
-                    var member = conv.inputs().getFirst();
-                    K mKey = member.key();
-                    if (pending.equals(mKey)) continue;
-                    long avail = graph.ordinaryStock(mKey) / member.amount();
-                    if (avail > bestAvail) {
-                        bestAvail = avail;
-                        bestTag = conv;
-                    }
-                }
-                if (bestTag != null) {
-                    retained.put(pending, List.of(bestTag));
-                    if (seen.add(bestTag.inputs().getFirst().key())) width++;
-                    patterns++;
-                    slots++;
-                    width += 2;
-                }
-            }
-        }
+        if (graph.hasTagConversions() && !queue.isEmpty()) closeFrontierTags(queue, seen);
         for (int attempt = 0; attempt < 2; attempt++) {
             if (!budget.spend(width)) return null;
             var projection = graph.withPatterns(retained);
@@ -247,6 +188,76 @@ final class V3LargePrices<K> {
                     || !removeReturns(proposal)) return plan;
         }
         return null;
+    }
+
+    private void appendReadyExtras(PriorityQueue<Key<K>> queue, HashSet<K> seen) {
+        int extraWidth = 0;
+        boolean hasTags = graph.hasTagConversions();
+        for (var entry : readyExtras.entrySet()) {
+            var existing = retained.get(entry.getKey());
+            if (existing == null) continue;
+            var extras = entry.getValue();
+            for (int i = 0, n = extras.size(); i < n; i++) {
+                var option = extras.get(i);
+                var inList = option.inputs();
+                int inputs = inList.size();
+                long size = 1L + inputs + option.byproducts().size();
+                if (extraWidth + size + inputs > MAX_READY_EXTRA_WIDTH
+                        || width + size + inputs >= budget.remaining() / 2) return;
+                extraWidth += (int) size;
+                width += (int) size;
+                patterns++;
+                slots += inputs;
+                existing.add(primary(option));
+                for (int si = 0; si < inputs; si++) {
+                    K inKey = inList.get(si).key();
+                    if (seen.add(inKey)) {
+                        extraWidth++;
+                        width++;
+                    }
+                    if (hasTags && !retained.containsKey(inKey)
+                            && graph.ordinaryStock(inKey) < inList.get(si).amount()) {
+                        var inRoutes = graph.patternsFor(inKey);
+                        if (!inRoutes.isEmpty() && inRoutes.getFirst().executionCost() == 0) {
+                            queue.add(new Key<>(inKey, Integer.MAX_VALUE, seen.size()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private void closeFrontierTags(PriorityQueue<Key<K>> queue, HashSet<K> seen) {
+        while (!queue.isEmpty() && budget.remaining() > 0) {
+            K pending = queue.remove().key;
+            if (retained.containsKey(pending)) continue;
+            var routes = graph.patternsFor(pending);
+            int rLen = routes.size();
+            if (rLen == 0 || routes.getFirst().executionCost() != 0) continue;
+            if (rLen > budget.remaining() / 8 || !budget.spend(Math.ceilDiv(rLen, 4))) break;
+            CraftPattern<K> bestTag = null;
+            long bestAvail = 0L;
+            for (int i = 0; i < rLen; i++) {
+                var conv = routes.get(i);
+                if (conv.executionCost() != 0 || conv.outputAmount() != 1 || conv.inputs().size() != 1
+                        || !conv.byproducts().isEmpty() || !V3StockSupport.ordinary(conv)) continue;
+                var member = conv.inputs().getFirst();
+                K mKey = member.key();
+                if (pending.equals(mKey)) continue;
+                long avail = graph.ordinaryStock(mKey) / member.amount();
+                if (avail > bestAvail) {
+                    bestAvail = avail;
+                    bestTag = conv;
+                }
+            }
+            if (bestTag != null) {
+                retained.put(pending, List.of(bestTag));
+                if (seen.add(bestTag.inputs().getFirst().key())) width++;
+                patterns++;
+                slots++;
+                width += 2;
+            }
+        }
     }
 
     private CraftPattern<K> primary(CraftPattern<K> route) {
@@ -377,64 +388,96 @@ final class V3LargePrices<K> {
     }
 
     private static <K> void offerBounded(PriorityQueue<Choice<K>> heap, int maxSize,
-            IdentityHashMap<CraftPattern<K>, Boolean> active, Choice<K> candidate) {
+            IdentityHashMap<CraftPattern<K>, Boolean> active,
+            CraftPattern<K> route, double primary, double secondary, int sequence) {
         if (heap.size() == maxSize) {
             var worst = heap.element();
-            int cmp = compareChoice(candidate, worst);
-            if (cmp >= 0) return;
+            if (compareChoice(primary, secondary, sequence, worst) >= 0) return;
             active.remove(heap.remove().route);
         }
-        active.put(candidate.route, Boolean.TRUE);
-        heap.add(candidate);
+        active.put(route, Boolean.TRUE);
+        heap.add(new Choice<>(route, primary, secondary, sequence));
+    }
+
+    private static <K> int compareChoice(double primary, double secondary, int sequence, Choice<K> b) {
+        int c = Double.compare(primary, b.primary);
+        if (c != 0) return c;
+        c = Double.compare(secondary, b.secondary);
+        return c != 0 ? c : Integer.compare(sequence, b.sequence);
     }
 
     private static <K> int compareChoice(Choice<K> a, Choice<K> b) {
-        int c = Double.compare(a.primary, b.primary);
-        if (c != 0) return c;
-        c = Double.compare(a.secondary, b.secondary);
-        return c != 0 ? c : Integer.compare(a.sequence, b.sequence);
+        return compareChoice(a.primary, a.secondary, a.sequence, b);
     }
 
     /** Retain caller order among shortlisted routes, even when one replaces another. */
-    @SuppressWarnings("deprecation")
     private List<CraftPattern<K>> candidates(K key, boolean directOnly) {
         var all = graph.patternsFor(key);
         int allSize = all.size();
         if (allSize == 0) return List.of();
-        boolean wide = allSize > MAX_CHOICES;
-        var result = new ArrayList<CraftPattern<K>>(Math.min(MAX_CHOICES, allSize));
-        if (!wide) {
-            candidate: for (int pi = 0; pi < allSize; pi++) {
+        return allSize <= MAX_CHOICES
+                ? narrowCandidates(key, all, allSize, directOnly)
+                : wideCandidates(key, all, allSize, directOnly);
+    }
+
+    @SuppressWarnings("deprecation")
+    private List<CraftPattern<K>> narrowCandidates(K key, List<CraftPattern<K>> all, int allSize, boolean directOnly) {
+        var result = candidatesScratch;
+        result.clear();
+        candidate: for (int pi = 0; pi < allSize; pi++) {
+            if (!budget.spend()) return List.of();
+            var p = all.get(pi);
+            var inList = p.inputs();
+            int inSize = inList.size();
+            int bySize = p.byproducts().size();
+            if (p.hasStatefulInputs() || !p.executionSlots().isEmpty() || bySize > MAX_SIDES
+                    || p.outputAmount() >= Sat.SAT || !key.equals(p.output())) continue;
+            long size = 1L + inSize + bySize;
+            if (directOnly ? size > limit / 2 : size + inSize > limit - width) continue;
+            boolean unbounded = p.hasUnboundedInputs();
+            for (int si = 0; si < inSize; si++) {
                 if (!budget.spend()) return List.of();
-                var p = all.get(pi);
-                var inList = p.inputs();
-                int inSize = inList.size();
-                int bySize = p.byproducts().size();
-                if (p.hasStatefulInputs() || !p.executionSlots().isEmpty() || bySize > MAX_SIDES
-                        || p.outputAmount() >= Sat.SAT || !key.equals(p.output())) continue;
-                long size = 1L + inSize + bySize;
-                if (directOnly ? size > limit / 2 : size + inSize > limit - width) continue;
-                for (int si = 0; si < inSize; si++) {
-                    if (!budget.spend()) return List.of();
-                    var slot = inList.get(si);
-                    K inKey = slot.key();
-                    if (key.equals(inKey) || !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())
-                            || (directOnly || graph.patternsFor(inKey).isEmpty())
-                                && graph.ordinaryStock(inKey) < slot.amount())
-                        continue candidate;
-                }
-                result.add(p);
+                var slot = inList.get(si);
+                K inKey = slot.key();
+                if (key.equals(inKey) || (unbounded && !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount()))
+                        || (directOnly || graph.patternsFor(inKey).isEmpty())
+                            && graph.ordinaryStock(inKey) < slot.amount())
+                    continue candidate;
             }
-            return result;
+            result.add(p);
         }
-        // Wide shortlist: keep the exact legacy ranking while reserving a small quota for
-        // ready routes (all inputs stocked directly or via 1-hop tag) ranked by unit execution cost.
-        Comparator<Choice<K>> worstFirst = (a, b) -> compareChoice(b, a);
+        return result;
+    }
+
+    @SuppressWarnings("deprecation")
+    private List<CraftPattern<K>> wideCandidates(K key, List<CraftPattern<K>> all, int allSize, boolean directOnly) {
+        // Wide shortlist: keep the exact legacy ranking during BFS while collecting top ready
+        // shortcuts into readyExtras so they can be appended post-BFS without stealing frontier width.
         boolean tagKey = all.getFirst().executionCost() == 0;
-        var readyHeap = tagKey || directOnly ? null : new PriorityQueue<>(MAX_READY_QUOTA, worstFirst);
-        var legacyHeap = new PriorityQueue<>(MAX_CHOICES, worstFirst);
-        var readyActive = tagKey || directOnly ? null : new IdentityHashMap<CraftPattern<K>, Boolean>(MAX_READY_QUOTA);
-        var legacyActive = new IdentityHashMap<CraftPattern<K>, Boolean>(MAX_CHOICES);
+        if (legacyHeapScratch == null) {
+            Comparator<Choice<K>> worstFirst = (a, b) -> compareChoice(b, a);
+            legacyHeapScratch = new PriorityQueue<>(MAX_CHOICES, worstFirst);
+            legacyActiveScratch = new IdentityHashMap<>(MAX_CHOICES);
+        } else {
+            legacyHeapScratch.clear();
+            legacyActiveScratch.clear();
+        }
+        var legacyHeap = legacyHeapScratch;
+        var legacyActive = legacyActiveScratch;
+        PriorityQueue<Choice<K>> readyHeap = null;
+        IdentityHashMap<CraftPattern<K>, Boolean> readyActive = null;
+        if (!tagKey && !directOnly) {
+            if (readyHeapScratch == null) {
+                Comparator<Choice<K>> worstFirst = (a, b) -> compareChoice(b, a);
+                readyHeapScratch = new PriorityQueue<>(MAX_READY_QUOTA, worstFirst);
+                readyActiveScratch = new IdentityHashMap<>(MAX_READY_QUOTA);
+            } else {
+                readyHeapScratch.clear();
+                readyActiveScratch.clear();
+            }
+            readyHeap = readyHeapScratch;
+            readyActive = readyActiveScratch;
+        }
         boolean isRoot = key.equals(rootTarget);
         int sequence = 0;
         candidate: for (int pi = 0; pi < allSize; pi++) {
@@ -448,19 +491,20 @@ final class V3LargePrices<K> {
                     || p.outputAmount() >= Sat.SAT || !key.equals(p.output())) continue;
             long size = 1L + inSize + bySize;
             if (directOnly ? size > limit / 2 : size + inSize > limit - width) continue;
+            boolean unbounded = p.hasUnboundedInputs();
             if (p.executionCost() == 0) {
                 if (inSize != 1) continue;
                 if (!budget.spend()) return List.of();
                 var slot = inList.getFirst();
                 K inKey = slot.key();
-                if (key.equals(inKey) || !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())) continue;
+                if (key.equals(inKey) || (unbounded && !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount()))) continue;
                 var routes = graph.patternsFor(inKey);
                 long stk = graph.ordinaryStock(inKey);
                 if ((directOnly || routes.isEmpty()) && stk < slot.amount()) continue;
                 double primary = stk >= Sat.mul(amount, slot.amount())
                         ? Double.NEGATIVE_INFINITY : -routes.size();
                 if (legacyHeap.size() == MAX_CHOICES) shortlisted = true;
-                offerBounded(legacyHeap, MAX_CHOICES, legacyActive, new Choice<>(p, primary, 0.0, sequence++));
+                offerBounded(legacyHeap, MAX_CHOICES, legacyActive, p, primary, 0.0, sequence++);
                 continue;
             }
             boolean allStocked = readyHeap != null && inSize > 0;
@@ -473,14 +517,18 @@ final class V3LargePrices<K> {
                 if (!budget.spend()) return List.of();
                 var slot = inList.get(si);
                 K inKey = slot.key();
-                var routes = graph.patternsFor(inKey);
-                long direct = graph.ordinaryStock(inKey);
-                if (key.equals(inKey) || !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())
-                        || (directOnly || routes.isEmpty()) && direct < slot.amount())
+                if (key.equals(inKey) || (unbounded && !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())))
                     continue candidate;
+                var routes = graph.patternsFor(inKey);
+                long direct = -1L;
+                if (directOnly || routes.isEmpty()) {
+                    direct = graph.ordinaryStock(inKey);
+                    if (direct < slot.amount()) continue candidate;
+                }
                 rawInSum = Sat.add(rawInSum, slot.amount());
                 legacyScore += slot.amount() + 1.0 / (1.0 + routes.size());
                 if (allStocked) {
+                    if (direct < 0L) direct = graph.ordinaryStock(inKey);
                     long needed = Sat.mul(minBatches, slot.amount());
                     long avail = direct >= needed ? direct : availableStock(inKey);
                     if (budget.refused) return List.of();
@@ -495,22 +543,27 @@ final class V3LargePrices<K> {
             int seq = sequence++;
             double legacyPrimary = legacyScore / Math.min(amount, p.outputAmount());
             if (legacyHeap.size() == MAX_CHOICES) shortlisted = true;
-            offerBounded(legacyHeap, MAX_CHOICES, legacyActive, new Choice<>(p, legacyPrimary, 0.0, seq));
+            offerBounded(legacyHeap, MAX_CHOICES, legacyActive, p, legacyPrimary, 0.0, seq);
             if (allStocked && (bySize == 0 || Sat.mul(p.outputAmount(), 16L) >= rawInSum)) {
                 long denom = isRoot ? Math.min(amount, p.outputAmount()) : p.outputAmount();
                 double unitExec = (double) p.executionCost() / Math.max(1L, denom);
-                offerBounded(readyHeap, MAX_READY_QUOTA, readyActive, new Choice<>(p, unitExec, maxFrac, seq));
+                offerBounded(readyHeap, MAX_READY_QUOTA, readyActive, p, unitExec, maxFrac, seq);
             }
         }
-        var ordered = new ArrayList<>(legacyHeap);
+        var result = candidatesScratch;
+        result.clear();
+        var ordered = choiceOrderScratch;
+        ordered.clear();
+        ordered.addAll(legacyHeap);
         ordered.sort(Comparator.comparingInt(Choice::sequence));
         for (int i = 0, n = ordered.size(); i < n; i++) result.add(ordered.get(i).route);
         if (readyHeap != null && !readyHeap.isEmpty()) {
-            var readyList = new ArrayList<>(readyHeap);
-            readyList.sort(V3LargePrices::compareChoice);
+            ordered.clear();
+            ordered.addAll(readyHeap);
+            ordered.sort(V3LargePrices::compareChoice);
             List<CraftPattern<K>> extras = null;
-            for (int i = 0, n = readyList.size(); i < n; i++) {
-                var r = readyList.get(i).route;
+            for (int i = 0, n = ordered.size(); i < n; i++) {
+                var r = ordered.get(i).route;
                 if (legacyActive.containsKey(r)) continue;
                 if (extras == null) extras = new ArrayList<>(n - i);
                 extras.add(r);

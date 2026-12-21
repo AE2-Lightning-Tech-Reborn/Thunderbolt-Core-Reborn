@@ -156,4 +156,50 @@ class V3DeepFrontierTest {
         assertEquals(Map.of(ready, 4L), plan.firings());
         assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 4));
     }
+
+    @Test
+    void consumptionIndexWideByproductStampDedupAndPrimaryOnlyMode() {
+        var byproducts = new java.util.ArrayList<CraftOutput<String>>();
+        for (int i = 0; i < 40; i++) {
+            byproducts.add(CraftOutput.of("side_" + (i % 25), 1));
+        }
+        byproducts.add(CraftOutput.of("X", 2));
+        var wide = new CraftPattern<>("X", 1, List.of(of("raw", 1)), byproducts, "wide");
+        assertTrue(wide.isOrdinaryBounded());
+        assertFalse(wide.hasUnboundedInputs());
+        var projected = wide.projectMaterials(wide.inputs(), List.of());
+        assertTrue(projected.byproducts().isEmpty());
+        assertSame(projected, projected.projectMaterials(projected.inputs(), List.of()));
+
+        var graph = CraftGraph.<String>builder().pattern(wide).stock("raw", 10).build();
+        var full = ConsumptionIndex.build(graph, "X");
+        assertNotNull(full);
+        assertEquals(3.0, full.outAmount[0]);
+        assertEquals(25, full.sideStart[1] - full.sideStart[0]);
+
+        var primary = ConsumptionIndex.build(graph, "X", 0, 0, 0, 0, true);
+        assertNotNull(primary);
+        assertNull(primary.sideStart);
+        assertEquals(0, primary.sideKey.length);
+    }
+
+    @Test
+    void primaryInputIndexMultiChunkExpansionPreservesExactEdges() {
+        var builder = CraftGraph.<String>builder();
+        builder.pattern("X", 1, List.of(of("a", 1)));
+        builder.pattern("X", 1, List.of(of("b", 1)));
+        // > 4096 input edges to span multiple IntChunks slabs
+        var inputs = new java.util.ArrayList<CraftInput<String>>(128);
+        for (int i = 0; i < 128; i++) inputs.add(of("leaf_" + i, 1));
+        for (int r = 0; r < 40; r++) builder.pattern("a", 1, inputs);
+        builder.pattern("b", 1, List.of(of("leaf_0", 1)));
+        var graph = builder.build();
+
+        var scan = PrimaryInputIndex.scanReachable(graph, "X", 65_536);
+        assertNotNull(scan.index());
+        assertEquals(43, scan.patternCount());
+        assertEquals(2 + 40 * 128 + 1, scan.inputCount());
+        assertEquals(scan.inputCount(), scan.index().inputStarts[scan.patternCount()]);
+        assertEquals(scan.inputCount(), scan.index().inputKeys.length);
+    }
 }

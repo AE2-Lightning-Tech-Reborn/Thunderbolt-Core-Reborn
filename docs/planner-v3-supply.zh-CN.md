@@ -135,3 +135,19 @@ Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`
     - 默认预算：求解 **413 → 421**（+7 GTO、+1 Wormgate `random20/7580/100000`），新增 4 笔 GTO 空库存精确证明（3.6–8.9 ms），0 丢解、**0 涨本**、5 笔降本。
     - 放宽预算：求解 **417 → 423**（+5 GTO、+1 Wormgate），GTO 达到 30/36 可解 + 4 证明缺料，0 丢解、**0 涨本**、2 笔降本。
   - **剩余未决边界核实**：GTO 放宽预算仅余 `leaves/18393/100000` 与 `leaves/6998/100000` 未决，其单件原生叶料耗量分别高达 350,000 与 244,000，在 `1,000,000` 叶料上限下请求 100,000 件属于库存不足，且 6.4 万配方环图完整不可行证明超出证明预算；默认预算另余的 `random20/18393/100000` 与 `random20/6998/100000` 在放宽预算下需近 200 万工作量多路避让稀缺中间库存方可求解，确属预算边界。优先级 1 收敛，转入优先级 2 耗时与分配优化。
+
+### 第 2 轮：图/配方/索引与宽图前沿热路径瘦身减配
+
+- **动机**：基于第 1 轮在 GTO `industrial-real`、放宽预算 `ind-exp`、`recipes-wormgate` 与 `industrial-pack-s1` 上的 JFR 采样，识别出五类跨套件公共分配与编译热点：`CraftPattern.projectMaterials` 反复重算归一化与容器集合；`CraftGraph` 对只读映射反复 `Map.copyOf`（带来 `ImmutableCollections$MapN` 拷贝与 `Math.floorMod` 探查）；`ConsumptionIndex` 在 primary-only 路径仍分配 `sideStart/sideKey` 且宽副产物（`>32`）用 `HashSet<Integer>` 去重；`PrimaryInputIndex` 在大图截断与扩图时 `IntBuffer` 倍增拷贝造成高额临时数组浪费；`V3LargePrices.candidates` 对 97% 淘汰候选先装箱 `new Choice` 并重复新建列表、无条件查库存。
+- **通用改动**：
+  - `CraftPattern` 将布尔标记合并为单字节位掩码（`flags`），缓存 `hasUnboundedInputs` 与 `isOrdinaryBounded`，`normalizeByproducts` 在无 `remainder` 时跳过临时集合分配，`projectMaterials(this.inputs, List.of())` 走零重算快路径。
+  - `CraftGraph` 消除内部 `withPatterns` / `freezeSides` / `Builder.build` 等路径上的多余 `Map.copyOf`，延迟初始化 `Builder` 稀缺状态映射（`seedOnlyStock` / `reusableStock` / `reusableStockRoutes`），并将 `outputKeys()` 包装为不可变视图。
+  - `ConsumptionIndex` 与 `FeasibleConsumptionOptimizer` 令 primary-only 模式跳过 `sideStart/sideKey` 分配、复用 `useStart/useKey`，并以可复用时间戳数组 `sideStamp/sideEpoch` 替代宽副产物 `HashSet<Integer>` 去重。
+  - `PrimaryInputIndex` 在 `scanReachableLarge` 与 `build` 中改用分块 `IntChunks`（4096 块，截断丢弃时零倍增拷贝，提交时精确展平）。
+  - `V3LargePrices` 先比较堆顶再构造 `Choice`、复用候选/排序 scratch 列表、仅在需要时查询 `ordinaryStock`，并将 `candidates` / `tryPlan` 与 `V3DeepFrontier` 拆分为紧凑辅助方法，降低单核 JIT 编译与反优化开销；同步将 `PlannerGraphHelpers`、`V3StockSupport`、`V3LargeFrontier`、`V3RoutePolicy` 热点循环改为索引遍历。
+- **复现与实测（对比 `ef1c929` 与第 1 轮，JDK 21.0.11）**：
+  - 定向单测：`.\\gradlew.bat test --tests '*V3*' --tests '*CraftGraph*' --tests '*CraftPattern*' --tests '*ConsumptionIndex*' --tests '*PrimaryInputIndex*'` 全绿（含新增 `V3DeepFrontierTest` 2 项结构覆盖测试）。
+  - `industrial-real`（默认预算 `65,536 / 262,144`，P-core 单核 `--jobs 1`）：保持 **20/20** 全解、0 涨本、6 笔降本，合计分配由 `ef1c929` 的 118.58 MiB（第 1 轮 101.16 MiB）降至 **72.10 MiB（相对 `ef1c929` -39.2%，相对第 1 轮 -28.7%）**；放宽预算（P-core `--jobs 1`）分配相对第 1 轮由 1,918.12 MiB 降至 1,840.01 MiB（-4.1%）。
+  - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败）：`full` 默认预算 421/578 零差异，总中位耗时相对第 1 轮由 58.57 s 降至 **50.20 s（-14.3%，相对 `ef1c929` 52.67 s 仍低 4.7%）**；`full` 放宽预算 423/578，总中位耗时相对第 1 轮由 253.74 s 降至 **243.85 s（-3.9%）**，并行下 `industrial-pack-s1::warehouse/1030/4096` 出现的单次冷态墙钟抖动经 `--jobs 1 --warmup 1 --repeats 2` 复测确认稳定复现 `OPTIMIZED (1,120,443)`。
+  - `extended --interleave --skip-big` 相对 `ef1c929`：P0 分配 -6.7%（258.95 → 241.60 MB）、耗时 -5.7%；P1 分配 -9.6%（3,176.48 → 2,872.45 MB），`recipes-wormgate` 耗时 -25.4%（2,213.8 → 1,650.7 ms）；GTO 10/10 全解。
+  - 74 项微测（P-core 单核 `--quick` 串行对照 `ef1c929`）：P0（69 项）合计中位耗时 305.57 → **242.43 µs（-20.66%）**、分配 -1.66%；P1（5 项）分配 -0.67%。

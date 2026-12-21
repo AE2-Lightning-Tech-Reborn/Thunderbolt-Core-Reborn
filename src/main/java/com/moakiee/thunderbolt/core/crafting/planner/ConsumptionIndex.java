@@ -26,6 +26,7 @@ final class ConsumptionIndex<K> {
     static final int META_ORDINARY = 5;
 
     private static final int LINEAR_SLOT_LIMIT = 32;
+    private static final int[] EMPTY_INT = new int[0];
     final List<K> keys;
     final Map<K, Integer> ids;
     final boolean primitiveIds;
@@ -280,6 +281,8 @@ final class ConsumptionIndex<K> {
         private final DoubleBuf outAmounts, useAmount;
         private final BoolBuf states;
         private long[] slotTotals = new long[4];
+        private int[] sideStamp;
+        private int sideEpoch;
 
         IndexBuilder(PrimaryInputIndex<K> entry, boolean primary, int keys, int patterns, int inputs, int sides) {
             this.entry = entry;
@@ -287,8 +290,11 @@ final class ConsumptionIndex<K> {
             // Full pricing indexes each side key before the inputs. Primary-only skips whole
             // stateful routes. Either can change key numbering relative to the admission BFS.
             sharedKeys = entry != null && (primary ? !entry.hasStatefulInputs : sides == 0);
-            ordinaryInputs = entry != null && (primary || !entry.hasStatefulInputs);
-            index = new ConsumptionIndex<>(keys, patterns, sharedKeys ? entry : null, primary);
+            ordinaryInputs = primary || (entry != null && !entry.hasStatefulInputs);
+            int keyCap = !sharedKeys && sides > 0
+                    ? keys + Math.min(sides, Math.max(64, keys))
+                    : keys;
+            index = new ConsumptionIndex<>(keyCap, patterns, sharedKeys ? entry : null, primary);
             pending = sharedKeys ? null : new IntBuf(keys);
             enqueued = sharedKeys || entry != null ? null : new BitSet(keys);
             entryToIndex = entry != null && !sharedKeys ? new int[entry.keys.size()] : null;
@@ -301,11 +307,11 @@ final class ConsumptionIndex<K> {
             useAmount = new DoubleBuf(inputs);
             needStart = ordinaryInputs ? useStart : new IntBuf(patterns + 1);
             needKey = ordinaryInputs ? useKey : new IntBuf(inputs);
-            sideStart = new IntBuf(patterns + 1);
-            sideKey = new IntBuf(sides);
+            sideStart = primary ? null : new IntBuf(patterns + 1);
+            sideKey = primary ? null : new IntBuf(sides);
             useStart.add(0);
             if (!ordinaryInputs) needStart.add(0);
-            sideStart.add(0);
+            if (sideStart != null) sideStart.add(0);
         }
 
         boolean scan(CraftGraph<K> graph, K target) {
@@ -362,23 +368,51 @@ final class ConsumptionIndex<K> {
             states.add(pattern.hasStatefulInputs());
             if (!ordinaryInputs) needStart.add(needKey.size);
             useStart.add(useKey.size);
-            sideStart.add(sideKey.size);
+            if (sideStart != null) sideStart.add(sideKey.size);
             return true;
         }
 
         private long appendSides(CraftPattern<K> pattern, int keyId, long produced) {
             var byproducts = pattern.byproducts();
+            int bLen = byproducts.size();
+            if (bLen == 0) return produced;
+            if (primary) {
+                for (int slot = 0; slot < bLen; slot++) {
+                    if ((slot & 255) == 255) PlanningCancellation.check();
+                    if (byproducts.get(slot).amount() >= Sat.SAT) return -1;
+                }
+                return produced;
+            }
             int from = sideKey.size;
-            var wide = !primary && byproducts.size() > ConsumptionIndex.LINEAR_SLOT_LIMIT ? new HashSet<Integer>() : null;
-            for (int slot = 0; slot < byproducts.size(); slot++) {
+            boolean stamped = bLen > ConsumptionIndex.LINEAR_SLOT_LIMIT;
+            int epoch = 0;
+            if (stamped) {
+                if (++sideEpoch == 0) {
+                    if (sideStamp != null) Arrays.fill(sideStamp, 0);
+                    sideEpoch = 1;
+                }
+                epoch = sideEpoch;
+            }
+            for (int slot = 0; slot < bLen; slot++) {
                 if ((slot & 255) == 255) PlanningCancellation.check();
                 var side = byproducts.get(slot);
                 long value = side.amount();
                 if (value >= Sat.SAT) return -1;
-                if (primary) continue; // The surplus is checked for saturation but supplies no key.
                 int sideId = index.id(side.key());
-                if (sideId == keyId) produced = Sat.add(produced, value);
-                else if (wide == null ? sideKey.indexOf(sideId, from) < 0 : wide.add(sideId)) sideKey.add(sideId);
+                if (sideId == keyId) {
+                    produced = Sat.add(produced, value);
+                } else if (stamped) {
+                    if (sideStamp == null || sideId >= sideStamp.length) {
+                        int cap = Math.max(sideId + 1, Math.max(64, index.keys.size() * 2));
+                        sideStamp = sideStamp == null ? new int[cap] : Arrays.copyOf(sideStamp, cap);
+                    }
+                    if (sideStamp[sideId] != epoch) {
+                        sideStamp[sideId] = epoch;
+                        sideKey.add(sideId);
+                    }
+                } else if (sideKey.indexOf(sideId, from) < 0) {
+                    sideKey.add(sideId);
+                }
             }
             return produced;
         }
@@ -453,8 +487,8 @@ final class ConsumptionIndex<K> {
             index.useAmount = useAmount.toArray();
             index.needStart = ordinaryInputs ? index.useStart : needStart.toArray();
             index.needKey = ordinaryInputs ? index.useKey : needKey.toArray();
-            index.sideStart = sideStart.toArray();
-            index.sideKey = sideKey.toArray();
+            index.sideStart = sideStart == null ? null : sideStart.toArray();
+            index.sideKey = sideKey == null ? EMPTY_INT : sideKey.toArray();
             index.finishProducers();
             index.finishSelfAndZeroUse();
             return index;

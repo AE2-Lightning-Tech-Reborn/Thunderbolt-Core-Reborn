@@ -19,7 +19,7 @@ public final class PlannerGraphHelpers {
     private PlannerGraphHelpers() {}
 
     public static <K> Map<K, Integer> shortestInputDistances(CraftGraph<K> graph, K target) {
-        Map<K, Integer> distances = new LinkedHashMap<>();
+        Map<K, Integer> distances = new HashMap<>();
         Deque<K> queue = new ArrayDeque<>();
         distances.put(target, 0);
         queue.addLast(target);
@@ -27,17 +27,18 @@ public final class PlannerGraphHelpers {
             PlanningCancellation.check();
             K output = queue.removeFirst();
             int nextDistance = distances.get(output) + 1;
-            for (CraftPattern<K> pattern : graph.patternsFor(output)) {
-                for (CraftInput<K> input : pattern.inputs()) {
-                    Integer previous = distances.get(input.key());
-                    if (previous == null || nextDistance < previous) {
-                        distances.put(input.key(), nextDistance);
-                        queue.addLast(input.key());
+            List<CraftPattern<K>> routes = graph.patternsFor(output);
+            for (int r = 0, rLen = routes.size(); r < rLen; r++) {
+                List<CraftInput<K>> inputs = routes.get(r).inputs();
+                for (int i = 0, iLen = inputs.size(); i < iLen; i++) {
+                    K inKey = inputs.get(i).key();
+                    if (distances.putIfAbsent(inKey, nextDistance) == null) {
+                        queue.addLast(inKey);
                     }
                 }
             }
         }
-        return Map.copyOf(distances);
+        return Collections.unmodifiableMap(distances);
     }
 
     public static int compareGraded(

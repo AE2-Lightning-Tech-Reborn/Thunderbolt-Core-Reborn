@@ -29,6 +29,7 @@ final class V3DeepFrontier<K> {
     private static final int[] PASS_LIMITS = {8, 16, 32, 64};
 
     private final CraftGraph<K> graph;
+    private final boolean hasTags;
     private final K target;
     private final long amount;
     private final CraftPlannerV3.Budget budget;
@@ -44,6 +45,7 @@ final class V3DeepFrontier<K> {
     private final HashSet<K> deadGlobal = new HashSet<>();
     private final HashSet<K> onStack = new HashSet<>();
     private final HashSet<K> failedPass = new HashSet<>();
+    private final ArrayList<Scored<K>> scoredScratch = new ArrayList<>();
 
     private record Eligible<K>(List<CraftPattern<K>> routes, boolean tagKey, boolean truncated) {}
     private record Scored<K>(CraftPattern<K> route, int tier, double p1, double p2, double p3, int sequence) {}
@@ -53,6 +55,7 @@ final class V3DeepFrontier<K> {
 
     private V3DeepFrontier(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
         this.graph = graph;
+        this.hasTags = graph.hasTagConversions();
         this.target = target;
         this.amount = amount;
         this.budget = budget;
@@ -154,7 +157,7 @@ final class V3DeepFrontier<K> {
             deadGlobal.add(key);
             return -1;
         }
-        if (!isTarget && graph.hasTagConversions() && !keyPenalty.containsKey(key)) {
+        if (!isTarget && hasTags && !keyPenalty.containsKey(key)) {
             var tagRoute = bestStockedTag(key);
             if (budget.refused) return -2;
             if (tagRoute != null && tagBestStock.getOrDefault(key, 0L) >= req) {
@@ -169,20 +172,47 @@ final class V3DeepFrontier<K> {
         }
 
         if (!budget.spend()) return -2;
+        var eligible = eligibleCache.get(key);
+        if (eligible == null) {
+            eligible = computeEligible(key);
+            if (budget.refused || eligible == null) return -2;
+        }
         onStack.add(key);
-        var ordered = orderCandidates(key, req, candLimit);
+        var ordered = orderCandidates(key, req, candLimit, eligible);
         if (budget.refused || ordered == null) {
             onStack.remove(key);
             return -2;
         }
+        int foundRank = tryCandidates(key, req, depth, candLimit, ordered);
+        if (foundRank >= 0) {
+            onStack.remove(key);
+            return foundRank;
+        }
+        if (budget.refused) {
+            onStack.remove(key);
+            return -2;
+        }
+        // Fall back to partial or penalized direct stock only after crafting alternatives fail.
+        if (directStock > 0) {
+            onStack.remove(key);
+            solvedRank.put(key, 0);
+            return 0;
+        }
+        onStack.remove(key);
+        if (foundRank == -1) {
+            deadGlobal.add(key);
+            return -1;
+        }
+        failedPass.add(key);
+        return -2;
+    }
+
+    private int tryCandidates(K key, long req, int depth, int candLimit, Ordered<K> ordered) {
         boolean tempSkip = ordered.skippedTemp;
         var cands = ordered.routes;
         for (int ci = 0, lim = cands.size(); ci < lim; ci++) {
             PlanningCancellation.check();
-            if (!budget.spend()) {
-                onStack.remove(key);
-                return -2;
-            }
+            if (!budget.spend()) return -2;
             var p = cands.get(ci);
             var inputs = p.inputs();
             int inSize = inputs.size();
@@ -209,29 +239,11 @@ final class V3DeepFrontier<K> {
                 int myRank = maxInRank + 1;
                 chosen.put(key, p);
                 solvedRank.put(key, myRank);
-                onStack.remove(key);
                 return myRank;
             }
-            if (budget.refused) {
-                onStack.remove(key);
-                return -2;
-            }
+            if (budget.refused) return -2;
         }
-
-        // Fall back to partial or penalized direct stock only after crafting alternatives fail.
-        if (directStock > 0) {
-            onStack.remove(key);
-            solvedRank.put(key, 0);
-            return 0;
-        }
-
-        onStack.remove(key);
-        if (!tempSkip) {
-            deadGlobal.add(key);
-            return -1;
-        }
-        failedPass.add(key);
-        return -2;
+        return tempSkip ? -2 : -1;
     }
 
     private long tagStockAvailable(K key) {
@@ -283,9 +295,7 @@ final class V3DeepFrontier<K> {
     }
 
     @SuppressWarnings("deprecation")
-    private Eligible<K> getEligible(K key) {
-        var cached = eligibleCache.get(key);
-        if (cached != null) return cached;
+    private Eligible<K> computeEligible(K key) {
         var all = graph.patternsFor(key);
         int allSize = all.size();
         if (allSize == 0) {
@@ -309,8 +319,8 @@ final class V3DeepFrontier<K> {
             var inputs = p.inputs();
             int inSize = inputs.size();
             int bySize = p.byproducts().size();
-            if (p.hasStatefulInputs() || !p.executionSlots().isEmpty() || bySize > MAX_SIDES
-                    || p.outputAmount() >= Sat.SAT || !key.equals(p.output())) continue;
+            if (p.hasStatefulInputs() || p.hasUnboundedInputs() || !p.executionSlots().isEmpty()
+                    || bySize > MAX_SIDES || p.outputAmount() >= Sat.SAT || !key.equals(p.output())) continue;
             if (p.executionCost() == 0 && inSize != 1) continue;
 
             boolean allReady = true;
@@ -319,13 +329,12 @@ final class V3DeepFrontier<K> {
             for (int si = 0; si < inSize; si++) {
                 var slot = inputs.get(si);
                 K inKey = slot.key();
-                if (inKey.equals(key) || inKey.equals(target)
-                        || !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())) continue candidate;
+                if (inKey.equals(key) || inKey.equals(target)) continue candidate;
                 var inRoutes = graph.patternsFor(inKey);
                 long direct = graph.ordinaryStock(inKey);
                 if (inRoutes.isEmpty() && direct < slot.amount()) continue candidate;
                 if (!bucketed) continue;
-                boolean checkTag = direct == 0 && graph.hasTagConversions()
+                boolean checkTag = hasTags && direct == 0
                         && !(inSize == 1 && bySize > 0) && inRoutes.size() <= 64
                         && !inRoutes.isEmpty() && inRoutes.getFirst().executionCost() == 0;
                 long avail = direct > 0 ? direct : checkTag ? tagStockAvailable(inKey) : 0L;
@@ -342,61 +351,8 @@ final class V3DeepFrontier<K> {
                 flat.add(p);
                 continue;
             }
-            int bucket;
-            double p1, p2, p3;
-            double unitExec = (double) p.executionCost() / Math.max(1L, p.outputAmount());
-            if (p.executionCost() == 0) {
-                bucket = 4;
-                var slot = inputs.getFirst();
-                long stk = graph.ordinaryStock(slot.key());
-                if (stk >= slot.amount()) {
-                    p1 = -1.0;
-                    p2 = -(double) (stk / slot.amount());
-                    p3 = 0.0;
-                } else {
-                    p1 = 0.0;
-                    p2 = graph.patternsFor(slot.key()).size();
-                    p3 = 0.0;
-                }
-            } else if (allReady) {
-                bucket = 0;
-                p1 = maxFrac / Math.max(1L, p.outputAmount());
-                p2 = unitExec;
-                p3 = bySize;
-            } else if (inSize >= 2 && bySize == 0) {
-                bucket = 1;
-                p1 = inSize;
-                p2 = unstockedDeg;
-                p3 = unitExec;
-            } else if (bySize == 0) {
-                bucket = 2;
-                p1 = unstockedDeg;
-                p2 = unitExec;
-                p3 = 0.0;
-            } else if (inSize >= 2) {
-                bucket = 3;
-                p1 = bySize;
-                p2 = unstockedDeg;
-                p3 = inSize;
-            } else {
-                bucket = 5;
-                p1 = bySize;
-                p2 = unstockedDeg;
-                p3 = unitExec;
-            }
-            var item = new Scored<>(p, bucket, p1, p2, p3, seq++);
-            var q = buckets[bucket];
-            int cap = BUCKET_CAPS[bucket];
-            if (q == null) {
-                q = new PriorityQueue<>(cap, worstFirst);
-                buckets[bucket] = q;
-            }
-            if (q.size() == cap) {
-                truncated = true;
-                if (compareScored(item, q.element()) >= 0) continue;
-                q.remove();
-            }
-            q.add(item);
+            var item = scoreEligible(p, inSize, bySize, allReady, maxFrac, unstockedDeg, seq++);
+            if (offerBucket(buckets, item, worstFirst)) truncated = true;
         }
 
         List<CraftPattern<K>> routes;
@@ -414,16 +370,79 @@ final class V3DeepFrontier<K> {
         return result;
     }
 
-    private Ordered<K> orderCandidates(K key, long needHint, int candLimit) {
-        var eligible = getEligible(key);
-        if (budget.refused || eligible == null) return null;
+    private Scored<K> scoreEligible(CraftPattern<K> p, int inSize, int bySize,
+            boolean allReady, double maxFrac, int unstockedDeg, int seq) {
+        double unitExec = (double) p.executionCost() / Math.max(1L, p.outputAmount());
+        if (p.executionCost() == 0) {
+            var slot = p.inputs().getFirst();
+            long stk = graph.ordinaryStock(slot.key());
+            if (stk >= slot.amount()) {
+                return new Scored<>(p, 4, -1.0, -(double) (stk / slot.amount()), 0.0, seq);
+            }
+            return new Scored<>(p, 4, 0.0, graph.patternsFor(slot.key()).size(), 0.0, seq);
+        }
+        if (allReady) {
+            return new Scored<>(p, 0, maxFrac / Math.max(1L, p.outputAmount()), unitExec, bySize, seq);
+        }
+        if (inSize >= 2 && bySize == 0) {
+            return new Scored<>(p, 1, inSize, unstockedDeg, unitExec, seq);
+        }
+        if (bySize == 0) {
+            return new Scored<>(p, 2, unstockedDeg, unitExec, 0.0, seq);
+        }
+        if (inSize >= 2) {
+            return new Scored<>(p, 3, bySize, unstockedDeg, inSize, seq);
+        }
+        return new Scored<>(p, 5, bySize, unstockedDeg, unitExec, seq);
+    }
+
+    private static <K> boolean offerBucket(PriorityQueue<Scored<K>>[] buckets, Scored<K> item,
+            Comparator<Scored<K>> worstFirst) {
+        int bucket = item.tier;
+        var q = buckets[bucket];
+        int cap = BUCKET_CAPS[bucket];
+        if (q == null) {
+            q = new PriorityQueue<>(cap, worstFirst);
+            buckets[bucket] = q;
+        }
+        if (q.size() == cap) {
+            if (compareScored(item, q.element()) >= 0) return true;
+            q.remove();
+            q.add(item);
+            return true;
+        }
+        q.add(item);
+        return false;
+    }
+
+    private Ordered<K> orderCandidates(K key, long needHint, int candLimit, Eligible<K> eligible) {
         var all = eligible.routes;
         int len = all.size();
         if (len == 0) return new Ordered<>(List.of(), eligible.truncated);
+        if (len == 1) {
+            var p = all.getFirst();
+            var inputs = p.inputs();
+            boolean skipped = eligible.truncated;
+            for (int si = 0, inSize = inputs.size(); si < inSize; si++) {
+                var slot = inputs.get(si);
+                K inKey = slot.key();
+                if (onStack.contains(inKey) || failedPass.contains(inKey)) {
+                    return new Ordered<>(List.of(), true);
+                }
+                if (deadGlobal.contains(inKey)) return new Ordered<>(List.of(), skipped);
+                if (!solvedRank.containsKey(inKey) && graph.patternsFor(inKey).isEmpty()) {
+                    long direct = avoidLeaves.contains(inKey) ? 0L : graph.ordinaryStock(inKey);
+                    if (direct < slot.amount()) return new Ordered<>(List.of(), skipped);
+                }
+            }
+            return new Ordered<>(all, skipped);
+        }
+        if (len > 8 && !budget.spend(len >> 3)) return null;
 
         boolean isTarget = key.equals(target);
         boolean skippedTemp = eligible.truncated;
-        var scored = new ArrayList<Scored<K>>(len);
+        var scored = scoredScratch;
+        scored.clear();
         int seq = 0;
 
         candidate: for (int pi = 0; pi < len; pi++) {
@@ -456,7 +475,7 @@ final class V3DeepFrontier<K> {
                 var inRoutes = graph.patternsFor(inKey);
                 long direct = avoidLeaves.contains(inKey) ? 0L : graph.ordinaryStock(inKey);
                 if (inRoutes.isEmpty() && direct < slot.amount()) continue candidate;
-                boolean checkTag = direct == 0 && graph.hasTagConversions()
+                boolean checkTag = hasTags && direct == 0
                         && !(inSize == 1 && bySize > 0) && inRoutes.size() <= 64
                         && !inRoutes.isEmpty() && inRoutes.getFirst().executionCost() == 0;
                 long avail = direct > 0 ? direct : checkTag ? tagStockAvailable(inKey) : 0L;
@@ -471,69 +490,8 @@ final class V3DeepFrontier<K> {
                 }
             }
 
-            long denom = isTarget ? Math.min(needHint, p.outputAmount()) : p.outputAmount();
-            double unitExec = (double) p.executionCost() / Math.max(1L, denom);
-            int tier;
-            double p1, p2, p3;
-            if (p.executionCost() == 0) {
-                var slot = inputs.getFirst();
-                K mem = slot.key();
-                long stk = avoidLeaves.contains(mem) ? 0L : graph.ordinaryStock(mem);
-                if (stk >= slot.amount() && inPenalty == 0.0) {
-                    tier = (stk / slot.amount()) >= needHint ? 0 : 4;
-                    p1 = -(double) (stk / slot.amount());
-                    p2 = 0.0;
-                    p3 = 0.0;
-                } else if (solvedRank.containsKey(mem) && inPenalty == 0.0) {
-                    tier = 0;
-                    p1 = 0.0;
-                    p2 = solvedRank.get(mem);
-                    p3 = 0.0;
-                } else if (inPenalty > 0.0) {
-                    tier = 4;
-                    p1 = inPenalty;
-                    p2 = graph.patternsFor(mem).size();
-                    p3 = 0.0;
-                } else {
-                    tier = 2;
-                    p1 = graph.patternsFor(mem).size();
-                    p2 = 0.0;
-                    p3 = 0.0;
-                }
-            } else if (allReady && inPenalty == 0.0) {
-                long batches = Sat.ceilDiv(needHint, p.outputAmount());
-                boolean enough = maxFrac == 0.0 || maxFrac * batches <= 1.0;
-                tier = enough ? 0 : 4;
-                p1 = maxFrac / Math.max(1L, p.outputAmount());
-                p2 = unitExec;
-                p3 = bySize;
-            } else if (inPenalty > 0.0) {
-                tier = inSize == 1 && bySize > 0 ? 5 : 4;
-                p1 = inPenalty / Math.max(1L, p.outputAmount());
-                p2 = unstockedDeg;
-                p3 = unitExec;
-            } else if (inSize >= 2 && bySize == 0) {
-                tier = 1;
-                p1 = -(double) solvedOrStocked / inSize;
-                p2 = inSize;
-                p3 = unstockedDeg;
-            } else if (bySize == 0) {
-                tier = 2;
-                p1 = unstockedDeg;
-                p2 = unitExec;
-                p3 = 0.0;
-            } else if (inSize >= 2) {
-                tier = 3;
-                p1 = bySize;
-                p2 = -(double) solvedOrStocked / inSize;
-                p3 = unstockedDeg;
-            } else {
-                tier = 5;
-                p1 = bySize;
-                p2 = unstockedDeg;
-                p3 = unitExec;
-            }
-            scored.add(new Scored<>(p, tier, p1, p2, p3, seq++));
+            scored.add(classifyCandidate(p, isTarget, needHint, inSize, bySize,
+                    allReady, solvedOrStocked, maxFrac, inPenalty, unstockedDeg, seq++));
         }
 
         scored.sort(V3DeepFrontier::compareScored);
@@ -542,6 +500,52 @@ final class V3DeepFrontier<K> {
         var routes = new ArrayList<CraftPattern<K>>(keep);
         for (int i = 0; i < keep; i++) routes.add(scored.get(i).route);
         return new Ordered<>(routes, skippedTemp);
+    }
+
+    private Scored<K> classifyCandidate(CraftPattern<K> p, boolean isTarget, long needHint,
+            int inSize, int bySize, boolean allReady, int solvedOrStocked,
+            double maxFrac, double inPenalty, int unstockedDeg, int seq) {
+        if (p.executionCost() == 0) {
+            return classifyTagCandidate(p, needHint, inPenalty, seq);
+        }
+        long denom = isTarget ? Math.min(needHint, p.outputAmount()) : p.outputAmount();
+        double unitExec = (double) p.executionCost() / Math.max(1L, denom);
+        if (allReady && inPenalty == 0.0) {
+            long batches = Sat.ceilDiv(needHint, p.outputAmount());
+            int tier = (maxFrac == 0.0 || maxFrac * batches <= 1.0) ? 0 : 4;
+            return new Scored<>(p, tier, maxFrac / Math.max(1L, p.outputAmount()), unitExec, bySize, seq);
+        }
+        if (inPenalty > 0.0) {
+            int tier = inSize == 1 && bySize > 0 ? 5 : 4;
+            return new Scored<>(p, tier, inPenalty / Math.max(1L, p.outputAmount()), unstockedDeg, unitExec, seq);
+        }
+        if (inSize >= 2 && bySize == 0) {
+            return new Scored<>(p, 1, -(double) solvedOrStocked / inSize, inSize, unstockedDeg, seq);
+        }
+        if (bySize == 0) {
+            return new Scored<>(p, 2, unstockedDeg, unitExec, 0.0, seq);
+        }
+        if (inSize >= 2) {
+            return new Scored<>(p, 3, bySize, -(double) solvedOrStocked / inSize, unstockedDeg, seq);
+        }
+        return new Scored<>(p, 5, bySize, unstockedDeg, unitExec, seq);
+    }
+
+    private Scored<K> classifyTagCandidate(CraftPattern<K> p, long needHint, double inPenalty, int seq) {
+        var slot = p.inputs().getFirst();
+        K mem = slot.key();
+        long stk = avoidLeaves.contains(mem) ? 0L : graph.ordinaryStock(mem);
+        if (stk >= slot.amount() && inPenalty == 0.0) {
+            int tier = (stk / slot.amount()) >= needHint ? 0 : 4;
+            return new Scored<>(p, tier, -(double) (stk / slot.amount()), 0.0, 0.0, seq);
+        }
+        if (solvedRank.containsKey(mem) && inPenalty == 0.0) {
+            return new Scored<>(p, 0, 0.0, solvedRank.get(mem), 0.0, seq);
+        }
+        if (inPenalty > 0.0) {
+            return new Scored<>(p, 4, inPenalty, graph.patternsFor(mem).size(), 0.0, seq);
+        }
+        return new Scored<>(p, 2, graph.patternsFor(mem).size(), 0.0, 0.0, seq);
     }
 
     private Allocation<K> allocateAndVerify() {
@@ -599,13 +603,53 @@ final class V3DeepFrontier<K> {
         return plan == null ? null : new Allocation<>(plan, List.of(), demand, counts);
     }
 
+    private record ImproveGraph<K>(int rootId, long[] stk, ArrayList<CraftPattern<K>> pats,
+            int[] patOut, int[] inStart, int[] inKeyId, long[] inAmt, int[] head, int[] consumer) {}
+
     // Compact unit-cost Dijkstra relaxation over already-solved keys and their cached eligible
     // alternatives. Settling each key once guarantees a fresh acyclic DAG that swaps tiny-batch
     // or high-cost DFS routes for cheaper bulk alternatives without re-scanning the full graph.
     private CraftPlan<K> improvePlan(CraftPlan<K> incumbent) {
         if (budget.remaining() < 2_048 || solvedRank.size() < 2) return incumbent;
         var optBudget = budget.slice(Math.min(16_384, budget.remaining() / 2));
+        var ig = buildImproveGraph(optBudget);
+        if (ig == null) return incumbent;
 
+        int n = ig.stk.length;
+        int m = ig.pats.size();
+        double[] stockPrice = new double[n];
+        for (int k = 0; k < n; k++) {
+            stockPrice[k] = k != ig.rootId && ig.stk[k] > 0 ? 0.0 : Double.POSITIVE_INFINITY;
+        }
+        double[] dist = new double[n];
+        boolean[] settled = new boolean[n];
+        int[] via = new int[n];
+        int[] order = new int[n];
+        int[] wait = new int[m];
+        var pq = new PriorityQueue<Offer>(Comparator.comparingDouble(Offer::price).thenComparingInt(Offer::key));
+        CraftPlan<K> best = incumbent;
+
+        for (int round = 0; round < 5 && optBudget.remaining() > 0 && !optBudget.refused; round++) {
+            if (!optBudget.spend(Math.ceilDiv(n + m, 16))) break;
+            int settledCount = runImproveDijkstra(ig, stockPrice, dist, settled, via, order, wait, pq);
+            if (!settled[ig.rootId]) break;
+
+            long[] demand = new long[n];
+            var counts = new IdentityHashMap<CraftPattern<K>, Long>();
+            int allocStatus = allocateImproved(ig, order, settledCount, via, demand, counts);
+            if (allocStatus < 0) break;
+            if (allocStatus == 0) {
+                var candidate = V3SupplyPrices.replay(graph, counts, target, amount, optBudget);
+                if (candidate != null && new PlanImprovement<>(best).improvedCost(candidate) != null)
+                    best = candidate;
+                break;
+            }
+            if (!raiseImproveStockPrices(ig.stk, demand, via, stockPrice)) break;
+        }
+        return best;
+    }
+
+    private ImproveGraph<K> buildImproveGraph(CraftPlannerV3.Budget optBudget) {
         var keys = new ArrayList<K>(solvedRank.size());
         var keyIds = HashMap.<K, Integer>newHashMap(solvedRank.size());
         for (K k : solvedRank.keySet()) {
@@ -613,12 +657,11 @@ final class V3DeepFrontier<K> {
             keys.add(k);
         }
         int rootId = keyIds.getOrDefault(target, -1);
-        if (rootId < 0) return incumbent;
+        if (rootId < 0) return null;
 
-        // Collect all cached eligible patterns whose inputs are already in keyIds (or direct stock).
         var pats = new ArrayList<CraftPattern<K>>(keys.size() * 4);
         var seenPats = new IdentityHashMap<CraftPattern<K>, Boolean>();
-        for (int ki = 0, n = keys.size(); ki < n; ki++) {
+        for (int ki = 0, n0 = keys.size(); ki < n0; ki++) {
             if ((ki & 63) == 63) PlanningCancellation.check();
             K k = keys.get(ki);
             var ch = chosen.get(k);
@@ -650,16 +693,15 @@ final class V3DeepFrontier<K> {
 
         int n = keys.size();
         int m = pats.size();
-        if (m <= chosen.size()) return incumbent;
-        if (!optBudget.spend(Math.ceilDiv(n + m, 8))) return incumbent;
+        if (m <= chosen.size() || !optBudget.spend(Math.ceilDiv(n + m, 8))) return null;
 
         long[] stk = new long[n];
         for (int i = 0; i < n; i++) stk[i] = graph.ordinaryStock(keys.get(i));
 
-        int[] patOut = new int[m];
-        int[] inStart = new int[m + 1];
         int totalEdges = 0;
         for (int p = 0; p < m; p++) totalEdges += pats.get(p).inputs().size();
+        int[] patOut = new int[m];
+        int[] inStart = new int[m + 1];
         int[] inKeyId = new int[totalEdges];
         long[] inAmt = new long[totalEdges];
         int[] head = new int[n + 1];
@@ -687,123 +729,103 @@ final class V3DeepFrontier<K> {
                 consumer[fill[inKeyId[e]]++] = p;
             }
         }
+        return new ImproveGraph<>(rootId, stk, pats, patOut, inStart, inKeyId, inAmt, head, consumer);
+    }
 
-        double[] stockPrice = new double[n];
+    private int runImproveDijkstra(ImproveGraph<K> ig, double[] stockPrice, double[] dist,
+            boolean[] settled, int[] via, int[] order, int[] wait, PriorityQueue<Offer> pq) {
+        int n = ig.stk.length;
+        int m = ig.pats.size();
+        Arrays.fill(dist, Double.POSITIVE_INFINITY);
+        Arrays.fill(settled, false);
+        pq.clear();
+        int settledCount = 0;
         for (int k = 0; k < n; k++) {
-            stockPrice[k] = k != rootId && stk[k] > 0 ? 0.0 : Double.POSITIVE_INFINITY;
+            if (k == ig.rootId || !Double.isFinite(stockPrice[k])) continue;
+            dist[k] = stockPrice[k];
+            pq.add(new Offer(k, -1, stockPrice[k]));
         }
-        double[] dist = new double[n];
-        boolean[] settled = new boolean[n];
-        int[] via = new int[n];
-        int[] order = new int[n];
-        int[] wait = new int[m];
-        var pq = new PriorityQueue<Offer>(Comparator.comparingDouble(Offer::price).thenComparingInt(Offer::key));
-        CraftPlan<K> best = incumbent;
-
-        for (int round = 0; round < 5 && optBudget.remaining() > 0 && !optBudget.refused; round++) {
-            if (!optBudget.spend(Math.ceilDiv(n + m, 16))) break;
-            Arrays.fill(dist, Double.POSITIVE_INFINITY);
-            Arrays.fill(settled, false);
-            pq.clear();
-            int settledCount = 0;
-            for (int k = 0; k < n; k++) {
-                if (k == rootId || !Double.isFinite(stockPrice[k])) continue;
-                dist[k] = stockPrice[k];
-                pq.add(new Offer(k, -1, stockPrice[k]));
-            }
-            for (int p = 0; p < m; p++) {
-                int w = inStart[p + 1] - inStart[p];
-                wait[p] = w;
-                if (w == 0) {
-                    int out = patOut[p];
-                    var pat = pats.get(p);
-                    double denom = out == rootId ? Math.min(amount, pat.outputAmount()) : pat.outputAmount();
-                    double pr = pat.executionCost() / Math.max(1.0, denom);
-                    if (pr < dist[out]) {
-                        dist[out] = pr;
-                        pq.add(new Offer(out, p, pr));
-                    }
+        for (int p = 0; p < m; p++) {
+            int w = ig.inStart[p + 1] - ig.inStart[p];
+            wait[p] = w;
+            if (w == 0) {
+                int out = ig.patOut[p];
+                var pat = ig.pats.get(p);
+                double denom = out == ig.rootId ? Math.min(amount, pat.outputAmount()) : pat.outputAmount();
+                double pr = pat.executionCost() / Math.max(1.0, denom);
+                if (pr < dist[out]) {
+                    dist[out] = pr;
+                    pq.add(new Offer(out, p, pr));
                 }
             }
-            while (!pq.isEmpty()) {
-                if ((settledCount & 255) == 255) PlanningCancellation.check();
-                var next = pq.remove();
-                int k = next.key;
-                if (settled[k]) continue;
-                settled[k] = true;
-                via[k] = next.pat;
-                order[settledCount++] = k;
-                if (k == rootId) break;
-                for (int c = head[k], cEnd = head[k + 1]; c < cEnd; c++) {
-                    int p = consumer[c];
-                    int out = patOut[p];
-                    if (settled[out] || --wait[p] != 0) continue;
-                    var pat = pats.get(p);
-                    double cost = pat.executionCost();
-                    for (int e = inStart[p], eEnd = inStart[p + 1]; e < eEnd; e++) {
-                        cost += inAmt[e] * dist[inKeyId[e]];
-                    }
-                    double denom = out == rootId ? Math.min(amount, pat.outputAmount()) : pat.outputAmount();
-                    double pr = cost / Math.max(1.0, denom);
-                    if (pr < dist[out]) {
-                        dist[out] = pr;
-                        pq.add(new Offer(out, p, pr));
-                    }
-                }
-            }
-            if (!settled[rootId]) break;
-
-            long[] demand = new long[n];
-            demand[rootId] = amount;
-            var counts = new IdentityHashMap<CraftPattern<K>, Long>();
-            boolean over = false;
-            boolean sat = false;
-            for (int i = settledCount - 1; i >= 0; i--) {
-                int k = order[i];
-                long req = demand[k];
-                if (req <= stk[k]) continue;
-                int p = via[k];
-                if (p < 0) {
-                    over = true;
-                    continue;
-                }
-                var pat = pats.get(p);
-                long times = Sat.ceilDiv(req - stk[k], pat.outputAmount());
-                if (counts.merge(pat, times, Sat::add) >= Sat.SAT) {
-                    sat = true;
-                    break;
-                }
-                for (int e = inStart[p], eEnd = inStart[p + 1]; e < eEnd; e++) {
-                    int ik = inKeyId[e];
-                    demand[ik] = Sat.add(demand[ik], Sat.mul(times, inAmt[e]));
-                    if (demand[ik] >= Sat.SAT) {
-                        sat = true;
-                        break;
-                    }
-                }
-                if (sat) break;
-            }
-            if (sat) break;
-            if (!over) {
-                var candidate = V3SupplyPrices.replay(graph, counts, target, amount, optBudget);
-                if (candidate != null && new PlanImprovement<>(best).improvedCost(candidate) != null)
-                    best = candidate;
-                break;
-            }
-            // Raise stock prices on overdrawn leaves and retry.
-            boolean raised = false;
-            for (int k = 0; k < n; k++) {
-                if (demand[k] > stk[k] && via[k] < 0 && stk[k] > 0 && Double.isFinite(stockPrice[k])) {
-                    double ratio = Math.max(8.0, Math.min(1024.0, (double) demand[k] / stk[k]));
-                    double base = stockPrice[k] == 0.0 ? Math.max(1.0, (double) amount / stk[k]) : stockPrice[k];
-                    double next = base * ratio;
-                    stockPrice[k] = Double.isFinite(next) ? next : Double.POSITIVE_INFINITY;
-                    raised = true;
-                }
-            }
-            if (!raised) break;
         }
-        return best;
+        while (!pq.isEmpty()) {
+            if ((settledCount & 255) == 255) PlanningCancellation.check();
+            var next = pq.remove();
+            int k = next.key;
+            if (settled[k]) continue;
+            settled[k] = true;
+            via[k] = next.pat;
+            order[settledCount++] = k;
+            if (k == ig.rootId) break;
+            for (int c = ig.head[k], cEnd = ig.head[k + 1]; c < cEnd; c++) {
+                int p = ig.consumer[c];
+                int out = ig.patOut[p];
+                if (settled[out] || --wait[p] != 0) continue;
+                var pat = ig.pats.get(p);
+                double cost = pat.executionCost();
+                for (int e = ig.inStart[p], eEnd = ig.inStart[p + 1]; e < eEnd; e++) {
+                    cost += ig.inAmt[e] * dist[ig.inKeyId[e]];
+                }
+                double denom = out == ig.rootId ? Math.min(amount, pat.outputAmount()) : pat.outputAmount();
+                double pr = cost / Math.max(1.0, denom);
+                if (pr < dist[out]) {
+                    dist[out] = pr;
+                    pq.add(new Offer(out, p, pr));
+                }
+            }
+        }
+        return settledCount;
+    }
+
+    // Returns 0 if feasible, 1 if overdrawn stock, -1 if saturated.
+    private int allocateImproved(ImproveGraph<K> ig, int[] order, int settledCount, int[] via,
+            long[] demand, IdentityHashMap<CraftPattern<K>, Long> counts) {
+        demand[ig.rootId] = amount;
+        boolean over = false;
+        for (int i = settledCount - 1; i >= 0; i--) {
+            int k = order[i];
+            long req = demand[k];
+            if (req <= ig.stk[k]) continue;
+            int p = via[k];
+            if (p < 0) {
+                over = true;
+                continue;
+            }
+            var pat = ig.pats.get(p);
+            long times = Sat.ceilDiv(req - ig.stk[k], pat.outputAmount());
+            if (counts.merge(pat, times, Sat::add) >= Sat.SAT) return -1;
+            for (int e = ig.inStart[p], eEnd = ig.inStart[p + 1]; e < eEnd; e++) {
+                int ik = ig.inKeyId[e];
+                demand[ik] = Sat.add(demand[ik], Sat.mul(times, ig.inAmt[e]));
+                if (demand[ik] >= Sat.SAT) return -1;
+            }
+        }
+        return over ? 1 : 0;
+    }
+
+    private boolean raiseImproveStockPrices(long[] stk, long[] demand, int[] via, double[] stockPrice) {
+        boolean raised = false;
+        for (int k = 0; k < stk.length; k++) {
+            if (demand[k] > stk[k] && via[k] < 0 && stk[k] > 0 && Double.isFinite(stockPrice[k])) {
+                double ratio = Math.max(8.0, Math.min(1024.0, (double) demand[k] / stk[k]));
+                double base = stockPrice[k] == 0.0 ? Math.max(1.0, (double) amount / stk[k]) : stockPrice[k];
+                double next = base * ratio;
+                stockPrice[k] = Double.isFinite(next) ? next : Double.POSITIVE_INFINITY;
+                raised = true;
+            }
+        }
+        return raised;
     }
 
     private HashMap<K, Double> computeShadowPenalties(List<K> overdrawn, HashMap<K, Long> demand) {

@@ -408,21 +408,26 @@ final class V3LargeFrontier<K> {
                         || route.outputAmount() >= Sat.SAT || !key.equals(route.output())) continue;
                 long times = Sat.ceilDiv(need, route.outputAmount());
                 boolean joint = false;
-                for (var by : route.byproducts()) {
+                var byproducts = route.byproducts();
+                for (int bi = 0, bLen = byproducts.size(); bi < bLen; bi++) {
                     if (!budget.spend()) return null;
-                    if (material.getOrDefault(by.key(), 0L) > available(by.key())) joint = true;
+                    K byKey = byproducts.get(bi).key();
+                    if (material.getOrDefault(byKey, 0L) > available(byKey)) joint = true;
                 }
                 // Avoid chasing reverse conversions or unwanted co-products once a productive
                 // assembly is available. Stocked chains can instead benefit from unpacking.
-                boolean unary = route.inputs().size() == 1;
+                var inputs = route.inputs();
+                int iLen = inputs.size();
+                boolean unary = iLen == 1;
                 if (!stocked && !joint && best != null && best.priority >= ASSEMBLY
                         && !(firstLayer && unary && best.priority == READY)
-                        && (unary || !route.byproducts().isEmpty())) continue;
+                        && (unary || !byproducts.isEmpty())) continue;
 
                 double pressure = 0, fraction = 0;
                 boolean ready = true, raw = false, blocked = false, reverse = false;
-                for (var slot : route.inputs()) {
+                for (int si = 0; si < iLen; si++) {
                     if (!budget.spend()) return null;
+                    var slot = inputs.get(si);
                     K input = slot.key();
                     long units = Sat.mul(times, slot.amount());
                     boolean leaf = graph.patternsFor(input).isEmpty();

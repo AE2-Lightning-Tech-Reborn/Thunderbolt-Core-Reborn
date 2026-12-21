@@ -2070,7 +2070,7 @@ final class FeasibleConsumptionOptimizer {
                         queue[qt++] = out;
                     }
                     // A primary policy must supply each input from stock or its own producer.
-                    if (primaryWork) continue;
+                    if (primaryWork || index.sideStart == null) continue;
                     for (int j = index.sideStart[p]; j < index.sideStart[p + 1]; j++) {
                         int side = index.sideKey[j];
                         prop.side[side] = true;
@@ -2338,15 +2338,17 @@ final class FeasibleConsumptionOptimizer {
                         localToGlobal[localN++] = u;
                     }
                 }
-                int ss = sideStartIdx[p], se = sideStartIdx[p + 1];
-                sideEdgeCount += se - ss;
-                for (int j = ss; j < se; j++) {
-                    int s = sideKeyIdx[j];
-                    if (keyStamp[s] != stamp) {
-                        keyStamp[s] = stamp;
-                        keyId[s] = localN;
-                        if (localN == localToGlobal.length) localToGlobal = Arrays.copyOf(localToGlobal, localN * 2);
-                        localToGlobal[localN++] = s;
+                if (sideStartIdx != null) {
+                    int ss = sideStartIdx[p], se = sideStartIdx[p + 1];
+                    sideEdgeCount += se - ss;
+                    for (int j = ss; j < se; j++) {
+                        int s = sideKeyIdx[j];
+                        if (keyStamp[s] != stamp) {
+                            keyStamp[s] = stamp;
+                            keyId[s] = localN;
+                            if (localN == localToGlobal.length) localToGlobal = Arrays.copyOf(localToGlobal, localN * 2);
+                            localToGlobal[localN++] = s;
+                        }
                     }
                 }
                 useEdgeCount += useStartIdx[p + 1] - useStartIdx[p];
@@ -2380,8 +2382,10 @@ final class FeasibleConsumptionOptimizer {
                     head[rk + 1]++;
                 }
                 regSideStart[ri] = sideAt;
-                for (int j = sideStartIdx[p], se = sideStartIdx[p + 1]; j < se; j++) {
-                    regSideKey[sideAt++] = keyId[sideKeyIdx[j]];
+                if (sideStartIdx != null) {
+                    for (int j = sideStartIdx[p], se = sideStartIdx[p + 1]; j < se; j++) {
+                        regSideKey[sideAt++] = keyId[sideKeyIdx[j]];
+                    }
                 }
                 regUseStart[ri] = useAt;
                 int us = useStartIdx[p], ue = useStartIdx[p + 1];
