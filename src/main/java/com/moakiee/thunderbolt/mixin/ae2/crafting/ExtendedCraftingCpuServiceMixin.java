@@ -5,8 +5,9 @@ import java.util.Set;
 import java.util.concurrent.Future;
 
 import com.google.common.collect.ImmutableSet;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.sugar.Local;
-import com.llamalad7.mixinextras.sugar.ref.LocalLongRef;
 
 import org.apache.commons.lang3.mutable.MutableObject;
 import org.objectweb.asm.Opcodes;
@@ -171,27 +172,20 @@ public abstract class ExtendedCraftingCpuServiceMixin {
         thunderbolt$refreshExtendedCpuClusters();
     }
 
-    @Inject(
-            method = "insertIntoCpus",
-            // AdvancedAE unconditionally sets the return value from a cancellable RETURN
-            // injector. A later RETURN callback is therefore skipped entirely. Mutating AE2's
-            // local accumulator before IRETURN composes with both AdvancedAE and NeoECO instead.
-            at = @At(value = "RETURN", shift = At.Shift.BY, by = -1),
-            order = 1500)
-    private void thunderbolt$insertIntoExtendedCpuClusters(
+    @WrapMethod(method = "insertIntoCpus")
+    private long thunderbolt$insertIntoExtendedCpuClusters(
             AEKey what,
             long amount,
             Actionable type,
-            CallbackInfoReturnable<Long> cir,
-            @Local(ordinal = 1) LocalLongRef insertedRef) {
-        long inserted = insertedRef.get();
+            Operation<Long> original) {
+        long inserted = original.call(what, amount, type);
         for (var cluster : thunderbolt$getExtendedCpuClusters()) {
             if (inserted >= amount) {
                 break;
             }
             inserted += cluster.insert(what, amount - inserted, type);
         }
-        insertedRef.set(inserted);
+        return inserted;
     }
 
     @Inject(method = "submitJob", at = @At("HEAD"), cancellable = true)
@@ -341,27 +335,27 @@ public abstract class ExtendedCraftingCpuServiceMixin {
         }
     }
 
-    @Inject(method = "getRequestedAmount",
-            at = @At(value = "RETURN", shift = At.Shift.BY, by = -1), order = 1500)
-    private void thunderbolt$getExtendedRequestedAmount(AEKey what, CallbackInfoReturnable<Long> cir,
-            @Local(ordinal = 0) LocalLongRef requestedRef) {
-        // AdvancedAE's cancellable RETURN callback reads this same native accumulator.
-        long requested = requestedRef.get();
+    @WrapMethod(method = "getRequestedAmount")
+    private long thunderbolt$getExtendedRequestedAmount(AEKey what, Operation<Long> original) {
+        long requested = original.call(what);
         for (var cluster : thunderbolt$getExtendedCpuClusters()) {
             long addition = cluster.getRequestedAmount(what);
             requested = requested >= Long.MAX_VALUE - addition ? Long.MAX_VALUE : requested + addition;
         }
-        requestedRef.set(requested);
+        return requested;
     }
 
-    @Inject(method = "hasCpu", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$hasExtendedCpu(ICraftingCPU cpu, CallbackInfoReturnable<Boolean> cir) {
+    @WrapMethod(method = "hasCpu")
+    private boolean thunderbolt$hasExtendedCpu(ICraftingCPU cpu, Operation<Boolean> original) {
+        if (original.call(cpu)) {
+            return true;
+        }
         for (var cluster : thunderbolt$getExtendedCpuClusters()) {
             if (cluster.containsCpu(cpu)) {
-                cir.setReturnValue(true);
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     @Unique

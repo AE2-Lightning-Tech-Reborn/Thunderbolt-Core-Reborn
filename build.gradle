@@ -180,7 +180,8 @@ test {
             'FastCraftingPlannerDurabilityEligibilityTest', 'PlannedInputDispatchTest',
             'UselessBatchAdapterTest', 'UselessScaledBatchAdapterTest', 'UselessHybridBatchAdapterTest',
             'ControllerChannelSupplyTest', 'NeoEcoFastPathBatchAdapterTest', 'NeoEcoFastPathCompatTest',
-            'IndexedCellConservationStressTest', 'IndexedStorageFastPathTest', 'SmallExactTransferTest'
+            'IndexedCellConservationStressTest', 'IndexedStorageFastPathTest', 'SmallExactTransferTest',
+            'EjectGhostResolutionFmlTest'
     ]
     if (providers.gradleProperty('thunderboltFmlTests').map { it.toBoolean() }.getOrElse(false)) {
         fmlClasses.each { include "**/${it}*.class" }

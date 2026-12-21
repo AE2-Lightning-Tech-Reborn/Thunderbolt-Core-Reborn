@@ -15,6 +15,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.BlockEntity;
 
@@ -223,6 +224,24 @@ public final class EjectEndpointIndex implements EjectCapabilityRegistry.Runtime
     private static BlockEntity resolveStableHost(MinecraftServer server, EjectEndpoint endpoint) {
         var level = server.getLevel(endpoint.hostDimension());
         return level != null ? level.getBlockEntity(endpoint.hostPos()) : null;
+    }
+
+    @Nullable
+    public static BlockEntity resolveGhostBlockEntity(Object levelObj, @Nullable BlockEntity original, BlockPos pos) {
+        if (original != null
+                || INSTANCE.isEmpty()
+                || !(levelObj instanceof ServerLevel level)) {
+            return original;
+        }
+        var entry = INSTANCE.lookupAny(level.dimension(), pos.asLong());
+        if (entry == null) {
+            return null;
+        }
+        var ghost = entry.ghostBlockEntity();
+        if (ghost.getLevel() == null) {
+            ghost.setLevel(level);
+        }
+        return ghost;
     }
 
     public record Entry(
