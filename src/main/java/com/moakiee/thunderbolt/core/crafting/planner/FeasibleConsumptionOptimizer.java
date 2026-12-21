@@ -2492,11 +2492,51 @@ final class FeasibleConsumptionOptimizer {
             return activeN;
         }
 
+        // Removing the sole producer of a required, unstocked key makes the
+        // target unreachable. Side producers count even if they never fire.
+        private boolean[] requiredRoutes(RegionTopology topo) {
+            int[] only = new int[topo.keyCount];
+            for (int i = 0; i < topo.patternCount; i++) {
+                if ((i & 255) == 0) PlanningCancellation.check();
+                int output = topo.out[i];
+                only[output] = only[output] == 0 ? i + 1 : -1;
+                for (int j = topo.sideStart[i]; j < topo.sideStart[i + 1]; j++) {
+                    if ((j & 255) == 0) PlanningCancellation.check();
+                    int side = topo.sideKey[j];
+                    only[side] = only[side] == 0 ? i + 1 : -1;
+                }
+            }
+            var forced = new boolean[topo.patternCount];
+            var queue = new IntBuf();
+            queue.add(0);
+            for (int at = 0; at < queue.size; at++) {
+                if ((at & 255) == 0) PlanningCancellation.check();
+                int key = queue.data[at];
+                int route = only[key] - 1;
+                if (route < 0 || forced[route] || limits[topo.toGlobal[key]] > 0) continue;
+                forced[route] = true;
+                for (int j = topo.needStart[route]; j < topo.needStart[route + 1]; j++) {
+                    if ((j & 255) == 0) PlanningCancellation.check();
+                    queue.add(topo.needKey[j]);
+                }
+            }
+            return forced;
+        }
+
         private boolean localWorthwhileExcluding(int[] withdrawn) {
             RegionTopology topo = regionTopology();
             int[] disabled = withdrawn.length <= disabledPosBuf.length
                     ? disabledPosBuf : new int[withdrawn.length];
             int disabledCount = findDisabledPositions(topo, withdrawn, disabled);
+            // Large regions can spend the entire stall interval proving the
+            // same mandatory chain separately for each of its withdrawals.
+            if (topo.patternCount > MAX_PROBES && disabledCount == 1) {
+                if (topo.requiredLimits != limits) {
+                    topo.required = requiredRoutes(topo);
+                    topo.requiredLimits = limits;
+                }
+                if (topo.required[disabled[0]]) return false;
+            }
             return localWorthwhileTopology(topo, disabled, disabledCount);
         }
 
@@ -3562,8 +3602,10 @@ final class FeasibleConsumptionOptimizer {
         long execBound;
     }
 
-    /** Read-only local-region topology cached per (regionVersion, extendRegion) for withdraw() lower-bound checks. */
+    /** Region topology and its latest stock-dependent withdrawal bound, cached per (regionVersion, extendRegion). */
     private static final class RegionTopology {
+        private long[] requiredLimits;
+        private boolean[] required;
         final int[] patterns;
         final int patternCount;
         final int keyCount;
