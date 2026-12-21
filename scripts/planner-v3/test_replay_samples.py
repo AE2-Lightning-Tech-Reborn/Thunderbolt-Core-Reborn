@@ -172,7 +172,12 @@ class SamplesTest(unittest.TestCase):
         original = self.data["adapter"]["sha256"]
         current = compare_samples.SUPPLY_ADAPTER_SHA256
         adapter = replay.MANIFEST.parents[2] / self.data["adapter"]["file"]
-        self.assertEqual(hashlib.sha256(adapter.read_bytes()).hexdigest(), current)
+        lf = adapter.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(lf).hexdigest(), current)
+        aliases = compare_samples.adapter_digests(self.data)
+        for content in (lf, lf.replace(b"\n", b"\r\n")):
+            self.assertEqual(aliases[hashlib.sha256(content).hexdigest()], current)
+            self.assertNotIn(hashlib.sha256(content + b" ").hexdigest(), aliases)
         self.assertNotEqual(current, original)
         for i, pair in enumerate([("unrecognized",), (original, current), (current, original)]):
             def prepare(*args):
@@ -468,7 +473,8 @@ class ConditionalCertificateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
-    parser.add_argument("--run", type=Path, help="trusted planner-stress run with classpath.txt")
+    parser.add_argument("--run", type=Path, default=os.getenv("PLANNER_STRESS_RUN"),
+                        help="trusted planner-stress run with classpath.txt (default PLANNER_STRESS_RUN)")
     options, remaining = parser.parse_known_args()
     SamplesTest.run_path = options.run
     unittest.main(argv=[sys.argv[0], *remaining])

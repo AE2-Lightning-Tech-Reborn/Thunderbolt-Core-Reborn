@@ -16,6 +16,18 @@ from verify_shortages import read_recipes
 SUPPLY_ADAPTER_SHA256 = "980993c64beb58168dc99ee0ad24c1215448a3a64670e6872ca8a7eee58f46ff"
 
 
+def adapter_digests(data):
+    """Map the runner's raw source hashes to the frozen LF identities."""
+    known = {data["adapter"]["sha256"], SUPPLY_ADAPTER_SHA256}
+    aliases = {digest: digest for digest in known}
+    source = MANIFEST.parents[2] / data["adapter"]["file"]
+    lf = source.read_bytes().replace(b"\r\n", b"\n")
+    digest = hashlib.sha256(lf).hexdigest()
+    if digest in known:
+        aliases[hashlib.sha256(lf.replace(b"\n", b"\r\n")).hexdigest()] = digest
+    return aliases
+
+
 def holdout(run, data, dataset):
     """Keep the stock and demand distribution, replacing targets before any solver runs."""
     spec = data["inputs"][dataset]
@@ -91,7 +103,7 @@ def run(before, after, baseline, output, holdout_dataset=None, targets=None):
     data = samples(targets)
     # The original frozen adapter and the current checkout have different
     # physical replay orders. Require one identical adapter on every pass.
-    adapters = {data["adapter"]["sha256"], SUPPLY_ADAPTER_SHA256}
+    adapters = adapter_digests(data)
     adapter = None
     if holdout_dataset:
         data = holdout(after, data, holdout_dataset)
@@ -109,10 +121,10 @@ def run(before, after, baseline, output, holdout_dataset=None, targets=None):
                 cfg, requests = prepare(build, dest, data, sample, dataset, planner)
                 source = json.loads(cfg.read_text(encoding="utf-8"))["sources"]
                 tree = source["tb_source_tree"]
-                digest = source["adapter_java"]["sha256"]
+                digest = adapters.get(source["adapter_java"]["sha256"])
                 if adapter is None:
                     adapter = digest
-                if digest not in adapters or digest != adapter or sources.setdefault(tag[0], tree) != tree:
+                if digest is None or digest != adapter or sources.setdefault(tag[0], tree) != tree:
                     raise ValueError(f"inconsistent source or adapter in {cfg}")
                 cp = (build / "classpath.txt").read_text(encoding="utf-8").strip()
                 subprocess.run(["java", *data["settings"]["jvm"], "-cp", cp, BENCH, cfg], check=True)
