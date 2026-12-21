@@ -231,6 +231,7 @@ final class CraftPlannerV3 {
         private boolean checkedReachability;
         private boolean checkedBlockedSupply;
         private boolean rankedFullGraph;
+        private boolean triedIndexedSupply;
         private CraftPlan<K> projectedPreview;
         private int quantityReserve;
         private CraftPlan<K> reroutedPreview;
@@ -765,6 +766,26 @@ final class CraftPlannerV3 {
         }
 
         private CraftPlan<K> largeGraph() {
+            // When every stock pool is empty and no pattern in the graph is input-free,
+            // no first firing can ever execute, proving infeasibility in O(1).
+            if (amount > 0 && amount < Sat.SAT && graph.hasSameOrdinaryStock(Map.of())
+                    && graph.seedOnlyKeys().isEmpty() && !graph.hasHostFeedbackSeeds()
+                    && graph.reusableStock().isEmpty() && !graph.hasInputFreePattern()) {
+                path = Path.CAPACITY;
+                attempts.add(path);
+                status = Status.PROVEN_INFEASIBLE;
+                session.upper = 0;
+                if (amount == session.requested || session.requested == 0) {
+                    preview = V3LargeFrontier.previewOnly(graph, target, amount,
+                            new Budget(shared, Math.min(2_048, shared.remaining / 8)));
+                }
+                best = preview != null && !preview.feasible() && !preview.missing().isEmpty()
+                        && !preview.budgetExhausted()
+                        ? preview
+                        : new CraftPlan<>(true, false, Map.of(), Map.of(), Map.of(),
+                                Map.of(target, amount), Map.of(target, amount), 0, false);
+                return finish();
+            }
             // A partial scan cannot support negative conclusions. Only accept a bounded,
             // independently replayed selection of routes from the original graph.
             // Huge requests can exhaust the budget on infeasible high bits before any
@@ -876,6 +897,16 @@ final class CraftPlannerV3 {
                 }
                 if (best == null || compareFrontierSupply()) recoverSupply(V3SupplyProjection.Scope.FRONTIER);
                 if (funded != null) accept(Path.FRONTIER, funded);
+                if (best == null && status == Status.UNRESOLVED
+                        && (session.requested == 0 || session.requested == amount)
+                        && shared.remaining >= (session.requested == 0 ? 4_096 : 32_768)) {
+                    int deepLimit = session.requested > 0
+                            ? Math.min(shared.remaining / 3, MAX_COST_WORK)
+                            : recovery != null && recovery.hasAlternative()
+                                    ? shared.remaining * 3 / 4 : shared.remaining;
+                    accept(Path.FRONTIER, V3DeepFrontier.tryPlan(graph, target, amount,
+                            new Budget(shared, deepLimit)));
+                }
                 // Repricing is useful only if there is a new source or split to
                 // try. Share the decision between direct and first quantity probes.
                 if (best == null && recovery != null && shared.remaining > 0 && recovery.hasAlternative()) {
@@ -1162,6 +1193,25 @@ final class CraftPlannerV3 {
                     && allocation.cycleCuts() > 0 && shared.remaining >= 1_024) {
                 if (session.requested == 0) repairDirectPreview();
                 else if (session.requested == amount && session.planned == null) repairPartialPreview();
+            }
+            if (ordinary && !best.feasible() && status == Status.UNRESOLVED
+                    && (session.requested == 0 || session.requested == amount)) {
+                var indexed = recoverIndexedSupply();
+                if (indexed != null && indexed.feasible()) {
+                    best = null;
+                    accept(Path.PRICED, indexed);
+                }
+            }
+            if (ordinary && !best.feasible() && status == Status.UNRESOLVED
+                    && work > MAX_DUAL_ALLOCATION_WORK
+                    && (session.requested == 0 || session.requested == amount)
+                    && shared.remaining >= 8_192) {
+                var recovered = V3DeepFrontier.tryPlan(graph, target, amount,
+                        new Budget(shared, Math.min(MAX_COST_WORK, shared.remaining)));
+                if (recovered != null && recovered.feasible()) {
+                    best = null;
+                    accept(Path.FRONTIER, recovered);
+                }
             }
             cutoff |= best.budgetExhausted();
         }
@@ -1875,6 +1925,23 @@ final class CraftPlannerV3 {
                 projectedPreview = preview;
                 cutoff |= budget.refused;
             }
+            if (best == null && priced == null && status == Status.UNRESOLVED
+                    && (session.requested == 0 || session.requested == amount)) {
+                var recovered = recoverIndexedSupply();
+                if (recovered != null) priced = recovered;
+            }
+        }
+
+        private CraftPlan<K> recoverIndexedSupply() {
+            if (triedIndexedSupply || !cache.consumptionIndex.isCompiled() || shared.remaining < 16_384)
+                return null;
+            triedIndexedSupply = true;
+            var idx = cache.consumptionIndex.get(graph, target);
+            if (idx == null || idx.keyId(target) < 0) return null;
+            var inv = cache.consumptionIndex.ordinaryInventory(idx);
+            int limit = Math.min(Math.max(MAX_COST_WORK, work), shared.remaining / 2);
+            return V3SupplyPrices.recover(graph, idx, Map.of(), target, amount,
+                    null, inv, null, new Budget(shared, limit));
         }
 
         // A feasible allocation and a combined price policy can admit different

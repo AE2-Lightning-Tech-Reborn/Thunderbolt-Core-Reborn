@@ -85,6 +85,15 @@ final class V3LargeFrontier<K> {
         return new V3LargeFrontier<>(graph, budget, subset, true).run(target, amount, ignored -> null, () -> false);
     }
 
+    /** Build a bounded missing-items preview without launching pricing on an already proven shortage. */
+    static <K> CraftPlan<K> previewOnly(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        PlanningCancellation.check();
+        if (!admits(graph, target, amount)) return null;
+        var search = new V3LargeFrontier<>(graph, budget, Map.of(), true);
+        var answer = search.run(target, amount, ignored -> null, () -> true);
+        return answer == null ? search.preview : answer;
+    }
+
     /**
      * Retain routes from a replayed ceiling plan or leaf-only shortage. Recompute counts,
      * stocks and loop startup for each trial. A unit route can serve a new remainder.
@@ -152,7 +161,7 @@ final class V3LargeFrontier<K> {
             if (priced && primaryFeedback) return null;
             var next = new Layer();
             boolean bound = pending.tags.isEmpty() || new V3LargeTags<>(this, pending.material).bind(pending.tags);
-            if (preferred == null && bound && depth == 1 && !counts.isEmpty())
+            if ((preferred == null || preferred.isEmpty()) && bound && depth == 1 && !counts.isEmpty())
                 preview = intermediatePreview(target, amount);
             if (!bound || !pending.expandInto(next)) {
                 // A deeper shortage can be caused by an earlier, locally cheap choice.

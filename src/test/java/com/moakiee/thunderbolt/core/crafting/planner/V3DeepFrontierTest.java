@@ -1,0 +1,159 @@
+package com.moakiee.thunderbolt.core.crafting.planner;
+
+import static com.moakiee.thunderbolt.core.crafting.planner.CraftInput.of;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+
+import java.math.BigInteger;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+
+class V3DeepFrontierTest {
+    private static List<CraftInput<String>> oversizedInputs(String key) {
+        int limit = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK;
+        assumeTrue(limit <= 1_000_000);
+        return Collections.nCopies(limit, of(key, 1));
+    }
+
+    @Test
+    void emptyStockOversizedGraphProvesInfeasibleOnlyWithoutInputFreePatterns() {
+        var base = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("mid", 1)))
+                .pattern("mid", 1, oversizedInputs("dust"))
+                .build();
+        assertFalse(base.hasInputFreePattern());
+        var proven = CraftPlannerV3.solve(base, "X", 10);
+        assertEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, proven.status());
+        assertEquals(CraftPlannerV3.Path.CAPACITY, proven.path());
+        assertFalse(proven.planning().plan().feasible());
+        assertFalse(proven.planning().plan().missing().isEmpty());
+
+        var withGenerator = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("mid", 1)))
+                .pattern("mid", 1, oversizedInputs("dust"))
+                .pattern("free", 1, List.of())
+                .build();
+        assertTrue(withGenerator.hasInputFreePattern());
+        var unresolved = CraftPlannerV3.solve(withGenerator, "X", 10);
+        assertNotEquals(CraftPlannerV3.Status.PROVEN_INFEASIBLE, unresolved.status());
+
+        var solvableGenerator = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("free", 1)))
+                .pattern("X", 1, List.of(of("mid", 1)))
+                .pattern("mid", 1, oversizedInputs("dust"))
+                .pattern("free", 1, List.of())
+                .build();
+        var solved = CraftPlannerV3.solve(solvableGenerator, "X", 10);
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, solved.status());
+        assertNotNull(CraftPlannerV3.replay(solvableGenerator, solved.planning().plan().firings(), "X", 10));
+    }
+
+    @Test
+    void deepFrontierSolvesDeepNarrowChainAndRecoversSharedLeafOverdraw() {
+        var builder = CraftGraph.<String>builder();
+        builder.pattern("X", 1, List.of(of("branchA", 1), of("branchB", 1)));
+        // Deep 20-step chain for branchA with wide dead decoys on top layers
+        builder.pattern("branchA", 1, List.of(of("a0", 1)));
+        for (int i = 0; i < 20; i++) {
+            String cur = "a" + i;
+            String next = "a" + (i + 1);
+            if (i < 4) {
+                for (int d = 0; d < 12; d++) {
+                    builder.pattern(cur, 1, List.of(of("dead_" + i + "_" + d, 1)));
+                    builder.pattern("dead_" + i + "_" + d, 1, List.of(of("missing_leaf", 1)));
+                }
+            }
+            builder.pattern(cur, 1, List.of(of(next, 1)));
+        }
+        // Both a20 and branchB can use scarce shared leaf "shared" (stock 1), while branchB also has "alt"
+        builder.pattern("a20", 1, List.of(of("shared", 1)));
+        builder.pattern("branchB", 1, List.of(of("shared", 1)));
+        builder.pattern("branchB", 1, List.of(of("alt", 1)));
+        var graph = builder.stock("shared", 1).stock("alt", 10).build();
+
+        var plan = V3DeepFrontier.tryPlan(graph, "X", 1, new CraftPlannerV3.Budget(65_536));
+        assertNotNull(plan);
+        assertTrue(plan.feasible());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1));
+        assertEquals(1L, plan.usedStock().get("shared"));
+        assertEquals(1L, plan.usedStock().get("alt"));
+    }
+
+    @Test
+    void deepFrontierImprovePlanSwitchesToCheaperBulkAlternative() {
+        var unit = new CraftPattern<>("part", 1, List.of(of("oreA", 1)), "unit");
+        var bulk = new CraftPattern<>("part", 64, List.of(of("oreB", 1)), "bulk");
+        var root = new CraftPattern<>("X", 1, List.of(of("part", 64)), "assemble");
+        var graph = CraftGraph.<String>builder()
+                .pattern(root).pattern(unit).pattern(bulk)
+                .stock("oreA", 100_000).stock("oreB", 100)
+                .build();
+
+        var plan = V3DeepFrontier.tryPlan(graph, "X", 1, new CraftPlannerV3.Budget(32_768));
+        assertNotNull(plan);
+        assertTrue(plan.feasible());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1));
+        assertEquals(BigInteger.valueOf(2), plan.executionCount());
+        assertEquals(1L, plan.firings().get(bulk));
+    }
+
+    @Test
+    void supplyPricesNonRootUnitPriceUsesFullOutputAmountAndRepricesOverdrawnLeaves() {
+        var slowFluid = new CraftPattern<>("fluid", 1, List.of(of("rawA", 1)), "slow");
+        var bulkFluid = new CraftPattern<>("fluid", 1000, List.of(of("rawB", 1)), "bulk");
+        var root = new CraftPattern<>("X", 1, List.of(of("fluid", 1000)), "root");
+        var graph = CraftGraph.<String>builder()
+                .pattern(root).pattern(slowFluid).pattern(bulkFluid)
+                .stock("rawA", 10_000).stock("rawB", 10)
+                .build();
+        var index = ConsumptionIndex.build(graph, "X");
+        assertNotNull(index);
+        var plan = V3SupplyPrices.recover(graph, index, Map.of(), "X", 1,
+                null, null, null, new CraftPlannerV3.Budget(8_192));
+        assertNotNull(plan);
+        assertEquals(BigInteger.valueOf(2), plan.executionCount());
+        assertEquals(1L, plan.firings().get(bulkFluid));
+
+        // Multi-leaf contention requiring multiplicative stock repricing
+        var b1Cheap = new CraftPattern<>("b1", 1, List.of(of("l1", 10)), "b1_l1");
+        var b1Alt = new CraftPattern<>("b1", 1, List.of(of("l2", 10)), "b1_l2");
+        var b2Cheap = new CraftPattern<>("b2", 1, List.of(of("l1", 10)), "b2_l1");
+        var b2Alt = new CraftPattern<>("b2", 1, List.of(of("l3", 10)), "b2_l3");
+        var combine = new CraftPattern<>("X", 1, List.of(of("b1", 1), of("b2", 1)), "combine");
+        var contended = CraftGraph.<String>builder()
+                .pattern(combine).pattern(b1Cheap).pattern(b1Alt).pattern(b2Cheap).pattern(b2Alt)
+                .stock("l1", 10).stock("l2", 10).stock("l3", 10)
+                .build();
+        var idx2 = ConsumptionIndex.build(contended, "X");
+        assertNotNull(idx2);
+        var recovered = V3SupplyPrices.recover(contended, idx2, Map.of(), "X", 1,
+                null, null, null, new CraftPlannerV3.Budget(8_192));
+        assertNotNull(recovered);
+        assertTrue(recovered.feasible());
+        assertNotNull(CraftPlannerV3.replay(contended, recovered.firings(), "X", 1));
+    }
+
+    @Test
+    void largePricesAppendsWideReadyShortcutWithoutEvictingLegacyRoutes() {
+        var builder = CraftGraph.<String>builder();
+        // 40 bulk unstocked routes that fill legacyHeap (MAX_CHOICES = 32)
+        for (int i = 0; i < 40; i++) {
+            builder.pattern("X", 64, List.of(of("u" + i, 1)));
+            builder.pattern("u" + i, 1, List.of(of("dead" + i, 1)));
+        }
+        // Route #41 has smaller batch (output 1) so it falls outside top 32 legacyHeap,
+        // but its input is directly stocked and should be appended post-BFS via readyExtras.
+        var ready = new CraftPattern<>("X", 1, List.of(of("stocked_raw", 1)), "ready");
+        builder.pattern(ready).stock("stocked_raw", 100);
+        var graph = builder.build();
+
+        var plan = new V3LargePrices<>(graph, 4, new CraftPlannerV3.Budget(32_768))
+                .tryPlan("X", ignored -> null);
+        assertNotNull(plan);
+        assertTrue(plan.feasible());
+        assertEquals(Map.of(ready, 4L), plan.firings());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 4));
+    }
+}
