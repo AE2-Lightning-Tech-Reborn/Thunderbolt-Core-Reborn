@@ -110,39 +110,32 @@ public final class ConservativeFeedbackAnalysis<K> {
                          K output, long outputAmount) {
     }
 
-    /** A concrete scheduler marking used to recognize a repeatable execution prefix. */
-    private static final class FallbackReplayState {
+    /** Only the physical marking and cursor identify a repeatable prefix. */
+    private static final class FallbackCheckpoint {
         private final int cursor;
         private final BigInteger[] balance;
         private final int hash;
+        private final long[] remaining;
+        private final BigInteger[] required;
 
-        private FallbackReplayState(int cursor, BigInteger[] balance) {
+        private FallbackCheckpoint(int cursor, BigInteger[] balance, long[] remaining, BigInteger[] required) {
             this.cursor = cursor;
-            this.balance = balance;
+            this.balance = balance.clone();
             this.hash = 31 * cursor + Arrays.hashCode(balance);
+            this.remaining = remaining.clone();
+            this.required = required;
         }
 
         @Override
         public boolean equals(Object other) {
             if (this == other) return true;
-            if (!(other instanceof FallbackReplayState that)) return false;
+            if (!(other instanceof FallbackCheckpoint that)) return false;
             return cursor == that.cursor && Arrays.equals(balance, that.balance);
         }
 
         @Override
         public int hashCode() {
             return hash;
-        }
-    }
-
-    /** Remaining firings and accumulated initial-stock charge at one replay marking. */
-    private static final class FallbackCheckpoint {
-        private final long[] remaining;
-        private final BigInteger[] required;
-
-        private FallbackCheckpoint(long[] remaining, BigInteger[] required) {
-            this.remaining = remaining.clone();
-            this.required = required.clone();
         }
     }
 
@@ -1103,7 +1096,7 @@ public final class ConservativeFeedbackAnalysis<K> {
         BigInteger[] required = new BigInteger[stateCount];
         Arrays.fill(balance, BigInteger.ZERO);
         Arrays.fill(required, BigInteger.ZERO);
-        Map<FallbackReplayState, FallbackCheckpoint> checkpoints = new HashMap<>();
+        Map<FallbackCheckpoint, FallbackCheckpoint> checkpoints = new HashMap<>();
         int cursor = start;
         int steps = 0;
         boolean seeded = false;
@@ -1122,6 +1115,8 @@ public final class ConservativeFeedbackAnalysis<K> {
                 selected = seeded
                         ? bestFallbackCut(patterns, remaining, balance, required, cursor)
                         : nextRemaining(remaining, start);
+                // Checkpoints share the charge array until a refill or a skipped period changes it.
+                if (!checkpoints.isEmpty()) required = required.clone();
                 topUpFallback(patterns[selected], BigInteger.ONE, balance, required, false);
                 seeded = true;
                 cursor = selected;
@@ -1131,14 +1126,15 @@ public final class ConservativeFeedbackAnalysis<K> {
                 continue;
             }
 
-            FallbackReplayState replayState = new FallbackReplayState(cursor, balance.clone());
-            FallbackCheckpoint previous = checkpoints.put(
-                    replayState, new FallbackCheckpoint(remaining, required));
-            if (previous != null
-                    && fastForwardRepeatedPrefix(previous, remaining, required)) {
-                checkpoints.put(
-                        replayState, new FallbackCheckpoint(remaining, required));
-                continue;
+            var current = new FallbackCheckpoint(cursor, balance, remaining, required);
+            var previous = checkpoints.put(current, current);
+            if (previous != null) {
+                var updated = required.clone();
+                if (fastForwardRepeatedPrefix(previous, remaining, updated)) {
+                    required = updated;
+                    checkpoints.put(current, new FallbackCheckpoint(cursor, balance, remaining, required));
+                    continue;
+                }
             }
 
             // Fire one transition until a complete marking/cursor period is observed. Once found,

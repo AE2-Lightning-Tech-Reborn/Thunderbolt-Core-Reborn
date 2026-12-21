@@ -2284,6 +2284,46 @@ class FeasibleConsumptionOptimizerTest {
         Object topo1 = regionTopology.invoke(state);
         assertSame(topo1, regionTopology.invoke(state), "region topology must be cached in same regionVersion");
 
+        // A wide chain has one forced prefix, a stocked intermediate and a
+        // second producer of the leaf through a side output. Compare every cut
+        // to a fresh topology, including after changing the inventory caps.
+        int depth = FeasibleConsumptionOptimizer.MAX_PROBES + 8;
+        var chain = CraftGraph.<String>builder().stock("raw", 2).stock("k3", 1);
+        var counts = new LinkedHashMap<CraftPattern<String>, Long>();
+        var root = new CraftPattern<>("T", 1, List.of(CraftInput.of("k1", 1), CraftInput.of("B", 1)), "root");
+        var sibling = new CraftPattern<>("B", 1, List.of(CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("k" + (depth - 1), 1)), "sibling");
+        chain.pattern(root).pattern(sibling);
+        counts.put(root, 1L);
+        counts.put(sibling, 1L);
+        for (int i = 1; i < depth; i++) {
+            var recipe = new CraftPattern<>("k" + i, 1,
+                    List.of(CraftInput.of(i + 1 == depth ? "raw" : "k" + (i + 1), 1)), "step" + i);
+            chain.pattern(recipe);
+            counts.put(recipe, 1L);
+        }
+        var large = chain.build();
+        var seed = new CraftPlan<>(true, true, counts, Map.of("raw", 2L),
+                Map.of(), Map.of(), Map.of(), 0, false);
+        var largeCache = new FeasibleConsumptionOptimizer.IndexCache<String>();
+        var search = ctor.newInstance(large, "T", 1L, seed, 32,
+                (java.util.function.Function<CraftGraph<String>, CraftPlan<String>>) g -> null,
+                largeCache, (java.util.function.IntPredicate) w -> true, null);
+        indexField.set(search, largeCache.get(large, "T"));
+        for (boolean full : new boolean[] {false, true, false}) {
+            availableStockField.setBoolean(search, full);
+            propagateStock.invoke(search);
+            int[] routes = (int[]) sharedRegion.invoke(search);
+            int length = (int) sharedRegionLength.invoke(search);
+            assertTrue(length > FeasibleConsumptionOptimizer.MAX_PROBES);
+            for (int i = 0; i < length; i++) {
+                int[] removed = {routes[i]};
+                int[] kept = filterOut(routes, length, removed);
+                assertEquals(localWorthwhileFresh.invoke(search, kept, kept.length),
+                        localWorthwhileExcluding.invoke(search, (Object) removed), "stock=" + full + " route=" + i);
+            }
+        }
+
         // Test all single and pair withdrawals on this graph (covering byproduct, zero-need, tag-seed routes).
         for (int i = 0; i < rLen; i++) {
             int[] w1 = new int[] {reg[i]};

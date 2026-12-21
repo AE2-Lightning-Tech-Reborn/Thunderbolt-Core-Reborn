@@ -25,6 +25,11 @@ final class V3QuantitySearch<K> {
     private final PrimaryInputIndex<K> index;
     private final V3MaterialSearch<K> material;
     private final SharedCounterBudget shared;
+    private int skippedOrderingWork;
+
+    int skippedOrderingWork() {
+        return skippedOrderingWork;
+    }
 
     V3QuantitySearch(CraftGraph<K> graph, K target, PrimaryInputIndex<K> index,
             V3MaterialSearch<K> material, SharedCounterBudget shared) {
@@ -67,12 +72,18 @@ final class V3QuantitySearch<K> {
             }
         }
         if (graph.hasByproducts() && !V3BulkMix.admitsJoint(index)) {
-            var projected = V3QuantityProjection.largest(graph, target, requested, index,
-                    new Budget(shared, Math.min(MAX_QUANTITY_MODEL_WORK,
-                            shared.remaining - shared.remaining / 64)), seed);
-            if (projected != null) {
-                seed = better(seed, projected);
-                if (projected.amount() == requested || projected.maximum()) return seed;
+            int slice = Math.min(MAX_QUANTITY_MODEL_WORK, shared.remaining - shared.remaining / 64);
+            if (index.hasKnownCycle()) {
+                // Reuse the SCC result. The skipped sweeps are available to
+                // repair a complete order and to try smaller quantities.
+                skippedOrderingWork = V3QuantityProjection.orderingWork(index, slice);
+            } else {
+                var projected = V3QuantityProjection.largest(graph, target, requested, index,
+                        new Budget(shared, slice), seed);
+                if (projected != null) {
+                    seed = better(seed, projected);
+                    if (projected.amount() == requested || projected.maximum()) return seed;
+                }
             }
         }
         var result = V3BulkMix.largest(graph, target, requested, index,

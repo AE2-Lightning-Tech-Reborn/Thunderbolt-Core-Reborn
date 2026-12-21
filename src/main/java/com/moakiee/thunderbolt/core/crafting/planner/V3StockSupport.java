@@ -40,12 +40,15 @@ final class V3StockSupport<K> {
                 ready.addLast(key);
                 queued.add(key);
             }
-            var distinct = Collections.newSetFromMap(new IdentityHashMap<CraftPattern<K>, Boolean>());
-            var choices = new ArrayList<CraftPattern<K>>();
+            var routes = graph.patternsFor(key);
+            if (routes.isEmpty()) continue;
+            var distinct = routes.size() > 1
+                    ? Collections.newSetFromMap(new IdentityHashMap<CraftPattern<K>, Boolean>(Math.min(routes.size(), 32))) : null;
+            var choices = new ArrayList<CraftPattern<K>>(Math.min(routes.size(), 32));
             result.routes.put(key, choices);
-            for (var pattern : graph.patternsFor(key)) {
+            for (var pattern : routes) {
                 if (!budget.spend(1 + pattern.inputs().size() + pattern.byproducts().size())) return null;
-                if (!distinct.add(pattern) || !ordinary(pattern) || !key.equals(pattern.output())) continue;
+                if (distinct != null && !distinct.add(pattern) || !ordinary(pattern) || !key.equals(pattern.output())) continue;
                 choices.add(pattern);
                 if (pattern.inputs().isEmpty()) sources.add(pattern);
                 for (var input : pattern.inputs()) {

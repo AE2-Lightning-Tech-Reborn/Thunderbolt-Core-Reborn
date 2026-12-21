@@ -6,10 +6,56 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.math.BigInteger;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.FutureTask;
 
 import org.junit.jupiter.api.Test;
 
 class V3StockInputsTest {
+    @Test
+    void gameAdmissionKeepsItsOwnerWhenPromotedToFullSearch() throws Exception {
+        var graph = CraftGraph.<String>builder().pattern("X", 1, List.of(of("ore", 1))).stock("ore", 1).build();
+        var overlay = graph.withAdditionalStock(Map.of("ore", 1L));
+        var session = new CraftPlannerV3.Session<String>();
+        var first = session.gamePlan(graph, "X", 1);
+        assertTrue(first.feasible());
+        for (int pass = 0; pass < 2; pass++) {
+            assertSame(first, session.gamePlan(graph, new String("X"), 1));
+            assertThrows(IllegalArgumentException.class, () -> session.gamePlan(overlay, "X", 1));
+            assertThrows(IllegalArgumentException.class, () -> CraftPlannerV3.solve(graph, "ore", 1, session));
+            var foreign = new FutureTask<>(() -> assertThrows(IllegalStateException.class,
+                    () -> session.gamePlan(graph, "X", 1)));
+            var foreignThread = new Thread(foreign, "v3-stock-inputs-foreign");
+            foreignThread.setDaemon(true);
+            foreignThread.start();
+            foreign.get();
+            Thread.currentThread().interrupt();
+            try {
+                assertThrows(CancellationException.class, () -> session.gamePlan(graph, "X", 1));
+            } finally {
+                Thread.interrupted();
+            }
+            assertEquals(Map.of("ore", 1L), CraftPlannerV3.solve(graph, "X", 2, session).planning().plan().missing());
+        }
+    }
+
+    @Test
+    void dagQuantityProbesKeepEachLeafDeficitAndDirectGrossDemand() {
+        for (boolean catalyst : List.of(false, true)) {
+            var input = catalyst ? CraftInput.returned("tool", 2) : of("tool", 2);
+            var graph = CraftGraph.<String>builder().pattern("X", 1, List.of(of("ore", 3), input))
+                    .stock("ore", 4).stock("tool", 1).build();
+            var session = new CraftPlannerV3.Session<String>();
+            assertEquals(Map.of("ore", 2L, "tool", catalyst ? 1L : 3L), session.gamePlan(graph, "X", 2).missing());
+            assertEquals(Map.of("tool", 1L), session.gamePlan(graph, "X", 1).missing());
+            assertEquals(Map.of("ore", 5L, "tool", catalyst ? 1L : 5L), session.gamePlan(graph, "X", 3).missing());
+        }
+        var direct = CraftGraph.<String>builder().pattern("X", 2, List.of(of("ore", 3))).stock("ore", 6).build();
+        var plan = new CraftPlannerV3.Session<String>().gamePlan(direct, "X", 3);
+        assertEquals(Map.of("ore", 6L, "X", 3L), plan.grossDemand());
+        assertEquals(Map.of("ore", 6L), plan.usedStock());
+    }
+
     @Test
     void gamePlanChargesRepeatedTagSlotsByTheirPhysicalUnits() {
         var tag = CraftPattern.tagConversion("iron", 3, "metal", "bind");

@@ -44,13 +44,26 @@ final class V3SupplyProjection<K> {
     // belong to the graph snapshot. Reservations and integer columns do not.
     static final class Index<K> {
         final Budget budget;
+        private final CraftGraph<K> graph;
+        private final K target;
         private final Map<K, List<CraftPattern<K>>> routes = new LinkedHashMap<>();
         private Map<K, V3SupplyPool<K>> pools = new LinkedHashMap<>();
         private final Map<K, Integer> depth = new HashMap<>();
         private boolean prepared;
 
-        Index(Budget budget) {
+        Index(CraftGraph<K> graph, K target, Budget budget) {
+            this.graph = graph;
+            this.target = target;
             this.budget = budget;
+        }
+
+        private void checkOwner(CraftGraph<K> graph, K target) {
+            if (this.graph != graph || !this.target.equals(target))
+                throw new IllegalArgumentException("supply index belongs to another graph or target");
+        }
+
+        boolean canReuse() {
+            return prepared && depth.containsKey(target) && !budget.refused && budget.remaining() > 0;
         }
     }
 
@@ -67,11 +80,11 @@ final class V3SupplyProjection<K> {
     private final Map<K, Long> expanded = new HashMap<>();
     private final Set<K> visiting = new HashSet<>();
 
-    private V3SupplyProjection(CraftGraph<K> graph, K target, long amount, Index<K> index, Scope scope) {
+    private V3SupplyProjection(CraftGraph<K> graph, K target, long amount, Index<K> index, Scope scope, Budget budget) {
         this.graph = graph;
         this.target = target;
         this.amount = amount;
-        budget = index.budget;
+        this.budget = budget;
         routes = index.routes;
         depth = index.depth;
         pools = new LinkedHashMap<>();
@@ -93,14 +106,15 @@ final class V3SupplyProjection<K> {
     static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount, Budget budget, Scope scope) {
         PlanningCancellation.check();
         if (!V3LargeFrontier.admits(graph, target, amount) || budget.remaining() == 0) return null;
-        var projection = new V3SupplyProjection<>(graph, target, amount, new Index<>(budget), scope);
+        var projection = new V3SupplyProjection<>(graph, target, amount, new Index<>(graph, target, budget), scope, budget);
         return projection.collect() && projection.rank() ? projection.solve() : null;
     }
 
     static <K> CraftPlan<K> frontier(CraftGraph<K> graph, K target, long amount, Index<K> index) {
         PlanningCancellation.check();
+        index.checkOwner(graph, target);
         if (index.budget.refused || index.budget.remaining() == 0) return null;
-        var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER);
+        var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER, index.budget);
         if (!index.prepared) {
             if (!projection.collect()) return null;
             boolean ranked = projection.rank();
@@ -113,19 +127,50 @@ final class V3SupplyProjection<K> {
             index.pools = snapshot;
         } else {
             if (!index.depth.containsKey(target)) return null;
-            for (var entry : index.pools.entrySet())
-                projection.pools.put(entry.getKey(), entry.getValue().copy());
+            projection.copyPools(index);
         }
         return projection.solve();
     }
 
+    private void copyPools(Index<K> index) {
+        for (var entry : index.pools.entrySet())
+            pools.put(entry.getKey(), entry.getValue().copy());
+    }
+
+    /** The index is immutable here. The caller grants a separate slice for
+     * quantity selection after ordinary fixed-quantity recovery has failed. */
+    static <K> V3QuantitySearch.Batch<K> partial(CraftGraph<K> graph, K target, long amount, Index<K> index,
+            Budget budget) {
+        PlanningCancellation.check();
+        index.checkOwner(graph, target);
+        if (!index.canReuse() || budget.remaining() <= 0) return null;
+        var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER, budget);
+        projection.copyPools(index);
+        long offered = Math.min(amount, projection.offer(target, amount));
+        if (budget.refused || offered <= graph.ordinaryStock(target)) return null;
+        var live = projection.liveColumns();
+        if (live.isEmpty()) {
+            var plan = projection.restore(Map.of(), offered);
+            return plan == null ? null : new V3QuantitySearch.Batch<>(offered, plan);
+        }
+        return V3CandidateBalance.partialSupply(projection::available, live, target, offered, budget, projection::restore);
+    }
+
     private CraftPlan<K> solve() {
         if (offer(target, amount) < amount || budget.refused) return null;
+        var live = liveColumns();
+        if (live.isEmpty()) return restore(Map.of(), amount);
+        return V3CandidateBalance.allocateSupply(this::available, live, target, amount, budget,
+                counts -> restore(counts, amount));
+    }
+
+    private List<CraftPattern<K>> liveColumns() {
         // A discarded alternative can leave a complete but unused prefix.
         var kept = new HashSet<K>();
         kept.add(target);
         var live = new ArrayList<CraftPattern<K>>();
-        for (var p : com.google.common.collect.Lists.reverse(columns)) {
+        for (int idx = columns.size() - 1; idx >= 0; idx--) {
+            var p = columns.get(idx);
             PlanningCancellation.check();
             if (!kept.contains(p.output())) continue;
             live.add(p);
@@ -135,8 +180,7 @@ final class V3SupplyProjection<K> {
             pools.keySet().retainAll(kept);
             V3SupplyPool.reserve(pools.values(), kept, live);
         }
-        if (live.isEmpty()) return restore(Map.of());
-        return V3CandidateBalance.allocateSupply(this::available, live, target, amount, budget, this::restore);
+        return live;
     }
 
     private record Step<K>(K key, int priority, int serial) {}
@@ -211,6 +255,8 @@ final class V3SupplyProjection<K> {
             PlanningCancellation.check();
             for (var p : entry.getValue()) {
                 PlanningCancellation.check();
+                // Stock or a ready route settles this key. Keep all routes for quoting.
+                if (depth.containsKey(entry.getKey())) break;
                 int missing = 0;
                 for (var in : p.inputs()) {
                     if (stocked(in) || pools.containsKey(in.key())) continue;
@@ -316,7 +362,7 @@ final class V3SupplyProjection<K> {
         return cap;
     }
 
-    private CraftPlan<K> restore(Map<CraftPattern<K>, Long> proposal) {
+    private CraftPlan<K> restore(Map<CraftPattern<K>, Long> proposal, long amount) {
         if (pools.isEmpty()) return CraftPlannerV3.replay(graph, proposal, target, amount);
         var counts = new IdentityHashMap<CraftPattern<K>, Long>();
         var demand = new HashMap<K, Long>();

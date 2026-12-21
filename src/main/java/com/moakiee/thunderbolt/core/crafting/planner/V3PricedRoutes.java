@@ -73,8 +73,10 @@ final class V3PricedRoutes<K> {
             stock[k] = graph.ordinaryStock(key);
             if (stock[k] >= Sat.SAT) return false;
             int p = index.patternStarts[k];
-            for (var route : graph.patternsFor(key)) {
+            var options = graph.patternsFor(key);
+            for (int r = 0; r < options.size(); r++) {
                 if ((p & 2047) == 0) PlanningCancellation.check();
+                var route = options.get(r);
                 if (route.outputAmount() >= Sat.SAT || !route.executionSlots().isEmpty()) return false;
                 routes[p++] = route;
             }
@@ -84,8 +86,12 @@ final class V3PricedRoutes<K> {
         starts[stock.length] = index.inputCount;
         for (int p = routes.length - 1; p >= 0; p--) {
             if ((p & 2047) == 0) PlanningCancellation.check();
+            // A unit tag edge forwards the queued price. Keep scaled bindings
+            // on the general path and preserve the original consumer order.
+            var route = routes[p];
+            int edge = route.executionCost() == 0 && route.inputs().get(0).amount() == 1 ? ~p : p;
             for (int s = index.inputStarts[p]; s < index.inputStarts[p + 1]; s++)
-                consumers[--starts[index.inputKeys[s]]] = p;
+                consumers[--starts[index.inputKeys[s]]] = edge;
         }
         return true;
     }
@@ -164,7 +170,14 @@ final class V3PricedRoutes<K> {
             if (!charge(1 + starts[key + 1] - starts[key])) return;
             for (int i = starts[key]; i < starts[key + 1] && !exhausted; i++) {
                 if ((i & 2047) == 0) PlanningCancellation.check();
-                relax(consumers[i], model);
+                int edge = consumers[i];
+                if (edge >= 0) relax(edge, model);
+                else {
+                    int producer = policy[key];
+                    double cost = price[key];
+                    if (model == Model.BATCH && producer >= 0) cost *= routes[producer].outputAmount();
+                    offer(~edge, cost);
+                }
             }
         }
         if (exhausted || policy[0] < 0) return;
@@ -215,6 +228,11 @@ final class V3PricedRoutes<K> {
         double cost = batchCost(p, model);
         if (model == Model.CAPPED) cost /= Math.min(cap, routes[p].outputAmount());
         else if (model != Model.SINGLE) cost /= routes[p].outputAmount();
+        offer(p, cost);
+    }
+
+    private void offer(int p, double cost) {
+        int key = outputs[p];
         if (!(cost < price[key] - 1e-10)) return;
         // Reject self-financing conversions before they propagate a cyclic price.
         int previous = policy[key];

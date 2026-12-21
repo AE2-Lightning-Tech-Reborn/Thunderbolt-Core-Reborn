@@ -153,12 +153,13 @@ final class V3NeighborhoodRepair<K> {
             affected.add(key);
             pending.addLast(key);
         }
-        for (int layer = 0; layer < 3 && !pending.isEmpty(); layer++) {
-            for (int n = pending.size(); n > 0; n--) {
-                var next = consumers.getOrDefault(pending.removeFirst(), List.of());
-                if (!budget.spend(1 + next.size())) return null;
-                for (K output : next) if (affected.add(output)) pending.addLast(output);
-            }
+        // A substitution can start at any downstream consumer. The visited
+        // set bounds this walk even when the rejected routes contain cycles.
+        while (!pending.isEmpty()) {
+            PlanningCancellation.check();
+            var next = consumers.getOrDefault(pending.removeFirst(), List.of());
+            if (!budget.spend(1 + next.size())) return null;
+            for (K output : next) if (affected.add(output)) pending.addLast(output);
         }
         // A stocked sibling can also be a bottleneck once more batches move to its route.
         for (var route : columns) if (affected.contains(route.output())) {
@@ -179,6 +180,14 @@ final class V3NeighborhoodRepair<K> {
             offer(key, depth);
             if (budget.refused || columns.size() > V3CandidateBalance.MAX_PATTERNS) return null;
         }
+        // Moving demand between branches can exhaust any previous withdrawal.
+        // Consider one choice for those withdrawals, following any forced
+        // conversions regardless of their distance from the deficit.
+        for (K key : visited) {
+            if (!preview.usedStock().containsKey(key) || expanded.containsKey(key)) continue;
+            offer(key, 1);
+            if (budget.refused || columns.size() > V3CandidateBalance.MAX_PATTERNS) return null;
+        }
         if (columns.size() <= preview.firings().size()) return null;
         return V3CandidateBalance.tryPlan(graph, columns, target, amount, List.of(), budget,
                 counts -> CraftPlannerV3.replay(graph, counts, target, amount));
@@ -187,7 +196,8 @@ final class V3NeighborhoodRepair<K> {
     // Cheap reachability hints keep entire unused subtrees out of the integer model.
     // Both depth and the shared work counter bound the traversal of cyclic alternatives.
     private boolean offer(K key, int depth) {
-        if (depth <= 0 || !budget.spend() || visiting.contains(key)) return false;
+        if (depth <= 0 || visiting.contains(key) || visiting.size() >= V3CandidateBalance.MAX_PATTERNS
+                || !budget.spend()) return false;
         if (expanded.getOrDefault(key, 0) >= depth) return supported.contains(key);
         visiting.add(key);
         next: for (var route : graph.patternsFor(key)) {
@@ -201,7 +211,10 @@ final class V3NeighborhoodRepair<K> {
                 } else {
                     // Check alternatives even for a stocked input: one batch may fit,
                     // while the integer quantities needed by all its consumers do not.
-                    boolean supplied = offer(slot.key(), depth - 1);
+                    // Only a real decision consumes a level. A mandatory
+                    // conversion still pays for every visit from the work budget.
+                    int remainingChoices = !stocked && graph.patternsFor(slot.key()).size() == 1 ? depth : depth - 1;
+                    boolean supplied = offer(slot.key(), remainingChoices);
                     if (budget.refused || columns.size() > V3CandidateBalance.MAX_PATTERNS) return false;
                     if (!supplied && !stocked) continue next;
                 }
