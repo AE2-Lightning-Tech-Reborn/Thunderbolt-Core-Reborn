@@ -85,8 +85,8 @@ stock files and target lists keep their byte-for-byte checks. Set `PLANNER_STRES
 to a trusted run directory or pass `--run <dir>` to `test_replay_samples.py` to
 include the Java probe in all 17 tests.
 
-The comparison accepts
-the original manifest digest or the updated terminal-product replay digest. It
+The comparison accepts the original manifest digest or the updated
+terminal-product replay digest. It
 rejects a mixture even if both versions accept every order. For a V3 baseline
 at `e6fa9b7`, build its original production sources with the updated benchmark
 adapter on the classpath for both runs.
