@@ -29,6 +29,7 @@ final class V3LargeFrontier<K> {
     final Map<K, CraftPattern<K>> bindings = new HashMap<>();
     private int replayWork;
     private CraftPlan<K> preview;
+    private V3LargePrices.Recovery<K> recovery;
     boolean stocked;
     private boolean wide;
     private boolean shortLeaf;
@@ -65,9 +66,16 @@ final class V3LargeFrontier<K> {
 
     static <K> CraftPlan<K> planOrPreview(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
             Function<CraftGraph<K>, CraftPlan<K>> region, BooleanSupplier blocked, boolean quantityTrial) {
+        return planOrPreview(graph, target, amount, budget, region, blocked, quantityTrial, null);
+    }
+
+    static <K> CraftPlan<K> planOrPreview(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
+            Function<CraftGraph<K>, CraftPlan<K>> region, BooleanSupplier blocked, boolean quantityTrial,
+            V3LargePrices.Recovery<K> recovery) {
         PlanningCancellation.check();
         if (!admits(graph, target, amount)) return null;
         var search = new V3LargeFrontier<>(graph, budget, null, quantityTrial);
+        search.recovery = recovery;
         var answer = search.run(target, amount, region, blocked);
         return answer == null ? search.preview : answer;
     }
@@ -134,7 +142,7 @@ final class V3LargeFrontier<K> {
                 priced = true;
                 if ((wide || !shortInProjection(target, amount))
                         && (preview == null || !blocked.getAsBoolean())) {
-                    var plan = new V3LargePrices<>(graph, amount, budget).tryPlan(target, region);
+                    var plan = new V3LargePrices<>(graph, amount, budget).tryPlan(target, region, recovery);
                     if (plan != null || budget.refused) return plan;
                 }
             }
@@ -151,7 +159,7 @@ final class V3LargeFrontier<K> {
                 // A failed first assembly offers little evidence to justify a full retry.
                 if (!priced && (wide || depth > 1) && !budget.refused) {
                     if (preview != null && blocked.getAsBoolean()) return preview;
-                    return new V3LargePrices<>(graph, amount, budget).tryPlan(target, region);
+                    return new V3LargePrices<>(graph, amount, budget).tryPlan(target, region, recovery);
                 }
                 return null;
             }
@@ -161,7 +169,7 @@ final class V3LargeFrontier<K> {
         var plan = pending.empty() ? V3TokenLoop.replay(graph, counts, target, amount, loops, shortLeaf) : null;
         if (!priced && (plan == null || !plan.feasible() && !shortInProjection(target, amount))) {
             if ((plan != null || preview != null) && blocked.getAsBoolean()) return plan;
-            var alternative = new V3LargePrices<>(graph, amount, budget).tryPlan(target, region);
+            var alternative = new V3LargePrices<>(graph, amount, budget).tryPlan(target, region, recovery);
             if (alternative != null) return alternative;
         }
         return plan;

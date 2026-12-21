@@ -157,8 +157,7 @@ final class DeterministicCatalystDag {
         int[] inputStarts = dag.inputStarts;
         int[] inputKeyIds = dag.inputKeyIds;
         int[] topoOrder = dag.topoOrder;
-        Map<K, Long> missing = new HashMap<>();
-        missing.put((K) keys[missingId], deficit);
+        Map<K, Long> missing = null;
 
         for (int step = missingStep + 1; step < n; step++) {
             if ((step & 255) == 0 && step > 0) PlanningCancellation.check();
@@ -180,6 +179,10 @@ final class DeterministicCatalystDag {
             }
             CraftPattern<K> pattern = i < patterns.length ? patterns[i] : null;
             if (pattern == null) {
+                if (missing == null) {
+                    missing = new HashMap<>();
+                    missing.put((K) keys[missingId], deficit);
+                }
                 missing.put(key, d);
                 continue;
             }
@@ -217,7 +220,8 @@ final class DeterministicCatalystDag {
         }
 
         return assemblePlan(target, amount, keys, patterns, need, used, fired,
-                missing, false, done, usedCount, firedCount, onlyUsedIdx);
+                missing == null ? Map.of((K) keys[missingId], deficit) : missing,
+                false, done, usedCount, firedCount, onlyUsedIdx);
     }
 
     @SuppressWarnings("unchecked")
@@ -232,8 +236,7 @@ final class DeterministicCatalystDag {
         int[] inputStarts = dag.inputStarts;
         int[] inputKeyIds = dag.inputKeyIds;
         int[] topoOrder = dag.topoOrder;
-        Map<K, Long> missing = new HashMap<>();
-        missing.put((K) keys[missingId], deficit);
+        Map<K, Long> missing = null;
 
         for (int step = missingStep + 1; step < n; step++) {
             if ((step & 255) == 0 && step > 0) PlanningCancellation.check();
@@ -255,6 +258,10 @@ final class DeterministicCatalystDag {
             }
             CraftPattern<K> pattern = i < patterns.length ? patterns[i] : null;
             if (pattern == null) {
+                if (missing == null) {
+                    missing = new HashMap<>();
+                    missing.put((K) keys[missingId], deficit);
+                }
                 missing.put(key, d);
                 continue;
             }
@@ -297,7 +304,8 @@ final class DeterministicCatalystDag {
         }
 
         return assemblePlan(target, amount, keys, patterns, need, used, fired,
-                missing, false, done, usedCount, firedCount, onlyUsedIdx);
+                missing == null ? Map.of((K) keys[missingId], deficit) : missing,
+                false, done, usedCount, firedCount, onlyUsedIdx);
     }
 
     @SuppressWarnings("unchecked")

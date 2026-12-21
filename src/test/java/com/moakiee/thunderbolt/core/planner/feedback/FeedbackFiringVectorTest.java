@@ -5,12 +5,28 @@ import com.moakiee.thunderbolt.core.crafting.planner.CraftInput;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPattern;
 import com.moakiee.thunderbolt.core.crafting.planner.PlanningCancellation;
 
+import java.math.BigInteger;
 import java.util.*;
 import java.lang.reflect.Method;
 import org.junit.jupiter.api.Test;
 import com.moakiee.thunderbolt.api.crafting.*;
 
 class FeedbackFiringVectorTest {
+    @Test
+    void repeatedLossyPrefixesChargeRefillsOnceAndKeepBothStarts() {
+        var makeB = new CraftPattern<>("B", 1, List.of(CraftInput.of("A", 2)), null);
+        var makeA = new CraftPattern<>("A", 1, List.of(CraftInput.of("B", 1)), null);
+        for (long n : List.of(1L, 2L, 7L, 1_000_000_000_000L)) {
+            var schedules = ConservativeFeedbackAnalysis.fixedCountSchedules(Set.of("A", "B"),
+                    List.of(makeB, makeA), Map.of(makeB, n, makeA, n));
+            assertEquals(2, schedules.size());
+            assertEquals(Map.of("A", BigInteger.valueOf(n + 1)), schedules.getFirst().required());
+            // Starting from B, the scheduler refills B before introducing a second stock key.
+            assertEquals(Map.of("B", BigInteger.valueOf(n / 2 + 1), "A", BigInteger.valueOf(n)),
+                    schedules.getLast().required());
+        }
+    }
+
     @Test
     void balancedAndLossyCyclesMatchEveryLegacyRotation() throws Exception {
         var random = new Random(20261024);

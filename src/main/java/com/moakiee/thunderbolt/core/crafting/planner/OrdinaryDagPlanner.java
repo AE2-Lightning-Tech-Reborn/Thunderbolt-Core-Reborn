@@ -170,9 +170,7 @@ final class OrdinaryDagPlanner {
         if (exactIn.bitLength() > 62 || exactIn.longValue() != inAmt) return null;
         Map<CraftPattern<K>, Long> firedMap = new IdentityHashMap<>(1);
         firedMap.put(rootPattern, times);
-        Map<K, Long> grossMap = HashMap.newHashMap(2);
-        grossMap.put(target, amount);
-        grossMap.put(inKey, req);
+        Map<K, Long> grossMap = Map.of(target, amount, inKey, req);
         return new CraftPlan<>(
                 true, true, firedMap, Map.of(inKey, req),
                 Map.of(), Map.of(), grossMap, 2, false);

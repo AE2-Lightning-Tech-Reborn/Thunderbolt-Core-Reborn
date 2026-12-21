@@ -7,7 +7,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 
 /**
@@ -28,6 +30,7 @@ final class V3LargePrices<K> {
     private final HashMap<K, List<CraftPattern<K>>> retained = new HashMap<>();
     private final List<CraftPattern<K>> directReturns = new ArrayList<>();
     private int width = 1, patterns, slots;
+    private boolean shortlisted;
 
     private record Key<K>(K key, int rank, int sequence) {}
     private record Choice<K>(CraftPattern<K> route, double price, int sequence) {}
@@ -74,6 +77,33 @@ final class V3LargePrices<K> {
     }
 
     CraftPlan<K> tryPlan(K target, Function<CraftGraph<K>, CraftPlan<K>> region) {
+        return tryPlan(target, region, null);
+    }
+
+    /** Keep the index and rejected vector local to one full request. */
+    static final class Recovery<K> {
+        private Map<CraftPattern<K>, Long> counts;
+        private ConsumptionIndex<K> index;
+        private long[] inventory;
+        private Map<CraftPattern<K>, CraftPattern<K>> originals;
+        private final BiConsumer<Long, CraftPlan<K>> partial;
+        private boolean[] supplied;
+
+        Recovery(BiConsumer<Long, CraftPlan<K>> partial) { this.partial = partial; }
+
+        boolean hasAlternative() { return funded() || index != null; }
+
+        boolean funded() { return counts != null; }
+
+        CraftPlan<K> retry(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+            var candidate = counts == null ? null : V3SupplyPrices.replay(graph, counts, target, amount, budget);
+            if (budget.refused || index == null || inventory == null) return candidate;
+            return V3SupplyPrices.recover(graph, index, originals, target, amount,
+                    candidate, inventory, partial, budget, supplied);
+        }
+    }
+
+    CraftPlan<K> tryPlan(K target, Function<CraftGraph<K>, CraftPlan<K>> region, Recovery<K> recovery) {
         PlanningCancellation.check();
         if (!V3LargeFrontier.admits(graph, target, amount)) return null;
         var queue = new PriorityQueue<>(Comparator.<Key<K>>comparingInt(Key::rank).thenComparingInt(Key::sequence));
@@ -113,7 +143,14 @@ final class V3LargePrices<K> {
             var index = new FeasibleConsumptionOptimizer.IndexCache<K>(true);
             index.expectSize(projection, target, seen.size(), patterns, slots, 0);
             if (projection.hasByproducts()) return null;
-            var result = FeasibleConsumptionOptimizer.primaryPlan(projection, target, amount, index, budget::spend);
+            boolean retain = attempt == 0 && recovery != null && shortlisted;
+            var result = FeasibleConsumptionOptimizer.primaryPlan(projection, target, amount, index, budget::spend,
+                    retain ? supplied -> recovery.supplied = supplied : null);
+            if (retain && index.isCompiled()) {
+                recovery.index = index.get(projection, target);
+                recovery.inventory = index.ordinaryInventory(recovery.index);
+                recovery.originals = originals;
+            }
             if (result == null || budget.refused) return null;
             var proposal = result.plan() != null ? result.plan() : region.apply(result.graph());
             if (proposal == null || !proposal.supported()) return null;
@@ -123,7 +160,7 @@ final class V3LargePrices<K> {
                 proposal = region.apply(projection);
                 if (proposal == null || !proposal.feasible()) return null;
             }
-            var plan = restore(target, proposal, projection);
+            var plan = restore(target, proposal, projection, recovery);
             if (plan != null || attempt != 0 || budget.refused || budget.remaining() < width
                     || !removeReturns(proposal)) return plan;
         }
@@ -166,7 +203,7 @@ final class V3LargePrices<K> {
         return changed ? graph.withPatterns(replacement) : null;
     }
 
-    private CraftPlan<K> restore(K target, CraftPlan<K> proposal, CraftGraph<K> projection) {
+    private CraftPlan<K> restore(K target, CraftPlan<K> proposal, CraftGraph<K> projection, Recovery<K> recovery) {
         if (proposal == null || !proposal.feasible() || !proposal.supported()
                 || !proposal.missing().isEmpty() || !proposal.usedReusableStock().isEmpty()) return null;
         var counts = new IdentityHashMap<CraftPattern<K>, Long>();
@@ -177,7 +214,9 @@ final class V3LargePrices<K> {
             if (!budget.spend(1 + original.inputs().size() + original.byproducts().size())) return null;
             if (counts.merge(original, entry.getValue(), Sat::add) >= Sat.SAT) return null;
         }
-        return CraftPlannerV3.replay(graph, counts, target, amount);
+        var plan = CraftPlannerV3.replay(graph, counts, target, amount);
+        if (plan == null && recovery != null && recovery.counts == null) recovery.counts = counts;
+        return plan;
     }
 
     /**
@@ -268,8 +307,12 @@ final class V3LargePrices<K> {
             }
             if (p.executionCost() != 0) price /= Math.min(amount, p.outputAmount());
             if (keep == null) result.add(p);
-            else if (keep.size() < MAX_CHOICES || price < keep.element().price) {
-                if (keep.size() == MAX_CHOICES) active.remove(keep.remove().route);
+            else {
+                if (keep.size() == MAX_CHOICES) {
+                    shortlisted = true;
+                    if (price >= keep.element().price) continue;
+                    active.remove(keep.remove().route);
+                }
                 active.put(p, Boolean.TRUE);
                 keep.add(new Choice<>(p, price, sequence++));
             }

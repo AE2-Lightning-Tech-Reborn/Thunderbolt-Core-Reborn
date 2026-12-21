@@ -40,11 +40,73 @@ class V3SupplyProjectionTest {
     }
 
     @Test
+    void bothFrontierEntryPointsRejectForeignStockAndIndexedSubtargets() {
+        var graph = CraftGraph.<String>builder().stock("ore", 4)
+                .pattern("X", 1, List.of(of("part", 1)))
+                .pattern("part", 1, List.of(of("ore", 1))).build();
+        var other = graph.withStockLimits(Map.of("ore", 1L));
+        var budget = new CraftPlannerV3.Budget(65_536);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
+        var slice = budget.slice(1_024);
+        for (int pass = 0; pass < 2; pass++) {
+            int before = budget.used;
+            assertThrows(IllegalArgumentException.class, () -> V3SupplyProjection.frontier(other, "X", 2, index));
+            assertThrows(IllegalArgumentException.class, () -> V3SupplyProjection.partial(other, "X", 2, index, slice));
+            assertThrows(IllegalArgumentException.class, () -> V3SupplyProjection.frontier(graph, "part", 2, index));
+            assertThrows(IllegalArgumentException.class, () -> V3SupplyProjection.partial(graph, "part", 2, index, slice));
+            assertEquals(before, budget.used);
+            assertEquals(0, slice.used);
+            assertNotNull(V3SupplyProjection.frontier(graph, new String("X"), 2, index));
+            assertTrue(index.canReuse());
+        }
+    }
+
+    @Test
+    void partialRepricesSharedStockWithoutChangingTheIndexedFixedQuantityProbe() {
+        var graph = CraftGraph.<String>builder().stock("ore", 17).stock("X", 2)
+                .pattern("X", 1, List.of(of("a", 1), of("b", 1)))
+                .pattern("a", 1, List.of(of("ore", 2)))
+                .pattern("b", 1, List.of(of("ore", 1))).build();
+        var budget = new CraftPlannerV3.Budget(65_536);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
+        assertNull(V3SupplyProjection.partial(graph, "X", 100, index, budget));
+        assertNull(V3SupplyProjection.frontier(graph, "X", 100, index));
+        assertTrue(index.canReuse());
+        var tiny = budget.slice(1);
+        assertNull(V3SupplyProjection.partial(graph, "X", 100, index, tiny));
+        assertTrue(tiny.refused);
+        assertFalse(budget.refused);
+        var batch = V3SupplyProjection.partial(graph, "X", 100, index, budget);
+        assertNotNull(batch);
+        assertEquals(7, batch.amount());
+        assertFalse(batch.maximum());
+        assertEquals(Map.of("ore", 15L, "X", 2L), batch.plan().usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, batch.plan().firings(), "X", 7));
+        assertNull(V3SupplyProjection.frontier(graph, "X", 8, index));
+        assertNotNull(V3SupplyProjection.frontier(graph, "X", 7, index));
+    }
+
+    @Test
+    void partialReservationsRespectOverlappingTagMembersAndPhysicalStock() {
+        var graph = members("metal", 3)
+                .pattern("X", 1, List.of(of("metal", 1), of("m0", 1))).build();
+        var budget = new CraftPlannerV3.Budget(65_536);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 100, index));
+        var batch = V3SupplyProjection.partial(graph, "X", 100, index, budget);
+        assertNotNull(batch);
+        assertEquals(3, batch.amount());
+        assertEquals(3L, batch.plan().usedStock().get("m0"));
+        assertEquals(4, batch.plan().usedStock().size());
+        assertNotNull(CraftPlannerV3.replay(graph, batch.plan().firings(), "X", batch.amount()));
+    }
+
+    @Test
     void cachedFrontierRecomputesMemberReservationsAndDoesNotRememberFailedQuantities() {
         var graph = members("metal", 3)
                 .pattern("X", 1, List.of(of("metal", 1), of("m0", 1))).build();
         var budget = new CraftPlannerV3.Budget(65_536);
-        var index = new V3SupplyProjection.Index<String>(budget);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
         assertNull(V3SupplyProjection.frontier(graph, "X", 4, index));
         for (int n : new int[]{2, 3, 1, 3}) {
             var plan = V3SupplyProjection.frontier(graph, "X", n, index);
@@ -65,7 +127,7 @@ class V3SupplyProjectionTest {
                 .pattern("A", 1, List.of(of("B", 1)))
                 .pattern("B", 1, List.of(of("A", 1))).build();
         var budget = new CraftPlannerV3.Budget(4_096);
-        var index = new V3SupplyProjection.Index<String>(budget);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
         assertNull(V3SupplyProjection.frontier(graph, "X", 16, index));
         int first = budget.used;
         assertTrue(first > 0);
@@ -229,7 +291,7 @@ class V3SupplyProjectionTest {
                 .pattern("B", 1, List.of(of("A", 1)))
                 .build();
         var budget = new CraftPlannerV3.Budget(10_000);
-        var index = new V3SupplyProjection.Index<String>(budget);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
         assertNull(V3SupplyProjection.frontier(graph, "X", 8, index));
         assertFalse(budget.refused);
         int remainingAfterFirst = budget.remaining();
@@ -237,5 +299,26 @@ class V3SupplyProjectionTest {
         assertNull(V3SupplyProjection.frontier(graph, "X", 4, index));
         assertNull(V3SupplyProjection.frontier(graph, "X", 1, index));
         assertEquals(remainingAfterFirst, budget.remaining());
+    }
+
+    @Test
+    void earliestReadyLayerDoesNotHideDeeperSuppliersFromLargerProbes() {
+        var graph = CraftGraph.<String>builder().stock("wire", 1).stock("ore", 3)
+                .pattern("X", 1, List.of(of("wire", 1)))
+                .pattern("X", 1, List.of(of("part", 1)))
+                .pattern("part", 1, List.of(of("ore", 1))).build();
+        var budget = new CraftPlannerV3.Budget(4_096);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
+        for (long amount : new long[]{1, 4, 5, 4}) {
+            var plan = V3SupplyProjection.frontier(graph, "X", amount, index);
+            if (amount == 5) {
+                assertNull(plan);
+                continue;
+            }
+            assertNotNull(plan);
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", amount));
+            if (amount == 4) assertEquals(Map.of("wire", 1L, "ore", 3L), plan.usedStock());
+        }
+        assertFalse(budget.refused);
     }
 }

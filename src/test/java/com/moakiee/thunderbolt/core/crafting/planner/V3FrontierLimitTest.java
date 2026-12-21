@@ -13,6 +13,19 @@ import org.junit.jupiter.api.Test;
 
 class V3FrontierLimitTest {
     @Test
+    void roundsTheAchievableIncreaseOnlyForASingleProducer() {
+        var builder = CraftGraph.<String>builder().stock("R", 10)
+                .pattern("X", 3, List.of(of("R", 3)));
+        var graph = builder.build();
+        assertEquals(9, V3FrontierLimit.upper(graph, "X", 100, new CraftPlannerV3.Budget(256)));
+        assertEquals(8, V3FrontierLimit.upper(graph, "X", 8, new CraftPlannerV3.Budget(256)));
+        var stocked = builder.stock("X", 2).build();
+        assertEquals(11, V3FrontierLimit.upper(stocked, "X", 100, new CraftPlannerV3.Budget(256)));
+        var mixed = builder.pattern("X", 1, List.of(of("R", 1))).build();
+        assertEquals(12, V3FrontierLimit.upper(mixed, "X", 100, new CraftPlannerV3.Budget(256)));
+    }
+
+    @Test
     void capsOnlyOnACommonMandatoryLeafAndPreservesTheSideOutputIndex() {
         var route = new CraftPattern<>("X", 3, List.of(of("R", 6)), "x-from-r");
         var graph = CraftGraph.<String>builder().stock("R", 30).stock("X", 1).pattern(route).build();
