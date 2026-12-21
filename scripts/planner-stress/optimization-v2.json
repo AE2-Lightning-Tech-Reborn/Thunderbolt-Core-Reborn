@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "id": "optimization-v2",
-  "query_count": 86,
+  "query_count": 96,
   "big_query_count": 6,
   "datasets": [
     {
@@ -14,9 +14,9 @@
         {"key": "mid-partial/1503/64", "name": "player/simple-local-part", "tier": "P0", "scenarios": ["S3", "S12"]},
         {"key": "mid-partial/1502/1", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S2", "S3"]},
         {"key": "mid-partial/1502/257", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S2", "S3", "S11"]},
-        {"key": "one-short/1503/64", "name": "player/simple-local-part", "tier": "P0", "scenarios": ["S3", "S4"]},
-        {"key": "one-short/1502/1", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S3", "S4"]},
-        {"key": "one-short/1502/257", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S3", "S4"]},
+        {"key": "one-short-64/1503/64", "name": "player/simple-local-part", "tier": "P0", "scenarios": ["S3", "S4"]},
+        {"key": "one-short-1/1502/1", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S3", "S4"]},
+        {"key": "one-short-257/1502/257", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S3", "S4"]},
         {"key": "empty-preview/1503/64", "name": "player/simple-local-part", "tier": "P0", "scenarios": ["S4"]},
         {"key": "empty-preview/1502/1", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S4"]},
         {"key": "empty-preview/1502/257", "name": "player/advanced-machine", "tier": "P0", "scenarios": ["S4"]}
@@ -79,7 +79,7 @@
       "queries": [
         {"key": "random20/2089/1", "name": "White Candle", "tier": "P1"},
         {"key": "random20/142/100000", "name": "Block of Bamboo", "tier": "P1"},
-        {"key": "leaves/504/100000", "name": "Cosmic Replicating Factory", "tier": "P1"},
+        {"key": "random20/1782/64", "name": "mekanism:steel_casing", "resource": true, "tier": "P1"},
         {"key": "none/376/1", "name": "Chemical Oxidizer", "tier": "P1"}
       ]
     },
@@ -123,6 +123,22 @@
         {"key": "leaves/5642/100000", "name": "Fused Quartz Enm Gray (enderio)", "tier": "P1"},
         {"key": "random20/7580/1", "name": "Light Blue Balloon (mekanismadditions)", "tier": "P1"},
         {"key": "leaves/5205/100000", "name": "Clear Glass Em Gray (enderio)", "tier": "P1"}
+      ]
+    },
+    {
+      "dataset": "recipes-gto-expert",
+      "awr_sha256": "262d86bef00c976668f2fbd5d2c427704561c8c92d5ea362f9c5057bde9f9cc2",
+      "queries": [
+        {"key": "leaves/11751/1", "name": "Tritanium Rotor (gtceu)", "tier": "P0", "scenarios": ["S5", "S10"]},
+        {"key": "leaves/7421/1", "name": "Lead Tiny Fluid Pipe (gtceu)", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "random20/6473/1", "name": "Hssg Single Wire (gtceu)", "tier": "P1", "scenarios": ["S3", "S5", "S10"]},
+        {"key": "random20/2055/1", "name": "Light Gray Covered Cable (ae2)", "tier": "P1", "scenarios": ["S3", "S10"]},
+        {"key": "random20/6473/100000", "name": "Hssg Single Wire (gtceu)", "tier": "P1", "scenarios": ["S3", "S5", "S10", "S11"]},
+        {"key": "random20/2055/100000", "name": "Light Gray Covered Cable (ae2)", "tier": "P1", "scenarios": ["S3", "S10", "S11"]},
+        {"key": "random20/22803/100000", "name": "Gray Stained Glass (minecraft)", "tier": "P1", "scenarios": ["S3", "S10", "S11"]},
+        {"key": "leaves/6998/1", "name": "Iridium Turbine Rotor Coated{Damage:0,Gt.Partstats:{Coating:\"Gtceu:Hsse\",Protectionmaxdamage:297600}} (gtceu)", "tier": "P1", "scenarios": ["S10"]},
+        {"key": "random20/5448/100000", "name": "Diamond Grinding Head (gtceu)", "tier": "P2", "scenarios": ["S3", "S5", "S10", "S11"]},
+        {"key": "leaves/18393/1", "name": "Oleflex Catalyst Catalyst{Damage:0} (gtocore)", "tier": "P2", "scenarios": ["S10"]}
       ]
     },
     {
@@ -179,7 +195,7 @@
       "queries": [
         {"key": "frontier/1027/1", "name": "endgame/fusion-coil", "tier": "P1"},
         {"key": "warehouse/1031/1", "name": "endgame/quantum-computer", "tier": "P1"},
-        {"key": "cold-start/1032/4096", "name": "endgame/storage-network", "tier": "P1"},
+        {"key": "cold-start/1026/4096", "name": "endgame/factory-controller", "tier": "P1"},
         {"key": "power-cut/1025/4096", "name": "endgame/chemical-reactor", "tier": "P1"}
       ]
     },
@@ -191,7 +207,7 @@
         {"key": "frontier/25966/1", "name": "endgame/processor-array", "tier": "P1"},
         {"key": "warehouse/25961/4096", "name": "endgame/chemical-reactor", "tier": "P1"},
         {"key": "warehouse/25963/1", "name": "endgame/fusion-coil", "tier": "P2"},
-        {"key": "cold-start/25964/4096", "name": "endgame/orbital-frame", "tier": "P1"},
+        {"key": "cold-start/25967/4096", "name": "endgame/quantum-computer", "tier": "P1"},
         {"key": "cold-start/25962/1", "name": "endgame/factory-controller", "tier": "P1"},
         {"key": "power-cut/25963/4096", "name": "endgame/fusion-coil", "tier": "P1"},
         {"key": "power-cut/25968/4096", "name": "endgame/storage-network", "tier": "P1"}

@@ -16,13 +16,14 @@ SELECTIONS = {
     "player": HERE / "player-v2.json",
     "optimization": HERE / "optimization-core-v2.json",
     "extended": HERE / "optimization-v2.json",
+    "industrial-real": HERE / "industrial-real-v2.json",
 }
 
 
 def measurement_defaults(profile, warmup=None, repeats=None):
     return (
-        warmup if warmup is not None else 0 if profile in ("smoke", "full") else 1,
-        repeats if repeats is not None else 1 if profile in ("smoke", "full") else 3,
+        warmup if warmup is not None else 0 if profile in ("smoke", "full", "matrix") else 1,
+        repeats if repeats is not None else 1 if profile in ("smoke", "full", "matrix") else 3,
     )
 
 
@@ -98,6 +99,23 @@ def read_targets(path):
     return result
 
 
+def resource_targets(queries, names_path):
+    """Resolve handpicked orders against the AWR resource table."""
+    names = {}
+    with names_path.open(encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip() and not line.startswith("#"):
+                handle, resource = line.split("\t")[:2]
+                names[int(handle)] = resource.strip()
+    targets = {}
+    for query in queries:
+        _, handle, amount = query["key"].split("/")
+        if int(amount) <= 0 or names.get(int(handle)) != query["name"]:
+            raise ValueError(f"resource target missing or renamed: {query}")
+        targets[f"{handle}/{amount}"] = query["name"]
+    return targets
+
+
 def select_queries(entry, targets, stocks, awr_hash):
     if entry is None:
         return [f"{stock}/{key}" for stock in stocks for key in targets]
@@ -110,6 +128,24 @@ def select_queries(entry, targets, stocks, awr_hash):
             raise ValueError(f"{entry['dataset']}: selected query missing or renamed: {query}")
         selected.append(query["key"])
     return selected
+
+
+def suite_queries(case, targets, stocks, *, compact):
+    """Keep valid stock/target pairs and skip cold starts with identical execution witnesses."""
+    keys = select_queries(None, targets, stocks, None)
+    oracles = case.get("query_oracles")
+    if oracles is None:
+        return keys
+    if case["family"].startswith("player-"):
+        if case["family"] == "player-tech-tree-dag" and compact and "one-short" in stocks:
+            raise ValueError("regenerate player_scenarios.py inputs for per-order shortage stocks")
+        keys = [key for key in keys if key in oracles]
+        if len(keys) != len(oracles):
+            raise ValueError(f"{case['dataset']}: unknown player order in query_oracles")
+    if compact and case["family"] == "industrial-pack":
+        keys = [key for key in keys if not key.startswith("cold-start/")
+                or oracles[key]["witness"] != oracles[key.replace("cold-start/", "frontier/")]["witness"]]
+    return keys
 
 
 def select_big_queries(entry, big_requests, awr_hash):

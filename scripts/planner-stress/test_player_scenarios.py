@@ -36,6 +36,23 @@ class PlayerScenarioChecks(unittest.TestCase):
                 "exact-big-shortage", "exact-big-compression",
             })
 
+    def test_one_short_stocks_are_one_ore_away_from_an_executable_plan(self):
+        w, targets, stocks, proofs, _ = player_scenarios.build_tech_tree_dag(player_scenarios.DEFAULT_SEED)
+        recipes = {r.name: r for r in w.recipes}
+        selected = {r.output: r.name for r in w.recipes}
+        for target, amounts in targets:
+            for amount in amounts:
+                name = f"one-short-{amount}"
+                self.assertEqual(proofs[name, target, amount][0], "infeasible")
+                stock = stocks[name].copy()
+                self.assertEqual(sum(w.potential[k] * v for k, v in stock.items()),
+                                 amount * w.potential[target] - 1)
+                stock["raw/ore-0"] += 1
+                blocks = player_scenarios._dag_blocks(recipes, selected, target, amount, stock)
+                probe = player_scenarios.generate.Workload(
+                    w.name, w.family, 1, w.seed, amount, recipes=w.recipes, blocks=blocks, target=target)
+                self.assertTrue(physical_replay(probe, stock))
+
     def test_small_ordinary_witnesses_execute_one_firing_at_a_time(self):
         for family, builder in player_scenarios.BUILDERS.items():
             w, targets_spec, stocks, proofs, _ = builder(player_scenarios.DEFAULT_SEED)

@@ -26,7 +26,7 @@ import performance
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-BASELINES = ("recipes-vanilla", "recipes-small", "recipes-nast", "recipes-atm", "recipes-wormgate")
+BASELINES = ("recipes-vanilla", "recipes-small", "recipes-nast", "recipes-atm", "recipes-wormgate", "recipes-gto-expert")
 BAD_OUTCOMES = {"invalid", "false-positive", "error", "replay-inconclusive", "replay-failed"}
 
 DEFAULT_ACCEPTANCE_POLICY = {
@@ -835,8 +835,8 @@ def main():
     parser.add_argument("--planner", choices=("v2", "v3"), default="v2",
                         help="ordinary planner (default: v2). Exact big requests always use BigCraftingPlanner")
     parser.add_argument("--suite", type=Path, nargs="+", help="one or more frozen suite directories")
-    parser.add_argument("--profile", choices=("smoke", "player", "optimization", "extended", "full"), default="optimization",
-                        help="smoke: 15+1 quick regression; player: 34+5 real-player & corpus focus; optimization: 26+3 tiered core; extended: 86+6 full pressure; full: all cases once")
+    parser.add_argument("--profile", choices=(*profiles.SELECTIONS, "full", "matrix"), default="optimization",
+                        help="full removes redundant orders, matrix runs the original stock/target grid, industrial-real runs GTO orders.")
     parser.add_argument("--dataset", action="append", default=[], help="limit profile to this dataset (repeatable)")
     parser.add_argument("--exclude-dataset", action="append", default=[], help="omit this dataset from the profile (repeatable)")
     parser.add_argument("--jobs", type=int, default=1, help="concurrent workers for correctness checks; use 1 for timed comparisons")
@@ -844,15 +844,15 @@ def main():
     parser.add_argument("--interleave", action="store_true", help="exploratory paired V2/V3 runs in shared JVMs")
     parser.add_argument("--single-jvm", action="store_true", help="run all selected configs sequentially in one JVM (development smoke only; never for formal timing comparisons)")
     parser.add_argument("--awrlib", type=Path, help="trusted AW bench/awrlib.py")
-    parser.add_argument("--corpus-dir", type=Path, help="directory with all five recipes-*.awr files")
+    parser.add_argument("--corpus-dir", type=Path, help="directory with selected recipes-*.awr files")
     parser.add_argument("--baseline-plans", type=Path, help="frozen matching AW manifests")
     parser.add_argument("--synthetic-only", action="store_true", help="development smoke check; omits real regression corpora")
     parser.add_argument("--output", type=Path, help="new results directory")
     parser.add_argument("--cache-dir", type=Path, default=REPO / "build" / "planner-stress-cache", help="validated normalization cache")
     parser.add_argument("--list", action="store_true", help="validate selection and print request counts without preparing graphs or running Java")
     parser.add_argument("--java-home")
-    parser.add_argument("--warmup", type=int, help="default: 1; smoke/full: 0")
-    parser.add_argument("--repeats", type=int, help="default: 3; smoke/full: 1")
+    parser.add_argument("--warmup", type=int, help="default: 1; smoke/full/matrix: 0")
+    parser.add_argument("--repeats", type=int, help="default: 3; smoke/full/matrix: 1")
     parser.add_argument("--time-limit", type=float, default=10)
     parser.add_argument("--jvm-arg", action="append", default=[], help="extra JVM argument, e.g. --jvm-arg=-Dthunderbolt.maxCraftSearchWork=2000000")
     comparison = parser.add_mutually_exclusive_group()
@@ -872,8 +872,12 @@ def main():
                 or args.jvm_arg or args.synthetic_only):
             parser.error("use --project with --output and optional --compare; coverage comes from the source")
         return project_reports(args.project, args.compare, args.output)
-    if not args.suite or not args.awrlib:
-        parser.error("--suite and --awrlib are required for a live run")
+    if args.profile == "industrial-real" and args.synthetic_only:
+        parser.error("industrial-real requires the real GTO corpus")
+    real_only = args.profile == "industrial-real" or (
+        args.dataset and not args.synthetic_only and set(args.dataset) <= set(BASELINES))
+    if not args.awrlib or not (args.suite or real_only):
+        parser.error("--awrlib and either --suite or an explicit real --dataset are required")
     if args.interleave and (args.jobs != 1 or args.single_jvm or args.compare or args.planner != "v2"):
         parser.error("--interleave runs V2 and V3 together, requires --jobs 1 and provides its own comparison")
     if args.interleave and args.warmup is None:
@@ -894,9 +898,13 @@ def main():
     adapter = load_adapter()
     corpus = args.corpus_dir.resolve() if args.corpus_dir else None
     entries, suite_hashes, selection, selected = collect_entries(
-        args.suite, corpus, args.synthetic_only, args.profile, args.dataset, args.exclude_dataset)
+        args.suite or (), corpus, args.synthetic_only, args.profile, args.dataset, args.exclude_dataset)
     if any(case["dataset"] in BASELINES for case, _ in entries) and not (corpus and args.baseline_plans):
         parser.error("real datasets require --corpus-dir and --baseline-plans")
+    if args.profile == "full":
+        selection, selected = profiles.load_selection(HERE / "full-real-v2.json")
+        selected = {case["dataset"]: selected[case["dataset"]] for case, _ in entries
+                    if case["dataset"] in selected}
     cases, configs, big_configs = [], [], []
     sources = {"normalizer": adapter.source(args.awrlib), "runner": adapter.source(Path(__file__)),
                "adapter_python": adapter.source(HERE.parent / "awr-benchmark" / "run.py"),
@@ -909,17 +917,28 @@ def main():
                      "-Dthunderbolt.maxReachablePlanningWork=2000000",
                      "-Dthunderbolt.maxCraftSearchWork=2000000"]
     jvm_args = base_jvm_args + args.jvm_arg
-    requests, big_requests = {}, {}
+    requests, big_requests, custom_targets = {}, {}, {}
     paths = {case["dataset"]: directory / (case["dataset"] + ".awr") for case, directory in entries}
     with ThreadPoolExecutor(max_workers=4) as pool:
         awr_hashes = dict(zip(paths, pool.map(adapter.sha256, paths.values())))
     for case, data_dir in entries:
         dataset = case["dataset"]
         plans = data_dir if "profiles" in case else args.baseline_plans.resolve()
-        targets = profiles.read_targets(plans / f"{dataset}.targets.tsv")
+        entry = selected.get(dataset)
+        custom_only = args.profile == "industrial-real"
+        targets = {} if custom_only else profiles.read_targets(plans / f"{dataset}.targets.tsv")
+        resources = [q for q in (entry or {}).get("queries", ()) if custom_only or q.get("resource")]
+        if resources:
+            targets.update(profiles.resource_targets(resources, data_dir / f"{dataset}.names.tsv"))
+            custom_targets[dataset] = targets
         stocks = case.get("profiles", dict.fromkeys(("none", "leaves", "random20")))
         awr_hash = awr_hashes[dataset]
-        requests[dataset] = profiles.select_queries(selected.get(dataset), targets, stocks, awr_hash)
+        if entry is None:
+            requests[dataset] = profiles.suite_queries(case, targets, stocks, compact=args.profile == "full")
+        else:
+            requests[dataset] = profiles.select_queries(entry, targets, stocks, awr_hash)
+            if "query_oracles" in case and not set(requests[dataset]) <= case["query_oracles"].keys():
+                raise ValueError(f"{dataset}: selected request has no matching oracle")
         big_requests[dataset] = [] if args.skip_big else profiles.select_big_queries(
             selected.get(dataset), case.get("big_requests", ()), awr_hash)
         extra = f" (+{len(big_requests[dataset])} big)" if big_requests[dataset] else ""
@@ -971,6 +990,12 @@ def main():
         run_dir.mkdir()
         plans = data_dir if "profiles" in case else args.baseline_plans.resolve()
         awr, meta, targets = (data_dir / f"{dataset}.awr", plans / f"{dataset}.meta.tsv", plans / f"{dataset}.targets.tsv")
+        if dataset in custom_targets:
+            targets = run_dir / targets.name
+            with targets.open("w", encoding="utf-8", newline="\n") as stream:
+                for key, name in custom_targets[dataset].items():
+                    handle, amount = key.split("/")
+                    stream.write(f"{handle}\t{name}\t{amount}\n")
         normalized, counts, preparation = profiles.prepare_graph(
             adapter, Graph, awr, meta, case, args.cache_dir.resolve(), sources, awr_hash=awr_hashes[dataset])
         print(f"Prepared {dataset}: cache {'hit' if preparation['cache_hit'] else 'miss'}", flush=True)

@@ -13,10 +13,10 @@ DIAGNOSTICS = {"plan_ms", "replay_ms", "allocated_bytes", "diagnostics", "v3_wor
 
 def settings(summary):
     config = summary["configuration"].copy()
-    if (config["profile"] != "full" or config["repeats"] != 1 or config["warmup"] != 0
+    if (config["profile"] not in ("full", "matrix") or config["repeats"] != 1 or config["warmup"] != 0
             or any(config.get(key) for key in ("datasets", "excluded_datasets", "skip_big", "single_jvm", "interleave"))
             or not summary["queries"] or not summary["big_queries"]):
-        raise ValueError("expected a complete single-pass full run including exact controls")
+        raise ValueError("expected a complete single-pass full or matrix run including exact controls")
     config.pop("jobs", None)
 
     # The runner generates the processor count at index 2. Preserve any explicit user overrides.

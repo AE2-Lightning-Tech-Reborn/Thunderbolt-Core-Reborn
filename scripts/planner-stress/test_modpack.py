@@ -64,6 +64,18 @@ class ModpackChecks(unittest.TestCase):
             self.assertEqual(len(list(directory.glob("*.awr"))), 1)
             self.assertGreater(case["structure"]["largest_scc_items"], 100)
             self.assertGreater(case["structure"]["multi_output_recipes"], 100)
+            targets = run.profiles.read_targets(directory / (case["dataset"] + ".targets.tsv"))
+            matrix = run.profiles.suite_queries(case, targets, case["profiles"], compact=False)
+            full = run.profiles.suite_queries(case, targets, case["profiles"], compact=True)
+            self.assertEqual(set(matrix), set(case["query_oracles"]))
+            self.assertEqual(len(full), 56)
+            for key in matrix:
+                if key.startswith("cold-start/"):
+                    cold = case["query_oracles"][key]
+                    frontier = case["query_oracles"][key.replace("cold-start/", "frontier/")]
+                    self.assertEqual(key in full, cold["witness"] != frontier["witness"])
+                else:
+                    self.assertIn(key, full)
             energy = case["energy_potential"]
             self.assertEqual(sum(v * energy.get(k, 0) for k, v in case["profiles"]["power-cut"]["stock"].items()), 0)
             for target in case["targets"]:

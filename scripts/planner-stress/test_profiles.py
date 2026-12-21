@@ -15,6 +15,63 @@ import verify_serial
 
 
 class ProfileChecks(unittest.TestCase):
+    def test_compact_real_selection_retains_all_daily_controls(self):
+        _, panels = profiles.load_selection(profiles.HERE / "full-real-v2.json")
+        self.assertEqual({k: len(v["queries"]) for k, v in panels.items()},
+                         {"recipes-small": 16, "recipes-vanilla": 24, "recipes-gto-expert": 36})
+        for profile in ("smoke", "player", "optimization", "extended"):
+            _, entries = profiles.load_selection(profiles.SELECTIONS[profile])
+            for name, panel in panels.items():
+                self.assertEqual(panel["awr_sha256"], entries[name]["awr_sha256"])
+                frozen = {q["key"]: q["name"] for q in panel["queries"]}
+                for query in entries[name]["queries"]:
+                    self.assertEqual(frozen[query["key"]], query["name"])
+
+    def test_per_order_shortage_stock_does_not_expand_the_target_grid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "player"
+            case, = run.player_scenarios.generate_suite(root, families=["tech-tree-dag"])["cases"]
+            targets = profiles.read_targets(root / (case["dataset"] + ".targets.tsv"))
+            for compact in (True, False):
+                keys = profiles.suite_queries(case, targets, case["profiles"], compact=compact)
+                self.assertEqual(len(keys), 12)
+                self.assertEqual(set(keys), set(case["query_oracles"]))
+            with self.assertRaisesRegex(ValueError, "regenerate"):
+                profiles.suite_queries(case, targets, ["one-short"], compact=True)
+
+    def test_gto_orders_are_frozen_across_profiles(self):
+        dataset = "recipes-gto-expert"
+        _, extended = profiles.load_selection(profiles.SELECTIONS["extended"])
+        entry = extended[dataset]
+        for profile, count in (("smoke", 1), ("player", 4), ("optimization", 3), ("extended", 10)):
+            cases, _, _, selected = run.collect_entries([], Path("recipes"), False, profile, [dataset])
+            self.assertEqual(cases, [({"dataset": dataset, "family": f"baseline/{dataset}"}, Path("recipes"))])
+            self.assertEqual(selected[dataset]["awr_sha256"], entry["awr_sha256"])
+            self.assertEqual(len(selected[dataset]["queries"]), count)
+            for query in selected[dataset]["queries"]:
+                self.assertIn(query, entry["queries"])
+            with self.assertRaisesRegex(ValueError, "outside"):
+                run.collect_entries([], None, True, profile, [dataset])
+
+    def test_industrial_targets_verify_resource_and_reuse_handles_across_stocks(self):
+        _, _, _, selected = run.collect_entries([], Path("recipes"), False, "industrial-real")
+        self.assertEqual(list(selected), ["recipes-gto-expert"])
+        entry = selected["recipes-gto-expert"]
+        self.assertEqual(len(entry["queries"]), 20)
+        resources = {q["key"].split("/")[1]: q["name"] for q in entry["queries"]}
+        self.assertEqual(len(resources), 16)
+        self.assertTrue(any(name.startswith("fluid:") for name in resources.values()))
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "names.tsv"
+            names.write_text("".join(f"{k}\t{v}\tlabel\n" for k, v in resources.items()), encoding="utf-8")
+            targets = profiles.resource_targets(entry["queries"], names)
+            self.assertEqual(len(targets), 16)
+            orders = profiles.select_queries(entry, targets, ["leaves", "random20"], entry["awr_sha256"])
+            self.assertEqual(orders, [q["key"] for q in entry["queries"]])
+            names.write_text(names.read_text().replace("gtceu:", "wrong:"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing or renamed"):
+                profiles.resource_targets(entry["queries"], names)
+
     def test_serial_check_rejects_changed_limits_and_detects_cost_neutral_firing_and_big_block_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
             serial, parallel = Path(tmp) / "serial", Path(tmp) / "parallel"
@@ -105,7 +162,7 @@ class ProfileChecks(unittest.TestCase):
 
     def test_smoke_selects_player_real_and_small_graphs_with_one_big_order(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["smoke"])
-        self.assertEqual(selection["query_count"], 15)
+        self.assertEqual(selection["query_count"], 16)
         self.assertEqual(selection["big_query_count"], 1)
         self.assertEqual({n for n in entries if n.startswith("player-")},
                          {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
@@ -117,7 +174,7 @@ class ProfileChecks(unittest.TestCase):
 
     def test_player_profile_focuses_on_player_scenarios_and_real_corpora(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["player"])
-        self.assertEqual(selection["query_count"], 34)
+        self.assertEqual(selection["query_count"], 38)
         self.assertEqual(selection["big_query_count"], 5)
         self.assertEqual({n for n in entries if n.startswith("player-")},
                          {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
@@ -149,7 +206,7 @@ class ProfileChecks(unittest.TestCase):
     def test_core_is_tiered_subset_of_extended_covering_player_real_structural_and_industrial(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["optimization"])
         _, extended = profiles.load_selection(profiles.SELECTIONS["extended"])
-        self.assertEqual(selection["query_count"], 26)
+        self.assertEqual(selection["query_count"], 29)
         self.assertEqual(selection["big_query_count"], 3)
         self.assertEqual(len([name for name in entries if name.startswith("player-")]), 4)
         self.assertEqual(len([name for name in entries if name.startswith("stress-")]), 6)
@@ -174,15 +231,16 @@ class ProfileChecks(unittest.TestCase):
         self.assertEqual(profiles.measurement_defaults("player"), (1, 3))
         self.assertEqual(profiles.measurement_defaults("extended"), (1, 3))
         self.assertEqual(profiles.measurement_defaults("full"), (0, 1))
+        self.assertEqual(profiles.measurement_defaults("matrix"), (0, 1))
         self.assertEqual(profiles.measurement_defaults("full", 1, 3), (1, 3))
         self.assertEqual(profiles.measurement_defaults("optimization", 0, 1), (0, 1))
 
     def test_frozen_extended_covers_player_corpora_structures_industrial_and_six_big_orders(self):
         selection, entries = profiles.load_selection()
-        self.assertEqual(selection["query_count"], 86)
+        self.assertEqual(selection["query_count"], 96)
         self.assertEqual(selection["big_query_count"], 6)
         self.assertEqual(sum(len(entries[n]["queries"]) for n in entries if n.startswith("player-")), 26)
-        self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8, 8])
+        self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8, 8, 10])
         structures = [n for n in entries if n.startswith("stress-")]
         self.assertEqual(len(structures), 6)
         self.assertTrue(all(len(entries[n]["queries"]) == 2 for n in structures))
