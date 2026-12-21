@@ -8,6 +8,26 @@ import org.junit.jupiter.api.Test;
 
 class V3AdmissionTest {
     @Test
+    void unitAndScaledTagPricesKeepTheProducerBatchAndTheOriginalBindings() {
+        for (long units : List.of(1L, 3L)) {
+            var binding = CraftPattern.tagConversion("part", units, "tag", null);
+            var producer = new CraftPattern<>("part", 4, List.of(CraftInput.of("ore", 1)), null);
+            var graph = CraftGraph.<String>builder().stock("ore", 100).pattern(producer).pattern(binding)
+                    .pattern("X", 1, List.of(CraftInput.of("tag", 1))).build();
+            var index = PrimaryInputIndex.build(graph, "X");
+            for (long amount : List.of(3L, 101L)) {
+                var result = V3PricedRoutes.tryPlan(graph, index, amount, new CraftPlannerV3.Budget(65_536));
+                assertNotNull(result);
+                long batches = Math.ceilDiv(units * amount, 4);
+                assertEquals(Map.of("ore", batches), result.plan().usedStock());
+                assertEquals(batches, result.plan().firings().get(producer));
+                assertEquals(amount, result.plan().firings().get(binding));
+                assertNotNull(CraftPlannerV3.replay(graph, result.plan().firings(), "X", amount));
+            }
+        }
+    }
+
+    @Test
     void aSharedRawDeficitAccountsForWholeBatchesAndStock() {
         var recipes = CraftGraph.<String>builder()
                 .pattern("target", 1, List.of(CraftInput.of("part", 3), CraftInput.of("ore", 1)))
