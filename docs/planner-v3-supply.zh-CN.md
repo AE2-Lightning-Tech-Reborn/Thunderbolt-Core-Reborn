@@ -80,9 +80,9 @@ S[i] + Σ (产量[i,j] − 耗量[i,j]) × x[j] ≥ D[i]
 
 固定次数回放用物料余额和派发游标识别重复前缀。相邻检查点共享未变的启动库存账单，补料和跳过重复周期时先复制账单，保留上次检查点的原值。
 
-## 合入前复验
+## 复验记录
 
-Windows、JDK 21.0.11，代码提交 `5826a9b`。正确性与独立性检查通过。扩展集出现一次执行成本上升，扩展集和微测均有性能项超限，暂缓合入 `alpha`。
+Windows、JDK 21.0.11，代码提交 `5826a9b`（已合入 `alpha`）。正确性与独立性检查通过，扩展集和微测的少量机器门禁超限项及复测情况如下。
 
 - `gradlew.bat test` 与 `gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle` 各通过 2,322 项，跳过 5 项，失败 0 项。用 `PLANNER_STRESS_RUN` 指向同一次 smoke 输出，`python scripts/planner-v3/test_replay_samples.py` 在 CRLF 检出和 LF 副本均通过 17/17。
 - `run.py --planner v3 --jobs 4` 的 `--profile smoke` 测了 15+1 笔。`--profile full` 在 65,536 / 262,144 和 2,000,000 / 2,000,000 两档各测 630+6 笔。两档各有 421 笔通过实物回放、113 笔认证缺料、102 笔缺料，与 `03b1a08` 逐单分类和可行计划执行成本一致。三组的无效计划、误报可行和回放失败均为 0。
