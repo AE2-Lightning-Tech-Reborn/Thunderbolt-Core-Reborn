@@ -44,16 +44,25 @@ final class V3SupplyProjection<K> {
     // belong to the graph snapshot. Reservations and integer columns do not.
     static final class Index<K> {
         final Budget budget;
+        private final CraftGraph<K> graph;
+        private final K target;
         private final Map<K, List<CraftPattern<K>>> routes = new LinkedHashMap<>();
         private Map<K, V3SupplyPool<K>> pools = new LinkedHashMap<>();
         private final Map<K, Integer> depth = new HashMap<>();
         private boolean prepared;
 
-        Index(Budget budget) {
+        Index(CraftGraph<K> graph, K target, Budget budget) {
+            this.graph = graph;
+            this.target = target;
             this.budget = budget;
         }
 
-        boolean canReuse(K target) {
+        private void checkOwner(CraftGraph<K> graph, K target) {
+            if (this.graph != graph || !this.target.equals(target))
+                throw new IllegalArgumentException("supply index belongs to another graph or target");
+        }
+
+        boolean canReuse() {
             return prepared && depth.containsKey(target) && !budget.refused && budget.remaining() > 0;
         }
     }
@@ -97,12 +106,13 @@ final class V3SupplyProjection<K> {
     static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount, Budget budget, Scope scope) {
         PlanningCancellation.check();
         if (!V3LargeFrontier.admits(graph, target, amount) || budget.remaining() == 0) return null;
-        var projection = new V3SupplyProjection<>(graph, target, amount, new Index<>(budget), scope, budget);
+        var projection = new V3SupplyProjection<>(graph, target, amount, new Index<>(graph, target, budget), scope, budget);
         return projection.collect() && projection.rank() ? projection.solve() : null;
     }
 
     static <K> CraftPlan<K> frontier(CraftGraph<K> graph, K target, long amount, Index<K> index) {
         PlanningCancellation.check();
+        index.checkOwner(graph, target);
         if (index.budget.refused || index.budget.remaining() == 0) return null;
         var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER, index.budget);
         if (!index.prepared) {
@@ -132,7 +142,8 @@ final class V3SupplyProjection<K> {
     static <K> V3QuantitySearch.Batch<K> partial(CraftGraph<K> graph, K target, long amount, Index<K> index,
             Budget budget) {
         PlanningCancellation.check();
-        if (!index.canReuse(target) || budget.remaining() <= 0) return null;
+        index.checkOwner(graph, target);
+        if (!index.canReuse() || budget.remaining() <= 0) return null;
         var projection = new V3SupplyProjection<>(graph, target, amount, index, Scope.FRONTIER, budget);
         projection.copyPools(index);
         long offered = Math.min(amount, projection.offer(target, amount));

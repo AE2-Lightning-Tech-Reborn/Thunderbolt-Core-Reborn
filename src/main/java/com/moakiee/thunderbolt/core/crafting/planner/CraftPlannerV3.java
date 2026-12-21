@@ -780,7 +780,7 @@ final class CraftPlannerV3 {
                 int allowance = shared.remaining / bits;
                 var index = session.frontierSupply;
                 if (bits > 1 && session.frontierWork > allowance && amount > session.plannedAmount
-                        && index != null && index.canReuse(target)) {
+                        && index != null && index.canReuse()) {
                     if (!session.triedFrontierQuantity) {
                         session.triedFrontierQuantity = true;
                         tryFrontierQuantity(index, new Budget(shared, quantityAllowance(bits)));
@@ -938,7 +938,7 @@ final class CraftPlannerV3 {
                 if (session.frontierSupply == null) {
                     int available = session.requested == amount ? shared.remaining : shared.remaining / 2;
                     int limit = Math.min(available, MAX_COST_WORK);
-                    session.frontierSupply = new V3SupplyProjection.Index<>(new Budget(shared, limit));
+                    session.frontierSupply = new V3SupplyProjection.Index<>(graph, target, new Budget(shared, limit));
                 }
                 budget = session.frontierSupply.budget;
                 plan = V3SupplyProjection.frontier(graph, target, amount, session.frontierSupply);
