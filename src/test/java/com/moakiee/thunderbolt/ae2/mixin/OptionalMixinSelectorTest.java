@@ -23,7 +23,7 @@ class OptionalMixinSelectorTest {
 
     @Test
     void appliesOptionalTargetsWhenTheirModIsLoaded() {
-        assertTrue(OptionalMixinSelector.shouldApply("AdvCraftingCpuAccessor", "advanced_ae"::equals));
+        assertTrue(OptionalMixinSelector.shouldApply("AaeExecutingCraftingJobAccessor", "advanced_ae"::equals));
         assertTrue(OptionalMixinSelector.shouldApply(
                 "AppliedETransmutationModuleBatchMixin",
                 "appliede"::equals));
