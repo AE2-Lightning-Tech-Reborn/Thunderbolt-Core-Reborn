@@ -34,7 +34,9 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
             PlanningCancellation.check();
             if (!budget.spend()) return null;
             if (product.inputs().isEmpty() || product.byproducts().isEmpty()) continue;
-            if (!budget.spend(product.inputs().size() + product.byproducts().size())) return null;
+            int slots = V3ResidualProof.slots(product);
+            if (slots > V3ResidualProof.MAX_SLOTS) continue;
+            if (!budget.spend(slots - 1)) return null;
             if (!V3StockSupport.ordinary(product)) continue;
             long times = Sat.ceilDiv(amount - drawn, product.outputAmount());
             var bill = V3BatchPresolve.bill(product);

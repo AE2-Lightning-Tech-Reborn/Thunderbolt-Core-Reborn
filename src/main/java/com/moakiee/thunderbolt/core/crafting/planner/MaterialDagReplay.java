@@ -65,14 +65,12 @@ final class MaterialDagReplay {
         int slots = 0;
         for (var e : counts.entrySet()) {
             var p = e.getKey();
-            if (e.getValue() <= 0 || e.getValue() >= Sat.SAT
-                    || p.inputs().size() > V3ResidualProof.MAX_SLOTS
-                    || p.byproducts().size() > V3ResidualProof.MAX_SLOTS) return null;
+            int size = V3ResidualProof.slots(p);
+            slots += size;
+            if (e.getValue() <= 0 || e.getValue() >= Sat.SAT || slots > V3ResidualProof.MAX_SLOTS) return null;
             var registered = graph.patternsFor(p.output());
             if (!budget.spend(1 + registered.size() / 8) || !registered.contains(p)) return null;
-            slots += 1 + p.inputs().size() + p.byproducts().size();
-            if (slots > V3ResidualProof.MAX_SLOTS || !budget.spend(1 + p.inputs().size() + p.byproducts().size())
-                    || !V3StockSupport.ordinary(p)) return null;
+            if (!budget.spend(size) || !V3StockSupport.ordinary(p)) return null;
         }
         if (!CraftPlannerV3.boundedOutputs(counts)) return null;
         var plan = tryPlan(graph, counts, target, amount, Mode.FEEDBACK);

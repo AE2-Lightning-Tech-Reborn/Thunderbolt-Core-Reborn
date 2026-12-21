@@ -38,22 +38,29 @@ final class V3ReturnDemand<K> {
             long scale, long loss, long reserve) {}
     private record Bid<K>(Route<K> route, long debit, long margin, long remainder, Offer<K> delivery) {}
 
-    static <K> boolean isReturnConversion(CraftPattern<K> p) {
-        return p.inputs().size() == 1 && !p.byproducts().isEmpty() && V3StockSupport.ordinary(p);
+    static boolean isReturnConversion(CraftPattern<?> p, CraftPlannerV3.Budget budget) {
+        PlanningCancellation.check();
+        if (!budget.spend() || p.inputs().size() != 1 || p.byproducts().isEmpty()) return false;
+        int slots = V3ResidualProof.slots(p);
+        return slots <= V3ResidualProof.MAX_SLOTS && budget.spend(slots - 1) && V3StockSupport.ordinary(p);
     }
 
     static <K> CraftPlan<K> solve(CraftGraph<K> graph, CraftPattern<K> product, long amount,
             List<CraftPattern<K>> path, LinkedHashSet<CraftPattern<K>> selected, Set<K> states, K start,
             CraftPlannerV3.Budget budget) {
         var origin = path.getFirst();
-        if (states.contains(product.output())) return null;
+        if (states.contains(product.output()) || !budget.spend(product.inputs().size())) return null;
+        var bill = V3BatchPresolve.bill(product);
+        long batches = Sat.ceilDiv(amount - graph.ordinaryStock(product.output()), product.outputAmount());
         for (var side : origin.byproducts()) {
+            PlanningCancellation.check();
+            if (!budget.spend()) return null;
             if (states.contains(side.key())) continue;
+            if (!budget.spend(states.size())) return null;
             var skip = new HashSet<>(states);
             skip.add(side.key());
             skip.add(product.output());
-            long batches = Sat.ceilDiv(amount - graph.ordinaryStock(product.output()), product.outputAmount());
-            for (var other : V3BatchPresolve.bill(product).entrySet()) {
+            for (var other : bill.entrySet()) {
                 if (!budget.spend()) return null;
                 if (states.contains(other.getKey())) continue;
                 long demand = Sat.mul(batches, other.getValue());
@@ -70,10 +77,11 @@ final class V3ReturnDemand<K> {
             K other, K start, long amount, Set<CraftPattern<K>> core, int required) {
         var alternatives = new LinkedHashMap<K, List<Route<K>>>();
         var returns = graph.patternsFor(side.key());
-        if (!budget.spend(returns.size())) return null;
         for (var p : returns) {
-            PlanningCancellation.check();
-            if (!isReturnConversion(p)) continue;
+            if (!isReturnConversion(p, budget)) {
+                if (budget.refused) return null;
+                continue;
+            }
             var slot = p.inputs().getFirst();
             var chain = new ArrayList<CraftPattern<K>>();
             var rate = debit(slot.key(), new Rate(slot.amount(), 1), side.key(), chain, new HashSet<>());
@@ -82,13 +90,16 @@ final class V3ReturnDemand<K> {
             long refund = Sat.mul(p.outputAmount(), rate.batches);
             if (rate.units <= refund) continue;
             for (var item : p.byproducts()) {
+                if (!budget.spend()) return null;
                 K key = item.key();
                 if (skip.contains(key)) continue;
                 var active = graph.patternsFor(key);
-                if (!budget.spend(active.size())) return null;
                 for (var q : active) {
-                    if (q.inputs().size() != 1 || !V3TokenCycles.sameExecution(p, q)
-                            || !V3StockSupport.ordinary(q)) continue;
+                    if (!budget.spend()) return null;
+                    if (q.inputs().size() != 1 || q.byproducts().size() != p.byproducts().size()
+                            || q.source() != p.source()) continue;
+                    if (!budget.spend(3 * V3ResidualProof.slots(q))) return null;
+                    if (!V3TokenCycles.sameExecution(p, q) || !V3StockSupport.ordinary(q)) continue;
                     var offer = new Route<>(q, chain, rate.batches, rate.units - refund, refund);
                     alternatives.computeIfAbsent(key, ignored -> new ArrayList<>()).add(offer);
                     break;
@@ -109,6 +120,8 @@ final class V3ReturnDemand<K> {
             for (var delivery : deliveries) {
                 if (!budget.spend(entry.getValue().size())) return null;
                 for (var route : entry.getValue()) {
+                    PlanningCancellation.check();
+                    if (!budget.spend(route.conversions.size())) return null;
                     double price = delivery.rate / route.sale.outputAmount();
                     double quantity = demand * price;
                     if (!(quantity > 0 && quantity < Sat.SAT)) continue;
@@ -129,6 +142,8 @@ final class V3ReturnDemand<K> {
             }
             bids.sort(Comparator.<Bid<K>>comparingLong(Bid::debit).thenComparingLong(Bid::remainder));
             for (var bid : bids) {
+                PlanningCancellation.check();
+                if (!budget.spend()) return null;
                 var route = bid.route;
                 var selected = new LinkedHashSet<>(core);
                 var external = stock.get(start);
@@ -137,6 +152,7 @@ final class V3ReturnDemand<K> {
                 selected.addAll(route.conversions);
                 selected.add(route.sale);
                 selected.addAll(bid.delivery.path);
+                if (selected.size() > V3ResidualProof.MAX_RECIPES) continue;
                 var bands = new ArrayList<V3BatchPresolve.Band<K>>();
                 if (bid.remainder > 0) {
                     selected.addAll(direct.path);
@@ -148,8 +164,11 @@ final class V3ReturnDemand<K> {
                 bands.add(new V3BatchPresolve.Band<>(origin, gain, route.sale, route.loss,
                         bid.margin, Sat.add(bid.margin, gain - 1)));
                 var limits = new HashMap<K, Long>();
-                for (var p : selected) for (var in : p.inputs())
-                    if (!in.key().equals(side.key())) limits.put(in.key(), graph.ordinaryStock(in.key()));
+                for (var p : selected) {
+                    if (!budget.spend(1 + p.inputs().size())) return null;
+                    for (var in : p.inputs())
+                        if (!in.key().equals(side.key())) limits.put(in.key(), graph.ordinaryStock(in.key()));
+                }
                 limits.put(product.output(), graph.ordinaryStock(product.output()));
                 var plan = V3CandidateBalance.joined(graph.withStockLimits(limits), new ArrayList<>(selected),
                         required, product.output(), amount, bands, budget);
@@ -214,8 +233,8 @@ final class V3ReturnDemand<K> {
         if (source.equals(key)) return rate;
         if (skip.contains(key) || seen.size() >= V3ResidualProof.MAX_RECIPES || !seen.add(key)) return null;
         var options = graph.patternsFor(key);
-        if (!budget.spend(options.size())) return null;
         for (var p : options) {
+            if (!budget.spend()) return null;
             if (!V3StockPurchase.unary(p)) continue;
             var in = p.inputs().getFirst();
             var next = rate.through(in.amount(), p.outputAmount());
@@ -238,8 +257,8 @@ final class V3ReturnDemand<K> {
         var seen = new HashSet<K>();
         queue.add(target);
         seen.add(target);
-        if (!budget.spend(graph.patternsFor(feed).size())) return false;
         for (var p : graph.patternsFor(feed)) {
+            if (!budget.spend()) return false;
             if (V3StockPurchase.unary(p)) {
                 var key = p.inputs().getFirst().key();
                 if (skip.contains(key)) continue;
@@ -252,24 +271,26 @@ final class V3ReturnDemand<K> {
             K key = queue.get(i);
             var choices = graph.patternsFor(key);
             if (key.equals(source) || graph.ordinaryStock(key) > 0) continue;
-            if (!budget.spend(choices.size())) return false;
             outer: for (var p : choices) {
-                if (!p.byproducts().isEmpty() || !V3StockSupport.ordinary(p)) continue;
+                if (!budget.spend()) return false;
+                if (!p.byproducts().isEmpty() || V3ResidualProof.slots(p) > V3ResidualProof.MAX_SLOTS) continue;
+                if (!budget.spend(3 * p.inputs().size())) return false;
+                if (!V3StockSupport.ordinary(p)) continue;
                 for (var in : p.inputs()) if (skip.contains(in.key())) continue outer;
                 routes.add(p);
                 for (var in : p.inputs()) if (seen.add(in.key())) queue.add(in.key());
             }
         }
-        if (!seen.contains(source) || !budget.spend(queue.size())) return false;
+        if (!seen.contains(source)) return false;
         for (var key : queue) {
+            if (!budget.spend()) return false;
             long count = graph.ordinaryStock(key);
             if (count > 0) stock.put(key, new Offer<>(count, 0, 0, List.of()));
         }
         supply.put(source, new Offer<>(Sat.SAT, 1, 0, List.of()));
-        if (!budget.spend(Math.ceilDiv(routes.size(), 8))) return false;
         var consumers = new HashMap<K, List<Integer>>();
         for (int j = 0; j < routes.size(); j++) {
-            if ((j & 255) == 0) PlanningCancellation.check();
+            if (!budget.spend(1 + routes.get(j).inputs().size())) return false;
             for (var input : routes.get(j).inputs())
                 consumers.computeIfAbsent(input.key(), key -> new ArrayList<>()).add(j);
         }
@@ -282,17 +303,29 @@ final class V3ReturnDemand<K> {
         var dest = active ? supply : stock;
         var dirty = new BitSet(routes.size());
         if (!active) dirty.set(0, routes.size());
-        else for (K key : dest.keySet())
-            for (int j : consumers.getOrDefault(key, List.of())) dirty.set(j);
+        else if (!markConsumers(dest, consumers, dirty)) return false;
         while (!dirty.isEmpty()) {
-            if (!budget.spend(Math.ceilDiv(dirty.cardinality(), 8))) return false;
             var next = relax(active, target, dirty);
+            if (budget.refused) return false;
             if (next.isEmpty()) break;
-            dest.putAll(next);
+            for (var entry : next.entrySet()) {
+                if (!budget.spend()) return false;
+                dest.put(entry.getKey(), entry.getValue());
+            }
             if (active && dest.containsKey(target) && dest.get(target).capacity >= demand) break;
             dirty.clear();
-            for (K key : next.keySet())
-                for (int j : consumers.getOrDefault(key, List.of())) dirty.set(j);
+            if (!markConsumers(next, consumers, dirty)) return false;
+        }
+        return true;
+    }
+
+    private boolean markConsumers(Map<K, Offer<K>> changed, Map<K, List<Integer>> consumers, BitSet dirty) {
+        for (K key : changed.keySet()) {
+            if (!budget.spend()) return false;
+            for (int j : consumers.getOrDefault(key, List.of())) {
+                if (!budget.spend()) return false;
+                dirty.set(j);
+            }
         }
         return true;
     }
@@ -300,16 +333,16 @@ final class V3ReturnDemand<K> {
     private Map<K, Offer<K>> relax(boolean active, K target, BitSet dirty) {
         var dest = active ? supply : stock;
         var next = new HashMap<K, Offer<K>>();
-        int index = 0;
         outer: for (int j = dirty.nextSetBit(0); j >= 0; j = dirty.nextSetBit(j + 1)) {
-            if ((++index & 255) == 0) PlanningCancellation.check();
             var p = routes.get(j);
+            if (!budget.spend()) return next;
             if (active && graph.ordinaryStock(p.output()) >= p.outputAmount()) continue;
             long cap = Sat.SAT;
             int branches = 0;
             int size = 1;
             double price = 0;
             for (var in : p.inputs()) {
+                if (!budget.spend()) return next;
                 var child = active ? supply.get(in.key()) : null;
                 if (child != null) branches++;
                 else child = stock.get(in.key());
@@ -328,9 +361,11 @@ final class V3ReturnDemand<K> {
             var steps = new ArrayList<CraftPattern<K>>(size);
             steps.add(p);
             for (var in : p.inputs()) {
+                if (!budget.spend()) return next;
                 var child = active ? supply.get(in.key()) : null;
                 if (child == null) child = stock.get(in.key());
                 for (var q : child.path) {
+                    if (!budget.spend(1 + q.inputs().size())) return next;
                     for (var input : q.inputs()) if (input.key().equals(p.output())) continue outer;
                     steps.add(q);
                 }

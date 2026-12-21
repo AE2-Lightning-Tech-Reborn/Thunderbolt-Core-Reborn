@@ -3,11 +3,77 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import static com.moakiee.thunderbolt.core.crafting.planner.CraftInput.of;
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
+import com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot;
+import java.time.Duration;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 
 import org.junit.jupiter.api.Test;
 
 class V3JoinedSupplyTest {
+    private static CraftGraph<String> repeated(int n) {
+        return CraftGraph.<String>builder().stock("raw", 1)
+                .pattern("X", 1, Collections.nCopies(n, of("raw", 1)), Collections.nCopies(n, CraftOutput.of("side", 1)))
+                .pattern("raw", 1, List.of(of("X", 1))).build();
+    }
+
+    @Test
+    void oversizedFeedbackSkipsSlotsAndReportsTheFailedAttempt() {
+        var graph = repeated(15_000);
+        var budget = new CraftPlannerV3.Budget(3);
+        assertNull(V3JoinedSupply.solve(graph, "X", 10, budget));
+        assertFalse(budget.refused);
+        var result = assertTimeout(Duration.ofSeconds(2), () -> CraftPlannerV3.solve(graph, "X", 10));
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.JOINED_SUPPLY));
+        assertTrue(result.searchWork() <= CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+        assertFalse(result.planning().plan().feasible());
+    }
+
+    @Test
+    void cancellationAfterEnteringJoinedSearchDoesNotWaitForTheSlotProduct() {
+        var graph = repeated(15_000);
+        // Arm the interrupt at the first candidate, after admission and pricing.
+        var cancellation = new PlanningAttemptContext() {
+            long interrupted;
+            long observed;
+            final StackWalker walker = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+            public void checkpoint() {
+                if (Thread.currentThread().isInterrupted()) {
+                    observed = System.nanoTime();
+                    throw new CancellationException();
+                }
+                if (walker.walk(frames -> frames.anyMatch(f -> f.getDeclaringClass() == V3JoinedSupply.class
+                        && f.getMethodName().equals("find")))) {
+                    interrupted = System.nanoTime();
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            public long deadlineNanos() { return Long.MAX_VALUE; }
+            public void report(PlanningDiagnosticSnapshot snapshot) {}
+        };
+        try (var ignored = PlanningCancellation.bind(cancellation)) {
+            assertThrows(CancellationException.class, () -> CraftPlannerV3.solve(graph, "X", 10));
+        } finally {
+            Thread.interrupted();
+        }
+        assertNotEquals(0, cancellation.interrupted);
+        assertTrue(cancellation.observed - cancellation.interrupted < Duration.ofMillis(100).toNanos());
+    }
+
+    @Test
+    void failedMemberBindingIsVisibleInDiagnostics() {
+        var graph = CraftGraph.<String>builder().stock("red", 1)
+                .pattern(CraftPattern.tagConversion("red", 2, "ink", null))
+                .pattern("X", 1, List.of(of("ink", 1)), List.of(CraftOutput.of("red", 2))).build();
+        var result = CraftPlannerV3.solve(graph, "X", 1_000);
+        assertTrue(result.attempts().contains(CraftPlannerV3.Path.RETURNED_MEMBER));
+        assertFalse(result.planning().plan().feasible());
+    }
+
     private static CraftGraph<String> joined(long feed, long starter, boolean withAssembly) {
         return joined(feed, starter, withAssembly, 1, 0);
     }

@@ -17,6 +17,11 @@ final class V3ResidualProof {
     static final int MAX_RECIPES = 64;
     static final int MAX_SLOTS = V3CandidateBalance.MAX_KEYS;
 
+    // Include the primary output and saturate before narrowing to a budget charge.
+    static int slots(CraftPattern<?> p) {
+        return (int) Math.min(MAX_SLOTS + 1L, 1L + p.inputs().size() + p.byproducts().size());
+    }
+
     record Term(int id, long amount) {}
 
     static final class Row {

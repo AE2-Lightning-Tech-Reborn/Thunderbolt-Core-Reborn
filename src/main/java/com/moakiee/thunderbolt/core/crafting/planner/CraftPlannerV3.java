@@ -28,7 +28,7 @@ final class CraftPlannerV3 {
     enum Status { FEASIBLE, PROVEN_INFEASIBLE, UNRESOLVED }
     enum Path {
         SKIPPED, REUSED, STOCK, DAG, FRONTIER, UNIT_FLOW, CAPACITY, PRESOLVED, MATERIAL_BALANCE, INTEGER_SEARCH, BULK, BULK_CANDIDATE,
-        RING, COVER, QUANTITY, SMALL_SEARCH,
+        RING, RETURNED_MEMBER, JOINED_SUPPLY, COVER, QUANTITY, SMALL_SEARCH,
         TAG_REPAIR, PRICED, REGION, JOINT_OUTPUT, PRODUCIBILITY_ORIENTATION, CYCLE_ORIENTATION,
         FIXED, RANKED, BATCH, REDUCED, OPTIMIZED, SUPPLY, CUTOFF
     }
@@ -955,6 +955,7 @@ final class CraftPlannerV3 {
         private void prepareReturnedSupply() {
             if (graph.hasTagConversions() && graph.hasByproducts()
                     && (session.requested == 0 || session.requested == amount) && shared.remaining > 0) {
+                attempts.add(Path.RETURNED_MEMBER);
                 supplyAlternative = V3TokenLoop.returnedMember(graph, target, amount,
                         new Budget(shared, Math.min(work, shared.remaining / 2)));
                 if (supplyAlternative != null) {
@@ -1731,6 +1732,7 @@ final class CraftPlannerV3 {
                 // After a failed price or sparse allocation, try joining returns.
                 // Allow one pass in each direction and keep two for fixed regions.
                 var joined = new Budget(shared, Math.min(shared.remaining - 2 * work, 2 * work));
+                attempts.add(Path.JOINED_SUPPLY);
                 supplyAlternative = V3JoinedSupply.solve(graph, target, amount, joined);
                 if (supplyAlternative != null) {
                     supplyPath = Path.RING;
