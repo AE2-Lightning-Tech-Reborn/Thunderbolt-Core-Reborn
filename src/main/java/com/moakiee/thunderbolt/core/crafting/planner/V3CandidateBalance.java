@@ -45,6 +45,8 @@ final class V3CandidateBalance<K> {
     private int pivots;
     private int rejections;
     private long liveCells;
+    private double[][] copiedRows;
+    private int copiedCount;
     private final Demand<K> delivery;
 
     private V3CandidateBalance(List<CraftPattern<K>> patterns, int variables, int verificationWork,
@@ -281,10 +283,23 @@ final class V3CandidateBalance<K> {
         if (table.parentRows != null && row < table.parentRows.length && values[row] == table.parentRows[row]) {
             int width = values[row].length;
             if (liveCells + width > MAX_LIVE_CELLS || !spendCells(budget, width)) return null;
-            values[row] = values[row].clone();
+            values[row] = copyRow(values[row]);
             liveCells += width;
         }
         return values[row];
+    }
+
+    // All rows in one search have the same width. A sibling may overwrite
+    // discarded rows, never a row owned by a live ancestor.
+    private double[] copyRow(double[] source) {
+        if (copiedCount == MAX_KEYS) return source.clone();
+        if (copiedRows == null) copiedRows = new double[16][];
+        if (copiedCount == copiedRows.length) copiedRows = Arrays.copyOf(copiedRows, copiedCount * 2);
+        int index = copiedCount++;
+        double[] dest = copiedRows[index];
+        if (dest == null) return copiedRows[index] = source.clone();
+        System.arraycopy(source, 0, dest, 0, source.length);
+        return dest;
     }
 
     private static boolean spendCells(CraftPlannerV3.Budget budget, long cells) {
@@ -364,6 +379,7 @@ final class V3CandidateBalance<K> {
     private CraftPlan<K> branch(Table child, int depth) {
         if (child == null) return null;
         long parentCells = liveCells;
+        int parentCopies = copiedCount;
         liveCells += branchCells(child.values.length);
         long starting = delivery == null ? 0 : delivery.amount;
         try {
@@ -376,6 +392,7 @@ final class V3CandidateBalance<K> {
             // The sibling inherits the frozen parent, including its demand.
             if (delivery != null) delivery.amount = starting;
             liveCells = parentCells;
+            copiedCount = parentCopies;
         }
     }
 
