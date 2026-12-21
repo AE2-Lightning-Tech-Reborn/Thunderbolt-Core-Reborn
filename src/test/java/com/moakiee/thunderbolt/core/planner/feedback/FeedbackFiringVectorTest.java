@@ -99,6 +99,34 @@ class FeedbackFiringVectorTest {
                 overflowCompiled.getFirst().required());
     }
 
+    @Test
+    void pooledCheckpointTableReusesCleanlyAcrossMultipleStartsAndGrowth() {
+        // 5-state lossy cycle with large firing counts exercises pooled LongReplayScratch fast-forward
+        // across all 5 starting rotations, while small counts exercise the zero-checkpoint fast path.
+        int n = 5;
+        var states = new LinkedHashSet<String>();
+        var patterns = new ArrayList<CraftPattern<String>>();
+        for (int i = 0; i < n; i++) states.add("S" + i);
+        for (int i = 0; i < n; i++) {
+            long inAmt = (i == 0) ? 3 : 2;
+            patterns.add(new CraftPattern<>("S" + ((i + 1) % n), 2,
+                    List.of(CraftInput.of("S" + i, inAmt)), null));
+        }
+        Map<CraftPattern<String>, Long> smallFirings = new LinkedHashMap<>();
+        Map<CraftPattern<String>, Long> largeFirings = new LinkedHashMap<>();
+        for (var p : patterns) {
+            smallFirings.put(p, 5L);
+            largeFirings.put(p, 50_000L);
+        }
+        var smallSchedules = ConservativeFeedbackAnalysis.fixedCountSchedules(states, patterns, smallFirings);
+        var largeSchedules = ConservativeFeedbackAnalysis.fixedCountSchedules(states, patterns, largeFirings);
+        assertEquals(n, smallSchedules.size());
+        assertEquals(n, largeSchedules.size());
+        // Starting from S0->S1: each full round consumes 3 S0 and produces 2 S0 (net -1 S0), so k rounds need k + 2 S0.
+        assertEquals(Map.of("S0", BigInteger.valueOf(7L)), smallSchedules.getFirst().required());
+        assertEquals(Map.of("S0", BigInteger.valueOf(50_002L)), largeSchedules.getFirst().required());
+    }
+
     private static Method method(String name) throws Exception {
         var method = ConservativeFeedbackAnalysis.class.getDeclaredMethod(name, List.class);
         method.setAccessible(true);

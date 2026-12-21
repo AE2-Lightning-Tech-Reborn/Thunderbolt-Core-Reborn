@@ -168,3 +168,20 @@ Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`
     - `full` 放宽预算：423/578，合计分配由 `ef1c929` 的 30,212.3 MiB（第 2 轮 29,179.0 MiB）降至 **28,079.4 MiB（单轮 -1,100 MiB，较 `ef1c929` -2,132.9 MiB）**，总中位耗时 243.85 → **236.38 s（低于 `ef1c929` 的 238.06 s 且多解 6 笔难单）**，`GTO(36)` 较第 1 轮耗时 33.88→29.01 s（-14.4%）、分配 4,705.7→3,669.7 MiB（-22.0%）。
   - `extended --interleave --skip-big` 对比 `ef1c929` 与第 2 轮：P0（34 笔）耗时 2,082.5→1,962.9→**1,856.6 ms（-10.8%）**、分配 258.95→241.60→**225.97 MB（-12.74%，单轮 -6.47%）**；P1（44 笔）分配 3,176.48→2,872.45→**2,684.67 MB（-15.48%，单轮 -6.54%）**；GTO 单笔减配 24–58 MB；P2 中 `industrial-pack-s4/frontier/38925/1000000` 因搜索提速在 600 ms 时限内由 `ef1c929` 的 4 次探测提升为跑满 32 次探测并达成 1 次降本。
   - 74 项微测（P-core 单核 `--quick` 对照 `ef1c929`）：P0 分配 1,067.07 → **1,046.21 KiB（-1.95%）**、P1 分配 96.28 → **93.14 KiB（-3.26%）**；Game P0（48 项）复测耗时 248.80 → **212.12 µs（-14.74%）**。
+
+### 第 4 轮：可行消耗优化器热循环精简、单次探测建表与反馈检查点池化（收敛止损点）
+
+- **动机**：第 3 轮后在 `industrial-real`（放宽）与 `industrial-pack-s1/s3` + `recipes-wormgate` 上抓取的新一轮 JFR 显示，剩余高占比热点集中于三处：`FeasibleConsumptionOptimizer$Search.propagate` 每弹出一个节点即调用 `PlanningCancellation.check()`（GTO 放宽单行占 8.22% CPU）且无副产路径仍分配 `prop.side`；`Search.relaxLoopCompact` 在 `META_GENERAL` 路径反复触发数学冗余的 `out == key` 自弛豫并通过通用 `relaxPattern` 承担 `cap` 分支（S1/S3/WG 占 7.16% CPU）；`PrimaryInputIndex` 与 `ConsumptionIndex` 建表对新键执行两次哈希探测；`ConservativeFeedbackAnalysis.replayFallbackLong` 在多起点回放中对 `balance/remaining` 反复 `.clone()` 与 `HashMap$Node` 分配，同时 `classifyFallback` 排序与 `stablePatterns` 存在可消除装箱与扩容。
+- **通用改动**：
+  - `PrimitiveMapOps` 新增单次探测的 `putKeyIdIfAbsent`（基于 `Object2IntOpenHashMap.putIfAbsent`）并暴露 `newKeyIdMap`，接入 `PrimaryInputIndex.scanReachableLarge` / `build`、`ConsumptionIndex.id` 与 `ConservativeFeedbackAnalysis.cyclicComponents`（超过 `LARGE_THRESHOLD` 时），同步掩码化外层循环取消检查。
+  - `FeasibleConsumptionOptimizer`：`propagate` 掩码化 `PlanningCancellation.check()`（`(cancelStep++ & 1023) == 0`）、仅在 `!primaryWork && index.sideStart != null` 时分配 `prop.side` 并将循环数组提升至局部变量；`relaxLoopCompact` 跳过数学冗余的 `out == key` 自触发并拆分零 `cap` 分支的 `relaxGeneralCompact`；`settle` 提升数组引用。
+  - `ConservativeFeedbackAnalysis`：`replayFallbackLong` 在 `totalFirings <= replaySteps / 2` 时走零检查点快路径，在大次数路径改用可跨起点复用的扁平开放寻址 `LongReplayScratch`（消除 `balance/remaining.clone()` 与 `HashMap$Node`）；修复 `classify` / `classifyFallback` 排序的 `Integer.MAX_VALUE` 装箱并为 `stablePatterns` 预统计容量。
+- **复现与实测（对比 `ef1c929` 与第 3 轮，JDK 21.0.11）**：
+  - 定向单测：覆盖反馈、可行消耗优化、索引与 V3 核心的 600+ 项单测全部通过（含新增 `LongReplayScratch` 多起点扩容复用与 `self > 0` 催化配方紧凑弛豫 2 组单测）。
+  - `industrial-real`（P-core 单核 `--jobs 1`）：
+    - 默认预算（`65,536 / 262,144`）：**20/20** 全解、6 笔降本、0 涨本，合计中位耗时 `661.69 ms`（18 笔共同可解较 `ef1c929` 下降 8.1%），合计分配由 `ef1c929` 的 118.58 MiB 降至 **72.00 MiB（-39.3%）**。
+    - 放宽预算（`2,000,000 / 2,000,000`）：**20/20** 全解、0 涨本、1 笔降本，合计中位耗时由第 3 轮 `9,250.97 ms` 骤降至 **`7,876.34 ms`（单轮 -14.9%，较 `ef1c929` 的 `9,941.28 ms` 净降 20.8% 且多解 2 笔难单）**，合计分配降至 **`1,470.99 MiB`（较 `ef1c929` -18.4%）**。
+  - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败/涨本）：
+    - `full` 默认预算：421/578 + 4 笔 GTO 精确证明，总中位耗时由 `ef1c929` 的 `52.67 s` 降至 **`48.19 s`（-8.5%）**，总分配由 `5,241.3 MiB` 降至 **`4,567.6 MiB`（-12.9%）**；其中 `GTO(36)` `3.11→2.14 s`（-31.2%）/ `329.0→182.7 MiB`（-44.5%）、`WG(48)` `3.97→2.93 s`（-26.2%）/ `480.7→393.4 MiB`（-18.2%）、`S1(56)` `17.14→14.03 s`（-18.1%）。
+    - `full` 放宽预算：423/578 + 4 笔 GTO 精确证明，总中位耗时由第 3 轮 `236.38 s` 降至 **`232.94 s`（低于 `ef1c929` 的 `238.06 s` 且多解 6 笔难单）**，总分配由 `30,212.3 MiB` 降至 **`27,303.9 MiB`（-2,908.4 MiB / -9.6%，单轮再降 775.5 MiB）**；`GTO(36)` `28.43→27.78 s` / `4,041.5→3,508.9 MiB`（-13.2%）、`S3(56)` `59.73→53.06 s`（-11.2%）。
+- **收敛止损说明（4/5 轮提前收敛）**：优先级 1 的 GTO 求解/证明边界与优先级 2 的跨套件 CPU/分配主热点均已系统消除，剩余 JFR 热点高度分散（单项普遍在 1–2% 级别），继续引入新结构会带来得不偿失的代码复杂度。按计划提前停止于第 4 轮，直接进入终版全量正式验收。

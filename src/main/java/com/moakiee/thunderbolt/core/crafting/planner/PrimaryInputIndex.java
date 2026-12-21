@@ -377,7 +377,7 @@ final class PrimaryInputIndex<K> {
             IntChunks patternStarts, IntChunks inputStarts, IntChunks inputKeys,
             long work, int patCount, int inCount, int bpCount, boolean hasStateful, boolean hasInputFree) {
         for (int k = startK; k < keys.size(); k++) {
-            PlanningCancellation.check();
+            if ((k & 255) == 0) PlanningCancellation.check();
             int nextDist = dists.data[k] + 1;
             if (++work > maxWork) return EntryScan.overLimit(maxWork);
             patternStarts.add(patCount);
@@ -396,10 +396,10 @@ final class PrimaryInputIndex<K> {
                     if (++work > maxWork) return EntryScan.overLimit(maxWork);
                     if (((inCount + slot) & 4095) == 0) PlanningCancellation.check();
                     K inKey = inputs.get(slot).key();
-                    int id = PrimitiveMapOps.getKeyId(keyIds, inKey);
+                    int nextId = keys.size();
+                    int id = PrimitiveMapOps.putKeyIdIfAbsent(keyIds, inKey, nextId);
                     if (id < 0) {
-                        id = keys.size();
-                        PrimitiveMapOps.putKeyId(keyIds, inKey, id);
+                        id = nextId;
                         keys.add(inKey);
                         dists.add(nextDist);
                     }
@@ -492,7 +492,7 @@ final class PrimaryInputIndex<K> {
         int patCount = 0;
         boolean hasStateful = false;
         for (int k = 0; k < keys.size(); k++) {
-            PlanningCancellation.check();
+            if ((k & 255) == 0) PlanningCancellation.check();
             int nextDist = dists.data[k] + 1;
             patternStarts.add(patCount);
             var routes = graph.patternsFor(keys.get(k));
@@ -509,10 +509,10 @@ final class PrimaryInputIndex<K> {
                     K inKey = input.key();
                     int id;
                     if (primitiveIds) {
-                        id = PrimitiveMapOps.getKeyId(ids, inKey);
+                        int nextId = keys.size();
+                        id = PrimitiveMapOps.putKeyIdIfAbsent(ids, inKey, nextId);
                         if (id < 0) {
-                            id = keys.size();
-                            PrimitiveMapOps.putKeyId(ids, inKey, id);
+                            id = nextId;
                             keys.add(inKey);
                             dists.add(nextDist);
                         }

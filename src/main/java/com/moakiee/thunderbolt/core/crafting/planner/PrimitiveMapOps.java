@@ -21,7 +21,7 @@ public final class PrimitiveMapOps {
     private PrimitiveMapOps() {
     }
 
-    static <K> Map<K, Integer> newKeyIdMap(int expected) {
+    public static <K> Map<K, Integer> newKeyIdMap(int expected) {
         Object2IntOpenHashMap<K> map = new Object2IntOpenHashMap<>(Math.max(16, expected), Hash.FAST_LOAD_FACTOR);
         map.defaultReturnValue(-1);
         return map;
@@ -52,6 +52,15 @@ public final class PrimitiveMapOps {
     @SuppressWarnings("unchecked")
     static <K> void putKeyId(Map<K, Integer> map, K key, int id) {
         ((Object2IntOpenHashMap<K>) map).put(key, id);
+    }
+
+    /**
+     * Single-probe get-or-insert for maps created by {@link #newKeyIdMap} / {@link #upgradeKeyIdMap}.
+     * Returns the existing non-negative id if present, or {@code -1} after inserting {@code nextId}.
+     */
+    @SuppressWarnings("unchecked")
+    public static <K> int putKeyIdIfAbsent(Map<K, Integer> map, K key, int nextId) {
+        return ((Object2IntOpenHashMap<K>) map).putIfAbsent(key, nextId);
     }
 
     public static <K> boolean isPrimitiveKeyIdMap(Map<K, Integer> map) {

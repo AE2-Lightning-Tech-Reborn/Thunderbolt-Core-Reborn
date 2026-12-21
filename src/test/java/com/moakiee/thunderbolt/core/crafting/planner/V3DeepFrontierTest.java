@@ -202,4 +202,42 @@ class V3DeepFrontierTest {
         assertEquals(scan.inputCount(), scan.index().inputStarts[scan.patternCount()]);
         assertEquals(scan.inputCount(), scan.index().inputKeys.length);
     }
+
+    @Test
+    void compactGeneralRelaxationMatchesGenericPathOnSelfConsumingAndWeightedPatterns() {
+        // Compare <512 edges (relaxLoopGeneric -> relaxPattern) against >=512 edges
+        // (relaxLoopCompact -> relaxGeneralCompact + out==key skip) on identical active routes
+        // containing both self-consuming (self > 0) and weighted (executionCost > 1) patterns.
+        var expensive = new CraftPattern<>("A", 1, List.of(of("raw", 5)), "expensive");
+        var weightedBulk = new CraftPattern<>("A", 10, List.of(of("raw", 1)), "bulk");
+        var selfBoost = new CraftPattern<>("A", 3, List.of(of("A", 1), of("raw", 1)), "self-boost");
+        var makeTarget = new CraftPattern<>("TARGET", 1, List.of(of("A", 1)), "make-target");
+
+        var smallBuilder = CraftGraph.<String>builder()
+                .pattern(expensive).pattern(weightedBulk).pattern(selfBoost).pattern(makeTarget)
+                .stock("A", 1).stock("raw", 100);
+        var largeBuilder = CraftGraph.<String>builder()
+                .pattern(expensive).pattern(weightedBulk).pattern(selfBoost).pattern(makeTarget)
+                .stock("A", 1).stock("raw", 100);
+        // Unfunded padding routes push fullTopology edge count past CONSUMER_META_MIN_EDGES (4096).
+        var padInputs = new java.util.ArrayList<CraftInput<String>>(64);
+        for (int i = 0; i < 64; i++) padInputs.add(of("pad_" + i, 1));
+        for (int r = 0; r < 70; r++) largeBuilder.pattern("TARGET", 1, padInputs);
+
+        var smallGraph = smallBuilder.build();
+        var largeGraph = largeBuilder.build();
+        assertNull(ConsumptionIndex.build(smallGraph, "TARGET").fullTopology().consumerMeta());
+        assertNotNull(ConsumptionIndex.build(largeGraph, "TARGET").fullTopology().consumerMeta());
+
+        var smallSolved = CraftPlannerV3.solve(smallGraph, "TARGET", 20);
+        var largeSolved = CraftPlannerV3.solve(largeGraph, "TARGET", 20);
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, smallSolved.status());
+        assertEquals(CraftPlannerV3.Status.FEASIBLE, largeSolved.status());
+        var smallPlan = smallSolved.planning().plan();
+        var largePlan = largeSolved.planning().plan();
+        assertNotNull(CraftPlannerV3.replay(smallGraph, smallPlan.firings(), "TARGET", 20));
+        assertNotNull(CraftPlannerV3.replay(largeGraph, largePlan.firings(), "TARGET", 20));
+        assertEquals(smallPlan.firings(), largePlan.firings());
+        assertTrue(largePlan.firings().getOrDefault(weightedBulk, 0L) > 0);
+    }
 }

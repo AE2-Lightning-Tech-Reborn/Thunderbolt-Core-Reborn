@@ -138,40 +138,119 @@ public final class ConservativeFeedbackAnalysis<K> {
         }
     }
 
-    /** Mutable lookup probe and immutable stored checkpoint for the primitive long replay fast path. */
-    private static final class LongCheckpoint {
-        int cursor;
-        long[] balance;
-        int hash;
-        long[] remaining;
-        long[] required;
+    /** Flat open-addressed checkpoint table reused across starting rotations on the primitive long replay path. */
+    private static final class LongReplayScratch {
+        final int stateCount;
+        final int patternCount;
+        final long[] remaining;
+        final long[] balance;
+        final long[] baseRequired;
+        private int[] slots;
+        private int[] usedSlots;
+        private int[] cursors;
+        private int[] hashes;
+        private long[] balancePool;
+        private long[] remainingPool;
+        private long[][] reqRefs;
+        int entryCount;
+        private int mask;
+        private int threshold;
 
-        LongCheckpoint() {}
-
-        LongCheckpoint(int cursor, long[] balance, int hash, long[] remaining, long[] required) {
-            this.cursor = cursor;
-            this.balance = balance;
-            this.hash = hash;
-            this.remaining = remaining;
-            this.required = required;
+        LongReplayScratch(int stateCount, int patternCount, boolean allocateCheckpoints, int initialEntries) {
+            this.stateCount = stateCount;
+            this.patternCount = patternCount;
+            this.remaining = new long[patternCount];
+            this.balance = new long[stateCount];
+            this.baseRequired = new long[stateCount];
+            if (allocateCheckpoints) {
+                int entryCap = Math.max(16, initialEntries);
+                int tableCap = Integer.highestOneBit(Math.max(32, entryCap * 2 - 1)) << 1;
+                this.slots = new int[tableCap];
+                this.usedSlots = new int[entryCap];
+                this.cursors = new int[entryCap];
+                this.hashes = new int[entryCap];
+                this.balancePool = new long[entryCap * stateCount];
+                this.remainingPool = new long[entryCap * patternCount];
+                this.reqRefs = new long[entryCap][];
+                this.mask = tableCap - 1;
+                this.threshold = (tableCap * 3) >>> 2;
+            }
         }
 
-        void setProbe(int cursor, long[] balance) {
-            this.cursor = cursor;
-            this.balance = balance;
-            this.hash = 31 * cursor + Arrays.hashCode(balance);
+        void reset(long[] initialFirings) {
+            System.arraycopy(initialFirings, 0, remaining, 0, patternCount);
+            Arrays.fill(balance, 0L);
+            Arrays.fill(baseRequired, 0L);
+            if (entryCount > 0) {
+                for (int i = 0; i < entryCount; i++) slots[usedSlots[i]] = 0;
+                Arrays.fill(reqRefs, 0, entryCount, null);
+                entryCount = 0;
+            }
         }
 
-        @Override
-        public boolean equals(Object other) {
-            if (this == other) return true;
-            if (!(other instanceof LongCheckpoint that)) return false;
-            return cursor == that.cursor && Arrays.equals(balance, that.balance);
+        /** Returns existing entry index ({@code >= 0}) on hit, or {@code -1} after inserting a new entry. */
+        int findOrPut(int cursor, long[] bal, long[] rem, long[] req) {
+            int hash = 31 * cursor + Arrays.hashCode(bal);
+            int spread = hash ^ (hash >>> 16);
+            int idx = spread & mask;
+            int sc = stateCount;
+            while (true) {
+                int encoded = slots[idx];
+                if (encoded == 0) break;
+                int e = encoded - 1;
+                if (hashes[e] == hash && cursors[e] == cursor
+                        && Arrays.equals(balancePool, e * sc, (e + 1) * sc, bal, 0, sc)) {
+                    return e;
+                }
+                idx = (idx + 1) & mask;
+            }
+            if (entryCount >= threshold) {
+                rehash();
+                idx = spread & mask;
+                while (slots[idx] != 0) idx = (idx + 1) & mask;
+            }
+            int e = entryCount;
+            if (e == cursors.length) growEntries();
+            cursors[e] = cursor;
+            hashes[e] = hash;
+            System.arraycopy(bal, 0, balancePool, e * sc, sc);
+            System.arraycopy(rem, 0, remainingPool, e * patternCount, patternCount);
+            reqRefs[e] = req;
+            slots[idx] = e + 1;
+            usedSlots[e] = idx;
+            entryCount = e + 1;
+            return -1;
         }
 
-        @Override
-        public int hashCode() {
-            return hash;
+        void updateEntry(int e, long[] rem, long[] req) {
+            System.arraycopy(rem, 0, remainingPool, e * patternCount, patternCount);
+            reqRefs[e] = req;
+        }
+
+        private void growEntries() {
+            int newCap = cursors.length << 1;
+            usedSlots = Arrays.copyOf(usedSlots, newCap);
+            cursors = Arrays.copyOf(cursors, newCap);
+            hashes = Arrays.copyOf(hashes, newCap);
+            balancePool = Arrays.copyOf(balancePool, newCap * stateCount);
+            remainingPool = Arrays.copyOf(remainingPool, newCap * patternCount);
+            reqRefs = Arrays.copyOf(reqRefs, newCap);
+        }
+
+        private void rehash() {
+            int newCap = slots.length << 1;
+            int[] nextSlots = new int[newCap];
+            int newMask = newCap - 1;
+            for (int e = 0; e < entryCount; e++) {
+                int h = hashes[e];
+                int idx = (h ^ (h >>> 16)) & newMask;
+                while (nextSlots[idx] != 0) idx = (idx + 1) & newMask;
+                nextSlots[idx] = e + 1;
+                usedSlots[e] = idx;
+            }
+            slots = nextSlots;
+            mask = newMask;
+            threshold = (newCap * 3) >>> 2;
         }
     }
 
@@ -397,8 +476,12 @@ public final class ConservativeFeedbackAnalysis<K> {
     static <K> List<Set<K>> cyclicComponents(List<CraftPattern<K>> patterns) {
         int patternCount = patterns.size();
         if (patternCount == 0) return List.of();
-        ArrayList<K> nodeList = new ArrayList<>(Math.min(Math.max(16, patternCount), 65_536));
-        Map<K, Integer> nodeIds = HashMap.newHashMap(Math.min(Math.max(16, patternCount), 65_536));
+        int cap = Math.min(Math.max(16, patternCount), 65_536);
+        ArrayList<K> nodeList = new ArrayList<>(cap);
+        boolean primitiveIds = patternCount > PrimitiveMapOps.LARGE_THRESHOLD;
+        Map<K, Integer> nodeIds = primitiveIds
+                ? PrimitiveMapOps.newKeyIdMap(cap)
+                : HashMap.newHashMap(cap);
         int edgeCap = Math.max(16, patternCount * 2);
         int[] rawFrom = new int[edgeCap];
         int[] rawTo = new int[edgeCap];
@@ -406,9 +489,9 @@ public final class ConservativeFeedbackAnalysis<K> {
         int[] outBuf = new int[8];
 
         for (int p = 0; p < patternCount; p++) {
-            PlanningCancellation.check();
+            if ((p & 255) == 0) PlanningCancellation.check();
             CraftPattern<K> pattern = patterns.get(p);
-            int primaryId = internNode(pattern.output(), nodeIds, nodeList);
+            int primaryId = internNode(pattern.output(), nodeIds, nodeList, primitiveIds);
             var byproducts = pattern.byproducts();
             int bpSize = byproducts.size();
             int outCount = 1;
@@ -416,7 +499,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             if (bpSize > 0) {
                 if (outBuf.length < bpSize + 1) outBuf = new int[bpSize + 1];
                 for (int b = 0; b < bpSize; b++) {
-                    int bid = internNode(byproducts.get(b).key(), nodeIds, nodeList);
+                    int bid = internNode(byproducts.get(b).key(), nodeIds, nodeList, primitiveIds);
                     boolean dup = false;
                     for (int k = 0; k < outCount; k++) {
                         if (outBuf[k] == bid) { dup = true; break; }
@@ -427,7 +510,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             var inputs = pattern.inputs();
             for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
                 CraftInput<K> input = inputs.get(s);
-                int inId = internNode(input.key(), nodeIds, nodeList);
+                int inId = internNode(input.key(), nodeIds, nodeList, primitiveIds);
                 if (!isConsumedArc(input)) continue;
                 int needed = rawEdgeCount + outCount;
                 if (needed > rawFrom.length) {
@@ -470,6 +553,7 @@ public final class ConservativeFeedbackAnalysis<K> {
         boolean[] visited = new boolean[n];
         int[] dfsNode = new int[n];
         int[] dfsEdge = new int[n];
+        int dfsSteps = 0;
         for (int root = 0; root < n; root++) {
             if (visited[root]) continue;
             visited[root] = true;
@@ -477,7 +561,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             dfsNode[0] = root;
             dfsEdge[0] = dedupHead[root];
             while (sp >= 0) {
-                PlanningCancellation.check();
+                if ((dfsSteps++ & 1023) == 0) PlanningCancellation.check();
                 int u = dfsNode[sp];
                 int e = dfsEdge[sp];
                 if (e < dedupHead[u + 1]) {
@@ -519,7 +603,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             revStack[0] = root;
             int compSize = 0;
             while (sp >= 0) {
-                PlanningCancellation.check();
+                if ((dfsSteps++ & 1023) == 0) PlanningCancellation.check();
                 int u = revStack[sp--];
                 compBuf[compSize++] = u;
                 for (int e = revHead[u], end = revHead[u + 1]; e < end; e++) {
@@ -564,7 +648,15 @@ public final class ConservativeFeedbackAnalysis<K> {
         return uniqueEdges;
     }
 
-    private static <K> int internNode(K key, Map<K, Integer> nodeIds, ArrayList<K> nodeList) {
+    private static <K> int internNode(
+            K key, Map<K, Integer> nodeIds, ArrayList<K> nodeList, boolean primitiveIds) {
+        if (primitiveIds) {
+            int next = nodeList.size();
+            int existing = PrimitiveMapOps.putKeyIdIfAbsent(nodeIds, key, next);
+            if (existing >= 0) return existing;
+            nodeList.add(key);
+            return next;
+        }
         Integer existing = nodeIds.get(key);
         if (existing != null) return existing.intValue();
         int id = nodeList.size();
@@ -576,15 +668,23 @@ public final class ConservativeFeedbackAnalysis<K> {
     private static <K> List<CraftPattern<K>> stablePatterns(
             List<K> itemOrder,
             Map<K, List<CraftPattern<K>>> patternsByOutput) {
-        Set<CraftPattern<K>> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        List<CraftPattern<K>> result = new ArrayList<>();
-        for (int i = 0, n = itemOrder.size(); i < n; i++) {
-            PlanningCancellation.check();
-            var patterns = patternsByOutput.getOrDefault(itemOrder.get(i), List.of());
+        int n = itemOrder.size();
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+            var patterns = patternsByOutput.get(itemOrder.get(i));
+            if (patterns != null) total += patterns.size();
+        }
+        if (total == 0) return List.of();
+        IdentityHashMap<CraftPattern<K>, Boolean> seen = new IdentityHashMap<>(total);
+        List<CraftPattern<K>> result = new ArrayList<>(total);
+        int step = 0;
+        for (int i = 0; i < n; i++) {
+            var patterns = patternsByOutput.get(itemOrder.get(i));
+            if (patterns == null) continue;
             for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
-                PlanningCancellation.check();
+                if ((step++ & 255) == 0) PlanningCancellation.check();
                 CraftPattern<K> pattern = patterns.get(p);
-                if (seen.add(pattern)) result.add(pattern);
+                if (seen.put(pattern, Boolean.TRUE) == null) result.add(pattern);
             }
         }
         return result;
@@ -677,8 +777,13 @@ public final class ConservativeFeedbackAnalysis<K> {
         List<CraftPattern<K>> cyclePatterns = new ArrayList<>(cycle.size());
         for (Transition<K> transition : cycle) cyclePatterns.add(transition.pattern());
         List<K> stateOrder = new ArrayList<>(states);
-        stateOrder.sort(java.util.Comparator.comparingInt(
-                state -> itemRank.getOrDefault(state, Integer.MAX_VALUE)));
+        if (stateOrder.size() > 1) {
+            stateOrder.sort((a, b) -> {
+                Integer ra = itemRank.get(a);
+                Integer rb = itemRank.get(b);
+                return Integer.compare(ra != null ? ra : Integer.MAX_VALUE, rb != null ? rb : Integer.MAX_VALUE);
+            });
+        }
         return new Component<>(
                 states, stateOrder, cyclePatterns, cycle, firingVectors, hasExternalProducer);
     }
@@ -745,8 +850,13 @@ public final class ConservativeFeedbackAnalysis<K> {
         }
         if (internalPatterns.isEmpty()) return null;
         List<K> stateOrder = new ArrayList<>(states);
-        stateOrder.sort(java.util.Comparator.comparingInt(
-                state -> itemRank.getOrDefault(state, Integer.MAX_VALUE)));
+        if (stateOrder.size() > 1) {
+            stateOrder.sort((a, b) -> {
+                Integer ra = itemRank.get(a);
+                Integer rb = itemRank.get(b);
+                return Integer.compare(ra != null ? ra : Integer.MAX_VALUE, rb != null ? rb : Integer.MAX_VALUE);
+            });
+        }
         Map<K, Long> potential = positiveNonGrowingPotential(stateOrder, internalPatterns);
         if (potential == null) return null;
         return new FallbackComponent<>(states, stateOrder, internalPatterns, potential);
@@ -1063,12 +1173,28 @@ public final class ConservativeFeedbackAnalysis<K> {
         int starts = Math.min(active.size(), MAX_FALLBACK_STARTS);
         int replaySteps = Math.max(1, Math.min(MAX_FALLBACK_REPLAY_STEPS,
                 MAX_FALLBACK_PATTERN_PROBES / starts / active.size()));
+        boolean skipCheckpoints = allLong;
+        long totalFirings = 0L;
+        if (allLong) {
+            long halfSteps = replaySteps >>> 1;
+            for (int i = 0; i < initialFirings.length; i++) {
+                totalFirings += initialFirings[i];
+                if (totalFirings < 0L || totalFirings > halfSteps) {
+                    skipCheckpoints = false;
+                    break;
+                }
+            }
+        }
+        LongReplayScratch scratch = allLong
+                ? new LongReplayScratch(stateCount, active.size(), !skipCheckpoints, Math.min(replaySteps, 64))
+                : null;
         List<ScheduleOption<K>> result = new ArrayList<>(starts);
         Set<Map<K, BigInteger>> seen = new HashSet<>();
         for (int start = 0; start < starts; start++) {
             PlanningCancellation.check();
             ScheduleOption<K> option = allLong
-                    ? replayFallbackLong(stateKeys, compiled, initialFirings, delta, start, replaySteps)
+                    ? replayFallbackLong(stateKeys, compiled, initialFirings, totalFirings, skipCheckpoints,
+                            delta, start, replaySteps, scratch)
                     : null;
             if (option == null) {
                 option = replayFallback(stateKeys, compiled, initialFirings, delta, start, replaySteps);
@@ -1306,72 +1432,110 @@ public final class ConservativeFeedbackAnalysis<K> {
             K[] stateKeys,
             CompiledFallbackPattern[] patterns,
             long[] initialFirings,
+            long totalFirings,
+            boolean skipCheckpoints,
             Map<K, BigInteger> delta,
             int start,
-            int replaySteps) {
+            int replaySteps,
+            LongReplayScratch scratch) {
         int patternCount = patterns.length;
         int stateCount = stateKeys.length;
-        long[] remaining = initialFirings.clone();
-        long[] balance = new long[stateCount];
-        long[] required = new long[stateCount];
-        Map<LongCheckpoint, LongCheckpoint> checkpoints = new HashMap<>();
-        LongCheckpoint probe = new LongCheckpoint();
+        scratch.reset(initialFirings);
+        long[] remaining = scratch.remaining;
+        long[] balance = scratch.balance;
+        long[] required = scratch.baseRequired;
         int cursor = start;
         int steps = 0;
         boolean seeded = false;
+        boolean requiredShared = false;
         try {
-            while (anyPositive(remaining) && steps++ < replaySteps) {
-                PlanningCancellation.check();
-                int selected = -1;
-                for (int offset = 0; offset < patternCount; offset++) {
-                    int index = (cursor + offset) % patternCount;
-                    if (remaining[index] <= 0L) continue;
-                    if (fallbackEnabledLong(patterns[index], balance)) {
-                        selected = index;
-                        break;
+            if (skipCheckpoints) {
+                long remSum = totalFirings;
+                while (remSum > 0L && steps++ < replaySteps) {
+                    if ((steps & 63) == 0) PlanningCancellation.check();
+                    int selected = -1;
+                    for (int offset = 0; offset < patternCount; offset++) {
+                        int index = cursor + offset;
+                        if (index >= patternCount) index -= patternCount;
+                        if (remaining[index] <= 0L) continue;
+                        if (fallbackEnabledLong(patterns[index], balance)) {
+                            selected = index;
+                            break;
+                        }
                     }
-                }
-                if (selected < 0) {
-                    selected = seeded
-                            ? bestFallbackCutLong(patterns, remaining, balance, required, cursor)
-                            : nextRemaining(remaining, start);
-                    if (!checkpoints.isEmpty()) required = required.clone();
-                    topUpFallbackLong(patterns[selected], 1L, balance, required, false);
-                    seeded = true;
-                    cursor = selected;
-                    continue;
-                }
-
-                probe.setProbe(cursor, balance);
-                LongCheckpoint previous = checkpoints.get(probe);
-                if (previous != null) {
-                    long[] updated = fastForwardRepeatedPrefixLong(previous, remaining, required);
-                    if (updated != null) {
-                        required = updated;
-                        System.arraycopy(remaining, 0, previous.remaining, 0, remaining.length);
-                        previous.required = required;
+                    if (selected < 0) {
+                        selected = seeded
+                                ? bestFallbackCutLong(patterns, remaining, balance, required, cursor)
+                                : nextRemaining(remaining, start);
+                        topUpFallbackLong(patterns[selected], 1L, balance, required, false);
+                        seeded = true;
+                        cursor = selected;
                         continue;
                     }
-                    System.arraycopy(remaining, 0, previous.remaining, 0, remaining.length);
-                    previous.required = required;
-                } else {
-                    var stored = new LongCheckpoint(cursor, balance.clone(), probe.hash, remaining.clone(), required);
-                    checkpoints.put(stored, stored);
+                    fireFallbackLong(patterns[selected], 1L, balance);
+                    remaining[selected]--;
+                    remSum--;
+                    cursor = selected + 1 == patternCount ? 0 : selected + 1;
+                }
+            } else {
+                while (anyPositive(remaining) && steps++ < replaySteps) {
+                    if ((steps & 63) == 0) PlanningCancellation.check();
+                    int selected = -1;
+                    for (int offset = 0; offset < patternCount; offset++) {
+                        int index = cursor + offset;
+                        if (index >= patternCount) index -= patternCount;
+                        if (remaining[index] <= 0L) continue;
+                        if (fallbackEnabledLong(patterns[index], balance)) {
+                            selected = index;
+                            break;
+                        }
+                    }
+                    if (selected < 0) {
+                        selected = seeded
+                                ? bestFallbackCutLong(patterns, remaining, balance, required, cursor)
+                                : nextRemaining(remaining, start);
+                        if (requiredShared) {
+                            required = required.clone();
+                            requiredShared = false;
+                        }
+                        topUpFallbackLong(patterns[selected], 1L, balance, required, false);
+                        seeded = true;
+                        cursor = selected;
+                        continue;
+                    }
+
+                    int prevEntry = scratch.findOrPut(cursor, balance, remaining, required);
+                    if (prevEntry >= 0) {
+                        long[] updated = fastForwardRepeatedPrefixLong(
+                                scratch.remainingPool, prevEntry * patternCount, scratch.reqRefs[prevEntry],
+                                remaining, required);
+                        if (updated != null) {
+                            required = updated;
+                            scratch.updateEntry(prevEntry, remaining, required);
+                            requiredShared = true;
+                            continue;
+                        }
+                        scratch.updateEntry(prevEntry, remaining, required);
+                        requiredShared = true;
+                    } else {
+                        requiredShared = true;
+                    }
+
+                    fireFallbackLong(patterns[selected], 1L, balance);
+                    remaining[selected]--;
+                    cursor = selected + 1 == patternCount ? 0 : selected + 1;
                 }
 
-                fireFallbackLong(patterns[selected], 1L, balance);
-                remaining[selected]--;
-                cursor = (selected + 1) % patternCount;
-            }
-
-            if (anyPositive(remaining)) {
-                for (int offset = 0; offset < patternCount; offset++) {
-                    int index = (start + offset) % patternCount;
-                    long times = remaining[index];
-                    if (times <= 0L) continue;
-                    topUpFallbackLong(patterns[index], times, balance, required, true);
-                    fireFallbackLong(patterns[index], times, balance);
-                    remaining[index] = 0L;
+                if (anyPositive(remaining)) {
+                    for (int offset = 0; offset < patternCount; offset++) {
+                        int index = start + offset;
+                        if (index >= patternCount) index -= patternCount;
+                        long times = remaining[index];
+                        if (times <= 0L) continue;
+                        topUpFallbackLong(patterns[index], times, balance, required, true);
+                        fireFallbackLong(patterns[index], times, balance);
+                        remaining[index] = 0L;
+                    }
                 }
             }
         } catch (ArithmeticException overflow) {
@@ -1385,14 +1549,15 @@ public final class ConservativeFeedbackAnalysis<K> {
     }
 
     private static long[] fastForwardRepeatedPrefixLong(
-            LongCheckpoint previous,
+            long[] remainingPool,
+            int prevRemOff,
+            long[] prevReq,
             long[] remaining,
             long[] required) {
         long repetitions = Long.MAX_VALUE;
         boolean progressed = false;
-        long[] prevRem = previous.remaining;
         for (int i = 0; i < remaining.length; i++) {
-            long blockFirings = prevRem[i] - remaining[i];
+            long blockFirings = remainingPool[prevRemOff + i] - remaining[i];
             if (blockFirings < 0L) return null;
             if (blockFirings == 0L) continue;
             progressed = true;
@@ -1401,7 +1566,6 @@ public final class ConservativeFeedbackAnalysis<K> {
         if (!progressed || repetitions <= 0L || repetitions == Long.MAX_VALUE) return null;
 
         int stateCount = required.length;
-        long[] prevReq = previous.required;
         boolean hasTopUp = false;
         for (int s = 0; s < stateCount; s++) {
             long diff = required[s] - prevReq[s];
@@ -1422,7 +1586,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             result = updated;
         }
         for (int i = 0; i < remaining.length; i++) {
-            long blockFirings = prevRem[i] - remaining[i];
+            long blockFirings = remainingPool[prevRemOff + i] - remaining[i];
             if (blockFirings != 0L) remaining[i] -= blockFirings * repetitions;
         }
         return result;

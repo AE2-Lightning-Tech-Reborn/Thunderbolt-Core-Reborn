@@ -181,11 +181,11 @@ final class ConsumptionIndex<K> {
 
     private int id(K key) {
         if (primitiveIds) {
-            int id = PrimitiveMapOps.getKeyId(ids, key);
+            int next = keys.size();
+            int id = PrimitiveMapOps.putKeyIdIfAbsent(ids, key, next);
             if (id < 0) {
-                id = keys.size();
-                PrimitiveMapOps.putKeyId(ids, key, id);
                 keys.add(key);
+                return next;
             }
             return id;
         }
@@ -323,7 +323,7 @@ final class ConsumptionIndex<K> {
                 pending.add(0);
             }
             for (int cursor = 0; cursor < (sharedKeys ? entry.keys.size() : pending.size); cursor++) {
-                PlanningCancellation.check();
+                if ((cursor & 255) == 0) PlanningCancellation.check();
                 int position = sharedKeys ? cursor : pending.data[cursor];
                 int keyId = entryToIndex == null ? position : entryToIndex[position] - 1;
                 var routes = graph.patternsFor(index.keys.get(keyId));
