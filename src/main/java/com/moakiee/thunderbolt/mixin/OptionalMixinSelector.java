@@ -13,7 +13,6 @@ public final class OptionalMixinSelector {
     private static final Map<String, String> REQUIRED_MODS = Map.ofEntries(
             Map.entry("Ae2CraftingTreeCompatibilityMixin", "ae2ct"),
             Map.entry("AdvCraftingCpuLogicBatchMixin", "advanced_ae"),
-            Map.entry("AdvCraftingCpuAccessor", "advanced_ae"),
             Map.entry("AaeExecutingCraftingJobAccessor", "advanced_ae"),
             Map.entry("AaeElapsedTimeTrackerAccessor", "advanced_ae"),
             Map.entry("AaeTaskProgressAccessor", "advanced_ae"),

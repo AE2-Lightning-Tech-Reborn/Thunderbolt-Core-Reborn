@@ -6,7 +6,6 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Accessor;
 
 import appeng.api.crafting.IPatternDetails;
-import appeng.api.stacks.GenericStack;
 import appeng.crafting.CraftingLink;
 import appeng.crafting.execution.ElapsedTimeTracker;
 import appeng.crafting.execution.ExecutingCraftingJob;
@@ -20,15 +19,6 @@ public interface ExecutingCraftingJobAccessor {
 
     @Accessor("timeTracker")
     ElapsedTimeTracker thunderbolt$getTimeTracker();
-
-    @Accessor("finalOutput")
-    GenericStack thunderbolt$getFinalOutput();
-
-    @Accessor("remainingAmount")
-    long thunderbolt$getRemainingAmount();
-
-    @Accessor("remainingAmount")
-    void thunderbolt$setRemainingAmount(long remainingAmount);
 
     @Accessor("link")
     CraftingLink thunderbolt$getLink();

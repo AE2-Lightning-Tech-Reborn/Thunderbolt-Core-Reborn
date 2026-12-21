@@ -51,4 +51,18 @@ final class ExtendedCraftingCpuServiceMixinContractTest {
                         && source.contains("cir.setReturnValue(CraftingSubmitResult.CPU_OFFLINE)"),
                 "the actual native destination must refuse a restricted plan before withdrawal");
     }
+
+    @Test
+    void cpuAccountingHooksWrapMethodsInsteadOfFragileReturnInjections() throws Exception {
+        String source = Files.readString(MIXIN);
+        String insertMixin = Files.readString(Path.of(
+                "src/main/java/com/moakiee/thunderbolt/mixin/ae2/crafting/ExtendedCraftingCpuInsertMixin.java"));
+
+        assertTrue(insertMixin.contains("@WrapOperation(") && insertMixin.contains("insertIntoCpus"),
+                "1.20.1 must wrap the CraftingServiceStorage caller to compose with AdvancedAE's overwrite");
+        assertTrue(source.contains("@WrapMethod(method = \"getRequestedAmount\")"),
+                "getRequestedAmount must wrap so cancellable RETURN injectors from other CPU addons cannot skip it");
+        assertTrue(source.contains("@WrapMethod(method = \"hasCpu\")"),
+                "hasCpu should compose through WrapMethod");
+    }
 }

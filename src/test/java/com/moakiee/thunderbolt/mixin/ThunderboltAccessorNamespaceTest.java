@@ -55,7 +55,6 @@ class ThunderboltAccessorNamespaceTest {
         assertNamespaced("ExecutingCraftingJobAccessor.java", "thunderbolt$getTasks");
         assertNamespaced("ElapsedTimeTrackerAccessor.java", "thunderbolt$invokeAddMaxItems");
         assertNamespaced("TaskProgressAccessor.java", "thunderbolt$getValue");
-        assertNamespaced("CraftingCpuLogicAccessor.java", "thunderbolt$getJob");
     }
 
     private static void assertNamespaced(String fileName, String expectedMember) throws IOException {

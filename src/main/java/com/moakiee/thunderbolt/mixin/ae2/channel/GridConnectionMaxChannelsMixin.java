@@ -1,59 +1,51 @@
 package com.moakiee.thunderbolt.mixin.ae2.channel;
 
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.moakiee.thunderbolt.core.channel.BorrowedCapacityCalculator;
 import com.moakiee.thunderbolt.core.channel.HighCapacityChannelSupport;
 import org.spongepowered.asm.mixin.Mixin;
-import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-import appeng.api.networking.pathing.ChannelMode;
 import appeng.me.GridConnection;
 
 // AE2 classes have no obfuscation mappings in the Forge dev environment — remap must be off.
 @Mixin(value = GridConnection.class, remap = false)
 public abstract class GridConnectionMaxChannelsMixin {
 
-    @Shadow int usedChannels;
+    @ModifyReturnValue(method = "getMaxChannels", at = @At("RETURN"))
+    private int thunderbolt$use128ChannelsForOwnConnections(int original) {
+        if (original == Integer.MAX_VALUE) {
+            return original;
+        }
 
-    @Inject(method = "getMaxChannels", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$use128ChannelsForOwnConnections(CallbackInfoReturnable<Integer> cir) {
         var self = (GridConnection) (Object) this;
-
         var ownerA = HighCapacityChannelSupport.tryGetOwner(self.a());
         var ownerB = HighCapacityChannelSupport.tryGetOwner(self.b());
 
         if (!HighCapacityChannelSupport.is128ChannelConnection(ownerA, ownerB)) {
-            return;
+            return original;
         }
 
-        var channelMode = self.b().getGrid().getPathingService().getChannelMode();
-        if (channelMode == ChannelMode.INFINITE) {
-            return;
-        }
-
-        cir.setReturnValue(Integer.MAX_VALUE / 2);
+        return Math.max(original, Integer.MAX_VALUE / 2);
     }
 
     /**
-     * During the DFS pass, cancel AE2's routing-tree-based channel propagation
-     * and return the exact per-connection flow from Dinic's max-flow result.
-     * The actual usedChannels field is set by Phase 4 (force-apply) after the
-     * DFS completes. Only intercepts connections belonging to the max-flow network.
+     * During the DFS pass, return the exact per-connection flow from Dinic's max-flow result
+     * for connections belonging to the max-flow network; all other connections follow AE2's
+     * normal propagation path.
      */
-    @Inject(method = "propagateChannelsUpwards()I", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$useFlowForConnectionPropagation(CallbackInfoReturnable<Integer> cir) {
+    @WrapMethod(method = "propagateChannelsUpwards()I")
+    private int thunderbolt$useFlowForConnectionPropagation(Operation<Integer> original) {
         var connFlow = BorrowedCapacityCalculator.activeConnectionFlow;
-        if (connFlow == null) return;
-
         var networkNodes = BorrowedCapacityCalculator.activeNetworkNodes;
-        if (networkNodes == null) return;
-
-        var self = (GridConnection) (Object) this;
-        if (!networkNodes.contains(self.a()) && !networkNodes.contains(self.b())) return;
-
-        int flow = connFlow.getInt(self);
-        cir.setReturnValue(flow);
+        if (connFlow != null && networkNodes != null) {
+            var self = (GridConnection) (Object) this;
+            if (networkNodes.contains(self.a()) || networkNodes.contains(self.b())) {
+                return connFlow.getInt(self);
+            }
+        }
+        return original.call();
     }
 }

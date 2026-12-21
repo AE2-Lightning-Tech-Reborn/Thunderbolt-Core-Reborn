@@ -71,7 +71,7 @@ class GtlStandDownSelectionTest {
     @Test
     void mixinsOutsideTheGtlOwnedFamilyAreUnaffected() {
         assertTrue(OptionalMixinSelector.shouldApply("ExtendedCraftingCpuServiceMixin", GTL::equals));
-        assertTrue(OptionalMixinSelector.shouldApply("CraftingCpuLogicAccessor", GTL::equals));
+        assertTrue(OptionalMixinSelector.shouldApply("ElapsedTimeTrackerAccessor", GTL::equals));
         assertTrue(OptionalMixinSelector.shouldApply("CraftConfirmMenuMixin", GTL::equals));
         assertTrue(OptionalMixinSelector.shouldApply("ExecutingCraftingJobAccessor", GTL::equals));
         assertTrue(OptionalMixinSelector.shouldApply("ExactCraftConfirmPacketMixin", GTL::equals));

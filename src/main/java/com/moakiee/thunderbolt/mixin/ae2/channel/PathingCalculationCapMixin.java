@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Queue;
 import java.util.Set;
 
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.moakiee.thunderbolt.core.channel.BorrowedCapacityCalculator;
@@ -21,7 +23,6 @@ import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import appeng.api.networking.GridFlags;
 import appeng.api.networking.IGrid;
@@ -131,11 +132,12 @@ public abstract class PathingCalculationCapMixin {
         }
     }
 
-    @Inject(method = "tryUseChannel", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$skipAllDevices(GridNode node, CallbackInfoReturnable<Boolean> cir) {
+    @WrapMethod(method = "tryUseChannel")
+    private boolean thunderbolt$skipAllDevices(GridNode node, Operation<Boolean> original) {
         if (thunderbolt$useMaxFlow) {
-            cir.setReturnValue(false);
+            return false;
         }
+        return original.call(node);
     }
 
     // Publish flow for GridNode.propagateChannelsUpwards during AE2's DFS.
@@ -238,10 +240,8 @@ public abstract class PathingCalculationCapMixin {
         thunderbolt$flowResult = null;
     }
 
-    @Inject(method = "getChannelsInUse", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$overrideChannelsInUse(CallbackInfoReturnable<Integer> cir) {
-        if (thunderbolt$maxFlowChannelsInUse >= 0) {
-            cir.setReturnValue(thunderbolt$maxFlowChannelsInUse);
-        }
+    @ModifyReturnValue(method = "getChannelsInUse", at = @At("RETURN"))
+    private int thunderbolt$overrideChannelsInUse(int original) {
+        return thunderbolt$maxFlowChannelsInUse >= 0 ? thunderbolt$maxFlowChannelsInUse : original;
     }
 }

@@ -30,20 +30,20 @@ public final class ControllerMachineNodeLookup {
         return false;
     }
 
-    public static Set<Class<?>> normalizedMachineClasses(Map<Class<?>, ? extends Collection<?>> machines) {
+    public static Set<Class<?>> normalizedMachineClasses(Iterable<Class<?>> originalClasses) {
         return normalizedMachineClasses(
-                machines,
+                originalClasses,
                 ControllerMachineNodeLookup::isRegisteredSourceClass,
                 ControllerBlockEntity.class);
     }
 
-    static Set<Class<?>> normalizedMachineClasses(Map<Class<?>, ? extends Collection<?>> machines,
+    static Set<Class<?>> normalizedMachineClasses(Iterable<Class<?>> originalClasses,
                                                   Predicate<Class<?>> controllerClassMatcher,
                                                   Class<?> controllerBaseClass) {
         Set<Class<?>> classes = new LinkedHashSet<>();
         boolean hasRegisteredSources = false;
 
-        for (var machineClass : machines.keySet()) {
+        for (var machineClass : originalClasses) {
             if (controllerClassMatcher.test(machineClass)) {
                 hasRegisteredSources = true;
             } else {
@@ -58,21 +58,21 @@ public final class ControllerMachineNodeLookup {
         return classes;
     }
 
-    public static <T> List<T> controllerNodes(Map<Class<?>, ? extends Collection<T>> machines) {
-        return controllerNodes(
+    public static <T> List<T> appendControllerNodes(Iterable<T> originalNodes,
+                                                    Map<Class<?>, ? extends Collection<T>> machines) {
+        return appendControllerNodes(
+                originalNodes,
                 machines,
-                ControllerMachineNodeLookup::isRegisteredSourceClass,
-                ControllerBlockEntity.class);
+                ControllerMachineNodeLookup::isRegisteredSourceClass);
     }
 
-    static <T> List<T> controllerNodes(Map<Class<?>, ? extends Collection<T>> machines,
-                                       Predicate<Class<?>> controllerClassMatcher,
-                                       Class<?> controllerBaseClass) {
+    static <T> List<T> appendControllerNodes(Iterable<T> originalNodes,
+                                             Map<Class<?>, ? extends Collection<T>> machines,
+                                             Predicate<Class<?>> controllerClassMatcher) {
         Set<T> nodes = new LinkedHashSet<>();
 
-        var vanillaControllers = machines.get(controllerBaseClass);
-        if (vanillaControllers != null) {
-            nodes.addAll(vanillaControllers);
+        for (var node : originalNodes) {
+            nodes.add(node);
         }
 
         for (var entry : machines.entrySet()) {

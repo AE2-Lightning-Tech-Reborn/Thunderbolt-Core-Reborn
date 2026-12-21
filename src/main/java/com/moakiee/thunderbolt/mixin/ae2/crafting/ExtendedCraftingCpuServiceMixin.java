@@ -5,8 +5,9 @@ import java.util.Set;
 import java.util.concurrent.Future;
 
 import com.google.common.collect.ImmutableSet;
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.sugar.Local;
-import com.llamalad7.mixinextras.sugar.ref.LocalLongRef;
 
 import org.apache.commons.lang3.mutable.MutableObject;
 import org.objectweb.asm.Opcodes;
@@ -336,17 +337,9 @@ public abstract class ExtendedCraftingCpuServiceMixin implements ExtendedCraftin
         }
     }
 
-    @Inject(
-            method = "getRequestedAmount",
-            // AdvancedAE 1.3.6 also sets and cancels the RETURN callback. Mutate AE2's local
-            // accumulator before it is loaded for LRETURN so AdvancedAE observes this addition
-            // through its captured local instead of either addon discarding the other's value.
-            at = @At(value = "RETURN", shift = At.Shift.BY, by = -1))
-    private void thunderbolt$getExtendedRequestedAmount(
-            AEKey what,
-            CallbackInfoReturnable<Long> ignored,
-            @Local(ordinal = 0) LocalLongRef requestedRef) {
-        long requested = Math.max(0L, requestedRef.get());
+    @WrapMethod(method = "getRequestedAmount")
+    private long thunderbolt$getExtendedRequestedAmount(AEKey what, Operation<Long> original) {
+        long requested = Math.max(0L, original.call(what));
         for (var cluster : thunderbolt$getExtendedCpuClusters()) {
             long addition = cluster.getRequestedAmount(what);
             if (addition <= 0L) {
@@ -354,17 +347,20 @@ public abstract class ExtendedCraftingCpuServiceMixin implements ExtendedCraftin
             }
             requested = requested >= Long.MAX_VALUE - addition ? Long.MAX_VALUE : requested + addition;
         }
-        requestedRef.set(requested);
+        return requested;
     }
 
-    @Inject(method = "hasCpu", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$hasExtendedCpu(ICraftingCPU cpu, CallbackInfoReturnable<Boolean> cir) {
+    @WrapMethod(method = "hasCpu")
+    private boolean thunderbolt$hasExtendedCpu(ICraftingCPU cpu, Operation<Boolean> original) {
+        if (original.call(cpu)) {
+            return true;
+        }
         for (var cluster : thunderbolt$getExtendedCpuClusters()) {
             if (cluster.containsCpu(cpu)) {
-                cir.setReturnValue(true);
-                return;
+                return true;
             }
         }
+        return false;
     }
 
     @Unique

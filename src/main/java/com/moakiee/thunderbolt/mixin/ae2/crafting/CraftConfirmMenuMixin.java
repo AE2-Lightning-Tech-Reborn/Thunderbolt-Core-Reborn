@@ -7,6 +7,7 @@ import java.math.BigInteger;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.CancellationException;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Mixin;
@@ -28,7 +29,7 @@ import appeng.api.stacks.AEKey;
 import appeng.api.storage.ISubMenuHost;
 import appeng.menu.AEBaseMenu;
 import appeng.menu.guisync.GuiSync;
-import appeng.menu.me.crafting.CraftAmountMenu;
+import appeng.menu.locator.MenuLocator;
 import appeng.menu.me.crafting.CraftConfirmMenu;
 import appeng.menu.me.crafting.CraftingPlanSummary;
 import net.minecraft.network.chat.Component;
@@ -65,7 +66,6 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
 
     @Shadow private AEKey whatToCraft;
     @Shadow private int amount;
-    @Shadow private java.util.List<appeng.helpers.IMenuCraftingPacket.AutoCraftEntry> autoCraftingQueue;
     @Shadow public abstract ISubMenuHost getHost();
     @Shadow public abstract void clearError();
     @Shadow public abstract void setPlan(CraftingPlanSummary plan);
@@ -135,33 +135,55 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
     @Override public boolean thunderbolt$isExactRequest() { return thunderbolt$exactRequest; }
     @Override public Component thunderbolt$getRequestError() { return thunderbolt$requestError; }
 
-    @Inject(method = "cpuMatches", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$matchExactCpu(ICraftingCPU cpu, CallbackInfoReturnable<Boolean> cir) {
-        if (thunderbolt$exactRequest)
-            cir.setReturnValue(thunderbolt$exactBackend != null && thunderbolt$exactBackend.matchesCpu(cpu));
+    @WrapMethod(method = "cpuMatches")
+    private boolean thunderbolt$matchExactCpu(ICraftingCPU cpu, Operation<Boolean> original) {
+        if (thunderbolt$exactRequest) {
+            return thunderbolt$exactBackend != null && thunderbolt$exactBackend.matchesCpu(cpu);
+        }
+        return original.call(cpu);
     }
 
-    @Inject(method = "replan", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$replanExtendedRequest(CallbackInfo ci) {
-        if (isClientSide() || thunderbolt$requestAmount == null) return;
-        boolean planned = thunderbolt$exactRequest
-                ? thunderbolt$planExact(whatToCraft, thunderbolt$requestAmount)
-                : thunderbolt$planRequest(whatToCraft, thunderbolt$requestAmount, thunderbolt$requestStrategy);
-        if (!planned) ((CraftConfirmMenu) (Object) this).goBack();
-        ci.cancel();
+    @WrapOperation(
+            method = "replan",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lappeng/menu/me/crafting/CraftConfirmMenu;planJob"
+                            + "(Lappeng/api/stacks/AEKey;I"
+                            + "Lappeng/api/networking/crafting/CalculationStrategy;)Z"))
+    private boolean thunderbolt$replanExtendedRequest(
+            CraftConfirmMenu self,
+            AEKey what,
+            int ignoredAmount,
+            CalculationStrategy strategy,
+            Operation<Boolean> original) {
+        if (thunderbolt$requestAmount == null) {
+            return original.call(self, what, ignoredAmount, strategy);
+        }
+        return thunderbolt$exactRequest
+                ? thunderbolt$planExact(what, thunderbolt$requestAmount)
+                : thunderbolt$planRequest(what, thunderbolt$requestAmount, thunderbolt$requestStrategy);
     }
 
-    @Inject(method = "goBack", at = @At("HEAD"), cancellable = true)
-    private void thunderbolt$restoreExtendedAmount(CallbackInfo ci) {
-        // AE2 owns continuation of queued crafting-list requests.
-        if (autoCraftingQueue != null && !autoCraftingQueue.isEmpty()) return;
-        if (thunderbolt$requestAmount != null && getPlayer() instanceof ServerPlayer player) {
-            clearError();
-            CraftAmountMenu.open(player, getLocator(), whatToCraft,
-                    thunderbolt$requestAmount.min(BigInteger.valueOf(Integer.MAX_VALUE)).intValueExact());
-            if (player.containerMenu instanceof CraftingAmountMenu menu)
-                menu.thunderbolt$setInitialAmount(thunderbolt$requestAmount);
-            ci.cancel();
+    @WrapOperation(
+            method = "goBack",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lappeng/menu/me/crafting/CraftAmountMenu;open"
+                            + "(Lnet/minecraft/server/level/ServerPlayer;"
+                            + "Lappeng/menu/locator/MenuLocator;"
+                            + "Lappeng/api/stacks/AEKey;I)V"))
+    private void thunderbolt$restoreExtendedAmount(
+            ServerPlayer player,
+            MenuLocator locator,
+            AEKey what,
+            int initialAmount,
+            Operation<Void> original) {
+        int openAmount = thunderbolt$requestAmount != null
+                ? thunderbolt$requestAmount.min(BigInteger.valueOf(Integer.MAX_VALUE)).intValueExact()
+                : initialAmount;
+        original.call(player, locator, what, openAmount);
+        if (thunderbolt$requestAmount != null && player.containerMenu instanceof CraftingAmountMenu menu) {
+            menu.thunderbolt$setInitialAmount(thunderbolt$requestAmount);
         }
     }
 
@@ -188,7 +210,11 @@ public abstract class CraftConfirmMenuMixin extends AEBaseMenu
     }
 
     @WrapOperation(
-            method = {"planJob", "data_energistics$planJob", "gtlcore$planLongAmountJob"},
+            method = {
+                "planJob",
+                "data_energistics$planJob(Lappeng/api/stacks/AEKey;JLappeng/api/networking/crafting/CalculationStrategy;)Z",
+                "gtlcore$planLongAmountJob"
+            },
             at = @At(
                     value = "INVOKE",
                     target = "Lappeng/api/networking/crafting/ICraftingService;"
