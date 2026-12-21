@@ -32,6 +32,23 @@ class V3JoinedSupplyTest {
     }
 
     @Test
+    void repeatedSlotsAtTheProofBoundaryAreChargedLinearly() {
+        for (int n : List.of(2, 64, 255)) {
+            // One product slot, n inputs and n + 1 refunds reach exactly 512 at n = 255.
+            var graph = CraftGraph.<String>builder()
+                    .pattern("X", 1, Collections.nCopies(n, of("raw", 1)),
+                            Collections.nCopies(n + 1, CraftOutput.of("side", 1))).build();
+            var budget = new CraftPlannerV3.Budget(8 * n + 8);
+            assertNull(V3JoinedSupply.solve(graph, "X", 10, budget));
+            assertFalse(budget.refused);
+            assertTrue(budget.used >= 4 * n, "both candidate scans must pay for every slot");
+            var shortBudget = new CraftPlannerV3.Budget(budget.used - 1);
+            assertNull(V3JoinedSupply.solve(graph, "X", 10, shortBudget));
+            assertTrue(shortBudget.refused);
+        }
+    }
+
+    @Test
     void cancellationAfterEnteringJoinedSearchDoesNotWaitForTheSlotProduct() {
         var graph = repeated(15_000);
         // Arm the interrupt at the first candidate, after admission and pricing.
