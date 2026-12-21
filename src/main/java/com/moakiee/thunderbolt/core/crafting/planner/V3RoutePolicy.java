@@ -211,8 +211,9 @@ final class V3RoutePolicy<K> {
         CraftPattern<K> best = null;
         Rank rank = null;
         Map<K, Long> draws = null;
+        var routes = graph.patternsFor(key);
         candidate:
-        for (var route : graph.patternsFor(key)) {
+        for (var route : routes) {
             if (!budget.spend()) return null;
             if (support != null && (cycles.internalSeedRoute(route)
                     || support.depth(route) == Integer.MAX_VALUE || closesCycle(key, route))) continue;
@@ -220,6 +221,7 @@ final class V3RoutePolicy<K> {
             if (route.hasStatefulInputs() || !route.executionSlots().isEmpty()
                     || !CraftPlannerV3.bounded(route.exactOutputAmount(), route.outputAmount())
                     || !route.output().equals(key)) continue;
+            if (routes.size() == 1) return validateOnlyRoute(route);
             long times = Sat.ceilDiv(need, route.outputAmount());
             int joint = 0;
             double pressure = 0;
@@ -278,6 +280,18 @@ final class V3RoutePolicy<K> {
             }
         }
         return best; // Stable pattern order breaks any remaining tie.
+    }
+
+    // Stock pressure and readiness only break ties. A sole route still pays
+    // for every slot and must satisfy the same exact quantity bounds.
+    private CraftPattern<K> validateOnlyRoute(CraftPattern<K> route) {
+        for (var by : route.byproducts()) {
+            if (!budget.spend() || !CraftPlannerV3.bounded(by.exactAmount(), by.amount())) return null;
+        }
+        for (var input : route.inputs()) {
+            if (!budget.spend() || !CraftPlannerV3.bounded(input.exactAmount(), input.amount())) return null;
+        }
+        return route;
     }
 
     private boolean closesCycle(K key, CraftPattern<K> route) {

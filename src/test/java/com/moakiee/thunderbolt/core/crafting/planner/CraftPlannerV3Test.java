@@ -23,6 +23,23 @@ class CraftPlannerV3Test {
     }
 
     @Test
+    void soleRouteStillChargesForValidationAndRejectsUnboundedSideOutputs() {
+        var graph = CraftGraph.<String>builder().stock("R", 2)
+                .pattern("X", 1, List.of(of("R", 1), of("R", 1)),
+                        List.of(CraftOutput.of("A", 1), CraftOutput.of("B", 1))).build();
+        var budget = new CraftPlannerV3.Budget(11);
+        assertNotNull(V3RoutePolicy.tryGreedy(graph, "X", 1, budget));
+        assertEquals(11, budget.used);
+        var limited = new CraftPlannerV3.Budget(10);
+        assertNull(V3RoutePolicy.tryGreedy(graph, "X", 1, limited));
+        assertTrue(limited.refused);
+
+        var huge = CraftGraph.<String>builder().stock("R", 1).pattern("X", 1, List.of(of("R", 1)),
+                List.of(CraftOutput.exact("A", BigInteger.ONE.shiftLeft(80)))).build();
+        assertNull(V3RoutePolicy.tryGreedy(huge, "X", 1, new CraftPlannerV3.Budget(100)));
+    }
+
+    @Test
     void nestedProbeLimitsReturnUnspentWorkEvenAfterCancellation() {
         var shared = new CraftPlannerV2.SharedCounterBudget(100);
         var existing = new CraftPlannerV3.Budget(shared, 100);
