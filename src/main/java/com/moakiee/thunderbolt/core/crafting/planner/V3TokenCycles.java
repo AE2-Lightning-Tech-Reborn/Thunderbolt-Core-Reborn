@@ -339,7 +339,7 @@ final class V3TokenCycles<K> {
         return false;
     }
 
-    private boolean sameExecution(CraftPattern<K> a, CraftPattern<K> b) {
+    static <K> boolean sameExecution(CraftPattern<K> a, CraftPattern<K> b) {
         if (a == b) return true;
         if (a.source() == null || a.source() != b.source() || a.executionCost() != b.executionCost()
                 || !a.inputs().equals(b.inputs())) return false;

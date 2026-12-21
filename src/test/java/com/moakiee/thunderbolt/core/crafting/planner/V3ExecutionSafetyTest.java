@@ -12,6 +12,24 @@ import org.junit.jupiter.api.Test;
 
 class V3ExecutionSafetyTest {
     @Test
+    void replayCountsEveryRepeatedSlotAndRetainsBothDirectionsOfASelfReturn() {
+        var graph = CraftGraph.<String>builder().stock("R", 4).stock("S", 1)
+                .pattern("X", 1, List.of(of("A", 1), of("B", 2), of("A", 1)))
+                .pattern("A", 2, List.of(of("R", 1), of("S", 1), of("R", 3)),
+                        List.of(CraftOutput.of("B", 1), CraftOutput.of("C", 1), CraftOutput.of("B", 1)))
+                .pattern("A", 2, List.of(of("R", 1), of("S", 1), of("R", 3)),
+                        List.of(CraftOutput.of("B", 1), CraftOutput.of("R", 1), CraftOutput.of("B", 1)))
+                .build();
+        var product = graph.patternsFor("X").getFirst();
+        var routes = graph.patternsFor("A");
+        var plan = MaterialDagReplay.tryPlan(graph, Map.of(product, 1L, routes.getFirst(), 1L), "X", 1);
+        assertNotNull(plan);
+        assertEquals(Map.of("R", 4L, "S", 1L), plan.usedStock());
+        assertEquals(2L, plan.grossDemand().get("A"));
+        assertNull(MaterialDagReplay.tryPlan(graph, Map.of(product, 1L, routes.getLast(), 1L), "X", 1));
+    }
+
+    @Test
     void assemblyCanWaitForItsIngredientsWithoutIncreasingTheCycleSearchLimit() {
         var graph = CraftGraph.<String>builder().stock("A", 1).stock("B", 1)
                 .stock("R", 4).stock("S", 3).stock("U", 1).stock("V", 1).stock("W", 1)

@@ -24,7 +24,30 @@ class V3QuantityProjectionTest {
         assertFalse(budget.refused);
         assertTrue(budget.used > 0);
         assertTrue(budget.remaining() >= 2 * width + 4096);
+        assertFalse(index.hasKnownCycle());
+        index.cyclicComponentIds();
+        assertTrue(index.hasKnownCycle());
+        assertEquals(0, V3QuantityProjection.orderingWork(index, 4 * width + 4095));
+        assertEquals(2 * width, V3QuantityProjection.orderingWork(index, 4 * width + 4096));
+        var reuse = new CraftPlannerV3.Budget(4 * width + 4096);
+        assertNull(V3QuantityProjection.largest(graph, "T", 4, index, reuse));
+        assertEquals(0, reuse.used);
+        assertFalse(reuse.refused);
         assertTrue(CraftPlannerV3.plan(graph, "T", 4).feasible());
+    }
+
+    @Test
+    void aCompletedAcyclicAnalysisStillAllowsQuantityProjection() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(of("A", 1)), List.of(CraftOutput.of("side", 1)))
+                .pattern("A", 1, List.of(of("ore", 1)))
+                .stock("ore", 3).build();
+        var index = PrimaryInputIndex.build(graph, "T");
+        index.cyclicComponentIds();
+        assertFalse(index.hasKnownCycle());
+        var budget = new CraftPlannerV3.Budget(65_536);
+        V3QuantityProjection.largest(graph, "T", 4, index, budget);
+        assertTrue(budget.used > 0);
     }
 
     @Test

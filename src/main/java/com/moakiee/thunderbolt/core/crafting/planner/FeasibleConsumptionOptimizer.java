@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 
@@ -112,10 +113,16 @@ final class FeasibleConsumptionOptimizer {
      */
     static <K> PrimaryResult<K> primaryPlan(CraftGraph<K> graph, K target, long amount,
             IndexCache<K> cache, IntPredicate spendWork) {
+        return primaryPlan(graph, target, amount, cache, spendWork, null);
+    }
+
+    static <K> PrimaryResult<K> primaryPlan(CraftGraph<K> graph, K target, long amount,
+            IndexCache<K> cache, IntPredicate spendWork, Consumer<boolean[]> restricted) {
         if (amount <= 0 || amount >= Sat.SAT) return null;
         var empty = new CraftPlan<K>(true, true, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, false);
         var state = new Search<K>(graph, target, amount, empty, 0, ignored -> null, cache, spendWork);
         state.primaryWork = true;
+        boolean restrictedStock = false;
         CraftPlan<K> best = null;
         boolean directStock = false;
         var union = new HashMap<K, List<CraftPattern<K>>>();
@@ -138,6 +145,7 @@ final class FeasibleConsumptionOptimizer {
                         else state.limits[key] = 0;
                     }
                     if (kept == state.limited.length) continue;
+                    restrictedStock = true;
                     state.limited = Arrays.copyOf(state.limited, kept);
                     state.global = state.propagate(state.index.fullTopology().patterns(), true, state.global);
                 }
@@ -181,6 +189,9 @@ final class FeasibleConsumptionOptimizer {
                 }
                 if (best != null || state.limited.length == 0) break;
             }
+            // Only the final completed policy owns the recycled reachability
+            // arrays. A projection can use them to rank stock-dependent routes.
+            if (restrictedStock && restricted != null) restricted.accept(state.global.avail);
         } catch (PrimaryWorkLimit | PlanningCancellation.OptionalWorkLimit exhausted) {
             // A completed witness survives optional exhaustion; external cancellation propagates.
         }
@@ -306,6 +317,12 @@ final class FeasibleConsumptionOptimizer {
                 compiled = true;
             }
             return index;
+        }
+
+        // Repricing reads this snapshot only for the same compiled projection.
+        // Per-probe restrictions always operate on separate arrays.
+        long[] ordinaryInventory(ConsumptionIndex<K> requested) {
+            return requested != null && index == requested && graph.seedOnlyKeys().isEmpty() ? inventory : null;
         }
 
         private long[] inventory(CraftGraph<K> source, ConsumptionIndex<K> requested) {
@@ -2475,11 +2492,51 @@ final class FeasibleConsumptionOptimizer {
             return activeN;
         }
 
+        // Removing the sole producer of a required, unstocked key makes the
+        // target unreachable. Side producers count even if they never fire.
+        private boolean[] requiredRoutes(RegionTopology topo) {
+            int[] only = new int[topo.keyCount];
+            for (int i = 0; i < topo.patternCount; i++) {
+                if ((i & 255) == 0) PlanningCancellation.check();
+                int output = topo.out[i];
+                only[output] = only[output] == 0 ? i + 1 : -1;
+                for (int j = topo.sideStart[i]; j < topo.sideStart[i + 1]; j++) {
+                    if ((j & 255) == 0) PlanningCancellation.check();
+                    int side = topo.sideKey[j];
+                    only[side] = only[side] == 0 ? i + 1 : -1;
+                }
+            }
+            var forced = new boolean[topo.patternCount];
+            var queue = new IntBuf();
+            queue.add(0);
+            for (int at = 0; at < queue.size; at++) {
+                if ((at & 255) == 0) PlanningCancellation.check();
+                int key = queue.data[at];
+                int route = only[key] - 1;
+                if (route < 0 || forced[route] || limits[topo.toGlobal[key]] > 0) continue;
+                forced[route] = true;
+                for (int j = topo.needStart[route]; j < topo.needStart[route + 1]; j++) {
+                    if ((j & 255) == 0) PlanningCancellation.check();
+                    queue.add(topo.needKey[j]);
+                }
+            }
+            return forced;
+        }
+
         private boolean localWorthwhileExcluding(int[] withdrawn) {
             RegionTopology topo = regionTopology();
             int[] disabled = withdrawn.length <= disabledPosBuf.length
                     ? disabledPosBuf : new int[withdrawn.length];
             int disabledCount = findDisabledPositions(topo, withdrawn, disabled);
+            // Large regions can spend the entire stall interval proving the
+            // same mandatory chain separately for each of its withdrawals.
+            if (topo.patternCount > MAX_PROBES && disabledCount == 1) {
+                if (topo.requiredLimits != limits) {
+                    topo.required = requiredRoutes(topo);
+                    topo.requiredLimits = limits;
+                }
+                if (topo.required[disabled[0]]) return false;
+            }
             return localWorthwhileTopology(topo, disabled, disabledCount);
         }
 
@@ -3545,8 +3602,10 @@ final class FeasibleConsumptionOptimizer {
         long execBound;
     }
 
-    /** Read-only local-region topology cached per (regionVersion, extendRegion) for withdraw() lower-bound checks. */
+    /** Region topology and its latest stock-dependent withdrawal bound, cached per (regionVersion, extendRegion). */
     private static final class RegionTopology {
+        private long[] requiredLimits;
+        private boolean[] required;
         final int[] patterns;
         final int patternCount;
         final int keyCount;
