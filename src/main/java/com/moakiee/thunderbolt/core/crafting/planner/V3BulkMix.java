@@ -96,7 +96,12 @@ final class V3BulkMix {
     }
 
     static boolean admitsJoint(PrimaryInputIndex<?> index) {
-        return index.patternCount <= MAX_PATTERNS && index.keys.size() <= MAX_KEYS;
+        return fitsQuantity(false, index.keys.size(), index.patternCount);
+    }
+
+    static boolean fitsQuantity(boolean tags, int keys, int patterns) {
+        return tags ? keys <= MAX_TAG_KEYS && patterns <= MAX_TAG_PATTERNS
+                : keys <= MAX_KEYS && patterns <= MAX_PATTERNS;
     }
 
     static boolean compactJointQuantity(CraftGraph<?> graph, PrimaryInputIndex<?> index) {
@@ -161,8 +166,8 @@ final class V3BulkMix {
         // Wider tag models fit only without auxiliary rows. Never expand a cyclic or
         // co-product closure to this limit. Unreachable recipes do not classify the model.
         boolean wideTag = !assembly && !admitsJoint(index);
-        if (wideTag && (!partial || !graph.hasTagConversions()
-                || index.patternCount > MAX_TAG_PATTERNS || index.keys.size() > MAX_TAG_KEYS)) return null;
+        if (wideTag && (!partial || !fitsQuantity(graph.hasTagConversions(), index.keys.size(), index.patternCount)))
+            return null;
         int scan = index.keys.size() + index.patternCount + index.inputCount;
         int limit = Math.min(V3MaterialSearch.MAX_GRAPH_WORK, budget.remaining() / 4);
         if (scan > limit || !budget.spend(scan)) return null;

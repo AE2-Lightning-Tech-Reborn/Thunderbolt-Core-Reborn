@@ -210,7 +210,7 @@ class V3DeepFrontierTest {
         assertEquals(BigInteger.valueOf(2), plan.executionCount());
         assertEquals(1L, plan.firings().get(bulkFluid));
 
-        // Multi-leaf contention requiring multiplicative stock repricing
+        // Both branches can switch suppliers when the shared stock runs out.
         var b1Cheap = new CraftPattern<>("b1", 1, List.of(of("l1", 10)), "b1_l1");
         var b1Alt = new CraftPattern<>("b1", 1, List.of(of("l2", 10)), "b1_l2");
         var b2Cheap = new CraftPattern<>("b2", 1, List.of(of("l1", 10)), "b2_l1");

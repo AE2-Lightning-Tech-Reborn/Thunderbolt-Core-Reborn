@@ -1940,8 +1940,7 @@ final class CraftPlannerV3 {
             if (idx == null || idx.keyId(target) < 0) return null;
             var inv = cache.consumptionIndex.ordinaryInventory(idx);
             int limit = Math.min(Math.max(MAX_COST_WORK, work), shared.remaining / 2);
-            return V3SupplyPrices.recover(graph, idx, Map.of(), target, amount,
-                    null, inv, null, new Budget(shared, limit));
+            return V3SupplyPrices.recoverIndexed(graph, idx, target, amount, inv, new Budget(shared, limit));
         }
 
         // A feasible allocation and a combined price policy can admit different

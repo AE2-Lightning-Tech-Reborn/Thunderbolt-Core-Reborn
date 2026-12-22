@@ -6,6 +6,7 @@ import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.function.BiConsumer;
@@ -20,7 +21,6 @@ final class V3SupplyPrices<K> {
     private static final int ROWS_PER_WORK = 32;
     private static final int MAX_POLICY_DEPTH = 64;
     private static final int MAX_REPRICE_ROUNDS = 20;
-    private static final int MAX_SPLIT_PATTERNS = 4_096;
     private final ConsumptionIndex<K> index;
     private final Map<CraftPattern<K>, CraftPattern<K>> originals;
     private final CraftGraph<K> graph;
@@ -56,6 +56,11 @@ final class V3SupplyPrices<K> {
         waiting = new int[index.patterns.size()];
     }
 
+    static <K> CraftPlan<K> recoverIndexed(CraftGraph<K> graph, ConsumptionIndex<K> index,
+            K target, long amount, long[] inventory, CraftPlannerV3.Budget budget) {
+        return recover(graph, index, Map.of(), target, amount, null, inventory, null, budget, null, true);
+    }
+
     static <K> CraftPlan<K> recover(CraftGraph<K> graph, ConsumptionIndex<K> index,
             Map<CraftPattern<K>, CraftPattern<K>> originals, K target, long amount, CraftPlan<K> incumbent,
             long[] inventory, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget) {
@@ -65,6 +70,13 @@ final class V3SupplyPrices<K> {
     static <K> CraftPlan<K> recover(CraftGraph<K> graph, ConsumptionIndex<K> index,
             Map<CraftPattern<K>, CraftPattern<K>> originals, K target, long amount, CraftPlan<K> incumbent,
             long[] inventory, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget, boolean[] supplied) {
+        return recover(graph, index, originals, target, amount, incumbent, inventory, partial, budget, supplied, false);
+    }
+
+    private static <K> CraftPlan<K> recover(CraftGraph<K> graph, ConsumptionIndex<K> index,
+            Map<CraftPattern<K>, CraftPattern<K>> originals, K target, long amount, CraftPlan<K> incumbent,
+            long[] inventory, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget,
+            boolean[] supplied, boolean completeIndex) {
         int n = index.keys.size();
         if (inventory == null) {
             if (!budget.spend(n)) return incumbent;
@@ -86,8 +98,8 @@ final class V3SupplyPrices<K> {
         // A shortage in the projected lots does not disqualify a different
         // supplier in the full graph. Skip finite repricing and expand the
         // independently producible routes before dividing the remaining bill.
-        if (!quoteStock) return search.extend(target, partial, budget);
-        boolean split = incumbent == null && index.patterns.size() <= MAX_SPLIT_PATTERNS
+        if (!quoteStock) return search.extend(target, partial, budget, completeIndex);
+        boolean split = incumbent == null
                 && index.producerStart[search.root + 1] - index.producerStart[search.root] > 1;
         // First give competing final batches the chance to share cheap inventory.
         // If exact rounding exhausts it, stop quoting that stock as a complete source.
@@ -95,16 +107,20 @@ final class V3SupplyPrices<K> {
         // Until there is a quote, use one execution per outstanding item.
         double weight = incumbent == null ? need : Math.max(need, incumbent.executionCount().doubleValue());
         if (!search.price(weight, budget)) {
-            if (incumbent != null || budget.refused
-                    || originals.isEmpty() && index.patterns.size() > MAX_SPLIT_PATTERNS
-                    || work > budget.remaining() || !budget.spend(work)) return incumbent;
-            return search.extend(target, partial, budget);
+            // The complete index already considered every primary producer with stock enabled.
+            if (completeIndex || incumbent != null || budget.refused || work > budget.remaining() || !budget.spend(work))
+                return incumbent;
+            return search.extend(target, partial, budget, false);
         }
         var plan = search.allocate(target, budget);
         // Continue the existing queue only if the first integer bill failed.
         // A successful offer never pays for unrelated, higher-priced options.
-        if (plan == null && split && !budget.refused && search.settle(true, budget))
-            plan = search.split(target, budget.slice(budget.remaining() / 2));
+        if (plan == null && split && !budget.refused) {
+            // Bound the queue tail and local batch model together. Keep work for
+            // repricing even when unrelated offers fill a large index.
+            var splitBudget = budget.slice(budget.remaining() / 2);
+            if (search.settle(true, splitBudget)) plan = search.split(target, splitBudget);
+        }
         if (incumbent != null) {
             var best = plan != null && new PlanImprovement<>(incumbent).improvedCost(plan) != null ? plan : incumbent;
             // This is the last comparison for a verified incumbent. Its
@@ -125,10 +141,8 @@ final class V3SupplyPrices<K> {
                 && search.price(Math.max(search.quotedCost, weight), budget)) plan = search.allocate(target, budget);
         if (plan == null && scarce != null && !budget.refused)
             plan = search.reprice(target, scarce, firstDemand, Math.max(search.quotedCost, weight), work, budget);
-        if (plan == null && !budget.refused
-                && !(originals.isEmpty() && index.patterns.size() > MAX_SPLIT_PATTERNS)
-                && work <= budget.remaining() && budget.spend(work))
-            plan = search.extend(target, partial, budget);
+        if (plan == null && !budget.refused && work <= budget.remaining() && budget.spend(work))
+            plan = search.extend(target, partial, budget, completeIndex);
         if (plan == null || scarce == null) return plan;
         return search.refine(target, plan, scarce, weight, work, budget.slice(budget.remaining() / 2));
     }
@@ -232,7 +246,8 @@ final class V3SupplyPrices<K> {
                 stockPrice[k] = Double.isFinite(next) ? next : Double.POSITIVE_INFINITY;
             }
         }
-        if (exhausted != null) {
+        // A failed hard exclusion leaves the first bill in place. Charge it once.
+        if (exhausted != null && exhausted != scarce) {
             for (int k = 0; k < exhausted.length; k++) {
                 if (exhausted[k] && Double.isFinite(stockPrice[k])) {
                     scarce[k] = true;
@@ -409,13 +424,14 @@ final class V3SupplyPrices<K> {
 
     // Separate unlimited production from inventory. A failed offer can mean
     // either that a producer was left out or that several finite lots must mix.
-    private CraftPlan<K> extend(K target, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget) {
+    private CraftPlan<K> extend(K target, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget,
+            boolean completeIndex) {
         if (price(Double.POSITIVE_INFINITY, budget)) return allocate(target, budget);
         if (budget.refused) return null;
         // Do not spend the last stock scan chasing missing suppliers when
         // the host also accepts a reduced order. Unused work stays shared.
         int reserve = partial == null ? 0 : Math.min(stock.length, budget.remaining() / 2);
-        var added = V3PriceClosure.connect(graph, target, key -> {
+        var added = completeIndex ? new LinkedHashMap<K, CraftPattern<K>>() : V3PriceClosure.connect(graph, target, key -> {
             int i = index.keyId(key);
             return i >= 0 && settled[i] ? prices[i] : Double.POSITIVE_INFINITY;
         }, reserve == 0 ? budget : budget.slice(budget.remaining() - reserve));
@@ -554,15 +570,19 @@ final class V3SupplyPrices<K> {
     private CraftPlan<K> split(K target, CraftPlannerV3.Budget budget) {
         var items = new ArrayList<Integer>();
         items.add(root);
-        var seen = new boolean[stock.length];
-        seen[root] = true;
+        var seen = new BitSet();
+        seen.set(root);
         var mixed = new ArrayList<CraftPattern<K>>();
         for (int h = 0; h < items.size(); h++) {
             int k = items.get(h);
-            int first = index.producerStart[k], last = index.producerStart[k + 1];
+            // Only tags can add alternative inputs below the final batches.
+            boolean fixed = k != root && !graph.hasTagConversions();
+            if (fixed && via[k] < 0) continue;
+            int first = fixed ? 0 : index.producerStart[k];
+            int last = fixed ? 1 : index.producerStart[k + 1];
             candidate: for (int i = first; i < last; i++) {
                 if (!budget.spend()) return null;
-                int p = index.producer[i];
+                int p = fixed ? via[k] : index.producer[i];
                 boolean extra = k != root && p != via[k];
                 if (extra && index.executionCost[p] != 0) continue;
                 var route = original(p);
@@ -575,8 +595,9 @@ final class V3SupplyPrices<K> {
                 mixed.add(route);
                 for (int a = index.useStart[p]; a < index.useStart[p + 1]; a++) {
                     int id = index.useKey[a];
-                    if (!seen[id]) {
-                        seen[id] = true;
+                    if (!seen.get(id)) {
+                        if (items.size() >= V3CandidateBalance.MAX_KEYS) return null;
+                        seen.set(id);
                         items.add(id);
                     }
                 }
