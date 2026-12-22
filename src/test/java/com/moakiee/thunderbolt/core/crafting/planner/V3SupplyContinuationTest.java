@@ -117,11 +117,17 @@ class V3SupplyContinuationTest {
         var first = V3DeepFrontier.shortlist(graph, "X", 1_000, work);
         assertTrue(first.truncated());
         assertNull(first.plan());
-        var plan = V3DeepFrontier.widen(graph, "X", 1_000, work);
+        int previous = work.used;
+        var plan = first.widen(work);
         assertNotNull(plan);
         assertEquals(Map.of("raw", 1_000L), plan.usedStock());
         assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1_000));
         assertFalse(work.refused);
+        var fresh = new CraftPlannerV3.Budget(16_384);
+        var standalone = V3DeepFrontier.widen(graph, "X", 1_000, fresh);
+        assertNotNull(standalone);
+        assertEquals(standalone.firings(), plan.firings());
+        assertTrue(work.used - previous < fresh.used);
     }
 
     @Test

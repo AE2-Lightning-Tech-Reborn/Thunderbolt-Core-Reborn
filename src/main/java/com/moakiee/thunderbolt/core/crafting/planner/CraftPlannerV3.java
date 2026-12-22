@@ -941,7 +941,7 @@ final class CraftPlannerV3 {
                             ? Math.max(FIXED_PROBE_WORK, work / 4) : FIXED_PROBE_WORK;
                     if (materialShortage(probe, true)) return shortFrontier();
                 }
-                boolean widen = false;
+                V3DeepFrontier.Attempt<K> widen = null;
                 if (best == null && status == Status.UNRESOLVED
                         && (session.requested == 0 || session.requested == amount)
                         && shared.remaining >= (session.requested == 0 ? 4_096 : 32_768)) {
@@ -949,19 +949,21 @@ final class CraftPlannerV3 {
                             ? Math.min(shared.remaining / 3, MAX_COST_WORK)
                             : recovery != null && recovery.hasAlternative()
                                     ? shared.remaining * 3 / 4 : shared.remaining;
-                    var deep = V3DeepFrontier.shortlist(graph, target, amount, new Budget(shared, deepLimit));
+                    boolean mayWiden = session.requested == 0
+                            || session.planned == null && preview != null && preview.usedStock().isEmpty();
+                    var deep = V3DeepFrontier.shortlist(graph, target, amount, new Budget(shared, deepLimit), mayWiden);
                     accept(Path.FRONTIER, deep.plan());
                     // For a partial order, reopen a cut only if we have no
                     // funded prefix and every input of a finish has alternatives.
-                    widen = deep.truncated() && (session.requested == 0
-                            || deep.flexibleFinish() && session.planned == null
-                            && preview != null && preview.usedStock().isEmpty());
+                    if (mayWiden && deep.truncated() && (session.requested == 0 || deep.flexibleFinish())) {
+                        widen = deep;
+                    }
                 }
                 // Repricing is useful only if there is a new source or split to
                 // try. Share the decision between direct and first quantity probes.
                 if (best == null && recovery != null && shared.remaining > 0 && recovery.hasAlternative()) {
                     accept(Path.FRONTIER, recovery.retry(graph, target, amount,
-                            new Budget(shared, shared.remaining), widen));
+                            new Budget(shared, shared.remaining), widen != null));
                 }
                 // Retry a failed joint allocation with demand-sensitive prices. Protect
                 // the existing allowance for binary search on smaller quantities.
@@ -971,12 +973,12 @@ final class CraftPlannerV3 {
                     int protectedWork = session.requested == 0 ? 0 : index.budget.remaining();
                     if (shared.remaining > protectedWork)
                         accept(Path.SUPPLY, V3SupplyProjection.requote(graph, target, amount, index,
-                                new Budget(shared, shared.remaining - protectedWork)));
+                                new Budget(shared, shared.remaining - protectedWork), session.requested == 0));
                 }
-                if (best == null && widen && status == Status.UNRESOLVED && shared.remaining > 0) {
+                if (best == null && widen != null && status == Status.UNRESOLVED && shared.remaining > 0) {
                     int probeReserve = session.requested == 0 ? 0 : shared.remaining / 4;
-                    accept(Path.FRONTIER, V3DeepFrontier.widen(graph, target, amount,
-                            new Budget(shared, shared.remaining - probeReserve)));
+                    var budget = new Budget(shared, shared.remaining - probeReserve);
+                    accept(Path.FRONTIER, session.requested == 0 ? widen.widen(budget) : widen.widenForQuantity(budget));
                 }
                 // Spend the tail on a partial witness only if the index can use all
                 // remaining work. Otherwise keep its capacity for quantity probes.

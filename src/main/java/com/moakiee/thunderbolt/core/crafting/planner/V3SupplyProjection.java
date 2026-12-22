@@ -74,6 +74,7 @@ final class V3SupplyProjection<K> {
     private final long amount;
     private final long threshold;
     private boolean splitDemand;
+    private boolean bulkQuote;
     private boolean allocated;
     private boolean skippedJoint;
     private int conflicts;
@@ -142,6 +143,11 @@ final class V3SupplyProjection<K> {
     /** Reprice a pool allocation or a discarded joint supply. No new
      * graph scan, and no reservations or columns survive the first attempt. */
     static <K> CraftPlan<K> requote(CraftGraph<K> graph, K target, long amount, Index<K> index, Budget budget) {
+        return requote(graph, target, amount, index, budget, true);
+    }
+
+    static <K> CraftPlan<K> requote(CraftGraph<K> graph, K target, long amount, Index<K> index, Budget budget,
+            boolean bulkQuote) {
         PlanningCancellation.check();
         index.checkOwner(graph, target);
         if (amount <= 0 || amount != index.failedAllocation || budget.remaining() <= 0
@@ -152,6 +158,7 @@ final class V3SupplyProjection<K> {
         projection.pools.putAll(index.pools);
         projection.splitDemand = true;
         projection.skippedJoint = index.skippedJoint;
+        projection.bulkQuote = bulkQuote;
         projection.reopened = new HashSet<>();
         return projection.solve();
     }
@@ -372,7 +379,7 @@ final class V3SupplyProjection<K> {
             } else if (count >= scope.choices && cap >= need) {
                 break;
             } else if (d > first + 1 && (cap >= need || first == 1 && cap >= threshold)
-                    && !(splitDemand && skippedJoint)) {
+                    && !(bulkQuote || splitDemand && skippedJoint)) {
                 // Independent short routes may both spend the same stock.
                 // If the next layer could supply a previously quoted sibling
                 // too, let the retry consider deeper routes with the same
@@ -400,7 +407,16 @@ final class V3SupplyProjection<K> {
             }
             long times = Sat.ceilDiv(Math.max(1, need - (splitDemand ? cap : stock)), p.outputAmount());
             long batches = Sat.SAT;
-            for (var in : p.inputs()) {
+            var inputs = p.inputs();
+            // A small sibling can otherwise cache a one-batch quote before
+            // the bulk consumer reaches the same supplier. Revisit the
+            // deepest large demands first on the stock-sensitive pass.
+            if (bulkQuote && inputs.size() > 1) {
+                inputs = new ArrayList<>(inputs);
+                inputs.sort(Comparator.<CraftInput<K>>comparingLong(CraftInput::amount)
+                        .thenComparingInt(in -> depth.getOrDefault(in.key(), UNKNOWN)).reversed());
+            }
+            for (var in : inputs) {
                 long available = graph.ordinaryStock(in.key());
                 if (!stocked(in) || opts.size() == 1 || cap < need)
                     available = offer(in.key(), Sat.mul(in.amount(), times));
