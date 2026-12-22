@@ -108,10 +108,15 @@ final class V3LargePrices<K> {
         boolean funded() { return counts != null; }
 
         CraftPlan<K> retry(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+            return retry(graph, target, amount, budget, false);
+        }
+
+        CraftPlan<K> retry(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget, boolean canWiden) {
             var candidate = counts == null ? null : V3SupplyPrices.replay(graph, counts, target, amount, budget);
             if (budget.refused || index == null || inventory == null) return candidate;
             return V3SupplyPrices.recover(graph, index, originals, target, amount,
-                    candidate, inventory, partial, budget, supplied);
+                    candidate, inventory, partial, budget, supplied, canWiden
+                            ? V3SupplyPrices.Coverage.REOPENABLE : V3SupplyPrices.Coverage.SHORTLISTED);
         }
     }
 
@@ -202,8 +207,10 @@ final class V3LargePrices<K> {
                 var inList = option.inputs();
                 int inputs = inList.size();
                 long size = 1L + inputs + option.byproducts().size();
+                // Leave room to revisit the projected inputs during pricing.
+                // Optional shortcuts must not crowd out the bulk routes.
                 if (extraWidth + size + inputs > MAX_READY_EXTRA_WIDTH
-                        || width + size + inputs >= budget.remaining() / 2) return;
+                        || width + size + inputs >= (budget.remaining() - slots) / 2) return;
                 extraWidth += (int) size;
                 width += (int) size;
                 patterns++;
@@ -420,6 +427,21 @@ final class V3LargePrices<K> {
                 : wideCandidates(key, all, allSize, directOnly);
     }
 
+    // The only free edge is a virtual tag conversion. It has one indivisible
+    // member bundle and no other inputs or outputs. Score it in the route visit.
+    private double tagScore(CraftPattern<K> p, K key, boolean directOnly) {
+        if (!key.equals(p.output()) || !V3StockSupport.ordinary(p)
+                || (directOnly ? 2 > limit / 2 : 3 > limit - width)) return Double.NaN;
+        var slot = p.inputs().getFirst();
+        K member = slot.key();
+        if (key.equals(member)) return Double.NaN;
+        long stock = graph.ordinaryStock(member);
+        if (stock >= Sat.mul(amount, slot.amount())) return Double.NEGATIVE_INFINITY;
+        int producers = graph.patternsFor(member).size();
+        if ((directOnly || producers == 0) && stock < slot.amount()) return Double.NaN;
+        return -producers;
+    }
+
     @SuppressWarnings("deprecation")
     private List<CraftPattern<K>> narrowCandidates(K key, List<CraftPattern<K>> all, int allSize, boolean directOnly) {
         var result = candidatesScratch;
@@ -427,6 +449,10 @@ final class V3LargePrices<K> {
         candidate: for (int pi = 0; pi < allSize; pi++) {
             if (!budget.spend()) return List.of();
             var p = all.get(pi);
+            if (p.executionCost() == 0) {
+                if (!Double.isNaN(tagScore(p, key, directOnly))) result.add(p);
+                continue;
+            }
             var inList = p.inputs();
             int inSize = inList.size();
             int bySize = p.byproducts().size();
@@ -486,6 +512,13 @@ final class V3LargePrices<K> {
             // One visit evaluates both heaps. A later registration has the same scores
             // and a worse tie-break, even if only one heap retained this identity.
             if (legacyActive.containsKey(p) || readyActive != null && readyActive.containsKey(p)) continue;
+            if (p.executionCost() == 0) {
+                double primary = tagScore(p, key, directOnly);
+                if (Double.isNaN(primary)) continue;
+                if (legacyHeap.size() == MAX_CHOICES) shortlisted = true;
+                offerBounded(legacyHeap, MAX_CHOICES, legacyActive, p, primary, 0.0, sequence++);
+                continue;
+            }
             var inList = p.inputs();
             int inSize = inList.size();
             int bySize = p.byproducts().size();
@@ -494,21 +527,6 @@ final class V3LargePrices<K> {
             long size = 1L + inSize + bySize;
             if (directOnly ? size > limit / 2 : size + inSize > limit - width) continue;
             boolean unbounded = p.hasUnboundedInputs();
-            if (p.executionCost() == 0) {
-                if (inSize != 1) continue;
-                if (!budget.spend()) return List.of();
-                var slot = inList.getFirst();
-                K inKey = slot.key();
-                if (key.equals(inKey) || (unbounded && !CraftPlannerV3.bounded(slot.exactAmount(), slot.amount()))) continue;
-                var routes = graph.patternsFor(inKey);
-                long stk = graph.ordinaryStock(inKey);
-                if ((directOnly || routes.isEmpty()) && stk < slot.amount()) continue;
-                double primary = stk >= Sat.mul(amount, slot.amount())
-                        ? Double.NEGATIVE_INFINITY : -routes.size();
-                if (legacyHeap.size() == MAX_CHOICES) shortlisted = true;
-                offerBounded(legacyHeap, MAX_CHOICES, legacyActive, p, primary, 0.0, sequence++);
-                continue;
-            }
             boolean allStocked = readyHeap != null && inSize > 0;
             double maxFrac = 0.0;
             double legacyScore = p.executionCost();

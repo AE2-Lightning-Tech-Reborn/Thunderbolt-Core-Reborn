@@ -29,6 +29,14 @@ final class V3DeepFrontier<K> {
     private static final int[] PASS_LIMITS = {8, 16, 32, 64};
     private static final int SLOTS_PER_WORK = 32;
 
+    // The initial pass bounds each tier separately. If it ran out of
+    // candidates, the caller may use leftover work to score a whole list.
+    private enum Mode { SHORTLIST, FULL_LOTS, EXPANDED }
+    record Attempt<K>(CraftPlan<K> plan, boolean truncated, boolean flexibleFinish) {}
+
+    private final Mode mode;
+    private final int width;
+    private boolean truncated, flexibleFinish;
     private final CraftGraph<K> graph;
     private final boolean hasTags;
     private final K target;
@@ -55,7 +63,9 @@ final class V3DeepFrontier<K> {
     private record Allocation<K>(CraftPlan<K> plan, List<K> overdrawn, HashMap<K, Long> demand,
             IdentityHashMap<CraftPattern<K>, Long> counts) {}
 
-    private V3DeepFrontier(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+    private V3DeepFrontier(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget, Mode mode) {
+        this.mode = mode;
+        this.width = mode == Mode.SHORTLIST ? MAX_ELIGIBLE_CACHE : Math.max(MAX_ELIGIBLE_CACHE, budget.remaining());
         this.graph = graph;
         this.hasTags = graph.hasTagConversions();
         this.target = target;
@@ -94,7 +104,23 @@ final class V3DeepFrontier<K> {
         PlanningCancellation.check();
         if (amount <= 0 || amount >= Sat.SAT || !V3LargeFrontier.admits(graph, target, amount)
                 || budget.remaining() <= 0) return null;
-        return new V3DeepFrontier<>(graph, target, amount, budget).run();
+        return shortlist(graph, target, amount, budget).plan;
+    }
+
+    // Both callers have already admitted this target and quantity.
+    static <K> Attempt<K> shortlist(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        var search = new V3DeepFrontier<>(graph, target, amount, budget, Mode.SHORTLIST);
+        var plan = search.run();
+        return new Attempt<>(plan, search.truncated, search.flexibleFinish);
+    }
+
+    static <K> CraftPlan<K> widen(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        // A short pile blocks a proposed lot, even when it could pay for
+        // a smaller one. Discard that pass's choices and negative cache
+        // before considering mixed lots. Neither pass proves a shortage.
+        var plan = new V3DeepFrontier<>(graph, target, amount, budget, Mode.FULL_LOTS).run();
+        if (plan != null || budget.refused || budget.remaining() == 0) return plan;
+        return new V3DeepFrontier<>(graph, target, amount, budget, Mode.EXPANDED).run();
     }
 
     private record Offer(int key, int pat, double price) {}
@@ -185,7 +211,7 @@ final class V3DeepFrontier<K> {
             return 0;
         }
         if (graph.patternsFor(key).isEmpty()) {
-            if (directStock > 0) {
+            if (directStock > 0 && (mode != Mode.FULL_LOTS || directStock >= req)) {
                 solvedRank.put(key, 0);
                 return 0;
             }
@@ -230,7 +256,7 @@ final class V3DeepFrontier<K> {
             return -2;
         }
         // Fall back to partial or penalized direct stock only after crafting alternatives fail.
-        if (directStock > 0) {
+        if (directStock > 0 && (mode != Mode.FULL_LOTS || directStock >= req)) {
             onStack.remove(key);
             solvedRank.put(key, 0);
             return 0;
@@ -336,7 +362,7 @@ final class V3DeepFrontier<K> {
     private Eligible<K> computeEligible(K key) {
         var all = graph.patternsFor(key);
         int allSize = all.size();
-        boolean bucketed = allSize > MAX_ELIGIBLE_CACHE;
+        boolean bucketed = allSize > width;
         Comparator<Scored<K>> worstFirst = (a, b) -> compareScored(b, a);
         @SuppressWarnings("unchecked")
         PriorityQueue<Scored<K>>[] buckets = bucketed ? new PriorityQueue[BUCKET_CAPS.length] : null;
@@ -358,6 +384,7 @@ final class V3DeepFrontier<K> {
             // before scanning them, leaving the remaining work for other routes.
             if (1L + inSize + bySize > budget.remaining()) continue;
 
+            boolean flexible = key.equals(target) && inSize > 0;
             boolean allReady = true;
             double maxFrac = 0.0;
             int unstockedDeg = 0;
@@ -369,6 +396,7 @@ final class V3DeepFrontier<K> {
                 var inRoutes = graph.patternsFor(inKey);
                 long direct = graph.ordinaryStock(inKey);
                 if (inRoutes.isEmpty() && direct < slot.amount()) continue candidate;
+                if (inRoutes.size() < 2) flexible = false;
                 if (!bucketed) continue;
                 boolean checkTag = hasTags && direct == 0
                         && !(inSize == 1 && bySize > 0) && inRoutes.size() <= 64
@@ -383,6 +411,7 @@ final class V3DeepFrontier<K> {
                     unstockedDeg += inRoutes.size();
                 }
             }
+            flexibleFinish |= flexible;
             if (!bucketed) {
                 flat.add(p);
                 continue;
@@ -401,6 +430,7 @@ final class V3DeepFrontier<K> {
         } else {
             routes = flat;
         }
+        this.truncated |= truncated;
         var result = new Eligible<K>(routes, truncated);
         eligibleCache.put(key, result);
         return result;
@@ -483,6 +513,7 @@ final class V3DeepFrontier<K> {
         int seq = 0;
 
         candidate: for (int pi = 0; pi < len; pi++) {
+            if ((pi & 255) == 255) PlanningCancellation.check();
             var p = all.get(pi);
             var inputs = p.inputs();
             int inSize = inputs.size();

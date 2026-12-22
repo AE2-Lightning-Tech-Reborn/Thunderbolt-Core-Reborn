@@ -2,6 +2,7 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Map;
 
 /**
  * A dual simplex dictionary for large, sparse material balances. Each basic variable
@@ -15,13 +16,14 @@ final class V3SparseDictionary {
     private static final int MAX_CELLS = 2_097_152;
     private static final int CELLS_PER_WORK = 128;
     private final CraftPlannerV3.Budget budget;
-    private final Row[] rows;
-    private final BitSet[] users;
-    private final int[] basicRow;
-    private final int[] positions;
-    private final double[] costs;
-    private final int variables;
+    private Row[] rows;
+    private BitSet[] users;
+    private int[] basicRow;
+    private int[] positions;
+    private double[] costs;
+    private final int variables, rowLimit;
     private final BitSet basicRecipes = new BitSet();
+    private int activeRows;
     private int cells;
     private int pivots;
 
@@ -49,16 +51,28 @@ final class V3SparseDictionary {
     }
 
     V3SparseDictionary(int variables, int constraints, CraftPlannerV3.Budget budget) {
+        this(variables, constraints, constraints, budget);
+    }
+
+    // One initial normalization row, followed by constraints discovered
+    // from the nonzero variables of successive bases.
+    static V3SparseDictionary incremental(int variables, int capacity, CraftPlannerV3.Budget budget) {
+        return new V3SparseDictionary(variables, capacity, 1, budget);
+    }
+
+    private V3SparseDictionary(int variables, int constraints, int initial, CraftPlannerV3.Budget budget) {
         this.variables = variables;
+        this.activeRows = initial;
         this.budget = budget;
-        rows = new Row[constraints];
-        int size = variables + constraints;
+        rowLimit = constraints;
+        rows = new Row[Math.min(constraints, Math.max(initial, 64))];
+        int size = variables + rows.length;
         users = new BitSet[size];
         basicRow = new int[size];
         Arrays.fill(basicRow, -1);
         positions = new int[size];
         costs = new double[size];
-        for (int i = 0; i < constraints; i++) {
+        for (int i = 0; i < activeRows; i++) {
             rows[i] = new Row(variables + i);
             basicRow[variables + i] = i;
         }
@@ -111,13 +125,49 @@ final class V3SparseDictionary {
         return true;
     }
 
+    // Slack ids follow the fixed variable range. Growing the row tail
+    // never moves a variable or invalidates a basis or a reverse index.
+    private void grow() {
+        int capacity = Math.min(rowLimit, Math.max(variables, rows.length * 2));
+        rows = Arrays.copyOf(rows, capacity);
+        int size = variables + capacity;
+        users = Arrays.copyOf(users, size);
+        positions = Arrays.copyOf(positions, size);
+        costs = Arrays.copyOf(costs, size);
+        int start = basicRow.length;
+        basicRow = Arrays.copyOf(basicRow, size);
+        Arrays.fill(basicRow, start, size, -1);
+    }
+
+    /** Add a nonnegative slack in the current basis without replaying earlier pivots. */
+    boolean append(Map<Integer, Long> coefficients) {
+        if (activeRows == rowLimit || coefficients.size() > MAX_CELLS - cells) return false;
+        if (activeRows == rows.length) grow();
+        int r = activeRows++;
+        var row = new Row(variables + r);
+        rows[r] = row;
+        basicRow[row.basic] = r;
+        for (var e : coefficients.entrySet()) add(r, e.getKey(), e.getValue());
+        // A basic row contains only nonbasic variables. Substituting one
+        // cannot cancel any of the other basic variables waiting here.
+        for (int id : coefficients.keySet()) {
+            int basis = basicRow[id];
+            if (basis < 0) continue;
+            var pivot = rows[basis];
+            if (!budget.spend(1 + (row.size + pivot.size) / CELLS_PER_WORK)) return false;
+            users[id].clear(r);
+            if (!substitute(r, row, id, pivot)) return false;
+        }
+        return true;
+    }
+
     boolean solve() {
         while (true) {
             PlanningCancellation.check();
-            if (!budget.spend(1 + rows.length / CELLS_PER_WORK)) return false;
+            if (!budget.spend(1 + activeRows / CELLS_PER_WORK)) return false;
             int leave = -1;
             double low = -1e-7;
-            for (int i = 0; i < rows.length; i++) {
+            for (int i = 0; i < activeRows; i++) {
                 double value = rows[i].rhs;
                 if (!Double.isFinite(value)) return false;
                 if (value < low) {

@@ -7,6 +7,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -141,6 +142,95 @@ final class V3StockSupport<K> {
             if (plan != null) return plan;
         }
         return null;
+    }
+
+    // An integral order can survive on the stock-backed part of a fractional
+    // solution even when its full feedback cycle was rejected. Take the
+    // shortest productive routes in that support before adding raw outlets:
+    // otherwise a single cheap unit can hide the bulk producer altogether.
+    static <K> V3QuantitySearch.Batch<K> partial(CraftGraph<K> graph, K target, long amount,
+            List<CraftPattern<K>> support, CraftPlannerV3.Budget budget) {
+        PlanningCancellation.check();
+        if (support.isEmpty() || support.size() > V3CandidateBalance.MAX_PATTERNS
+                || amount <= graph.ordinaryStock(target)) return null;
+        var routes = new LinkedHashMap<K, List<CraftPattern<K>>>();
+        for (var p : support) {
+            PlanningCancellation.check();
+            if (!budget.spend(V3ResidualProof.slots(p))) return null;
+            routes.computeIfAbsent(p.output(), k -> new ArrayList<>()).add(p);
+        }
+        var projected = build(graph.withPatterns(routes), target, budget);
+        if (projected == null) return null;
+        var core = projected.projection(target, 0, true, budget);
+        if (core == null || core.isEmpty()) return null;
+        var choices = new LinkedHashSet<>(core);
+        var covered = new LinkedHashSet<K>();
+        var inputs = new LinkedHashSet<K>();
+        for (var p : core) {
+            covered.add(p.output());
+            for (var in : p.inputs()) inputs.add(in.key());
+        }
+        var direct = new HashMap<K, List<CraftPattern<K>>>();
+        for (K k : inputs) {
+            choices.addAll(stocked(graph, k, direct, budget));
+            if (budget.refused || choices.size() > V3CandidateBalance.MAX_PATTERNS) return null;
+        }
+        // Reopen one omitted alternative at a time. Keep its connection
+        // to the core, and admit new inputs only with a direct stock route.
+        for (K k : covered) {
+            for (var p : graph.patternsFor(k)) {
+                PlanningCancellation.check();
+                if (p.inputs().size() >= budget.remaining() || !budget.spend(1 + p.inputs().size())) return null;
+                if (choices.contains(p) || !ordinary(p) || !p.byproducts().isEmpty()) continue;
+                boolean connected = false;
+                var additions = new ArrayList<CraftPattern<K>>();
+                for (var in : p.inputs()) {
+                    if (covered.contains(in.key()) || inputs.contains(in.key())) {
+                        connected = true;
+                    } else if (graph.ordinaryStock(in.key()) < in.amount()) {
+                        var suppliers = stocked(graph, in.key(), direct, budget);
+                        if (budget.refused) return null;
+                        if (suppliers.isEmpty()) {
+                            additions.clear();
+                            break;
+                        }
+                        if (!budget.spend(suppliers.size())) return null;
+                        additions.addAll(suppliers);
+                    }
+                }
+                if (!connected || additions.isEmpty()) continue;
+                choices.add(p);
+                choices.addAll(additions);
+                if (choices.size() > V3CandidateBalance.MAX_PATTERNS) return null;
+            }
+        }
+        return V3CandidateBalance.partialSupply(graph::ordinaryStock, List.copyOf(choices), target, amount, budget,
+                (counts, n) -> CraftPlannerV3.replay(graph, counts, target, n));
+    }
+
+    private static <K> List<CraftPattern<K>> stocked(CraftGraph<K> graph, K key,
+            Map<K, List<CraftPattern<K>>> cache, CraftPlannerV3.Budget budget) {
+        var known = cache.get(key);
+        if (known != null) return known;
+        var direct = new ArrayList<CraftPattern<K>>();
+        for (var p : graph.patternsFor(key)) {
+            PlanningCancellation.check();
+            if (p.inputs().size() >= budget.remaining() || !budget.spend(1 + p.inputs().size())) return List.of();
+            if (!ordinary(p) || !p.byproducts().isEmpty()) continue;
+            boolean ready = true;
+            for (var in : p.inputs()) {
+                if (in.amount() > graph.ordinaryStock(in.key())) {
+                    ready = false;
+                    break;
+                }
+            }
+            if (ready) {
+                direct.add(p);
+                if (direct.size() > V3CandidateBalance.MAX_PATTERNS) break;
+            }
+        }
+        cache.put(key, direct);
+        return direct;
     }
 
     private List<CraftPattern<K>> projection(K target, int extraDepth, boolean replenish,

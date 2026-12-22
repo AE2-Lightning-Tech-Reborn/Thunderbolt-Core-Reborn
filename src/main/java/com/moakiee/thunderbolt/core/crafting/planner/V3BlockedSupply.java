@@ -19,7 +19,7 @@ final class V3BlockedSupply<K> {
     private final Set<K> unknown = new HashSet<>();
     private final ArrayList<K> trail = new ArrayList<>();
 
-    private V3BlockedSupply(CraftGraph<K> graph, CraftPlannerV3.Budget budget) {
+    V3BlockedSupply(CraftGraph<K> graph, CraftPlannerV3.Budget budget) {
         this.graph = graph;
         this.budget = budget;
     }
@@ -73,6 +73,12 @@ final class V3BlockedSupply<K> {
             if (!needsBlockedInput(route.inputs(), depth, reserve)) return false;
         }
         return true;
+    }
+
+    // Caller has charged the input scan. Only completed blocked sets are
+    // shared across recipes. An interrupted proof cannot exclude a supplier.
+    boolean cannotStart(CraftPattern<K> pattern) {
+        return needsBlockedInput(pattern.inputs(), 0, 0) && !budget.refused;
     }
 
     private boolean needsBlockedInput(List<CraftInput<K>> inputs, int depth, int reserve) {

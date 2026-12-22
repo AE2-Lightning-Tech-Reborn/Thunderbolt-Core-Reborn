@@ -122,8 +122,14 @@ class V3JoinedSupplyTest {
     }
 
     private static CraftGraph<String> joined(long feed, long starter, boolean withAssembly, int lot, int links) {
+        return joinedBuilder(feed, starter, withAssembly, lot, links, null).build();
+    }
+
+    private static CraftGraph.Builder<String> joinedBuilder(long feed, long starter, boolean withAssembly,
+            int lot, int links, Object origin) {
         var graph = CraftGraph.<String>builder().stock("feed", feed).stock("starter", starter)
-                .pattern("product", 3, List.of(of("mix", 1)), List.of(CraftOutput.of("dust", 3)))
+                .pattern(new CraftPattern<>("product", 3, List.of(of("mix", 1)),
+                        List.of(CraftOutput.of("dust", 3)), origin))
                 .pattern("feed", 3, List.of(of("product", 1)))
                 .pattern("mix", 1, List.of(of("feed", 4), of("starter", 1)))
                 .pattern("starter", 1, List.of(of("product", 2)));
@@ -143,7 +149,37 @@ class V3JoinedSupplyTest {
                     .pattern(new CraftPattern<>("dust", 4, List.of(of("block", 4)),
                             List.of(CraftOutput.of("fluid", 2)), source));
         }
-        return graph.build();
+        return graph;
+    }
+
+    @Test
+    void aSplitFinishCanShareAStockPurchaseAndUseTheRegisteredRefund() {
+        var origin = new Object();
+        var builder = joinedBuilder(0, 2_000, true, 1, 0, origin)
+                .stock("raw", 750).stock("spare", 100)
+                .pattern("feed", 1, List.of(of("raw", 1)))
+                .pattern("X", 1, List.of(of("alt", 1)))
+                .pattern("alt", 1, List.of(of("spare", 1)));
+        var first = builder.build();
+        var finish = first.patternsFor("X").getFirst();
+        var direct = first.patternsFor("X").getLast();
+        var support = List.of(finish, direct, first.patternsFor("alt").getFirst(), first.patternsFor("feed").getLast());
+        var mix = new V3ReturnMix<>(finish, "feed", 1_000, support);
+        assertNull(V3JoinedSupply.mixed(first, "X", 1_100, mix, new CraftPlannerV3.Budget(8_192)));
+
+        var refund = new CraftPattern<>("dust", 3, List.of(of("mix", 1)),
+                List.of(CraftOutput.of("product", 3)), origin);
+        var graph = builder.pattern(refund).build();
+        var plan = V3JoinedSupply.mixed(graph, "X", 1_100, mix, new CraftPlannerV3.Budget(8_192));
+        assertNotNull(plan);
+        assertEquals(1_000, plan.firings().get(finish));
+        assertEquals(100, plan.firings().get(direct));
+        assertEquals(750, plan.usedStock().get("raw"));
+        assertEquals(100, plan.usedStock().get("spare"));
+        assertTrue(plan.firings().containsKey(refund));
+        assertNotNull(MaterialDagReplay.tryFeedbackPlan(graph, plan.firings(), "X", 1_100,
+                new CraftPlannerV3.Budget(8_192)));
+        assertNull(V3JoinedSupply.mixed(graph, "X", 1_100, mix, new CraftPlannerV3.Budget(1)));
     }
 
     @Test
@@ -349,6 +385,50 @@ class V3JoinedSupplyTest {
                         new CraftPlannerV3.Budget(16_384)));
             }
         }
+    }
+
+    @Test
+    void aStockedIntermediateCanBeReopenedForTheUnpaidPartOfTheLot() {
+        var sale = new Object();
+        var graph = CraftGraph.<String>builder().stock("feed", 1_000).stock("starter", 2_000)
+                .stock("stage", 2)
+                .pattern("product", 3, List.of(of("mix", 1)), List.of(CraftOutput.of("dust", 3)))
+                .pattern("feed", 3, List.of(of("product", 1)))
+                .pattern("mix", 1, List.of(of("feed", 4), of("starter", 1)))
+                .pattern("starter", 1, List.of(of("product", 2)))
+                .pattern("X", 1, List.of(of("feed", 4), of("part", 1)))
+                .pattern("part", 1, List.of(of("stage", 1)))
+                .pattern("stage", 1, List.of(of("fluid", 1)))
+                .pattern("block", 1, List.of(of("dust", 2)))
+                .pattern(new CraftPattern<>("fluid", 2, List.of(of("block", 4)),
+                        List.of(CraftOutput.of("dust", 4)), sale))
+                .pattern(new CraftPattern<>("dust", 4, List.of(of("block", 4)),
+                        List.of(CraftOutput.of("fluid", 2)), sale)).build();
+        var product = graph.patternsFor("X").getFirst();
+        var plan = V3JoinedSupply.repair(graph, "X", 1_000, "feed", product, new CraftPlannerV3.Budget(32_768));
+        assertNotNull(plan);
+        assertTrue(plan.firings().get(graph.patternsFor("stage").getFirst()) >= 998);
+        assertNotNull(MaterialDagReplay.tryFeedbackPlan(graph, plan.firings(), "X", 1_000,
+                new CraftPlannerV3.Budget(16_384)));
+        var shortGraph = graph.withStockLimits(java.util.Map.of("starter", 2_000L, "stage", 2L));
+        assertNull(V3JoinedSupply.repair(shortGraph, "X", 1_000, "feed", product,
+                new CraftPlannerV3.Budget(32_768)));
+    }
+
+    @Test
+    void aDependencyFilterCollisionCannotSuppressAnUnrelatedReturnRoute() {
+        // Enqueue 63 unrelated keys between the target and a real input.
+        // A modulo-64 filter hit requires checking the actual path.
+        var builder = CraftGraph.<String>builder();
+        for (int i = 1; i < Long.SIZE; i++)
+            builder.pattern("part", 1, List.of(of("unused" + i, 1)));
+        var graph = builder.pattern("part", 1, List.of(of("stage", 1)))
+                .pattern("stage", 1, List.of(of("delivery", 1)))
+                .pattern("delivery", 1, List.of(of("source", 1))).build();
+        var quotes = new V3ReturnQuotes<>(graph, java.util.Set.of(), "feed", "source", "part", 10,
+                V3ReturnDemand.Pricing.LOT, false);
+        assertTrue(quotes.advance(new CraftPlannerV3.Budget(4_096)));
+        assertEquals(3, quotes.deliveries().getFirst().path().size());
     }
 
     @Test

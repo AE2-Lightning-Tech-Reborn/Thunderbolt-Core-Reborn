@@ -14,6 +14,23 @@ class V3SupplyRecoveryTest {
     }
 
     @Test
+    void aPaidConversionMustReturnAnIntegralBundleAndKeepItsExecutionCost() {
+        var refill = CraftPattern.weighted("ink", 2, List.of(of("shell", 3)), List.of(), "refill", 7);
+        var print = new CraftPattern<>("X", 1, List.of(of("ink", 1), of("ink", 3)),
+                List.of(CraftOutput.of("shell", 6)), "print");
+        var builder = CraftGraph.<String>builder().pattern(refill).pattern(print).stock("shell", 5);
+        assertNull(returned(builder.build(), 1_000_000));
+        var plan = returned(builder.stock("shell", 1).build(), 1_000_000);
+        assertNotNull(plan);
+        assertEquals(Map.of(print, 1_000_000L, refill, 2_000_000L), plan.firings());
+        assertEquals(Map.of("shell", 6L), plan.usedStock());
+        assertEquals(BigInteger.valueOf(15_000_000), plan.executionCount());
+        var broken = CraftGraph.<String>builder().pattern(refill).stock("shell", 6)
+                .pattern("X", 1, List.of(of("ink", 3)), List.of(CraftOutput.of("shell", 6))).build();
+        assertNull(returned(broken, 1_000_000));
+    }
+
+    @Test
     void returnedTagBundleMustExactlyFundTheNextBinding() {
         var bind = CraftPattern.tagConversion("red", 2, "ink", null);
         var dye = new CraftPattern<>("X", 3, List.of(of("ink", 1)),

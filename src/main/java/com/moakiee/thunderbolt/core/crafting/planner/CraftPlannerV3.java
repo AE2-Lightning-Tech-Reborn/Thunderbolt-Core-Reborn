@@ -215,6 +215,7 @@ final class CraftPlannerV3 {
         private CraftPlan<K> best;
         private CraftPlan<K> priced;
         private CraftPlan<K> supplyAlternative;
+        private List<CraftPattern<K>> quantitySupport = List.of();
         private Path supplyPath;
         // Use small fixed allocations for cost probes. Supplied stock projections
         // always use a separate session and the full regional search.
@@ -230,6 +231,8 @@ final class CraftPlannerV3 {
         private InfeasibilityCertificate.AssemblyBound<K> assemblyBound;
         private boolean checkedReachability;
         private boolean checkedBlockedSupply;
+        private boolean triedPotential;
+        private boolean checkedRingAssembly;
         private boolean rankedFullGraph;
         private boolean triedIndexedSupply;
         private CraftPlan<K> projectedPreview;
@@ -409,6 +412,16 @@ final class CraftPlannerV3 {
             if (ordinary && status != Status.PROVEN_INFEASIBLE && canPriceWideClosure()
                     && (session.requested == 0 || session.requested == amount)) {
                 if (session.requested != amount || !tryJointMaximum()) priceWideClosure();
+                // A failed wide balance can leave very little work for a
+                // smaller order. Keep the ordinary missing-items preview,
+                // but spend the remaining search on the quantity walk.
+                if (session.requested == amount && supplyPath == Path.MATERIAL_BALANCE
+                        && supplyAlternative == null && best == null && priced == null
+                        && (cache.hasInputFreeProducer ? shared.remaining < 3L * work
+                                : attempts.contains(Path.JOINED_SUPPLY))) {
+                    if (recoverPartialSupply()) return finish();
+                    return shared.withLimit(0, this::quantityPreview);
+                }
             }
             // A short primary policy can still miss a cheaper route through a cycle.
             // Retain the ranked alternative unless there is little to gain or the
@@ -463,6 +476,28 @@ final class CraftPlannerV3 {
                     && work <= V3MaterialSearch.MAX_GRAPH_WORK && shared.remaining >= 16_384) {
                 recoverExactQuantity();
             }
+            return finish();
+        }
+
+        // Reuse the uncut fractional routes only on the first failed full-size
+        // probe. Protect at least half the remaining work for smaller probes.
+        private boolean recoverPartialSupply() {
+            if (quantitySupport.isEmpty() || status != Status.UNRESOLVED) return false;
+            var budget = new Budget(shared, Math.min(work, shared.remaining / 2));
+            var batch = V3StockSupport.partial(graph, target, amount, quantitySupport, budget);
+            if (batch == null) return false;
+            if (batch.amount() < amount) {
+                session.remember(batch.amount(), batch.plan());
+                return false;
+            }
+            accept(Path.QUANTITY, batch.plan());
+            return best != null;
+        }
+
+        private CraftPlan<K> quantityPreview() {
+            if (preview == null) allocate();
+            if (best == null) best = preview;
+            cutoff |= best.budgetExhausted();
             return finish();
         }
 
@@ -897,6 +932,16 @@ final class CraftPlannerV3 {
                 }
                 if (best == null || compareFrontierSupply()) recoverSupply(V3SupplyProjection.Scope.FRONTIER);
                 if (funded != null) accept(Path.FRONTIER, funded);
+                // Check a short certificate before committing the rest to a
+                // deep search. Keep a failed probe independent of the final pass.
+                if (best == null && status == Status.UNRESOLVED) {
+                    // A preview with more unpaid materials than committed
+                    // recipes has little structure worth extending yet.
+                    int probe = preview != null && preview.missing().size() > preview.firings().size()
+                            ? Math.max(FIXED_PROBE_WORK, work / 4) : FIXED_PROBE_WORK;
+                    if (materialShortage(probe, true)) return shortFrontier();
+                }
+                boolean widen = false;
                 if (best == null && status == Status.UNRESOLVED
                         && (session.requested == 0 || session.requested == amount)
                         && shared.remaining >= (session.requested == 0 ? 4_096 : 32_768)) {
@@ -904,19 +949,39 @@ final class CraftPlannerV3 {
                             ? Math.min(shared.remaining / 3, MAX_COST_WORK)
                             : recovery != null && recovery.hasAlternative()
                                     ? shared.remaining * 3 / 4 : shared.remaining;
-                    accept(Path.FRONTIER, V3DeepFrontier.tryPlan(graph, target, amount,
-                            new Budget(shared, deepLimit)));
+                    var deep = V3DeepFrontier.shortlist(graph, target, amount, new Budget(shared, deepLimit));
+                    accept(Path.FRONTIER, deep.plan());
+                    // For a partial order, reopen a cut only if we have no
+                    // funded prefix and every input of a finish has alternatives.
+                    widen = deep.truncated() && (session.requested == 0
+                            || deep.flexibleFinish() && session.planned == null
+                            && preview != null && preview.usedStock().isEmpty());
                 }
                 // Repricing is useful only if there is a new source or split to
                 // try. Share the decision between direct and first quantity probes.
                 if (best == null && recovery != null && shared.remaining > 0 && recovery.hasAlternative()) {
-                    accept(Path.FRONTIER, recovery.retry(graph, target, amount, new Budget(shared, shared.remaining)));
+                    accept(Path.FRONTIER, recovery.retry(graph, target, amount,
+                            new Budget(shared, shared.remaining), widen));
                 }
-                // When the remaining budget cannot pay for another pass,
-                // seek a witness immediately. Full-order retries take priority.
+                // Retry a failed joint allocation with demand-sensitive prices. Protect
+                // the existing allowance for binary search on smaller quantities.
                 index = session.frontierSupply;
+                if (best == null && status == Status.UNRESOLVED && index != null
+                        && (session.requested == 0 || session.requested == amount)) {
+                    int protectedWork = session.requested == 0 ? 0 : index.budget.remaining();
+                    if (shared.remaining > protectedWork)
+                        accept(Path.SUPPLY, V3SupplyProjection.requote(graph, target, amount, index,
+                                new Budget(shared, shared.remaining - protectedWork)));
+                }
+                if (best == null && widen && status == Status.UNRESOLVED && shared.remaining > 0) {
+                    int probeReserve = session.requested == 0 ? 0 : shared.remaining / 4;
+                    accept(Path.FRONTIER, V3DeepFrontier.widen(graph, target, amount,
+                            new Budget(shared, shared.remaining - probeReserve)));
+                }
+                // Spend the tail on a partial witness only if the index can use all
+                // remaining work. Otherwise keep its capacity for quantity probes.
                 if (best == null && session.requested == amount && session.planned == null
-                        && index != null && shared.remaining <= index.budget.used)
+                        && index != null && shared.remaining <= index.budget.remaining())
                     tryFrontierQuantity(index, index.budget);
                 if (best != null) return finishFrontier();
             }
@@ -993,11 +1058,11 @@ final class CraftPlannerV3 {
                     || !attempts.add(Path.SUPPLY)) return false;
             Budget budget;
             CraftPlan<K> plan;
-            if (partial && frontier) {
+            if (frontier) {
                 // Share one index and allowance. The full request gets the same
                 // chance as a standalone order. Later trials share what remains.
                 if (session.frontierSupply == null) {
-                    int available = session.requested == amount ? shared.remaining : shared.remaining / 2;
+                    int available = !partial || session.requested == amount ? shared.remaining : shared.remaining / 2;
                     int limit = Math.min(available, MAX_COST_WORK);
                     session.frontierSupply = new V3SupplyProjection.Index<>(graph, target, new Budget(shared, limit));
                 }
@@ -1024,13 +1089,26 @@ final class CraftPlannerV3 {
                 var roots = graph.patternsFor(target);
                 if (roots.size() == 1 && roots.getFirst().byproducts().isEmpty()) return;
                 attempts.add(Path.RETURNED_MEMBER);
-                supplyAlternative = V3TokenLoop.returnedMember(graph, target, amount,
-                        new Budget(shared, Math.min(work, shared.remaining / 2)));
+                var budget = new Budget(shared, Math.min(work, shared.remaining / 2));
+                supplyAlternative = V3TokenLoop.returnedMember(graph, target, amount, budget,
+                        (key, units) -> priceStarter(key, units, budget));
                 if (supplyAlternative != null) {
                     supplyPath = Path.RING;
                     attempts.add(supplyPath);
                 }
             }
+        }
+
+        // A seed may be cheap but deeper than the local projection. An admitted
+        // closure already has a bounded index for all of its primary inputs.
+        private CraftPlan<K> priceStarter(K key, long units, Budget budget) {
+            if (!ordinary() || work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) return null;
+            var prices = cache.consumptionIndex;
+            if (!prices.isCompiled() && !budget.spend(cache.scannedPatterns())) return null;
+            var index = prices.get(graph, target);
+            if (index == null || index.keyId(key) < 0) return null;
+            return V3SupplyPrices.recoverIndexed(graph, index, key, units, prices.ordinaryInventory(index),
+                    budget.slice(budget.remaining() / 2));
         }
 
         private CraftPlan<K> shortFrontier() {
@@ -1149,6 +1227,16 @@ final class CraftPlannerV3 {
                 var budget = new Budget(shared, shared.remaining);
                 repairInputs(budget);
                 cutoff |= budget.refused;
+                if (best != null) return;
+            }
+            // A compact graph may pay for a seed from stock alone. Let
+            // ordinary allocations and tag rebindings take precedence.
+            if (ordinary && status == Status.UNRESOLVED && graph.hasByproducts()
+                    && work <= V3MaterialSearch.MAX_GRAPH_WORK && shared.remaining >= 2 * work
+                    && (session.requested == 0 || session.requested == amount)) {
+                var budget = new Budget(shared, Math.min(shared.remaining / 2, 8 * work));
+                attempts.add(Path.RING);
+                accept(Path.RING, V3RecyclingSupply.compact(graph, cache.ensurePrimaryInputIndex(), amount, budget));
                 if (best != null) return;
             }
             if (tryQuantity(ordinary)) return;
@@ -1375,6 +1463,16 @@ final class CraftPlannerV3 {
                     && !cache.hasStatefulInputs;
         }
 
+        private boolean consumesTarget() {
+            var routes = graph.patternsFor(target);
+            if (routes.size() != 1) return false;
+            for (var input : routes.getFirst().inputs()) {
+                PlanningCancellation.check();
+                if (input.key().equals(target)) return true;
+            }
+            return false;
+        }
+
         private boolean singleBatchTarget() {
             long need = amount - graph.stock(target);
             for (var pattern : graph.patternsFor(target)) {
@@ -1594,19 +1692,21 @@ final class CraftPlannerV3 {
             best = outcome.plan();
         }
 
+        private ConservativeRingSearch.SearchResult<K> ringAssembly(PrimaryInputIndex<K> index) {
+            if (checkedRingAssembly || work > ConservativeRingSearch.MAX_GRAPH_WORK) return null;
+            checkedRingAssembly = true;
+            var assembly = ConservativeRingSearch.candidateAssembly(graph, index, target, amount, true);
+            if (assembly == null) return null;
+            attempts.add(Path.RING);
+            return ConservativeRingSearch.tryPlanWithCertificate(graph, index, assembly, amount, shared::tryConsume, true);
+        }
+
         private void joint() {
             var index = cache.ensurePrimaryInputIndex();
-            if (work <= ConservativeRingSearch.MAX_GRAPH_WORK) {
-                var assembly = ConservativeRingSearch.candidateAssembly(graph, index, target, amount);
-                if (assembly != null) {
-                    attempts.add(Path.RING);
-                    var ring = ConservativeRingSearch.tryPlanWithCertificate(graph, index, assembly, amount,
-                            shared::tryConsume);
-                    if (ring != null) {
-                        accept(Path.RING, ring.plan());
-                        if (ring.optimal()) return;
-                    }
-                }
+            var ring = ringAssembly(index);
+            if (ring != null) {
+                accept(Path.RING, ring.plan());
+                if (ring.optimal()) return;
             }
             // The entry scan includes side outputs. Above this limit the partition
             // would decline in markProducers, before solving a single component.
@@ -1660,6 +1760,14 @@ final class CraftPlannerV3 {
             if (work > V3MaterialSearch.MAX_GRAPH_WORK) {
                 if (priced != null) accept(Path.PRICED, priced);
                 else if (!attempts.contains(Path.PRICED)) price();
+                // A price policy for the next bit may miss the split used by
+                // the previous one. Reuse that split when a full pass no longer fits.
+                if (best == null && amount > session.plannedAmount && amount < session.requested
+                        && session.planned != null && shared.remaining < work) {
+                    accept(Path.QUANTITY, V3LotExtension.extend(graph, target, amount,
+                            session.plannedAmount, session.planned, new Budget(shared, shared.remaining)));
+                    if (best != null) return;
+                }
                 if (best == null && shared.remaining > 0) {
                     presolved();
                     if (best != null || status == Status.PROVEN_INFEASIBLE) return;
@@ -1785,17 +1893,26 @@ final class CraftPlannerV3 {
          * closure. A verified supply plan already establishes reachability. Keep
          * that witness while the normal fixed and regional paths compare costs.
          */
-        private void prepareSupplyAlternative() {
-            // An input-free producer gives the sparse model a boundary from
-            // which it can eliminate independently supplied ingredients.
-            if (supplyAlternative != null || !cache.hasInputFreeProducer || shared.remaining < 3L * work) return;
-            var budget = new Budget(shared, shared.remaining / 2);
+        private V3SparseSupply.Conflict<K> prepareSupplyAlternative() {
+            if (supplyAlternative != null || shared.remaining < 3L * work) return null;
+            // Called for a fixed order or the first full quantity only.
+            // Smaller probes never rebuild the stock-dependent dictionary.
+            int initial = shared.remaining / 2;
+            // Continue pivoting only while two full scans still fit.
+            int extra = cache.hasInputFreeProducer ? Math.max(0, shared.remaining - 2 * work - initial) : 0;
+            var budget = new Budget(shared, initial + extra);
             supplyPath = Path.MATERIAL_BALANCE;
             attempts.add(supplyPath);
-            supplyAlternative = V3SparseSupply.tryPlan(graph, cache.ensurePrimaryInputIndex(), amount, budget);
+            var mode = cache.hasInputFreeProducer ? V3SparseSupply.Mode.ORDINARY
+                    : session.requested == amount ? V3SparseSupply.Mode.PARTIAL : V3SparseSupply.Mode.TRACE;
+            var result = V3SparseSupply.propose(graph, cache.ensurePrimaryInputIndex(), amount, budget, extra, mode);
+            if (result == null) return null;
+            quantitySupport = result.support();
+            supplyAlternative = result.plan();
             // Charge at least the normal entry scan for an entire supply pass,
             // including the patterns rejected by startup and availability.
             if (supplyAlternative != null && budget.used < work) budget.spend(work - budget.used);
+            return result.conflict();
         }
 
         // A rejected price can supply a small union of alternatives. Keep it alongside
@@ -1807,7 +1924,23 @@ final class CraftPlannerV3 {
             // An unavailable price is only a scheduling hint. Confirm a shortage against
             // the uncut graph. The default allocator still builds a usable missing-items plan.
             boolean shortage = proveWideSupplyGap();
-            if (!shortage) prepareSupplyAlternative();
+            // When primary pricing has no policy and stock is the only boundary,
+            // disjoint rings can settle the order without either sparse dictionary.
+            // Keep the ordinary orientation comparison for non-optimal witnesses.
+            if (!shortage && primary == null && !cache.hasInputFreeProducer && best == null) {
+                var ring = ringAssembly(cache.ensurePrimaryInputIndex());
+                if (ring != null) {
+                    if (!ring.optimal()) tryRankedOrientation();
+                    accept(Path.RING, ring.plan());
+                    return;
+                }
+            }
+            // Without a representable target column the sparse supply queue
+            // cannot leave its root. Let the joint expansion handle wide bills
+            // before spending any remaining work on a shortage proof in finish().
+            var roots = graph.patternsFor(target);
+            boolean oversizedAssembly = roots.size() == 1 && !V3SupplyColumns.fitsSlots(roots.getFirst());
+            var conflict = shortage || oversizedAssembly ? null : prepareSupplyAlternative();
             checkedReachability = supplyAlternative != null
                     || !shortage && shared.remaining >= 3L * work && shared.tryConsume(work);
             if (shortage || supplyAlternative == null && checkedReachability && InfeasibilityCertificate.proveWideShortage(
@@ -1817,33 +1950,63 @@ final class CraftPlannerV3 {
                 status = Status.PROVEN_INFEASIBLE;
                 return;
             }
+            // With a free boundary, repricing a smaller quantity can reuse
+            // the fixed allocator. Reserve its pass as well as the two scans.
+            if (session.requested == amount && cache.hasInputFreeProducer && supplyAlternative == null
+                    && supplyPath == Path.MATERIAL_BALANCE && shared.remaining < 3L * work) return;
             if (best == null && supplyAlternative == null && shared.remaining > 2L * work) {
                 // After a failed price or sparse allocation, try joining returns.
-                // Allow one pass in each direction and keep two for fixed regions.
-                var joined = new Budget(shared, Math.min(shared.remaining - 2 * work, 2 * work));
+                // Bound discovery to a pass in each direction. A funded return
+                // can use the rest for integer settlement and dispatch proofs.
+                // Keep two passes for the fixed regions in either case.
+                var completion = new Budget(shared, shared.remaining - 2 * work);
+                var joined = completion.slice(2 * work);
                 // Every extension closes a primary-input path back to its anchor.
                 if (V3ProducibilityOrientationSearch.mayContainCycle(cache.ensurePrimaryInputIndex(), joined)) {
                     attempts.add(Path.JOINED_SUPPLY);
-                    supplyAlternative = V3JoinedSupply.solve(graph, target, amount, joined);
+                    supplyAlternative = V3SeedExchange.tryPlan(graph, target, amount, cache.consumptionIndex,
+                            cache.ensurePrimaryInputIndex(), completion);
+                    if (supplyAlternative == null && conflict != null && !completion.refused)
+                        supplyAlternative = V3NestedSupply.repair(graph, target, amount, conflict, completion);
+                    if (supplyAlternative == null && !completion.refused)
+                        supplyAlternative = V3JoinedSupply.solve(graph, target, amount, joined, completion);
+                    if (supplyAlternative == null && conflict != null && conflict.mix() != null && !completion.refused)
+                        supplyAlternative = V3JoinedSupply.mixed(graph, target, amount, conflict.mix(), completion);
+                    if (supplyAlternative == null && conflict != null && conflict.hasJointReturn() && !completion.refused)
+                        supplyAlternative = V3SparseSupply.returnTarget(graph, cache.ensurePrimaryInputIndex(), amount, completion);
                     if (supplyAlternative != null) {
                         supplyPath = Path.RING;
                         attempts.add(supplyPath);
                     }
                 }
             }
-            if (primary == null) return;
-            preferFixedRegions = true;
-            // Joint production can cover many siblings with a single expansion. Try the
-            // cheap policies now, before a failed fixed allocation can exhaust the request.
-            attempts.add(Path.JOINT_OUTPUT);
-            var greedy = new Budget(shared, Math.min(work, shared.remaining / 4));
-            accept(Path.JOINT_OUTPUT, V3RoutePolicy.tryGreedy(graph, target, amount, greedy));
-            cutoff |= greedy.refused;
             boolean compact = work <= V3Replenishment.MAX_WORK;
-            if (best != null) {
-                if (compact && shared.remaining > 3L * work) comparePriceRegion(primary.graph());
-                return;
+            if (primary != null) {
+                preferFixedRegions = true;
+                // Joint production can cover many siblings with a single expansion. Try the
+                // cheap policies now, before a failed fixed allocation can exhaust the request.
+                attempts.add(Path.JOINT_OUTPUT);
+                var greedy = new Budget(shared, Math.min(work, shared.remaining / 4));
+                accept(Path.JOINT_OUTPUT, V3RoutePolicy.tryGreedy(graph, target, amount, greedy));
+                cutoff |= greedy.refused;
+                if (best != null) {
+                    if (compact && shared.remaining > 3L * work) comparePriceRegion(primary.graph());
+                    return;
+                }
             }
+            // With an input-free boundary the sparse allocation already
+            // reserved a fixed pass. Otherwise protect both orderings.
+            // For one batch the cover search builds the refill preview first.
+            int fixedReserve = cache.hasInputFreeProducer ? work : 2 * work;
+            int proofLimit = Math.min(shared.remaining / 2, shared.remaining - fixedReserve);
+            if (!oversizedAssembly && proofLimit > 0 && session.requested == 0 && best == null && supplyAlternative == null
+                    && (!singleBatchTarget() || consumesTarget() || cache.hasInputFreeProducer)) {
+                // A short feedback check and a complete stock valuation compete
+                // for the same work. Keep the reserved allocation passes intact.
+                if (proofLimit < 2L * work && materialShortage(proofLimit / 2, true)) return;
+                if (materialShortage(Math.min(proofLimit, shared.remaining - fixedReserve), false, fixedReserve)) return;
+            }
+            if (primary == null) return;
             allocate();
             boolean triedCombined = best == null && wideDirectOrder() && allocation.searchCutoff()
                     && shared.remaining > 2L * work;
@@ -2193,15 +2356,49 @@ final class CraftPlannerV3 {
             }
         }
 
+        private boolean materialShortage(int limit, boolean quick) {
+            return materialShortage(limit, quick, shared.remaining);
+        }
+
+        private boolean materialShortage(int limit, boolean quick, int reserve) {
+            if (triedPotential || session.requested != 0 || limit <= 0 || !ordinary()) return false;
+            // Outside the admitted closure, retain the existing leaf bounds
+            // for single-output graphs. Only joint supply needs a separate
+            // traversal of the complete side-output index.
+            boolean truncated = work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK;
+            if ((truncated || quick) && !graph.hasByproducts()) return false;
+            triedPotential = !quick;
+            var budget = new Budget(shared, quick ? Math.min(limit, shared.remaining / 2) : limit);
+            boolean sparse = truncated || budget.remaining() < 2L * work;
+            boolean proved = quick
+                    ? V3SparsePotential.quick(graph, target, amount, budget)
+                    : V3SparsePotential.proveNonGrowing(graph, target, amount, budget, sparse, truncated);
+            // A complete pass can spend its entire allowance on a wide
+            // stock valuation. If the sparse objective has not run, price
+            // each additional row against the unreserved work still left.
+            if (!proved && !quick && !sparse && shared.remaining > reserve) {
+                proved = V3SparsePotential.reprice(graph, target, amount, new Budget(shared, shared.remaining - reserve));
+            }
+            if (!proved) return false;
+            status = Status.PROVEN_INFEASIBLE;
+            path = Path.CAPACITY;
+            attempts.add(path);
+            return true;
+        }
+
         private CraftPlan<K> finish() {
             if (supplyAlternative != null && status != Status.PROVEN_INFEASIBLE) {
                 if (!best.feasible()) best = null;
                 accept(supplyPath, supplyAlternative);
             }
-            if (best.feasible()) status = Status.FEASIBLE;
-            else if (cutoff && status != Status.PROVEN_INFEASIBLE) {
-                path = Path.CUTOFF;
-                best = CraftPlannerV2.markBudgetExhausted(best);
+            if (best.feasible()) {
+                status = Status.FEASIBLE;
+            } else if (status != Status.PROVEN_INFEASIBLE) {
+                materialShortage(shared.remaining, false);
+                if (cutoff && status != Status.PROVEN_INFEASIBLE) {
+                    path = Path.CUTOFF;
+                    best = CraftPlannerV2.markBudgetExhausted(best);
+                }
             }
             // A single immutable high-water mark bounds retention across a binary search.
             if (shared.remaining < allowance) session.remember(amount, best);

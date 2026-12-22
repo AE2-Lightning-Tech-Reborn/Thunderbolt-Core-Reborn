@@ -1,9 +1,12 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Resolve shared bottlenecks on a wide graph. Remove replenishable inputs from the
@@ -21,12 +24,28 @@ final class V3SparseSupply<K> {
     private final int[] consumers, producers, next, column, pending, order, last;
     private final long[] yield;
     private final int[] selected, consumer, visited;
+    private final int extra;
+    private final int[] hits;
+    enum Mode { ORDINARY, TRACE, PARTIAL, RETURN }
+    private final Mode mode;
+    private Conflict<K> conflict;
+    private List<CraftPattern<K>> support = List.of();
     private boolean cyclic;
     private int size;
     private int edges;
 
+    /** A cycle in a fractional support is a search hint, never a shortage certificate. */
+    record Conflict<K>(CraftPattern<K> product, Set<K> cycle, boolean hasJointReturn, V3ReturnMix<K> mix) {}
+    record Proposal<K>(CraftPlan<K> plan, Conflict<K> conflict, List<CraftPattern<K>> support) {}
+
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, PrimaryInputIndex<K> index, long amount,
             CraftPlannerV3.Budget budget) {
+        var result = propose(graph, index, amount, budget, 0, Mode.ORDINARY);
+        return result == null ? null : result.plan();
+    }
+
+    static <K> Proposal<K> propose(CraftGraph<K> graph, PrimaryInputIndex<K> index, long amount,
+            CraftPlannerV3.Budget budget, int extra, Mode mode) {
         PlanningCancellation.check();
         if (index == null || index.hasStatefulInputs || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
                 || amount <= 0 || amount > NUMERIC_LIMIT || graph.ordinaryStock(index.keys.getFirst()) >= amount)
@@ -40,13 +59,33 @@ final class V3SparseSupply<K> {
         // is a local slice. It never increases the shared work allowance.
         int exchange = model.rows + model.columns.size() + 2 * (int) Math.ceilDiv(width, 4);
         int reserve = Math.min(budget.remaining() / 2, exchange);
-        var solver = new V3SparseSupply<>(model, amount, budget.slice(budget.remaining() - reserve));
+        var solver = new V3SparseSupply<>(model, amount, budget.slice(budget.remaining() - reserve), extra, mode);
         var plan = solver.solve();
-        if (plan != null || budget.refused || !solver.cyclic) return plan;
-        return V3SupplyExchange.tryPlan(model, amount, budget);
+        if (plan == null && !budget.refused && solver.cyclic) {
+            plan = V3RecyclingSupply.tryPlan(model, amount, budget.slice(budget.remaining()));
+            if (plan == null) plan = V3SupplyExchange.tryPlan(model, amount, budget);
+        }
+        return new Proposal<>(plan, plan == null ? solver.conflict : null, plan == null ? solver.support : List.of());
     }
 
-    private V3SparseSupply(V3SupplyColumns<K> model, long amount, CraftPlannerV3.Budget budget) {
+    // A terminal-only projection can miss orders that consume part of their
+    // own production. Price that use as an ordinary debit. The return edge
+    // is omitted from cycle cuts only, never from the material balance.
+    static <K> CraftPlan<K> returnTarget(CraftGraph<K> graph, PrimaryInputIndex<K> index, long amount,
+            CraftPlannerV3.Budget budget) {
+        PlanningCancellation.check();
+        long width = (long) index.keys.size() + index.patternCount + index.inputCount;
+        if (index.hasStatefulInputs || width > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK
+                || !V3LargeFrontier.admits(graph, index.keys.getFirst(), amount) || amount > NUMERIC_LIMIT
+                || !budget.spend((int) Math.ceilDiv(width, 4))) return null;
+        var model = new V3SupplyColumns<>(graph, index, budget);
+        if (!model.collectWithTargetReturn() || !model.hasJointReturn) return null;
+        return new V3SparseSupply<>(model, amount, budget, 0, Mode.RETURN).solve();
+    }
+
+    private V3SparseSupply(V3SupplyColumns<K> model, long amount, CraftPlannerV3.Budget budget, int extra, Mode mode) {
+        this.extra = extra;
+        this.mode = mode;
         this.model = model;
         this.amount = amount;
         this.budget = budget;
@@ -64,6 +103,7 @@ final class V3SparseSupply<K> {
         selected = new int[n];
         consumer = new int[n];
         visited = new int[p];
+        hits = extra > 0 ? new int[p] : null;
         int slots = 0;
         for (int j = 0; j < p; j++) {
             var col = model.columns.get(j);
@@ -96,6 +136,12 @@ final class V3SparseSupply<K> {
                 if (!cut(cycle)) return null;
                 continue;
             }
+            if (mode == Mode.RETURN) {
+                if (size > V3ResidualProof.MAX_RECIPES || !budget.spend(size)) return null;
+                var active = new ArrayList<CraftPattern<K>>(size);
+                for (int i = 0; i < size; i++) active.add(model.columns.get(selected[i]).route);
+                return V3JoinedSupply.returnTarget(model.graph, model.index.keys.getFirst(), amount, active, budget);
+            }
             if (!round()) return null;
             boolean retry = false;
             for (int i = 0; i < net.length; i++) {
@@ -127,8 +173,9 @@ final class V3SparseSupply<K> {
             pending[j] = 0;
             for (int k = 0; k < col.rows.length; k++) {
                 int row = col.rows[k];
-                if (col.values[k] < 0) consumers[row]++;
-                else {
+                if (col.values[k] < 0) {
+                    if (row != 0 || mode != Mode.RETURN) consumers[row]++;
+                } else {
                     pending[j]++;
                     column[edges] = j;
                     yield[edges] = col.values[k];
@@ -148,7 +195,8 @@ final class V3SparseSupply<K> {
                 var col = model.columns.get(j);
                 for (int k = 0; k < col.rows.length; k++) {
                     int input = col.rows[k];
-                    if (col.values[k] < 0 && --consumers[input] == 0) order[tail++] = input;
+                    if (col.values[k] < 0 && (input != 0 || mode != Mode.RETURN)
+                            && --consumers[input] == 0) order[tail++] = input;
                 }
             }
         }
@@ -159,17 +207,31 @@ final class V3SparseSupply<K> {
 
     /** Follow pending consumers to an actual cycle. Only the selected support matters. */
     private boolean cut(int first) {
+        CraftPattern<K> product = null;
+        boolean split = false;
         for (int i = 0; i < size; i++) {
             int j = selected[i];
-            if (pending[j] == 0) continue;
+            if (pending[j] == 0) {
+                if ((mode == Mode.TRACE || mode == Mode.PARTIAL) && conflict == null) {
+                    var route = model.columns.get(j).route;
+                    if (route.output().equals(model.index.keys.getFirst())) {
+                        if (product == null) product = route;
+                        else split = true;
+                    }
+                }
+                continue;
+            }
             var col = model.columns.get(j);
             for (int k = 0; k < col.rows.length; k++) if (col.values[k] < 0) consumer[col.rows[k]] = j;
         }
+        // The partial topological order is dead. Reuse it for the walk
+        // and keep the full positive support for a possible split order.
+        int[] walk = order;
         int j = first;
         int length = 0;
         while (visited[j] == 0) {
             visited[j] = ++length;
-            selected[length - 1] = j;
+            walk[length - 1] = j;
             var col = model.columns.get(j);
             for (int k = 0; k < col.rows.length; k++) {
                 int row = col.rows[k];
@@ -179,23 +241,82 @@ final class V3SparseSupply<K> {
                 }
             }
         }
+        if (product != null) {
+            if (!budget.spend(length)) return false;
+            var cycle = new HashSet<K>();
+            for (int i = visited[j] - 1; i < length; i++) cycle.add(model.columns.get(walk[i]).route.output());
+            var mix = split ? mix(product, cycle) : null;
+            if (budget.refused) return false;
+            conflict = new Conflict<>(product, cycle, model.hasJointReturn, mix);
+            if (mode == Mode.PARTIAL) support = firstSupport();
+        }
         double best = Double.POSITIVE_INFINITY;
         int remove = -1;
         int most = 0;
         for (int i = visited[j] - 1; i < length; i++) {
-            double score = dictionary.exclusionCost(selected[i]);
+            double score = dictionary.exclusionCost(walk[i]);
             if (budget.refused) return false;
             if (!Double.isFinite(score)) continue;
+            // Keep the cost-first cut until its original allowance runs out.
+            // In the extension, charge an exclusion across all actual cycles
+            // it could have broken instead of repeatedly cutting cheap aliases.
+            if (hits != null) {
+                int count = ++hits[walk[i]];
+                if (budget.remaining() < extra) score /= count;
+            }
             // Break as many outstanding dependencies as possible in one cut.
             // Idle co-products have already been removed by the topological pass.
-            int outputs = pending[selected[i]];
+            int outputs = pending[walk[i]];
             if (outputs > most || outputs == most && score < best) {
                 most = outputs;
                 best = score;
-                remove = selected[i];
+                remove = walk[i];
             }
         }
         return remove >= 0 && dictionary.exclude(remove);
+    }
+
+    // Capture the uncut support once. Alternative orientations share the
+    // same physical bill but can provide different active primary outputs.
+    private List<CraftPattern<K>> firstSupport() {
+        if (size > V3CandidateBalance.MAX_PATTERNS) return List.of();
+        var routes = new ArrayList<CraftPattern<K>>(size);
+        for (int i = 0; i < size; i++) {
+            PlanningCancellation.check();
+            var col = model.columns.get(selected[i]);
+            int added = 1 + col.aliases.size();
+            if (routes.size() + added > V3CandidateBalance.MAX_PATTERNS
+                    || added > budget.remaining() || !budget.spend(added)) return List.of();
+            routes.add(col.route);
+            routes.addAll(col.aliases);
+        }
+        return List.copyOf(routes);
+    }
+
+    // If the relaxation pays for a second finishing route from the cycle,
+    // keep its lot size as a quotation hint. Never bind the integral split.
+    private V3ReturnMix<K> mix(CraftPattern<K> product, Set<K> cycle) {
+        if (size > V3ResidualProof.MAX_RECIPES || !budget.spend(size)) return null;
+        var support = new ArrayList<CraftPattern<K>>(size);
+        CraftPattern<K> alternate = null;
+        K start = null;
+        long batches = 0;
+        for (int i = 0; i < size; i++) {
+            int j = selected[i];
+            var p = model.columns.get(j).route;
+            support.add(p);
+            if (p == product || !p.output().equals(product.output())) continue;
+            double value = dictionary.value(j);
+            if (!(value >= batches + 1 && value <= NUMERIC_LIMIT)) continue;
+            if (!budget.spend(p.inputs().size())) return null;
+            for (var in : p.inputs()) if (cycle.contains(in.key())) {
+                alternate = p;
+                start = in.key();
+                batches = (long) Math.floor(value);
+                break;
+            }
+        }
+        return alternate == null ? null : new V3ReturnMix<>(alternate, start, batches, support);
     }
 
     private boolean round() {
