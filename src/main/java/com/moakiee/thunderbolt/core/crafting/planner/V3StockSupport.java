@@ -150,6 +150,11 @@ final class V3StockSupport<K> {
     // otherwise a single cheap unit can hide the bulk producer altogether.
     static <K> V3QuantitySearch.Batch<K> partial(CraftGraph<K> graph, K target, long amount,
             List<CraftPattern<K>> support, CraftPlannerV3.Budget budget) {
+        return partial(graph, target, amount, support, budget, budget);
+    }
+
+    static <K> V3QuantitySearch.Batch<K> partial(CraftGraph<K> graph, K target, long amount,
+            List<CraftPattern<K>> support, CraftPlannerV3.Budget budget, CraftPlannerV3.Budget completion) {
         PlanningCancellation.check();
         if (support.isEmpty() || support.size() > V3CandidateBalance.MAX_PATTERNS
                 || amount <= graph.ordinaryStock(target)) return null;
@@ -204,11 +209,14 @@ final class V3StockSupport<K> {
                 if (choices.size() > V3CandidateBalance.MAX_PATTERNS) return null;
             }
         }
-        return V3CandidateBalance.partialSupply(graph::ordinaryStock, List.copyOf(choices), target, amount, budget,
+        var batch = V3CandidateBalance.partialSupply(graph::ordinaryStock, List.copyOf(choices), target, amount, budget,
                 (counts, n) -> CraftPlannerV3.replay(graph, counts, target, n));
+        if (batch != null && batch.amount() >= amount || !graph.hasByproducts()) return batch;
+        var joined = V3FeedbackQuantity.search(graph, target, amount, routes, inputs, direct, completion);
+        return joined != null && (batch == null || joined.amount() > batch.amount()) ? joined : batch;
     }
 
-    private static <K> List<CraftPattern<K>> stocked(CraftGraph<K> graph, K key,
+    static <K> List<CraftPattern<K>> stocked(CraftGraph<K> graph, K key,
             Map<K, List<CraftPattern<K>>> cache, CraftPlannerV3.Budget budget) {
         var known = cache.get(key);
         if (known != null) return known;

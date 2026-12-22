@@ -58,7 +58,10 @@ final class V3DeepFrontier<K> {
             var plan = full.run(false);
             // Individually rejected lots can form a different, funded DAG.
             // Price their union before discarding the chosen subtrees.
-            if (priceUnion && !budget.refused) plan = full.reprice(plan, true);
+            // For a quantity walk, only spend its reserve on a concrete
+            // collision. An incomplete DFS alone is a poor price signal.
+            if (!budget.refused && (priceUnion || plan == null && full.stockConflict))
+                plan = full.reprice(plan, true);
             if (plan != null || budget.refused || budget.remaining() == 0) return plan;
             return new V3DeepFrontier<>(this, budget, Mode.EXPANDED).run(false);
         }
@@ -67,7 +70,7 @@ final class V3DeepFrontier<K> {
     private final Mode mode;
     private final Catalog<K> catalog;
     private final int width;
-    private boolean truncated, flexibleFinish;
+    private boolean truncated, flexibleFinish, stockConflict;
     private final CraftGraph<K> graph;
     private final boolean hasTags;
     private final K target;
@@ -190,6 +193,7 @@ final class V3DeepFrontier<K> {
             if (result.plan != null) return reprice(result.plan, false);
             int conflicts = result.overdrawn.size();
             if (conflicts == 0) return null;
+            stockConflict = true;
             // Keep inexpensive repairs and any reduction in contested keys.
             // If a repair makes things worse after spending the original
             // search cost per conflict, reopen the discarded alternatives.

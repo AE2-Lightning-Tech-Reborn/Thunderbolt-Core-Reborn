@@ -40,7 +40,7 @@ final class V3ReturnDemand<K> {
         this.skip = skip;
     }
 
-    private record Route<K>(CraftPattern<K> sale, List<CraftPattern<K>> conversions,
+    record Route<K>(CraftPattern<K> sale, List<CraftPattern<K>> conversions,
             long scale, long loss, long reserve) {}
     private record Bid<K>(Route<K> route, long debit, long margin, long remainder, Offer<K> delivery) {}
 
@@ -82,8 +82,35 @@ final class V3ReturnDemand<K> {
 
     private CraftPlan<K> solve(V3ReturnMix<K> mix) {
         var side = assembly.side;
+        var alternatives = routes(graph, side.key(), skip, budget);
+        if (alternatives == null) return null;
+        for (var entry : alternatives.entrySet()) {
+            if (mix != null) {
+                var plan = split(mix, entry.getKey(), entry.getValue());
+                if (plan != null || budget.refused) return plan;
+                continue;
+            }
+            var quotes = new V3ReturnQuotes<>(graph, skip, assembly.start, entry.getKey(),
+                    assembly.other, demand, pricing, false);
+            var plan = project(entry.getValue(), quotes);
+            if (plan != null || budget.refused) return plan;
+            // Only a known conflict justifies looking through stocked inputs.
+            // Try the smaller inventory-funded bill before opening its suppliers.
+            if (pricing == Pricing.LOT) {
+                plan = project(entry.getValue(), quotes.reopen());
+                if (plan != null || budget.refused) return plan;
+            }
+        }
+        return null;
+    }
+
+    // Reuse the same physical conversion and net debit calculation for
+    // fixed demand and for variable-quantity projections. Only registered
+    // primary orientations may justify a sale on the selected bill.
+    static <K> Map<K, List<Route<K>>> routes(CraftGraph<K> graph, K source, Set<K> skip,
+            CraftPlannerV3.Budget budget) {
         var alternatives = new LinkedHashMap<K, List<Route<K>>>();
-        var returns = graph.patternsFor(side.key());
+        var returns = graph.patternsFor(source);
         for (var p : returns) {
             if (!isReturnConversion(p, budget)) {
                 if (budget.refused) return null;
@@ -91,7 +118,7 @@ final class V3ReturnDemand<K> {
             }
             var slot = p.inputs().getFirst();
             var chain = new ArrayList<CraftPattern<K>>();
-            var rate = debit(slot.key(), new Rate(slot.amount(), 1), side.key(), chain, new HashSet<>());
+            var rate = debit(graph, slot.key(), new Rate(slot.amount(), 1), source, chain, new HashSet<>(), skip, budget);
             if (budget.refused) return null;
             if (rate == null) continue;
             long refund = Sat.mul(p.outputAmount(), rate.batches);
@@ -113,24 +140,7 @@ final class V3ReturnDemand<K> {
                 }
             }
         }
-        for (var entry : alternatives.entrySet()) {
-            if (mix != null) {
-                var plan = split(mix, entry.getKey(), entry.getValue());
-                if (plan != null || budget.refused) return plan;
-                continue;
-            }
-            var quotes = new V3ReturnQuotes<>(graph, skip, assembly.start, entry.getKey(),
-                    assembly.other, demand, pricing, false);
-            var plan = project(entry.getValue(), quotes);
-            if (plan != null || budget.refused) return plan;
-            // Only a known conflict justifies looking through stocked inputs.
-            // Try the smaller inventory-funded bill before opening its suppliers.
-            if (pricing == Pricing.LOT) {
-                plan = project(entry.getValue(), quotes.reopen());
-                if (plan != null || budget.refused) return plan;
-            }
-        }
-        return null;
+        return alternatives;
     }
 
     private CraftPlan<K> project(List<Route<K>> options, V3ReturnQuotes<K> quotes) {
@@ -379,7 +389,8 @@ final class V3ReturnDemand<K> {
         }
     }
 
-    private Rate debit(K key, Rate rate, K source, List<CraftPattern<K>> chain, Set<K> seen) {
+    private static <K> Rate debit(CraftGraph<K> graph, K key, Rate rate, K source, List<CraftPattern<K>> chain,
+            Set<K> seen, Set<K> skip, CraftPlannerV3.Budget budget) {
         if (source.equals(key)) return rate;
         if (skip.contains(key) || seen.size() >= V3ResidualProof.MAX_RECIPES || !seen.add(key)) return null;
         var options = graph.patternsFor(key);
@@ -389,7 +400,7 @@ final class V3ReturnDemand<K> {
             var in = p.inputs().getFirst();
             var next = rate.through(in.amount(), p.outputAmount());
             if (next == null) continue;
-            var cost = debit(in.key(), next, source, chain, seen);
+            var cost = debit(graph, in.key(), next, source, chain, seen, skip, budget);
             if (budget.refused) return null;
             if (cost != null) {
                 chain.add(p);

@@ -483,8 +483,8 @@ final class CraftPlannerV3 {
         // probe. Protect at least half the remaining work for smaller probes.
         private boolean recoverPartialSupply() {
             if (quantitySupport.isEmpty() || status != Status.UNRESOLVED) return false;
-            var budget = new Budget(shared, Math.min(work, shared.remaining / 2));
-            var batch = V3StockSupport.partial(graph, target, amount, quantitySupport, budget);
+            var budget = new Budget(shared, shared.remaining / 2);
+            var batch = V3StockSupport.partial(graph, target, amount, quantitySupport, budget.slice(work), budget);
             if (batch == null) return false;
             if (batch.amount() < amount) {
                 session.remember(batch.amount(), batch.plan());

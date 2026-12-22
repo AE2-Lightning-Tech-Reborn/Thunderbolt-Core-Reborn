@@ -102,6 +102,41 @@ class V3SupplyContinuationTest {
     }
 
     @Test
+    void aRefundedJointSupplyExtendsButNeverDiscardsTheStockedPrefix() {
+        var joint = new Object();
+        var sale = new Object();
+        var source = new CraftPattern<>("dust", 2, List.of(of("A", 1)), List.of(CraftOutput.of("B", 1)), joint);
+        var side = new CraftPattern<>("B", 1, List.of(of("A", 1)), List.of(CraftOutput.of("dust", 2)), joint);
+        var refund = new CraftPattern<>("dust", 1, List.of(of("pack", 1)), List.of(CraftOutput.of("Y", 1)), sale);
+        var product = new CraftPattern<>("Y", 1, List.of(of("pack", 1)), List.of(CraftOutput.of("dust", 1)), sale);
+        var finish = new CraftPattern<>("X", 1, List.of(of("A", 1), of("Y", 1)), "finish");
+        var raw = new CraftPattern<>("A", 1, List.of(of("ore", 1)), "raw");
+        var back = new CraftPattern<>("A", 1, List.of(of("B", 1)), "back");
+        var direct = new CraftPattern<>("Y", 1, List.of(of("paid", 1)), "paid");
+        var support = List.of(finish, raw, back, direct, source, side);
+        for (var ordered : List.of(support, support.reversed())) {
+            var builder = CraftGraph.<String>builder().stock("ore", 8).stock("paid", 1).pattern(refund)
+                    .pattern("pack", 1, List.of(of("dust", 2)));
+            ordered.forEach(builder::pattern);
+            // A side output by itself does not register a primary producer.
+            var prefix = V3StockSupport.partial(builder.build(), "X", 12, ordered, new CraftPlannerV3.Budget(8_192));
+            assertNotNull(prefix);
+            assertEquals(1, prefix.amount());
+            var graph = builder.pattern(product).build();
+            var limited = V3StockSupport.partial(graph, "X", 12, ordered,
+                    new CraftPlannerV3.Budget(8_192), new CraftPlannerV3.Budget(1));
+            assertNotNull(limited);
+            assertEquals(prefix.amount(), limited.amount());
+            var batch = V3StockSupport.partial(graph, "X", 12, ordered, new CraftPlannerV3.Budget(8_192));
+            assertNotNull(batch);
+            assertEquals(8, batch.amount());
+            assertEquals(8L, batch.plan().firings().get(product));
+            assertNotNull(MaterialDagReplay.tryFeedbackPlan(graph, batch.plan().firings(), "X",
+                    batch.amount(), new CraftPlannerV3.Budget(8_192)));
+        }
+    }
+
+    @Test
     void aDiscardedWideAlternativeCanBeTheOnlyPayableWholeOrder() {
         var builder = CraftGraph.<String>builder().stock("raw", 1_000);
         for (int i = 0; i < 128; i++) {

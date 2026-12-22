@@ -114,9 +114,15 @@ final class V3CandidateBalance<K> {
     static <K> V3QuantitySearch.Batch<K> partialSupply(ToLongFunction<K> available, List<CraftPattern<K>> patterns,
             K target, long amount, CraftPlannerV3.Budget budget,
             BiFunction<Map<CraftPattern<K>, Long>, Long, CraftPlan<K>> verifier) {
+        return partialSupply(available, patterns, target, amount, List.of(), budget, verifier);
+    }
+
+    static <K> V3QuantitySearch.Batch<K> partialSupply(ToLongFunction<K> available, List<CraftPattern<K>> patterns,
+            K target, long amount, List<V3BatchPresolve.Band<K>> bands, CraftPlannerV3.Budget budget,
+            BiFunction<Map<CraftPattern<K>, Long>, Long, CraftPlan<K>> verifier) {
         var demand = new Demand<K>(amount);
         search(available, patterns, target, amount, List.of(), budget,
-                counts -> demand.remember(verifier.apply(counts, demand.amount)), Branching.BATCH_FIRST, 0, List.of(), demand);
+                counts -> demand.remember(verifier.apply(counts, demand.amount)), Branching.BATCH_FIRST, 0, bands, demand);
         // A restricted projection can only establish an attainable amount.
         return demand.witness == null ? null : new V3QuantitySearch.Batch<>(demand.best, demand.witness);
     }
@@ -280,7 +286,8 @@ final class V3CandidateBalance<K> {
         }
         var run = new V3CandidateBalance<>(patterns, variables, 8 * (slots + nKeys + 1), budget, verifier,
                 scale, branching, delivery);
-        if (!bands.isEmpty()) {
+        // Fixing variables for the original demand can exclude a smaller order.
+        if (delivery == null && !bands.isEmpty()) {
             run.fixed = new IdentityHashMap<>();
             if (!V3BatchPresolve.reduce(table, patterns, run.fixed, budget)) return null;
         }
