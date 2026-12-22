@@ -69,12 +69,20 @@ final class V3ResidualProof {
                 proof.items[i].end -= e.getValue() * proof.total[j];
             }
             proof.inputs[j] = row;
-            int[] out = new int[1 + p.byproducts().size()];
-            proof.outputs[j] = out;
-            out[0] = proof.produce(proof.index(ids, p.output()), j, p.outputAmount());
-            int v = 1;
-            for (var side : p.byproducts())
-                out[v++] = proof.produce(proof.index(ids, side.key()), j, side.amount());
+            // A repeated output slot increases the yield of this one
+            // supplier. Counting it as two suppliers obscures simple cycles.
+            if (p.byproducts().isEmpty()) {
+                proof.outputs[j] = new int[] { proof.produce(proof.index(ids, p.output()), j, p.outputAmount()) };
+            } else {
+                var made = new LinkedHashMap<K, Long>();
+                made.put(p.output(), p.outputAmount());
+                for (var side : p.byproducts()) made.merge(side.key(), side.amount(), Math::addExact);
+                var out = new int[made.size()];
+                int v = 0;
+                for (var entry : made.entrySet())
+                    out[v++] = proof.produce(proof.index(ids, entry.getKey()), j, entry.getValue());
+                proof.outputs[j] = out;
+            }
         }
         for (var e : ids.entrySet()) {
             var item = proof.items[e.getValue()];

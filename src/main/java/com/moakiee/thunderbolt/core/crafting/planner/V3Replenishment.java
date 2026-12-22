@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import java.util.HashMap;
 import java.util.Map;
 
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.PlanningSession;
@@ -52,13 +53,26 @@ final class V3Replenishment<K> {
         if (preview.missing().isEmpty() || work > MAX_WORK || !compact && !graph.hasByproducts()
                 || !graph.seedOnlyKeys().isEmpty() || graph.hasHostFeedbackSeeds()
                 || !preview.usedReusableStock().isEmpty() || amount >= Sat.SAT
-                || shared.remaining < 2 * work || limits.probes >= CraftPlannerV2.MAX_MISSING_REFINEMENT_PROBES
-                || allocation.contendedOutputs() == 0 && !graph.hasTagConversions()) return preview;
+                || shared.remaining < 2 * work || limits.probes >= CraftPlannerV2.MAX_MISSING_REFINEMENT_PROBES)
+            return preview;
+        boolean alternatives = allocation.contendedOutputs() > 0 || graph.hasTagConversions();
+        if (!alternatives && !graph.hasByproducts()) return preview;
         long left = Math.min(MAX_NANOS - limits.nanos, PlanningCancellation.remainingNanos(Long.MAX_VALUE) / 4);
         if (left <= 0) return preview;
         long started = System.nanoTime();
         int reserve = shared.remaining - shared.remaining / (compact ? 4 : 2);
         try (var ignored = PlanningCancellation.limitOptionalWork(left)) {
+            if (graph.hasByproducts() && compact && !cache.hasStatefulInputs) {
+                var reduced = returnedStock(graph, target, amount, preview,
+                        new CraftPlannerV3.Budget(shared, shared.remaining - reserve));
+                if (reduced != preview) {
+                    improvements++;
+                    if (reduced.feasible() || !alternatives) return reduced;
+                    preview = reduced;
+                }
+            }
+            if (!alternatives) return preview;
+            var initial = preview;
             var bound = allocation.cycleCuts() == 0 && policy != null && !policy.ignoresByproducts() ? policy : null;
             if (bound != null && bound.provesMinimumMissing(target, amount, preview.missing())) return preview;
             var index = cache.ensurePrimaryInputIndex();
@@ -85,7 +99,7 @@ final class V3Replenishment<K> {
                         if (cycles != null || bounds != null) {
                             if (!shared.tryConsume(work)) return null;
                             if (cycles != null ? cycles.reject(target, amount, supplied) : bounds.impossible(supplied))
-                                return preview;
+                                return initial;
                         }
                         var overlay = graph.withAdditionalOrdinaryStock(supplied);
                         if (reversible != null) {
@@ -100,6 +114,55 @@ final class V3Replenishment<K> {
             nanos = System.nanoTime() - started;
             limits.nanos += nanos;
         }
+    }
+
+    // For a fixed bill, every other consumer may run before the last
+    // returning batch. Fund all net withdrawals and the largest single
+    // refundable input. Ignore speculative cross-recipe credits here.
+    // This is only a candidate refill, never a shortage proof.
+    static <K> CraftPlan<K> returnedStock(CraftGraph<K> graph, K target, long amount, CraftPlan<K> preview,
+            CraftPlannerV3.Budget budget) {
+        var missing = preview.missing();
+        if (missing.isEmpty() || missing.containsKey(target) || preview.firings().isEmpty()
+                || !preview.usedReusableStock().isEmpty() || graph.hasHostFeedbackSeeds()
+                || !graph.seedOnlyKeys().isEmpty() || preview.firings().size() > V3ResidualProof.MAX_SLOTS)
+            return preview;
+        var spent = new HashMap<K, Long>();
+        var reserve = new HashMap<K, Long>();
+        int slots = 0;
+        for (var entry : preview.firings().entrySet()) {
+            PlanningCancellation.check();
+            var p = entry.getKey();
+            int width = V3ResidualProof.slots(p);
+            slots += width;
+            if (slots > V3ResidualProof.MAX_SLOTS || !budget.spend(width) || !V3StockSupport.ordinary(p))
+                return preview;
+            var returned = new HashMap<K, Long>();
+            for (var side : p.byproducts()) returned.merge(side.key(), side.amount(), Sat::add);
+            for (var input : V3BatchPresolve.bill(p).entrySet()) {
+                var key = input.getKey();
+                if (!missing.containsKey(key)) continue;
+                long credit = Math.min(input.getValue(), returned.getOrDefault(key, 0L));
+                if (credit > 0) reserve.merge(key, credit, Math::max);
+                spent.merge(key, Sat.mul(input.getValue() - credit, entry.getValue()), Sat::add);
+            }
+        }
+        if (reserve.isEmpty() || !budget.spend(missing.size())) return preview;
+        var extra = new HashMap<>(missing);
+        for (var entry : reserve.entrySet()) {
+            K key = entry.getKey();
+            long total = Sat.add(spent.get(key), entry.getValue());
+            if (total >= Sat.SAT) continue;
+            long needed = Math.max(0, total - graph.ordinaryStock(key));
+            if (needed == 0) extra.remove(key);
+            else if (needed < missing.get(key)) extra.put(key, needed);
+        }
+        if (!MissingRefinement.strictlyDominates(extra, missing)) return preview;
+        if (graph.hasTagConversions()
+                && !V3TagPreview.safeBindings(graph, target, amount, preview.firings(), extra, budget)) return preview;
+        var funded = extra.isEmpty() ? graph : graph.withAdditionalOrdinaryStock(extra);
+        var ready = MaterialDagReplay.tryFeedbackPlan(funded, preview.firings(), target, amount, budget);
+        return ready == null ? preview : MissingRefinement.suppliedPlan(graph, preview, extra, ready);
     }
 
     // A necessary quantity becomes a usable preview only after an exact cover on
