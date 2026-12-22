@@ -1275,7 +1275,10 @@ final class FeasibleConsumptionOptimizer {
             double[] cost = new double[index.keys.size()];
             Arrays.fill(cost, Double.POSITIVE_INFINITY);
             for (int key : limited) cost[key] = price[key];
-            for (int k = 0; k < cost.length; k++) if (global.side[k]) cost[k] = 0;
+            boolean[] side = global.side;
+            if (side != null) {
+                for (int k = 0; k < cost.length; k++) if (side[k]) cost[k] = 0;
+            }
             return cost;
         }
 
@@ -1284,6 +1287,7 @@ final class FeasibleConsumptionOptimizer {
             var pending = new ArrayDeque<Integer>();
             pending.add(index.keyId(target));
             boolean heldInputs = false;
+            boolean[] side = global.side;
             while (!pending.isEmpty()) {
                 PlanningCancellation.check();
                 int key = pending.removeFirst();
@@ -1291,7 +1295,7 @@ final class FeasibleConsumptionOptimizer {
                 if (selected.containsKey(item)) continue;
                 int p = choice[key];
                 if (p < 0) {
-                    if (limits[key] == 0 && !global.side[key]) return null;
+                    if (limits[key] == 0 && (side == null || !side[key])) return null;
                     selected.put(item, List.of());
                     continue;
                 }
@@ -2012,91 +2016,112 @@ final class FeasibleConsumptionOptimizer {
             prop.consumerMeta = topology.consumerMeta();
             if (missingScratch == null || missingScratch.length < m) missingScratch = new int[m];
             int[] missing = missingScratch;
-            for (int li = 0; li < m; li++)
-                missing[li] = index.needStart[patterns[li] + 1] - index.needStart[patterns[li]];
+            int[] needStart = index.needStart;
+            for (int li = 0; li < m; li++) {
+                int p = patterns[li];
+                missing[li] = needStart[p + 1] - needStart[p];
+            }
             prop.consumerStart = head;
             prop.consumer = consumer;
+            boolean trackSides = !primaryWork && index.sideStart != null;
             // A replacement over the same topology owns the old reachability buffers.
             // Prices and choices may still be used by the full-inventory policy.
             if (previous != null && previous.patterns == patterns) {
                 prop.avail = previous.avail;
-                prop.side = previous.side;
+                prop.side = trackSides ? (previous.side != null ? previous.side : new boolean[n]) : null;
                 prop.produced = previous.produced;
                 prop.rank = previous.rank;
                 prop.first = previous.first;
                 prop.fired = previous.fired;
                 prop.order = previous.order;
                 Arrays.fill(prop.avail, false);
-                Arrays.fill(prop.side, false);
+                if (prop.side != null) Arrays.fill(prop.side, false);
                 Arrays.fill(prop.produced, false);
                 Arrays.fill(prop.fired, false);
                 Arrays.fill(prop.order, 0, previous.firedCount, 0);
             } else {
                 prop.avail = new boolean[n];
-                prop.side = new boolean[n];
+                prop.side = trackSides ? new boolean[n] : null;
                 prop.produced = new boolean[n];
                 prop.rank = new int[n];
                 prop.first = new int[n];
                 prop.fired = new boolean[m];
                 prop.order = new int[m];
             }
-            Arrays.fill(prop.rank, -1);
-            Arrays.fill(prop.first, -1);
+            boolean[] avail = prop.avail;
+            boolean[] sideArr = prop.side;
+            boolean[] produced = prop.produced;
+            int[] rankArr = prop.rank;
+            int[] firstArr = prop.first;
+            boolean[] fired = prop.fired;
+            int[] order = prop.order;
+            Arrays.fill(rankArr, -1);
+            Arrays.fill(firstArr, -1);
             if (reachabilityQueue == null || reachabilityQueue.length < n) reachabilityQueue = new int[n];
             int[] queue = reachabilityQueue;
             int qh = 0, qt = 0, rank = 0;
             for (int key : limited) {
-                if (!prop.avail[key]) {
-                    prop.avail[key] = true;
-                    prop.rank[key] = rank++;
+                if (!avail[key]) {
+                    avail[key] = true;
+                    rankArr[key] = rank++;
                     queue[qt++] = key;
                 }
             }
             // Each row becomes ready once. FIFO discovery order is also the firing order.
             int ready = 0;
-            for (int li = 0; li < m; li++) if (missing[li] == 0) prop.order[ready++] = li;
-            while (prop.firedCount < ready || qh < qt) {
-                PlanningCancellation.check();
-                while (prop.firedCount < ready) {
-                    int li = prop.order[prop.firedCount++];
+            for (int li = 0; li < m; li++) if (missing[li] == 0) order[ready++] = li;
+            int[] outArr = index.out;
+            int[] sideStart = trackSides ? index.sideStart : null;
+            int[] sideKey = trackSides ? index.sideKey : null;
+            int firedCount = 0;
+            int cancelStep = 0;
+            while (firedCount < ready || qh < qt) {
+                if ((cancelStep++ & 1023) == 0) PlanningCancellation.check();
+                while (firedCount < ready) {
+                    int li = order[firedCount++];
                     int p = patterns[li];
-                    prop.fired[li] = true;
-                    int out = index.out[p];
-                    prop.produced[out] = true;
-                    if (!prop.avail[out]) {
-                        prop.avail[out] = true;
-                        prop.rank[out] = rank++;
-                        prop.first[out] = p;
+                    fired[li] = true;
+                    int out = outArr[p];
+                    produced[out] = true;
+                    if (!avail[out]) {
+                        avail[out] = true;
+                        rankArr[out] = rank++;
+                        firstArr[out] = p;
                         queue[qt++] = out;
                     }
                     // A primary policy must supply each input from stock or its own producer.
-                    if (primaryWork) continue;
-                    for (int j = index.sideStart[p]; j < index.sideStart[p + 1]; j++) {
-                        int side = index.sideKey[j];
-                        prop.side[side] = true;
-                        if (!prop.avail[side]) {
-                            prop.avail[side] = true;
-                            prop.rank[side] = rank++;
-                            prop.first[side] = p;
+                    if (sideStart == null) continue;
+                    for (int j = sideStart[p], sEnd = sideStart[p + 1]; j < sEnd; j++) {
+                        int side = sideKey[j];
+                        sideArr[side] = true;
+                        if (!avail[side]) {
+                            avail[side] = true;
+                            rankArr[side] = rank++;
+                            firstArr[side] = p;
                             queue[qt++] = side;
                         }
                     }
                 }
                 if (qh < qt) {
                     int key = queue[qh++];
-                    for (int j = head[key]; j < head[key + 1]; j++)
-                        if (--missing[consumer[j]] == 0) prop.order[ready++] = consumer[j];
+                    for (int j = head[key], cEnd = head[key + 1]; j < cEnd; j++) {
+                        int c = consumer[j];
+                        if (--missing[c] == 0) order[ready++] = c;
+                    }
                 }
             }
+            prop.firedCount = firedCount;
             int t = index.keyId(target);
-            prop.targetAvailable = prop.avail[t];
+            prop.targetAvailable = avail[t];
             if (!prop.targetAvailable) return prop;
 
             // Stock free up to its limit.
             double[] free = new double[n];
             Arrays.fill(free, Double.POSITIVE_INFINITY);
             for (int key : limited) free[key] = 0;
-            for (int k = 0; k < n; k++) if (prop.side[k]) free[k] = 0;
+            if (sideArr != null) {
+                for (int k = 0; k < n; k++) if (sideArr[k]) free[k] = 0;
+            }
             if (keepChoices) {
                 prop.freeArgmin = new int[n];
                 Arrays.fill(prop.freeArgmin, -1);
@@ -2147,7 +2172,7 @@ final class FeasibleConsumptionOptimizer {
                 double[] priced = free;
                 int[] argmin = keepChoices ? prop.freeArgmin.clone() : null;
                 var zeroSeeds = new IntBuf();
-                for (int k = 0; k < n; k++) if (prop.avail[k] && priced[k] == 0.0 && !prop.side[k] && limits[k] == 0) {
+                for (int k = 0; k < n; k++) if (avail[k] && priced[k] == 0.0 && (sideArr == null || !sideArr[k]) && limits[k] == 0) {
                     // settle(prop, free) already converted remaining +INF available keys to 0.0.
                     zeroSeeds.add(k);
                 }
@@ -2168,7 +2193,7 @@ final class FeasibleConsumptionOptimizer {
             // Keep freeCost intact when choices are kept so probePolicy can relax incrementally.
             double[] priced = keepChoices ? new double[n] : free;
             Arrays.fill(priced, Double.POSITIVE_INFINITY);
-            for (int k = 0; k < n; k++) if (prop.side[k] || prop.avail[k] && !prop.produced[k]) priced[k] = 0;
+            for (int k = 0; k < n; k++) if ((sideArr != null && sideArr[k]) || (avail[k] && !produced[k])) priced[k] = 0;
             int[] argmin = keepChoices ? new int[n] : null;
             if (argmin != null) Arrays.fill(argmin, -1);
             boolean settled = relax(prop, 1, priced, argmin);
@@ -2216,7 +2241,7 @@ final class FeasibleConsumptionOptimizer {
             try {
                 for (int i = 0; i < raisedKeys.size; i++) {
                     int k = raisedKeys.data[i];
-                    if (choice[k] == -1 && !side[k] && !invalid[k]) {
+                    if (choice[k] == -1 && (side == null || !side[k]) && !invalid[k]) {
                         invalid[k] = true;
                         invalidList[invalidCount++] = k;
                     }
@@ -2245,7 +2270,7 @@ final class FeasibleConsumptionOptimizer {
                 }
                 for (int i = 0; i < invalidCount; i++) {
                     int v = invalidList[i];
-                    cost[v] = side[v] ? 0.0 : (limits[v] > 0 ? price[v] : Double.POSITIVE_INFINITY);
+                    cost[v] = (side != null && side[v]) ? 0.0 : (limits[v] > 0 ? price[v] : Double.POSITIVE_INFINITY);
                     choice[v] = -1;
                 }
                 int seedCount = 0;
@@ -2338,15 +2363,17 @@ final class FeasibleConsumptionOptimizer {
                         localToGlobal[localN++] = u;
                     }
                 }
-                int ss = sideStartIdx[p], se = sideStartIdx[p + 1];
-                sideEdgeCount += se - ss;
-                for (int j = ss; j < se; j++) {
-                    int s = sideKeyIdx[j];
-                    if (keyStamp[s] != stamp) {
-                        keyStamp[s] = stamp;
-                        keyId[s] = localN;
-                        if (localN == localToGlobal.length) localToGlobal = Arrays.copyOf(localToGlobal, localN * 2);
-                        localToGlobal[localN++] = s;
+                if (sideStartIdx != null) {
+                    int ss = sideStartIdx[p], se = sideStartIdx[p + 1];
+                    sideEdgeCount += se - ss;
+                    for (int j = ss; j < se; j++) {
+                        int s = sideKeyIdx[j];
+                        if (keyStamp[s] != stamp) {
+                            keyStamp[s] = stamp;
+                            keyId[s] = localN;
+                            if (localN == localToGlobal.length) localToGlobal = Arrays.copyOf(localToGlobal, localN * 2);
+                            localToGlobal[localN++] = s;
+                        }
                     }
                 }
                 useEdgeCount += useStartIdx[p + 1] - useStartIdx[p];
@@ -2380,8 +2407,10 @@ final class FeasibleConsumptionOptimizer {
                     head[rk + 1]++;
                 }
                 regSideStart[ri] = sideAt;
-                for (int j = sideStartIdx[p], se = sideStartIdx[p + 1]; j < se; j++) {
-                    regSideKey[sideAt++] = keyId[sideKeyIdx[j]];
+                if (sideStartIdx != null) {
+                    for (int j = sideStartIdx[p], se = sideStartIdx[p + 1]; j < se; j++) {
+                        regSideKey[sideAt++] = keyId[sideKeyIdx[j]];
+                    }
                 }
                 regUseStart[ri] = useAt;
                 int us = useStartIdx[p], ue = useStartIdx[p + 1];
@@ -3020,7 +3049,9 @@ final class FeasibleConsumptionOptimizer {
             double[] units = new double[n];
             Arrays.fill(units, Double.POSITIVE_INFINITY);
             for (int key : limited) units[key] = 1;
-            for (int k = 0; k < n; k++) if (prop.side[k]) units[k] = 0;
+            if (prop.side != null) {
+                for (int k = 0; k < n; k++) if (prop.side[k]) units[k] = 0;
+            }
             boolean exact = relax(prop, 0, units, null);
             for (int k = 0; k < n; k++) if (prop.avail[k] && Double.isInfinite(units[k])) units[k] = 0;
             for (int i = 0; i < prop.firedCount && exact; i++) {
@@ -3174,8 +3205,8 @@ final class FeasibleConsumptionOptimizer {
                 int[] ring, boolean[] queued, int ringLength, int head, int tail, int size, long budget) {
             int[] consumerStart = prop.consumerStart, consumer = prop.consumer;
             boolean[] fired = prop.fired, avail = prop.avail;
-            int[] useStart = index.useStart, useKey = index.useKey;
-            double[] useAmount = index.useAmount, outAmount = index.outAmount;
+            int[] useStart = index.useStart, useKey = index.useKey, execCosts = index.executionCost;
+            double[] useAmount = index.useAmount, outAmount = index.outAmount, selfUse = index.selfUseAmount;
             boolean trackPrimary = primaryWork;
             int primarySteps = 0;
             try {
@@ -3238,9 +3269,10 @@ final class FeasibleConsumptionOptimizer {
                             budget--;
                             if (trackPrimary && (primarySteps++ & 255) == 0) chargePrimaryScan(256);
                             double oc = cost[out];
-                            if (oc == 0.0) continue;
+                            if (oc == 0.0 || out == key) continue;
                             if (kind == META_GENERAL) {
-                                if (!relaxPattern(p, work, cost, argmin, Double.POSITIVE_INFINITY)) continue;
+                                if (!relaxGeneralCompact(p, out, oc, work, cost, argmin,
+                                        useStart, useKey, useAmount, outAmount, execCosts, selfUse)) continue;
                             } else {
                                 if (kind == META_MULTI_1OUT && wck > oc) continue;
                                 if (!relaxOrdinaryPattern(p, out, oc, kind == META_MULTI_1OUT, work, cost, argmin,
@@ -3298,6 +3330,44 @@ final class FeasibleConsumptionOptimizer {
             }
             if (Double.isInfinite(value)) return false;
             if (!unitOut) value /= denom;
+            if (!(value < threshold)) {
+                if (argmin != null && value == oc && argmin[out] >= 0 && p < argmin[out]) argmin[out] = p;
+                return false;
+            }
+            cost[out] = value;
+            if (argmin != null) argmin[out] = p;
+            return true;
+        }
+
+        private static boolean relaxGeneralCompact(int p, int out, double oc, double work, double[] cost,
+                int[] argmin, int[] useStart, int[] useKey, double[] useAmount, double[] outAmount,
+                int[] execCosts, double[] selfUse) {
+            int execCost = execCosts[p];
+            double threshold = execCost == 0 ? oc : oc * (1 - 1e-12);
+            double value = work * execCost;
+            int from = useStart[p], inputEnd = useStart[p + 1];
+            double self = selfUse == null ? 0.0 : selfUse[p];
+            double denom = outAmount[p];
+            if (self > 0.0) {
+                denom -= self;
+                if (denom <= 0.0) return false;
+                double cutoff = Math.min(Double.MAX_VALUE, threshold * denom);
+                for (int j = from; j < inputEnd && value <= cutoff; j++) {
+                    int u = useKey[j];
+                    if (u == out) continue;
+                    value += cost[u] * useAmount[j];
+                }
+                if (value > cutoff) return false;
+            } else if (inputEnd - from == 1) {
+                value += cost[useKey[from]] * useAmount[from];
+            } else if (inputEnd != from) {
+                double cutoff = Math.min(Double.MAX_VALUE, threshold * denom);
+                for (int j = from; j < inputEnd && value <= cutoff; j++)
+                    value += cost[useKey[j]] * useAmount[j];
+                if (value > cutoff) return false;
+            }
+            if (Double.isInfinite(value)) return false;
+            value /= denom;
             if (!(value < threshold)) {
                 if (argmin != null && value == oc && argmin[out] >= 0 && p < argmin[out]) argmin[out] = p;
                 return false;
@@ -3513,24 +3583,30 @@ final class FeasibleConsumptionOptimizer {
 
         /** Scale paid rows; a violated free row cannot be repaired by any positive scaling. */
         private double settle(Prop prop, double[] cost) {
-            for (int k = 0; k < cost.length; k++) if (prop.avail[k] && Double.isInfinite(cost[k])) cost[k] = 0;
+            boolean[] avail = prop.avail;
+            for (int k = 0; k < cost.length; k++) if (avail[k] && Double.isInfinite(cost[k])) cost[k] = 0;
+            int[] patterns = prop.patterns, order = prop.order;
+            int[] execCosts = index.executionCost, outArr = index.out;
+            int[] useStart = index.useStart, useKey = index.useKey;
+            double[] outAmount = index.outAmount, useAmount = index.useAmount;
             double scale = 1;
-            for (int i = 0; i < prop.firedCount; i++) {
-                int p = prop.patterns[prop.order[i]];
-                if (index.executionCost[p] == 0) {
+            for (int i = 0, fc = prop.firedCount; i < fc; i++) {
+                int p = patterns[order[i]];
+                int ec = execCosts[p];
+                if (ec == 0) {
                     // The explicit tag factory guarantees a consumed 1:1 edge. Comparing its
                     // two potentials directly avoids rounding a zero-RHS inequality into a
                     // positive allowance. Keep the policy, but abandon this bound if unsettled.
-                    double output = cost[index.out[p]];
-                    double member = cost[index.useKey[index.useStart[p]]];
+                    double output = cost[outArr[p]];
+                    double member = cost[useKey[useStart[p]]];
                     if (!Double.isFinite(output) || !Double.isFinite(member) || output > member)
                         return Double.POSITIVE_INFINITY;
                     continue;
                 }
-                double excess = cost[index.out[p]] * index.outAmount[p];
-                for (int j = index.useStart[p]; j < index.useStart[p + 1]; j++)
-                    excess -= cost[index.useKey[j]] * index.useAmount[j];
-                scale = Math.max(scale, excess / index.executionCost[p] * (1 + 1e-9));
+                double excess = cost[outArr[p]] * outAmount[p];
+                for (int j = useStart[p], end = useStart[p + 1]; j < end; j++)
+                    excess -= cost[useKey[j]] * useAmount[j];
+                scale = Math.max(scale, excess / ec * (1 + 1e-9));
             }
             return scale;
         }

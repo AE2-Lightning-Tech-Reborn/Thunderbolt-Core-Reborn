@@ -74,6 +74,59 @@ class FeedbackFiringVectorTest {
         assertTrue(checkpoints[0] >= 1000);
     }
 
+    @Test
+    void largeCountsThatOverflowLongArithmeticFallBackToExactBigIntegerReplay() {
+        long halfMax = Long.MAX_VALUE / 2L;
+        var makeB = new CraftPattern<>("B", 3, List.of(CraftInput.of("A", 5)), null);
+        var makeA = new CraftPattern<>("A", 3, List.of(CraftInput.of("B", 3)), null);
+        var schedules = ConservativeFeedbackAnalysis.fixedCountSchedules(
+                Set.of("A", "B"), List.of(makeB, makeA), Map.of(makeB, halfMax, makeA, halfMax));
+        assertFalse(schedules.isEmpty());
+        // Starting from A->B: each (makeB, makeA) round nets -2 A, needing 2*(halfMax-1) + 5 = 2*halfMax + 3 A.
+        BigInteger expectedA = BigInteger.valueOf(halfMax).multiply(BigInteger.TWO).add(BigInteger.valueOf(3));
+        assertEquals(Map.of("A", expectedA), schedules.getFirst().required());
+
+        // Single pattern whose repeated same-key input slots overflow signed 64-bit during compilation.
+        var hugeIn = new CraftPattern<>("B", 1,
+                List.of(CraftInput.of("A", halfMax), CraftInput.of("A", halfMax), CraftInput.of("A", 10)), null);
+        var hugeBack = new CraftPattern<>("A", 1, List.of(CraftInput.of("B", 1)), null);
+        var overflowCompiled = ConservativeFeedbackAnalysis.fixedCountSchedules(
+                Set.of("A", "B"), List.of(hugeIn, hugeBack), Map.of(hugeIn, 2L, hugeBack, 1L));
+        assertFalse(overflowCompiled.isEmpty());
+        BigInteger oneIn = BigInteger.valueOf(halfMax).multiply(BigInteger.TWO).add(BigInteger.TEN);
+        // 2 firings of hugeIn + 1 firing of hugeBack returns 1 A between them: 2*oneIn - 1.
+        assertEquals(Map.of("A", oneIn.multiply(BigInteger.TWO).subtract(BigInteger.ONE)),
+                overflowCompiled.getFirst().required());
+    }
+
+    @Test
+    void pooledCheckpointTableReusesCleanlyAcrossMultipleStartsAndGrowth() {
+        // 5-state lossy cycle with large firing counts exercises pooled LongReplayScratch fast-forward
+        // across all 5 starting rotations, while small counts exercise the zero-checkpoint fast path.
+        int n = 5;
+        var states = new LinkedHashSet<String>();
+        var patterns = new ArrayList<CraftPattern<String>>();
+        for (int i = 0; i < n; i++) states.add("S" + i);
+        for (int i = 0; i < n; i++) {
+            long inAmt = (i == 0) ? 3 : 2;
+            patterns.add(new CraftPattern<>("S" + ((i + 1) % n), 2,
+                    List.of(CraftInput.of("S" + i, inAmt)), null));
+        }
+        Map<CraftPattern<String>, Long> smallFirings = new LinkedHashMap<>();
+        Map<CraftPattern<String>, Long> largeFirings = new LinkedHashMap<>();
+        for (var p : patterns) {
+            smallFirings.put(p, 5L);
+            largeFirings.put(p, 50_000L);
+        }
+        var smallSchedules = ConservativeFeedbackAnalysis.fixedCountSchedules(states, patterns, smallFirings);
+        var largeSchedules = ConservativeFeedbackAnalysis.fixedCountSchedules(states, patterns, largeFirings);
+        assertEquals(n, smallSchedules.size());
+        assertEquals(n, largeSchedules.size());
+        // Starting from S0->S1: each full round consumes 3 S0 and produces 2 S0 (net -1 S0), so k rounds need k + 2 S0.
+        assertEquals(Map.of("S0", BigInteger.valueOf(7L)), smallSchedules.getFirst().required());
+        assertEquals(Map.of("S0", BigInteger.valueOf(50_002L)), largeSchedules.getFirst().required());
+    }
+
     private static Method method(String name) throws Exception {
         var method = ConservativeFeedbackAnalysis.class.getDeclaredMethod(name, List.class);
         method.setAccessible(true);

@@ -191,6 +191,7 @@ final class V3PriceClosure {
             PlanningCancellation.check();
             K key = pending.remove();
             if (routes.containsKey(key)) continue;
+            if (!V3BulkMix.fitsQuantity(graph.hasTagConversions(), routes.size() + 1, physical.size())) return null;
             var options = new ArrayList<CraftPattern<K>>();
             routes.put(key, options);
             next: for (var p : graph.patternsFor(key)) {
@@ -206,6 +207,7 @@ final class V3PriceClosure {
                 if (inputs.isEmpty() || p.executionCost() == 0 && inputs.size() != p.inputs().size()) continue;
                 var projected = p.projectMaterials(inputs, List.of());
                 if (physical.put(projected, p) != null) continue;
+                if (!V3BulkMix.fitsQuantity(graph.hasTagConversions(), routes.size(), physical.size())) return null;
                 options.add(projected);
                 for (var slot : inputs) pending.add(slot.key());
             }

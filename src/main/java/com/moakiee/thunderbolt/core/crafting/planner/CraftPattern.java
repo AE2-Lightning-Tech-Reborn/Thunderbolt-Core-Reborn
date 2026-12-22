@@ -24,6 +24,12 @@ import java.util.Set;
  */
 public final class CraftPattern<K> {
 
+    private static final BigInteger MAX_LONG = BigInteger.valueOf(Long.MAX_VALUE);
+    private static final byte FLAG_STATEFUL_INPUTS = 1 << 0;
+    private static final byte FLAG_HOST_FEEDBACK_SEED = 1 << 1;
+    private static final byte FLAG_UNBOUNDED_INPUTS = 1 << 2;
+    private static final byte FLAG_ORDINARY_BOUNDED = 1 << 3;
+
     private final K output;
     private final long outputAmount;
     private final BigInteger exactOutputAmount;
@@ -32,8 +38,7 @@ public final class CraftPattern<K> {
     private final Object source;
     private final List<List<CraftInput<K>>> executionSlots;
     private final int executionCost;
-    private final boolean hasStatefulInputs;
-    private final boolean hasHostFeedbackSeed;
+    private final byte flags;
 
     public CraftPattern(K output, long outputAmount, List<CraftInput<K>> inputs, Object source) {
         this(output, outputAmount, inputs, List.of(), source);
@@ -65,27 +70,86 @@ public final class CraftPattern<K> {
             throw new IllegalArgumentException("outputAmount must be > 0, was " + outputAmount);
         }
         this.exactOutputAmount = outputAmount;
-        this.outputAmount = outputAmount.min(BigInteger.valueOf(Long.MAX_VALUE)).longValueExact();
+        this.outputAmount = outputAmount.bitLength() <= 63
+                ? outputAmount.longValue()
+                : outputAmount.min(MAX_LONG).longValueExact();
         var snapshot = List.copyOf(inputs);
         boolean stateful = false;
         boolean hostFeedbackSeed = false;
+        boolean hasRemainder = false;
+        boolean unboundedInputs = false;
         int catalystSlots = 0;
-        for (int slot = 0; slot < snapshot.size(); slot++) {
+        for (int slot = 0, sLen = snapshot.size(); slot < sLen; slot++) {
             CraftInput<K> input = snapshot.get(slot);
-            stateful |= input.returned() || input.remainder() != null || input.reusableStockSource() != null;
-            if (input.returned() && input.uses() == CraftInput.INFINITE_USES) {
-                if (input.reusableStockSource() != null) hostFeedbackSeed = true;
-                else if (input.remainder() == null) catalystSlots++;
+            boolean returned = input.returned();
+            boolean hasRem = input.remainder() != null;
+            boolean hasReusable = input.reusableStockSource() != null;
+            stateful |= returned || hasRem || hasReusable;
+            hasRemainder |= hasRem;
+            if (!unboundedInputs && !CraftPlannerV3.bounded(input.exactAmount(), input.amount())) {
+                unboundedInputs = true;
+            }
+            if (returned && input.uses() == CraftInput.INFINITE_USES) {
+                if (hasReusable) hostFeedbackSeed = true;
+                else if (!hasRem) catalystSlots++;
             }
         }
-        this.inputs = catalystSlots > 1 ? combineSimultaneousCatalysts(snapshot) : snapshot;
-        this.hasStatefulInputs = stateful;
-        this.hasHostFeedbackSeed = hostFeedbackSeed;
-        this.byproducts = normalizeByproducts(this.inputs, byproducts);
+        if (catalystSlots > 1) {
+            this.inputs = combineSimultaneousCatalysts(snapshot);
+            unboundedInputs = false;
+            for (int slot = 0, sLen = this.inputs.size(); slot < sLen; slot++) {
+                CraftInput<K> input = this.inputs.get(slot);
+                if (!CraftPlannerV3.bounded(input.exactAmount(), input.amount())) {
+                    unboundedInputs = true;
+                    break;
+                }
+            }
+        } else {
+            this.inputs = snapshot;
+        }
+        this.byproducts = hasRemainder
+                ? normalizeByproducts(this.inputs, byproducts)
+                : (byproducts.isEmpty() ? List.of() : List.copyOf(byproducts));
         this.source = source;
         this.executionSlots = executionSlots.isEmpty() ? List.of()
                 : executionSlots.stream().map(List::copyOf).toList();
         this.executionCost = executionCost;
+        boolean ordinaryBounded = !stateful && this.executionSlots.isEmpty() && !unboundedInputs
+                && CraftPlannerV3.bounded(this.exactOutputAmount, this.outputAmount);
+        if (ordinaryBounded && !this.byproducts.isEmpty()) {
+            for (int i = 0, n = this.byproducts.size(); i < n; i++) {
+                CraftOutput<K> side = this.byproducts.get(i);
+                if (!CraftPlannerV3.bounded(side.exactAmount(), side.amount())) {
+                    ordinaryBounded = false;
+                    break;
+                }
+            }
+        }
+        byte f = 0;
+        if (stateful) f |= FLAG_STATEFUL_INPUTS;
+        if (hostFeedbackSeed) f |= FLAG_HOST_FEEDBACK_SEED;
+        if (unboundedInputs) f |= FLAG_UNBOUNDED_INPUTS;
+        if (ordinaryBounded) f |= FLAG_ORDINARY_BOUNDED;
+        this.flags = f;
+    }
+
+    /** Fast internal constructor for primary-only projections that keep identical normalized inputs. */
+    private CraftPattern(CraftPattern<K> original, List<CraftOutput<K>> projectedByproducts) {
+        this.output = original.output;
+        this.outputAmount = original.outputAmount;
+        this.exactOutputAmount = original.exactOutputAmount;
+        this.inputs = original.inputs;
+        this.byproducts = projectedByproducts;
+        this.source = original.source;
+        this.executionSlots = original.executionSlots;
+        this.executionCost = original.executionCost;
+        byte f = (byte) (original.flags & ~FLAG_ORDINARY_BOUNDED);
+        if ((f & (FLAG_STATEFUL_INPUTS | FLAG_UNBOUNDED_INPUTS)) == 0
+                && this.executionSlots.isEmpty()
+                && CraftPlannerV3.bounded(this.exactOutputAmount, this.outputAmount)) {
+            f |= FLAG_ORDINARY_BOUNDED;
+        }
+        this.flags = f;
     }
 
     private static <K> List<CraftInput<K>> combineSimultaneousCatalysts(List<CraftInput<K>> inputs) {
@@ -143,11 +207,19 @@ public final class CraftPattern<K> {
     }
 
     public boolean hasStatefulInputs() {
-        return hasStatefulInputs;
+        return (flags & FLAG_STATEFUL_INPUTS) != 0;
     }
 
     boolean hasHostFeedbackSeed() {
-        return hasHostFeedbackSeed;
+        return (flags & FLAG_HOST_FEEDBACK_SEED) != 0;
+    }
+
+    boolean hasUnboundedInputs() {
+        return (flags & FLAG_UNBOUNDED_INPUTS) != 0;
+    }
+
+    boolean isOrdinaryBounded() {
+        return (flags & FLAG_ORDINARY_BOUNDED) != 0;
     }
 
     /** Preserve objective/source metadata when an internal material projection drops side outputs. */
@@ -156,6 +228,9 @@ public final class CraftPattern<K> {
             if (!this.inputs.equals(inputs) || !byproducts.isEmpty())
                 throw new IllegalArgumentException("a tag projection must retain its member bundle edge");
             return this;
+        }
+        if (inputs == this.inputs && byproducts.isEmpty() && !hasStatefulInputs()) {
+            return this.byproducts.isEmpty() ? this : new CraftPattern<>(this, List.of());
         }
         return new CraftPattern<>(output, exactOutputAmount, inputs, byproducts, source,
                 executionSlots, executionCost, false);
@@ -172,17 +247,21 @@ public final class CraftPattern<K> {
     private static <K> List<CraftOutput<K>> normalizeByproducts(
             List<CraftInput<K>> inputs, List<CraftOutput<K>> declared) {
         List<CraftOutput<K>> result = new ArrayList<>(declared);
-        Set<K> explicitKeys = new LinkedHashSet<>();
-        for (CraftOutput<K> output : declared) explicitKeys.add(output.key());
-        Map<K, BigInteger> inferred = new LinkedHashMap<>();
-        for (CraftInput<K> input : inputs) {
+        Set<K> explicitKeys = declared.isEmpty() ? Set.of() : new LinkedHashSet<>(declared.size() * 2);
+        for (int i = 0, n = declared.size(); i < n; i++) explicitKeys.add(declared.get(i).key());
+        Map<K, BigInteger> inferred = null;
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            CraftInput<K> input = inputs.get(i);
             K remainder = input.remainder();
             if (remainder != null && !explicitKeys.contains(remainder)) {
+                if (inferred == null) inferred = new LinkedHashMap<>();
                 inferred.merge(remainder, input.exactAmount(), BigInteger::add);
             }
         }
-        inferred.forEach((key, amount) -> result.add(CraftOutput.exact(key, amount)));
-        return List.copyOf(result);
+        if (inferred != null) {
+            inferred.forEach((key, amount) -> result.add(CraftOutput.exact(key, amount)));
+        }
+        return result.isEmpty() ? List.of() : List.copyOf(result);
     }
 
     public K output() {
