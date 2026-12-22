@@ -27,12 +27,14 @@ final class V3DeepFrontier<K> {
     private static final int[] BUCKET_CAPS = {16, 16, 16, 16, 16, 16};
     private static final int MAX_SIDES = 64;
     private static final int[] PASS_LIMITS = {8, 16, 32, 64};
+    private static final int SLOTS_PER_WORK = 32;
 
     private final CraftGraph<K> graph;
     private final boolean hasTags;
     private final K target;
     private final long amount;
     private final CraftPlannerV3.Budget budget;
+    private final SlotScan scan;
 
     private final HashSet<K> avoidLeaves = new HashSet<>();
     private final HashMap<K, Double> keyPenalty = new HashMap<>();
@@ -47,7 +49,7 @@ final class V3DeepFrontier<K> {
     private final HashSet<K> failedPass = new HashSet<>();
     private final ArrayList<Scored<K>> scoredScratch = new ArrayList<>();
 
-    private record Eligible<K>(List<CraftPattern<K>> routes, boolean tagKey, boolean truncated) {}
+    private record Eligible<K>(List<CraftPattern<K>> routes, boolean truncated) {}
     private record Scored<K>(CraftPattern<K> route, int tier, double p1, double p2, double p3, int sequence) {}
     private record Ordered<K>(List<CraftPattern<K>> routes, boolean skippedTemp) {}
     private record Allocation<K>(CraftPlan<K> plan, List<K> overdrawn, HashMap<K, Long> demand,
@@ -59,6 +61,33 @@ final class V3DeepFrontier<K> {
         this.target = target;
         this.amount = amount;
         this.budget = budget;
+        this.scan = new SlotScan(budget);
+    }
+
+    // Carry unused slots across short recipes. On early rejection only the current
+    // block has been charged, even for a column with thousands of inputs.
+    private static final class SlotScan {
+        private final CraftPlannerV3.Budget budget;
+        private int credit;
+
+        SlotScan(CraftPlannerV3.Budget budget) {
+            this.budget = budget;
+        }
+
+        boolean visit(int slot) {
+            // The route visit covers its first input, including unary tag edges.
+            if (slot == 0) return true;
+            if ((slot & 255) == 0) PlanningCancellation.check();
+            return charge(1);
+        }
+
+        boolean charge(int slots) {
+            credit -= slots;
+            if (credit >= 0) return true;
+            int work = Math.ceilDiv(-credit, SLOTS_PER_WORK);
+            credit = (int) (credit + (long) work * SLOTS_PER_WORK);
+            return budget.spend(work);
+        }
     }
 
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
@@ -100,19 +129,16 @@ final class V3DeepFrontier<K> {
             if (!hardMode && prevCounts != null && sameFirings(prevCounts, result.counts)) return null;
             prevCounts = result.counts;
             lastShadow = computeShadowPenalties(result.overdrawn, result.demand);
+            if (lastShadow == null) return null;
             if (hardMode) {
                 lastHardAvoided = result.overdrawn;
                 avoidLeaves.addAll(result.overdrawn);
-                tagBestRoute.clear();
-                tagBestStock.clear();
-                invalidateAncestors(result.overdrawn);
             } else {
-                lastHardAvoided = null;
-                tagBestRoute.clear();
-                tagBestStock.clear();
                 applyShadowPenalties(lastShadow);
-                invalidateAncestors(result.overdrawn);
             }
+            tagBestRoute.clear();
+            tagBestStock.clear();
+            invalidateAncestors(result.overdrawn);
         }
         return null;
     }
@@ -231,6 +257,7 @@ final class V3DeepFrontier<K> {
             int maxInRank = 0;
             boolean ok = true;
             for (int si = 0; si < inSize; si++) {
+                if (!scan.visit(si)) return -2;
                 var slot = inputs.get(si);
                 K inKey = slot.key();
                 if (onStack.contains(inKey) || failedPass.contains(inKey)) {
@@ -309,12 +336,6 @@ final class V3DeepFrontier<K> {
     private Eligible<K> computeEligible(K key) {
         var all = graph.patternsFor(key);
         int allSize = all.size();
-        if (allSize == 0) {
-            var empty = new Eligible<K>(List.of(), false, false);
-            eligibleCache.put(key, empty);
-            return empty;
-        }
-        boolean tagKey = all.getFirst().executionCost() == 0;
         boolean bucketed = allSize > MAX_ELIGIBLE_CACHE;
         Comparator<Scored<K>> worstFirst = (a, b) -> compareScored(b, a);
         @SuppressWarnings("unchecked")
@@ -333,11 +354,15 @@ final class V3DeepFrontier<K> {
             if (p.hasStatefulInputs() || p.hasUnboundedInputs() || !p.executionSlots().isEmpty()
                     || bySize > MAX_SIDES || p.outputAmount() >= Sat.SAT || !key.equals(p.output())) continue;
             if (p.executionCost() == 0 && inSize != 1) continue;
+            // Final replay alone costs one unit per slot. Skip unaffordable columns
+            // before scanning them, leaving the remaining work for other routes.
+            if (1L + inSize + bySize > budget.remaining()) continue;
 
             boolean allReady = true;
             double maxFrac = 0.0;
             int unstockedDeg = 0;
             for (int si = 0; si < inSize; si++) {
+                if (!scan.visit(si)) return null;
                 var slot = inputs.get(si);
                 K inKey = slot.key();
                 if (inKey.equals(key) || inKey.equals(target)) continue candidate;
@@ -376,7 +401,7 @@ final class V3DeepFrontier<K> {
         } else {
             routes = flat;
         }
-        var result = new Eligible<K>(routes, tagKey, truncated);
+        var result = new Eligible<K>(routes, truncated);
         eligibleCache.put(key, result);
         return result;
     }
@@ -435,6 +460,7 @@ final class V3DeepFrontier<K> {
             var inputs = p.inputs();
             boolean skipped = eligible.truncated;
             for (int si = 0, inSize = inputs.size(); si < inSize; si++) {
+                if (!scan.visit(si)) return null;
                 var slot = inputs.get(si);
                 K inKey = slot.key();
                 if (onStack.contains(inKey) || failedPass.contains(inKey)) {
@@ -457,7 +483,6 @@ final class V3DeepFrontier<K> {
         int seq = 0;
 
         candidate: for (int pi = 0; pi < len; pi++) {
-            if ((pi & 255) == 255) PlanningCancellation.check();
             var p = all.get(pi);
             var inputs = p.inputs();
             int inSize = inputs.size();
@@ -470,6 +495,7 @@ final class V3DeepFrontier<K> {
             int unstockedDeg = 0;
 
             for (int si = 0; si < inSize; si++) {
+                if (!scan.visit(si)) return null;
                 var slot = inputs.get(si);
                 K inKey = slot.key();
                 if (onStack.contains(inKey) || failedPass.contains(inKey)) {
@@ -572,7 +598,9 @@ final class V3DeepFrontier<K> {
             var p = chosen.get(k);
             if (p == null) continue;
             var inputs = p.inputs();
+            if (!scan.charge(inputs.size())) return null;
             for (int i = 0, n = inputs.size(); i < n; i++) {
+                if ((i & 255) == 255) PlanningCancellation.check();
                 K inKey = inputs.get(i).key();
                 if (visited.add(inKey)) queue.add(inKey);
             }
@@ -601,7 +629,9 @@ final class V3DeepFrontier<K> {
             long times = Sat.ceilDiv(need, p.outputAmount());
             if (counts.merge(p, times, Sat::add) >= Sat.SAT) return null;
             var inputs = p.inputs();
+            if (!scan.charge(inputs.size())) return null;
             for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                if ((s & 255) == 255) PlanningCancellation.check();
                 var slot = inputs.get(s);
                 long add = Sat.mul(times, slot.amount());
                 long next = Sat.add(demand.getOrDefault(slot.key(), 0L), add);
@@ -630,6 +660,7 @@ final class V3DeepFrontier<K> {
         int m = ig.pats.size();
         double[] stockPrice = new double[n];
         for (int k = 0; k < n; k++) {
+            if ((k & 255) == 255) PlanningCancellation.check();
             stockPrice[k] = k != ig.rootId && ig.stk[k] > 0 ? 0.0 : Double.POSITIVE_INFINITY;
         }
         double[] dist = new double[n];
@@ -641,7 +672,7 @@ final class V3DeepFrontier<K> {
         CraftPlan<K> best = incumbent;
 
         for (int round = 0; round < 5 && optBudget.remaining() > 0 && !optBudget.refused; round++) {
-            if (!optBudget.spend(Math.ceilDiv(n + m, 16))) break;
+            if (!optBudget.spend(Math.ceilDiv(n + m + ig.consumer.length, 16))) break;
             int settledCount = runImproveDijkstra(ig, stockPrice, dist, settled, via, order, wait, pq);
             if (!settled[ig.rootId]) break;
 
@@ -661,9 +692,12 @@ final class V3DeepFrontier<K> {
     }
 
     private ImproveGraph<K> buildImproveGraph(CraftPlannerV3.Budget optBudget) {
+        if (!optBudget.spend(Math.ceilDiv(solvedRank.size(), 8))) return null;
+        var optScan = new SlotScan(optBudget);
         var keys = new ArrayList<K>(solvedRank.size());
         var keyIds = HashMap.<K, Integer>newHashMap(solvedRank.size());
         for (K k : solvedRank.keySet()) {
+            if ((keys.size() & 255) == 255) PlanningCancellation.check();
             keyIds.put(k, keys.size());
             keys.add(k);
         }
@@ -672,20 +706,27 @@ final class V3DeepFrontier<K> {
 
         var pats = new ArrayList<CraftPattern<K>>(keys.size() * 4);
         var seenPats = new IdentityHashMap<CraftPattern<K>, Boolean>();
+        long edges = 0;
         for (int ki = 0, n0 = keys.size(); ki < n0; ki++) {
             if ((ki & 63) == 63) PlanningCancellation.check();
             K k = keys.get(ki);
             var ch = chosen.get(k);
-            if (ch != null && seenPats.put(ch, Boolean.TRUE) == null) pats.add(ch);
+            if (ch != null && seenPats.put(ch, Boolean.TRUE) == null) {
+                pats.add(ch);
+                edges += ch.inputs().size();
+            }
             var elig = eligibleCache.get(k);
             if (elig == null) continue;
             var routes = elig.routes;
+            if (!optScan.charge(routes.size())) return null;
             for (int ri = 0, rLen = routes.size(); ri < rLen; ri++) {
                 var p = routes.get(ri);
                 if (seenPats.containsKey(p)) continue;
                 var inputs = p.inputs();
+                if (edges + inputs.size() > 8L * optBudget.remaining()) continue;
                 boolean allIn = true;
                 for (int si = 0, sLen = inputs.size(); si < sLen; si++) {
+                    if (!optScan.visit(si)) return null;
                     K inKey = inputs.get(si).key();
                     if (!keyIds.containsKey(inKey)) {
                         if (!avoidLeaves.contains(inKey) && !inKey.equals(target)
@@ -698,19 +739,28 @@ final class V3DeepFrontier<K> {
                         }
                     }
                 }
-                if (allIn && seenPats.put(p, Boolean.TRUE) == null) pats.add(p);
+                if (allIn) {
+                    seenPats.put(p, Boolean.TRUE);
+                    pats.add(p);
+                    edges += inputs.size();
+                }
             }
         }
 
         int n = keys.size();
         int m = pats.size();
-        if (m <= chosen.size() || !optBudget.spend(Math.ceilDiv(n + m, 8))) return null;
+        // Solved keys are already paid for. Bound both adjacency arrays before narrowing.
+        long rows = n - solvedRank.size() + (long) m + edges;
+        if (m <= chosen.size() || rows > 8L * optBudget.remaining()
+                || !optBudget.spend(Math.ceilDiv((int) rows, 8))) return null;
 
         long[] stk = new long[n];
-        for (int i = 0; i < n; i++) stk[i] = graph.ordinaryStock(keys.get(i));
+        for (int i = 0; i < n; i++) {
+            if ((i & 255) == 255) PlanningCancellation.check();
+            stk[i] = graph.ordinaryStock(keys.get(i));
+        }
 
-        int totalEdges = 0;
-        for (int p = 0; p < m; p++) totalEdges += pats.get(p).inputs().size();
+        int totalEdges = (int) edges;
         int[] patOut = new int[m];
         int[] inStart = new int[m + 1];
         int[] inKeyId = new int[totalEdges];
@@ -718,11 +768,13 @@ final class V3DeepFrontier<K> {
         int[] head = new int[n + 1];
         int edge = 0;
         for (int p = 0; p < m; p++) {
+            if ((p & 255) == 255) PlanningCancellation.check();
             var pat = pats.get(p);
             patOut[p] = keyIds.get(pat.output());
             inStart[p] = edge;
             var inputs = pat.inputs();
             for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                if ((edge & 255) == 255) PlanningCancellation.check();
                 var slot = inputs.get(s);
                 int ik = keyIds.get(slot.key());
                 inKeyId[edge] = ik;
@@ -737,6 +789,7 @@ final class V3DeepFrontier<K> {
         int[] fill = Arrays.copyOf(head, n);
         for (int p = 0; p < m; p++) {
             for (int e = inStart[p], eEnd = inStart[p + 1]; e < eEnd; e++) {
+                if ((e & 255) == 255) PlanningCancellation.check();
                 consumer[fill[inKeyId[e]]++] = p;
             }
         }
@@ -752,11 +805,13 @@ final class V3DeepFrontier<K> {
         pq.clear();
         int settledCount = 0;
         for (int k = 0; k < n; k++) {
+            if ((k & 255) == 255) PlanningCancellation.check();
             if (k == ig.rootId || !Double.isFinite(stockPrice[k])) continue;
             dist[k] = stockPrice[k];
             pq.add(new Offer(k, -1, stockPrice[k]));
         }
         for (int p = 0; p < m; p++) {
+            if ((p & 255) == 255) PlanningCancellation.check();
             int w = ig.inStart[p + 1] - ig.inStart[p];
             wait[p] = w;
             if (w == 0) {
@@ -770,8 +825,9 @@ final class V3DeepFrontier<K> {
                 }
             }
         }
+        int visits = 0;
         while (!pq.isEmpty()) {
-            if ((settledCount & 255) == 255) PlanningCancellation.check();
+            if ((++visits & 255) == 0) PlanningCancellation.check();
             var next = pq.remove();
             int k = next.key;
             if (settled[k]) continue;
@@ -780,12 +836,14 @@ final class V3DeepFrontier<K> {
             order[settledCount++] = k;
             if (k == ig.rootId) break;
             for (int c = ig.head[k], cEnd = ig.head[k + 1]; c < cEnd; c++) {
+                if ((++visits & 255) == 0) PlanningCancellation.check();
                 int p = ig.consumer[c];
                 int out = ig.patOut[p];
                 if (settled[out] || --wait[p] != 0) continue;
                 var pat = ig.pats.get(p);
                 double cost = pat.executionCost();
                 for (int e = ig.inStart[p], eEnd = ig.inStart[p + 1]; e < eEnd; e++) {
+                    if ((++visits & 255) == 0) PlanningCancellation.check();
                     cost += ig.inAmt[e] * dist[ig.inKeyId[e]];
                 }
                 double denom = out == ig.rootId ? Math.min(amount, pat.outputAmount()) : pat.outputAmount();
@@ -805,6 +863,7 @@ final class V3DeepFrontier<K> {
         demand[ig.rootId] = amount;
         boolean over = false;
         for (int i = settledCount - 1; i >= 0; i--) {
+            if ((i & 255) == 255) PlanningCancellation.check();
             int k = order[i];
             long req = demand[k];
             if (req <= ig.stk[k]) continue;
@@ -817,6 +876,7 @@ final class V3DeepFrontier<K> {
             long times = Sat.ceilDiv(req - ig.stk[k], pat.outputAmount());
             if (counts.merge(pat, times, Sat::add) >= Sat.SAT) return -1;
             for (int e = ig.inStart[p], eEnd = ig.inStart[p + 1]; e < eEnd; e++) {
+                if ((e & 255) == 255) PlanningCancellation.check();
                 int ik = ig.inKeyId[e];
                 demand[ik] = Sat.add(demand[ik], Sat.mul(times, ig.inAmt[e]));
                 if (demand[ik] >= Sat.SAT) return -1;
@@ -828,6 +888,7 @@ final class V3DeepFrontier<K> {
     private boolean raiseImproveStockPrices(long[] stk, long[] demand, int[] via, double[] stockPrice) {
         boolean raised = false;
         for (int k = 0; k < stk.length; k++) {
+            if ((k & 255) == 255) PlanningCancellation.check();
             if (demand[k] > stk[k] && via[k] < 0 && stk[k] > 0 && Double.isFinite(stockPrice[k])) {
                 double ratio = Math.max(8.0, Math.min(1024.0, (double) demand[k] / stk[k]));
                 double base = stockPrice[k] == 0.0 ? Math.max(1.0, (double) amount / stk[k]) : stockPrice[k];
@@ -840,8 +901,10 @@ final class V3DeepFrontier<K> {
     }
 
     private HashMap<K, Double> computeShadowPenalties(List<K> overdrawn, HashMap<K, Long> demand) {
+        if (!budget.spend(Math.ceilDiv(chosen.size() + overdrawn.size(), 16))) return null;
         var shadow = new HashMap<K, Double>();
         for (int i = 0, n = overdrawn.size(); i < n; i++) {
+            if ((i & 255) == 255) PlanningCancellation.check();
             K leaf = overdrawn.get(i);
             long stk = Math.max(1L, graph.ordinaryStock(leaf));
             double ratio = Math.max(8.0, Math.min(1024.0, (double) demand.getOrDefault(leaf, stk) / stk));
@@ -851,12 +914,15 @@ final class V3DeepFrontier<K> {
         var active = new ArrayList<>(chosen.keySet());
         active.sort(Comparator.comparingInt(k -> solvedRank.getOrDefault(k, 0)));
         for (int i = 0, n = active.size(); i < n; i++) {
+            if ((i & 255) == 255) PlanningCancellation.check();
             K k = active.get(i);
             var p = chosen.get(k);
             if (p == null) continue;
             double sum = 0.0;
             var inputs = p.inputs();
+            if (!scan.charge(inputs.size())) return null;
             for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                if ((s & 255) == 255) PlanningCancellation.check();
                 var slot = inputs.get(s);
                 Double child = shadow.get(slot.key());
                 if (child != null) sum += child * slot.amount();
@@ -879,7 +945,9 @@ final class V3DeepFrontier<K> {
         for (var entry : chosen.entrySet()) {
             K parent = entry.getKey();
             var inputs = entry.getValue().inputs();
+            if (!scan.charge(inputs.size())) return;
             for (int i = 0, n = inputs.size(); i < n; i++) {
+                if ((i & 255) == 255) PlanningCancellation.check();
                 dependents.computeIfAbsent(inputs.get(i).key(), ignored -> new ArrayList<>()).add(parent);
             }
         }
@@ -897,6 +965,7 @@ final class V3DeepFrontier<K> {
             var parents = dependents.get(k);
             if (parents == null) continue;
             for (int i = 0, n = parents.size(); i < n; i++) {
+                if ((i & 255) == 255) PlanningCancellation.check();
                 K p = parents.get(i);
                 if (invalidated.add(p)) queue.add(p);
             }

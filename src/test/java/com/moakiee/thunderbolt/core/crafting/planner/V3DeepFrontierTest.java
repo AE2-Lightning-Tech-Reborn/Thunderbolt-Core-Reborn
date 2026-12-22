@@ -8,6 +8,7 @@ import java.math.BigInteger;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import org.junit.jupiter.api.Test;
 
 class V3DeepFrontierTest {
@@ -119,6 +120,59 @@ class V3DeepFrontierTest {
         assertNull(V3DeepFrontier.tryPlan(graph, "X", 2, small));
         assertNull(V3DeepFrontier.tryPlan(graph, "X", 1_000_000_000_000L, large));
         assertEquals(small.used, large.used);
+    }
+
+    @Test
+    void deepSearchSkipsAnUnaffordableRouteBeforeItDisplacesThePayableOne() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 10_000, Collections.nCopies(10_000, of("ore", 1)))
+                .pattern("X", 1, List.of(of("dust", 1)))
+                .stock("ore", 10_000).stock("dust", 1).build();
+        var budget = new CraftPlannerV3.Budget(256);
+        var plan = V3DeepFrontier.tryPlan(graph, "X", 1, budget);
+        assertNotNull(plan);
+        assertEquals(Map.of("dust", 1L), plan.usedStock());
+        assertFalse(budget.refused);
+    }
+
+    @Test
+    void candidateRejectedAtTheLastSlotStillPaysForItsScan() {
+        var inputs = new java.util.ArrayList<>(Collections.nCopies(4_096, of("ore", 1)));
+        inputs.add(of("missing", 1));
+        var graph = CraftGraph.<String>builder().stock("ore", 4_096)
+                .pattern("X", 1, inputs)
+                .pattern("X", 1, List.of(of("absent", 1))).build();
+        var budget = new CraftPlannerV3.Budget(8_192);
+        assertNull(V3DeepFrontier.tryPlan(graph, "X", 1, budget));
+        assertTrue(budget.used >= 4_096 / 32);
+        assertFalse(budget.refused);
+    }
+
+    @Test
+    void repeatedInputScanObservesCancellationWithinOneBlock() {
+        class InterruptingKey {
+            int visits;
+            boolean armed;
+
+            @Override
+            public int hashCode() {
+                if (armed && ++visits == 1) Thread.currentThread().interrupt();
+                return 7;
+            }
+        }
+        var ore = new InterruptingKey();
+        var graph = CraftGraph.<Object>builder().stock(ore, 10_000)
+                .pattern("X", 1, Collections.nCopies(10_000, of(ore, 1)))
+                .pattern("X", 1, List.of(of("missing", 1))).build();
+        ore.armed = true;
+        try {
+            assertThrows(CancellationException.class, () ->
+                    V3DeepFrontier.tryPlan(graph, "X", 1, new CraftPlannerV3.Budget(32_768)));
+        } finally {
+            Thread.interrupted();
+        }
+        // Two lookups per input, for producers and ordinary stock.
+        assertTrue(ore.visits <= 2 * 256);
     }
 
     @Test
