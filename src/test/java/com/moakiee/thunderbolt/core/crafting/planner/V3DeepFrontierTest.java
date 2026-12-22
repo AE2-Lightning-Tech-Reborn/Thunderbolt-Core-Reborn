@@ -299,11 +299,8 @@ class V3DeepFrontierTest {
 
     @Test
     void compactGeneralRelaxationMatchesGenericPathOnSelfConsumingAndWeightedPatterns() {
-        // Compare <512 edges (relaxLoopGeneric -> relaxPattern) against >=512 edges
-        // (relaxLoopCompact -> relaxGeneralCompact + out==key skip) on identical active routes
-        // containing both self-consuming (self > 0) and weighted (executionCost > 1) patterns.
         var expensive = new CraftPattern<>("A", 1, List.of(of("raw", 5)), "expensive");
-        var weightedBulk = new CraftPattern<>("A", 10, List.of(of("raw", 1)), "bulk");
+        var weightedBulk = CraftPattern.weighted("A", 10, List.of(of("raw", 1)), List.of(), "bulk", 2);
         var selfBoost = new CraftPattern<>("A", 3, List.of(of("A", 1), of("raw", 1)), "self-boost");
         var makeTarget = new CraftPattern<>("TARGET", 1, List.of(of("A", 1)), "make-target");
 
@@ -323,15 +320,19 @@ class V3DeepFrontierTest {
         assertNull(ConsumptionIndex.build(smallGraph, "TARGET").fullTopology().consumerMeta());
         assertNotNull(ConsumptionIndex.build(largeGraph, "TARGET").fullTopology().consumerMeta());
 
-        var smallSolved = CraftPlannerV3.solve(smallGraph, "TARGET", 20);
-        var largeSolved = CraftPlannerV3.solve(largeGraph, "TARGET", 20);
-        assertEquals(CraftPlannerV3.Status.FEASIBLE, smallSolved.status());
-        assertEquals(CraftPlannerV3.Status.FEASIBLE, largeSolved.status());
-        var smallPlan = smallSolved.planning().plan();
-        var largePlan = largeSolved.planning().plan();
-        assertNotNull(CraftPlannerV3.replay(smallGraph, smallPlan.firings(), "TARGET", 20));
-        assertNotNull(CraftPlannerV3.replay(largeGraph, largePlan.firings(), "TARGET", 20));
-        assertEquals(smallPlan.firings(), largePlan.firings());
-        assertTrue(largePlan.firings().getOrDefault(weightedBulk, 0L) > 0);
+        for (var graph : List.of(smallGraph, largeGraph)) {
+            var initial = CraftPlannerV3.replay(graph, Map.of(makeTarget, 20L, expensive, 19L), "TARGET", 20);
+            assertNotNull(initial);
+            var optimized = FeasibleConsumptionOptimizer.optimize(graph, "TARGET", 20, initial, 64,
+                    candidate -> CraftPlannerV3.solve(candidate, "TARGET", 20).planning().plan());
+            assertTrue(optimized.improvements() > 0);
+            var plan = optimized.plan();
+            assertEquals(Map.of(makeTarget, 20L, weightedBulk, 2L), plan.firings());
+            assertEquals(BigInteger.valueOf(24), plan.executionCount());
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "TARGET", 20));
+            var solved = CraftPlannerV3.solve(graph, "TARGET", 20);
+            assertEquals(CraftPlannerV3.Status.FEASIBLE, solved.status());
+            assertEquals(plan.firings(), solved.planning().plan().firings());
+        }
     }
 }
