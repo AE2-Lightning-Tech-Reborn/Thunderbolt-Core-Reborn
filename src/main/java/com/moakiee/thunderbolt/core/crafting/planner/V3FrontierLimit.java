@@ -2,6 +2,7 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A conservative cap on one target's output, derived only from leaf materials
@@ -10,6 +11,25 @@ import java.util.Map;
  */
 final class V3FrontierLimit {
     private V3FrontierLimit() {}
+
+    static <K> boolean leafPreview(CraftGraph<K> graph, CraftPlan<K> candidate) {
+        if (candidate == null || candidate.firings().isEmpty() || candidate.missing().isEmpty()) return false;
+        for (K key : candidate.missing().keySet()) {
+            PlanningCancellation.check();
+            if (!graph.patternsFor(key).isEmpty()) return false;
+        }
+        return true;
+    }
+
+    // A partial admission still has the original target and side producers.
+    static <K> long mandatory(CraftGraph<K> graph, K target, long amount,
+            CraftPlannerV2.SharedCounterBudget shared, Set<CraftPlannerV3.Path> attempts) {
+        if (shared.remaining < 16_384) return amount;
+        attempts.add(CraftPlannerV3.Path.CAPACITY);
+        var budget = new CraftPlannerV3.Budget(shared, 2_048);
+        long bound = upper(graph, target, amount, budget);
+        return budget.refused ? amount : bound;
+    }
 
     static <K> long upper(CraftGraph<K> graph, K target, long requested, CraftPlannerV3.Budget budget) {
         if (graph.maySupplyAsSide(target) || graph.stock(target) >= Sat.SAT) return requested;
