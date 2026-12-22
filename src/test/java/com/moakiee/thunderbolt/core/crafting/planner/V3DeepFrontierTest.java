@@ -82,6 +82,46 @@ class V3DeepFrontierTest {
     }
 
     @Test
+    void stockedTagMemberOnTheStackCannotCloseACycle() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 2)))
+                .pattern("A", 2, List.of(of("tag", 1)))
+                .pattern(CraftPattern.tagConversion("A", "tag", null))
+                .pattern("A", 1, List.of(of("part", 1)))
+                .pattern("part", 1, List.of(of("ore", 1)))
+                .stock("A", 1).stock("ore", 1).build();
+        var plan = V3DeepFrontier.tryPlan(graph, "X", 1, new CraftPlannerV3.Budget(4_096));
+        assertNotNull(plan);
+        assertEquals(Map.of("A", 1L, "ore", 1L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1));
+    }
+
+    @Test
+    void tagDemandReachesAnAlreadyCraftedMemberBeforeBatchRounding() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 2), of("tag", 1)))
+                .pattern(CraftPattern.tagConversion("A", "tag", null))
+                .pattern("A", 1, List.of(of("part", 1)))
+                .pattern("part", 1, List.of(of("ore", 1)))
+                .stock("A", 1).stock("ore", 2).build();
+        var plan = V3DeepFrontier.tryPlan(graph, "X", 1, new CraftPlannerV3.Budget(4_096));
+        assertNotNull(plan);
+        assertEquals(Map.of("A", 1L, "ore", 2L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1));
+    }
+
+    @Test
+    void unchangedLargeFiringCountsStopAtTheSameRoundAsSmallCounts() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("ore", 1))).stock("ore", 1).build();
+        var small = new CraftPlannerV3.Budget(4_096);
+        var large = new CraftPlannerV3.Budget(4_096);
+        assertNull(V3DeepFrontier.tryPlan(graph, "X", 2, small));
+        assertNull(V3DeepFrontier.tryPlan(graph, "X", 1_000_000_000_000L, large));
+        assertEquals(small.used, large.used);
+    }
+
+    @Test
     void deepFrontierImprovePlanSwitchesToCheaperBulkAlternative() {
         var unit = new CraftPattern<>("part", 1, List.of(of("oreA", 1)), "unit");
         var bulk = new CraftPattern<>("part", 64, List.of(of("oreB", 1)), "bulk");

@@ -97,7 +97,7 @@ final class V3DeepFrontier<K> {
             if (result == null) return null;
             if (result.plan != null) return improvePlan(result.plan);
             if (result.overdrawn.isEmpty()) return null;
-            if (!hardMode && prevCounts != null && prevCounts.equals(result.counts)) return null;
+            if (!hardMode && prevCounts != null && sameFirings(prevCounts, result.counts)) return null;
             prevCounts = result.counts;
             lastShadow = computeShadowPenalties(result.overdrawn, result.demand);
             if (hardMode) {
@@ -115,6 +115,15 @@ final class V3DeepFrontier<K> {
             }
         }
         return null;
+    }
+
+    // IdentityHashMap.equals also compares boxed counts by identity.
+    private static <K> boolean sameFirings(Map<CraftPattern<K>, Long> previous, Map<CraftPattern<K>, Long> current) {
+        if (previous.size() != current.size()) return false;
+        for (var entry : current.entrySet()) {
+            if (!entry.getValue().equals(previous.get(entry.getKey()))) return false;
+        }
+        return true;
     }
 
     private boolean findDag() {
@@ -162,11 +171,13 @@ final class V3DeepFrontier<K> {
             if (budget.refused) return -2;
             if (tagRoute != null && tagBestStock.getOrDefault(key, 0L) >= req) {
                 K mem = tagRoute.inputs().getFirst().key();
-                if (!mem.equals(target) && !keyPenalty.containsKey(mem)) {
-                    solvedRank.putIfAbsent(mem, 0);
+                if (!onStack.contains(mem) && !keyPenalty.containsKey(mem)) {
+                    // Direct demand may already require production of this stocked member.
+                    Integer memberRank = solvedRank.putIfAbsent(mem, 0);
+                    int rank = memberRank == null ? 1 : memberRank + 1;
                     chosen.put(key, tagRoute);
-                    solvedRank.put(key, 1);
-                    return 1;
+                    solvedRank.put(key, rank);
+                    return rank;
                 }
             }
         }
