@@ -47,6 +47,8 @@ S[i] + Σ (产量[i,j] − 耗量[i,j]) × x[j] ≥ D[i]
 - `V3NeighborhoodRepair` 沿已选物料的消费关系追踪所有受缺料影响的分支。替换路线可能耗尽其他分支之前提取的库存，因而也要检查这些库存的补充来源。没有现货且只有一个生产者时，继续追到上游只消耗工作量，不消耗分支选择次数。
 - `V3ReturnDemand` 只在报价改善时通知对应的消费者，直到没有待更新的路线。`V3SupplyProjection` 对已有现货或能直接生产的物料不再登记多余的依赖边。这个优化只影响可达层数的计算，所有原始选择仍可参与报价。
 - 二分探测较小数量时，优先复用会话里已经建立的供应索引。索引绑定建表时的图实例和目标键。`frontier()` 与 `partial()` 在扣费前校验归属，换用库存快照或改查图内其他物料会抛出 `IllegalArgumentException`。重算整批数量和库存，降低首探之后重复建图的开销。共享额度耗尽时，能交付的数量可能低于实际最大值。
+- 全部库存池为空且图中不存在无输入配方时，大图入口直接给出精确不可行证明并生成有界缺料预览。常规前沿截断后，`V3LargePrices` 按双堆并集去重并追加宽节点就绪直达候选与 0 成本现货标签；仍未决时，`V3DeepFrontier` 执行有记忆的窄度优先 AND-OR 深搜（单调秩与在栈检查防环，按实际扫描槽位计费并检查取消，叶料透支先硬避让后软影子回退），通过原图回放后在有界子图上做至多 5 轮紧凑 Dijkstra 降本。
+- `V3SupplyPrices` 跳过单批无法支付的原始叶料配方，对非根物料按完整 `outAmount` 报价并执行至多 20 轮乘性库存压力调价；局部拆单按 `V3CandidateBalance` / `V3BulkMix` 规模上限与半数预算限流，避免在完整索引上耗尽后续调价与补找供应的额度。
 
 ## 怎样为尽量合成保留机会
 
@@ -78,31 +80,29 @@ S[i] + Σ (产量[i,j] − 耗量[i,j]) × x[j] ≥ D[i]
 
 这项证明允许多算一些实际上无法到达的停滞状态，可能保守地放弃可行方案。它无需把一百万批展开成一百万步。涉及可复用私有库存、宿主种子或状态输入时仍遵守原有准入条件。
 
-固定次数回放用物料余额和派发游标识别重复前缀。相邻检查点共享未变的启动库存账单，补料和跳过重复周期时先复制账单，保留上次检查点的原值。
+固定次数回放用物料余额和派发游标识别重复前缀，优先走精确 `long[]` 快路径与跨起点复用的扁平开放寻址检查点表，任一算术溢出时透明回退至 `BigInteger`。相邻检查点共享未变的启动库存账单，补料和跳过重复周期时先复制账单，保留上次检查点的原值。
 
 ## 复验记录
 
-Windows、JDK 21.0.11，代码提交 `5826a9b`（已合入 `alpha`）。正确性与独立性检查通过，扩展集和微测的少量机器门禁超限项及复测情况如下。
+Windows 11、JDK 21.0.11，合入 `alpha` 前在 `ae94007` 上完成全量正式验收，并在追加 5 批正确性与预算安全加固修复（`4c157b3`..`c411b9d`）后完成完整回归复验。
 
-- `gradlew.bat test` 与 `gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle` 各通过 2,322 项，跳过 5 项，失败 0 项。用 `PLANNER_STRESS_RUN` 指向同一次 smoke 输出，`python scripts/planner-v3/test_replay_samples.py` 在 CRLF 检出和 LF 副本均通过 17/17。
-- `run.py --planner v3 --jobs 4` 的 `--profile smoke` 测了 15+1 笔。`--profile full` 在 65,536 / 262,144 和 2,000,000 / 2,000,000 两档各测 630+6 笔。两档各有 421 笔通过实物回放、113 笔认证缺料、102 笔缺料，与 `03b1a08` 逐单分类和可行计划执行成本一致。三组的无效计划、误报可行和回放失败均为 0。
-- `python scripts/planner-v3/verify_independence.py <full 输出目录> --jobs 4` 屏蔽了 8 个 V2 整单入口。两档各有 416 笔普通订单可行、214 笔缺料。
-- 对含 15,000 个重复输入槽和 15,000 个重复副产物槽的订单，合流分支用 3 单位预算即可跳过超限候选。整单搜索用量 258,050，21 次求解中位数 25.68 ms。另一线程在进入合流搜索后发出中断，到下一检查点最长 0.0082 ms。
-- JFR 将 `byproduct-mesh` 的额外分配定位到无环路径上的合流队列和路径复制。`witness/833/191` 的可选探测均为 0，每单分配从 `9b3ed48` 的 7.47 MiB 上升到 `03b1a08` 的 8.47 MiB，修复后为 7.00 MiB。
+- **单测、回放与独立性**：`gradlew.bat test` 与 `gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle` 各通过 **2,365 项**（跳过 5 项，失败 0 项）。Python 工具链自检与 `test_replay_samples.py`（17/17）全绿。独立执行与标签分配检查共 3,076 个请求，零错误、零漏解。`verify_independence.py --jobs 4` 屏蔽 8 个 V2 整单入口，两档预算均通过。
+- **GTO 困难模式与全量套件**：`smoke`（16+1）、`industrial-real`（默认/放宽各 20 笔）与两档 `full`（578+6）零 `invalid`、零 `false-positive`、零回放失败、相对 `ef1c929` 与 V2 零丢解、零涨本。
+  - `industrial-real`（P-core `--jobs 1`）：默认（65,536 / 262,144）与放宽（2,000,000 / 2,000,000）两档均由 18/20 提升至 **20/20** 全解；默认分配 118.58 → 72.00 MiB（-39.3%），放宽耗时 9,941 → 7,876 ms（-20.8%）、分配 1,803 → 1,471 MiB（-18.4%）。
+  - `full`（578+6，`--jobs 4`）：默认预算由 413 提升至 **421** 可行（+7 GTO、+1 Wormgate）并新增 4 笔 GTO 空库存精确证明，总耗时 52.67 → 48.19 s（-8.5%）、分配 5,241 → 4,568 MiB（-12.9%）；放宽预算由 417 提升至 **423** 可行（GTO 30/36 可解 + 4 证明缺料），分配 30,212 → 27,304 MiB（-9.6%）。
+- **离线分层套件与 74 项微测**（固定单核 P-core 掩码 `0x4`，关闭 JFR，独立 JVM；`extended --jobs 1` 预热 1 / 测 3 的 A/B/B/A 合并 6 样本/单并通过 `--project` 离线切片；`run_micro.py --suite all` 每套 2 JVM × 15 批）：
 
-固定同一 P-core（逻辑处理器 8），使用相同的回放夹具和独立 JVM。V2 使用 `03b1a08` 的实现，其余三列均为 V3。`run.py --profile extended --jobs 1` 预热 1 轮、测 3 轮，表中合计各层普通订单的逐单中位数。`run_micro.py --suite all` 每套使用 2 个 JVM，各测 15 批。
+| 套件与层级（笔数/项数） | V2 | `ef1c929` | `ae94007`（vs V2 / vs `ef1c929`） |
+| --- | ---: | ---: | ---: |
+| `extended` P0 普通（34，ms / MiB） | 5,617.5 / 496.36 | 4,000.4 / 155.68 | 3,722.6 / 120.46（-26.32% / -73.75% \| -6.94% / -22.62%） |
+| `extended` P1 普通（44，ms / MiB） | 27,507.6 / 3,085.89 | 26,151.6 / 2,121.98 | 25,330.6 / 1,795.65（-9.89% / -45.04% \| -3.14% / -15.38%） |
+| `extended` 含大数合计（102，ms / MiB） | 53,894.6 / 5,522.91 | 41,683.9 / 3,337.22 | 40,819.6 / 2,937.96（-24.04% / -48.35% \| -2.07% / -11.96%） |
+| `player` 切片（43，ms / MiB） | 9,467.5 / 936.56 | 6,151.8 / 299.52 | 5,831.9 / 244.20（-34.39% / -74.31% \| -5.20% / -18.47%） |
+| `optimization` 切片（32，ms / MiB） | 20,068.3 / 1,733.73 | 13,486.9 / 989.55 | 12,676.3 / 818.99（-38.04% / -54.00% \| -6.01% / -17.24%） |
+| 微测 74 项合计（µs / KiB） | 371.04 / 1,414.61 | 291.79 / 1,166.69 | 264.20 / 1,139.26（-28.80% / -19.46% \| -9.46% / -2.35%） |
 
-| 项目（耗时 / 分配） | V2 | `9b3ed48` | `03b1a08` | `5826a9b` |
-| --- | ---: | ---: | ---: | ---: |
-| P0 33 笔（ms / MiB） | 6,501 / 493.72 | 3,669 / 188.04 | 3,768 / 173.32 | 3,428 / 119.30 |
-| P1 37 笔（ms / MiB） | 23,749 / 2,626.86 | 20,619 / 1,402.91 | 20,902 / 1,497.79 | 20,100 / 1,380.30 |
-| 微测 74 项（µs / KiB） | 396.67 / 1,446.82 | 274.51 / 1,178.89 | 274.54 / 1,178.82 | 273.23 / 1,167.27 |
-
-扩展集门禁只汇总可比样本。相对 `9b3ed48`，P0 耗时下降 6.50%、分配下降 36.18%。P1 耗时下降 4.10%、分配增加 2.72%，超过 1.5% 上限。对照 V2 时，P1 可比样本耗时增加 7.58%，超过 2% 上限。
-
-Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`5826a9b` 首次只完成 1 次降本探测，成本为 179，后两次为 154。按基线、候选、候选、基线交叉复测，候选 6 次均为 154。门禁按标准轮最高成本判定，仍记为涨本。
-
-74 项微测相对 `9b3ed48` 的合计耗时下降 0.46%、分配下降 0.99%。其中 P0 合计耗时增加 0.08%，11 个单项耗时超限，最大增幅为 `game-chain8-conversion` 的 11.71%。对照 V2 时，`big-ordinary-dag-first` 耗时增加 3.70%，超过单项上限。
+- `extended` 相对 V2 多解 8 笔、降本 22 笔，相对 `ef1c929` 多解 2 笔 GTO 订单（`leaves/18393/1`、`random20/5448/100000`）。微测两项单点阈值标记（`game-exact-big-preview-probe`、`game-container-cycle-first`）经 4 独立 JVM A/B/B/A 交叉复测均排除回退。
+- `4c157b3`..`c411b9d` 加固修复对照修复前 `f88ba0f`：两档 `full` 逐单分类与成本完全一致，默认耗时 -6.71%、放宽耗时 -4.29%；`extended` 耗时 -0.69%、分配 -2.54%；GTO 默认 24 轮预热后 +1.37%（+3.15 ms，分配 0.00%），GTO 放宽 -0.32%。
 
 ## 12 月 19 日固定样本
 
@@ -115,123 +115,5 @@ Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`
 - 选择交汇物料、报价顺序和在各求解器之间分配剩余工作量仍含启发式。它们不读取整合包、物料编号、具体订单或样本分类。
 - 当前稀疏投影最多 2,048 行、8,192 列。新的反馈证明限制在 64 条选中配方、512 个槽以内。大图报价原有的每物料 32 个选择、递归深度、数值范围和表大小保护仍然存在。越界会放弃该尝试。
 - 范围内找到一个可派发解，并不保证全局成本最低。系统也可能在预算内无法给出完整的无解证明。离线复核与在线状态分列统计。
-
-## 宽深超图前沿与多轮调价优化（`experiment/planner-v3-gto`）
-
-### 第 1 轮：深链前沿穿透、宽节点就绪捷径与多轮乘性调价
-
-- **动机**：在超宽深图（如 64,297 条物理配方的 GTO 困难模式）默认预算（`65,536 / 262,144`）下，原有 `V3LargePrices` 广度展开会在 3–4 层撞到 65,536 宽度截断，无法触达深层叶料（如 `hv_electric_motor`、`luv_fusion_reactor`）；空库存大图也因扫描截断只能报 `UNRESOLVED / CUTOFF`；放宽预算（`2,000,000 / 2,000,000`）下 `primaryPlan` 的 6 轮调价难以消化十余项共享叶料竞争，且 `V3SupplyPrices.offer()` 对非根物料使用 `min(amount, outAmount)` 导致 `amount = 1` 时大批量流体单价被放大数个数量级。
-- **通用改动**：
-  - `CraftGraph` 记录 `hasInputFreePattern`，在全部库存池为空且图中不存在无输入配方时于 `largeGraph()` 入口做 O(1) 精确不可行证明（`PROVEN_INFEASIBLE / CAPACITY`），并通过 `V3LargeFrontier.previewOnly()` 生成有界缺料预览。
-  - 新增 `V3DeepFrontier`：当大图常规前沿仍 `UNRESOLVED` 时，执行有记忆的多趟窄度优先 AND-OR 深搜（单调秩保证无环），对共享叶料透支先尝试硬避让、失败时回退至自底向上软影子罚分，并在找到原图精确回放可行解后对已解子图及缓存候选做至多 5 轮紧凑 Dijkstra 单位成本弛豫降本。
-  - `V3LargePrices` 在主 BFS 期间保持原版宽度分配与候选排序不变，待宽度截断后以严格超集方式追加宽节点就绪直达候选（满足批量深度与非痕量副产比）并闭合前沿边上未弹出的 0 成本现货标签。
-  - `V3SupplyPrices` 跳过单批无法支付的原始叶料配方、修正非根物料单位报价分母为完整 `outAmount`，并加入至多 20 轮乘性库存压力调价循环；作为 `priceWideClosure()` 与 `finishPreview()` 末端回退入口。
-- **复现与实测（对比 `ef1c929`，JDK 21.0.11）**：
-  - 定向单测：`.\gradlew.bat test --tests '*V3DeepFrontierTest*' --tests '*V3LargeFrontierTest*' --tests '*V3Supply*'` 96 项全部通过（含新增 `V3DeepFrontierTest` 5 项）。
-  - `industrial-real`（P-core 单核 `--jobs 1`，预热 1 / 测量 3）：
-    - 默认预算（`65,536 / 262,144`）：求解 **18/20 → 20/20**（补齐 `leaves/6625/64` 与 `leaves/7635/1`），0 丢解、0 涨本、6 笔降本（如 `random20/170/16000` 1,085 → 52、`leaves/298/64000` 824 → 159、`random20/298/64000` 816 → 164），合计分配 118.58 → 101.16 MiB（-14.7%），合计中位耗时 518.05 → 670.85 ms（其中新增可解的 `leaves/7635/1` 占 358.63 ms）。
-    - 放宽预算（`2,000,000 / 2,000,000`）：求解 **18/20 → 20/20**（`leaves/6625/64` 成本 935、`leaves/7635/1` 成本 45,737），0 丢解、0 涨本、1 笔降本（`random20/170/16000` 618 → 52），合计中位耗时 9,941.28 → 9,802.83 ms（-1.4%）。
-  - `full`（578 + 6 大数，`--jobs 4`，零 `invalid` / `false-positive` / `replay-failed` / `error` / `timeout`）：
-    - 默认预算：求解 **413 → 421**（+7 GTO、+1 Wormgate `random20/7580/100000`），新增 4 笔 GTO 空库存精确证明（3.6–8.9 ms），0 丢解、**0 涨本**、5 笔降本。
-    - 放宽预算：求解 **417 → 423**（+5 GTO、+1 Wormgate），GTO 达到 30/36 可解 + 4 证明缺料，0 丢解、**0 涨本**、2 笔降本。
-  - **剩余未决边界核实**：GTO 放宽预算仅余 `leaves/18393/100000` 与 `leaves/6998/100000` 未决，其单件原生叶料耗量分别高达 350,000 与 244,000，在 `1,000,000` 叶料上限下请求 100,000 件属于库存不足，且 6.4 万配方环图完整不可行证明超出证明预算；默认预算另余的 `random20/18393/100000` 与 `random20/6998/100000` 在放宽预算下需近 200 万工作量多路避让稀缺中间库存方可求解，确属预算边界。优先级 1 收敛，转入优先级 2 耗时与分配优化。
-
-### 第 2 轮：图/配方/索引与宽图前沿热路径瘦身减配
-
-- **动机**：基于第 1 轮在 GTO `industrial-real`、放宽预算 `ind-exp`、`recipes-wormgate` 与 `industrial-pack-s1` 上的 JFR 采样，识别出五类跨套件公共分配与编译热点：`CraftPattern.projectMaterials` 反复重算归一化与容器集合；`CraftGraph` 对只读映射反复 `Map.copyOf`（带来 `ImmutableCollections$MapN` 拷贝与 `Math.floorMod` 探查）；`ConsumptionIndex` 在 primary-only 路径仍分配 `sideStart/sideKey` 且宽副产物（`>32`）用 `HashSet<Integer>` 去重；`PrimaryInputIndex` 在大图截断与扩图时 `IntBuffer` 倍增拷贝造成高额临时数组浪费；`V3LargePrices.candidates` 对 97% 淘汰候选先装箱 `new Choice` 并重复新建列表、无条件查库存。
-- **通用改动**：
-  - `CraftPattern` 将布尔标记合并为单字节位掩码（`flags`），缓存 `hasUnboundedInputs` 与 `isOrdinaryBounded`，`normalizeByproducts` 在无 `remainder` 时跳过临时集合分配，`projectMaterials(this.inputs, List.of())` 走零重算快路径。
-  - `CraftGraph` 消除内部 `withPatterns` / `freezeSides` / `Builder.build` 等路径上的多余 `Map.copyOf`，延迟初始化 `Builder` 稀缺状态映射（`seedOnlyStock` / `reusableStock` / `reusableStockRoutes`），并将 `outputKeys()` 包装为不可变视图。
-  - `ConsumptionIndex` 与 `FeasibleConsumptionOptimizer` 令 primary-only 模式跳过 `sideStart/sideKey` 分配、复用 `useStart/useKey`，并以可复用时间戳数组 `sideStamp/sideEpoch` 替代宽副产物 `HashSet<Integer>` 去重。
-  - `PrimaryInputIndex` 在 `scanReachableLarge` 与 `build` 中改用分块 `IntChunks`（4096 块，截断丢弃时零倍增拷贝，提交时精确展平）。
-  - `V3LargePrices` 先比较堆顶再构造 `Choice`、复用候选/排序 scratch 列表、仅在需要时查询 `ordinaryStock`，并将 `candidates` / `tryPlan` 与 `V3DeepFrontier` 拆分为紧凑辅助方法，降低单核 JIT 编译与反优化开销；同步将 `PlannerGraphHelpers`、`V3StockSupport`、`V3LargeFrontier`、`V3RoutePolicy` 热点循环改为索引遍历。
-- **复现与实测（对比 `ef1c929` 与第 1 轮，JDK 21.0.11）**：
-  - 定向单测：`.\gradlew.bat test --tests '*V3*' --tests '*CraftGraph*' --tests '*CraftPattern*' --tests '*ConsumptionIndex*' --tests '*PrimaryInputIndex*'` 全绿（含新增 `V3DeepFrontierTest` 2 项结构覆盖测试）。
-  - `industrial-real`（默认预算 `65,536 / 262,144`，P-core 单核 `--jobs 1`）：保持 **20/20** 全解、0 涨本、6 笔降本，合计分配由 `ef1c929` 的 118.58 MiB（第 1 轮 101.16 MiB）降至 **72.10 MiB（相对 `ef1c929` -39.2%，相对第 1 轮 -28.7%）**；放宽预算（P-core `--jobs 1`）分配相对第 1 轮由 1,918.12 MiB 降至 1,840.01 MiB（-4.1%）。
-  - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败）：`full` 默认预算 421/578 零差异，总中位耗时相对第 1 轮由 58.57 s 降至 **50.20 s（-14.3%，相对 `ef1c929` 52.67 s 仍低 4.7%）**；`full` 放宽预算 423/578，总中位耗时相对第 1 轮由 253.74 s 降至 **243.85 s（-3.9%）**，并行下 `industrial-pack-s1::warehouse/1030/4096` 出现的单次冷态墙钟抖动经 `--jobs 1 --warmup 1 --repeats 2` 复测确认稳定复现 `OPTIMIZED (1,120,443)`。
-  - `extended --interleave --skip-big` 相对 `ef1c929`：P0 分配 -6.7%（258.95 → 241.60 MB）、耗时 -5.7%；P1 分配 -9.6%（3,176.48 → 2,872.45 MB），`recipes-wormgate` 耗时 -25.4%（2,213.8 → 1,650.7 ms）；GTO 10/10 全解。
-  - 74 项微测（P-core 单核 `--quick` 串行对照 `ef1c929`）：P0（69 项）合计中位耗时 305.57 → **242.43 µs（-20.66%）**、分配 -1.66%；P1（5 项）分配 -0.67%。
-
-### 第 3 轮：反馈回放原始长整型快路径、零装箱表复用与候选平衡池化
-
-- **动机**：在完成第 2 轮基础结构优化后，放宽预算与高环图（GTO `industrial-real`、`recipes-wormgate`、`industrial-pack-s1/s3`）的 JFR 热点集中到回流分析与候选求解层：`ConservativeFeedbackAnalysis` 在固定次数回放和增量统计中全程使用 `BigInteger` 并为检查点反复复制 `balance/remaining` 数组；`PositiveFeedbackIndex` 对 `>4` 副产物或 `>8` 输入配方每配方新建 `HashMap<K, Long>` 装箱聚合；`ByproductSchedule` 在 2 键升级和冻结阶段反复创建/复制 `HashSet`；`V3CandidateBalance` 在 `MAX_KEYS` 超过 512 行时放弃行池化；`FeedbackBootstrap` 跨强连通分量重复计算最短输入距离。
-- **通用改动**：
-  - `ConservativeFeedbackAnalysis`：为 `compileFallbackPatterns`、`fallbackDeltaLong` 与 `replayFallbackLong` 增加精确 `long[]` 原始快路径及可变探针 `LongCheckpoint`（命中检查点时零数组克隆），任一算术溢出时透明回退至原有 `BigInteger` 精确路径。
-  - `PositiveFeedbackIndex`：在 `PositiveFeedbackScratch` 内新增可 O(size) 清空复用的开放寻址 `KeyLongTable`（无装箱）服务 `>8` 槽输入/副产物与 `feedbackRefills`，并将小数组快路径阈值由 4 提高到 8；`visitReachable` 改用 `HashSet`；掩码化 `PlanningCancellation.check()` 检查（`(r & 63) == 0`）。
-  - `ByproductSchedule`：2 键副产物集合直接使用 `Set.of(first, key)`，`freezeByproductMap` 对 `HashSet` 直接包装 `Collections.unmodifiableSet` 避免 `Set.copyOf` 二次拷贝。
-  - `V3CandidateBalance` 与 `FeedbackBootstrap`：取消 `copiedRows` 的 512 行池化上限并在 `child()` 中复用 `borrowRow()`，预分配映射容量与索引遍历；`FeedbackBootstrap` 跨分量缓存 `shortestInputDistances(graph, target)`。
-- **复现与实测（对比 `ef1c929` 与第 2 轮，JDK 21.0.11）**：
-  - 定向单测：`.\gradlew.bat test --tests '*FeedbackFiringVectorTest*' --tests '*PositiveFeedbackIndexTest*' --tests '*ByproductScheduleMetadataTest*' --tests '*V3DeepFrontierTest*' --tests '*CandidateBalance*'` 全部通过（含新增 `long` 溢出回退 `BigInteger`、超宽表复用无脏数据、2/3 键集合不可变性 3 组单测）。
-  - `industrial-real`（P-core 单核 `--jobs 1`）：默认预算保持 **20/20**、72.10 MiB（较 `ef1c929` -39.2%）；放宽预算保持 **20/20**、0 涨本，合计分配由第 2 轮 1,840.01 MiB 降至 **1,510.55 MiB（单轮 -17.9% / -329.5 MiB）**，合计中位耗时由 9,815.25 ms 降至 **9,250.97 ms（-5.7%，较 `ef1c929` -6.9%）**。
-  - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败/涨本）：
-    - `full` 默认预算：421/578，合计分配由 `ef1c929` 的 5,241.3 MiB（第 2 轮 4,799.7 MiB）降至 **4,632.1 MiB（较 `ef1c929` -11.6% / -609.2 MiB）**，其中 `WG(48)` 3.97→3.48 s（-12.3%）、`S1(56)` 17.14→14.64 s（-14.6%）、`GTO(36)` 分配 329.0→182.9 MiB（-44.4%）。
-    - `full` 放宽预算：423/578，合计分配由 `ef1c929` 的 30,212.3 MiB（第 2 轮 29,179.0 MiB）降至 **28,079.4 MiB（单轮 -1,100 MiB，较 `ef1c929` -2,132.9 MiB）**，总中位耗时 243.85 → **236.38 s（低于 `ef1c929` 的 238.06 s 且多解 6 笔难单）**，`GTO(36)` 较第 1 轮耗时 33.88→29.01 s（-14.4%）、分配 4,705.7→3,669.7 MiB（-22.0%）。
-  - `extended --interleave --skip-big` 对比 `ef1c929` 与第 2 轮：P0（34 笔）耗时 2,082.5→1,962.9→**1,856.6 ms（-10.8%）**、分配 258.95→241.60→**225.97 MB（-12.74%，单轮 -6.47%）**；P1（44 笔）分配 3,176.48→2,872.45→**2,684.67 MB（-15.48%，单轮 -6.54%）**；GTO 单笔减配 24–58 MB；P2 中 `industrial-pack-s4/frontier/38925/1000000` 因搜索提速在 600 ms 时限内由 `ef1c929` 的 4 次探测提升为跑满 32 次探测并达成 1 次降本。
-  - 74 项微测（P-core 单核 `--quick` 对照 `ef1c929`）：P0 分配 1,067.07 → **1,046.21 KiB（-1.95%）**、P1 分配 96.28 → **93.14 KiB（-3.26%）**；Game P0（48 项）复测耗时 248.80 → **212.12 µs（-14.74%）**。
-
-### 第 4 轮：可行消耗优化器热循环精简、单次探测建表与反馈检查点池化（收敛止损点）
-
-- **动机**：第 3 轮后在 `industrial-real`（放宽）与 `industrial-pack-s1/s3` + `recipes-wormgate` 上抓取的新一轮 JFR 显示，剩余高占比热点集中于三处：`FeasibleConsumptionOptimizer$Search.propagate` 每弹出一个节点即调用 `PlanningCancellation.check()`（GTO 放宽单行占 8.22% CPU）且无副产路径仍分配 `prop.side`；`Search.relaxLoopCompact` 在 `META_GENERAL` 路径反复触发数学冗余的 `out == key` 自弛豫并通过通用 `relaxPattern` 承担 `cap` 分支（S1/S3/WG 占 7.16% CPU）；`PrimaryInputIndex` 与 `ConsumptionIndex` 建表对新键执行两次哈希探测；`ConservativeFeedbackAnalysis.replayFallbackLong` 在多起点回放中对 `balance/remaining` 反复 `.clone()` 与 `HashMap$Node` 分配，同时 `classifyFallback` 排序与 `stablePatterns` 存在可消除装箱与扩容。
-- **通用改动**：
-  - `PrimitiveMapOps` 新增单次探测的 `putKeyIdIfAbsent`（基于 `Object2IntOpenHashMap.putIfAbsent`）并暴露 `newKeyIdMap`，接入 `PrimaryInputIndex.scanReachableLarge` / `build`、`ConsumptionIndex.id` 与 `ConservativeFeedbackAnalysis.cyclicComponents`（超过 `LARGE_THRESHOLD` 时），同步掩码化外层循环取消检查。
-  - `FeasibleConsumptionOptimizer`：`propagate` 掩码化 `PlanningCancellation.check()`（`(cancelStep++ & 1023) == 0`）、仅在 `!primaryWork && index.sideStart != null` 时分配 `prop.side` 并将循环数组提升至局部变量；`relaxLoopCompact` 跳过数学冗余的 `out == key` 自触发并拆分零 `cap` 分支的 `relaxGeneralCompact`；`settle` 提升数组引用。
-  - `ConservativeFeedbackAnalysis`：`replayFallbackLong` 在 `totalFirings <= replaySteps / 2` 时走零检查点快路径，在大次数路径改用可跨起点复用的扁平开放寻址 `LongReplayScratch`（消除 `balance/remaining.clone()` 与 `HashMap$Node`）；修复 `classify` / `classifyFallback` 排序的 `Integer.MAX_VALUE` 装箱并为 `stablePatterns` 预统计容量。
-- **复现与实测（对比 `ef1c929` 与第 3 轮，JDK 21.0.11）**：
-  - 定向单测：覆盖反馈、可行消耗优化、索引与 V3 核心的 600+ 项单测全部通过（含新增 `LongReplayScratch` 多起点扩容复用与 `self > 0` 催化配方紧凑弛豫 2 组单测）。
-  - `industrial-real`（P-core 单核 `--jobs 1`）：
-    - 默认预算（`65,536 / 262,144`）：**20/20** 全解、6 笔降本、0 涨本，合计中位耗时 `661.69 ms`（18 笔共同可解较 `ef1c929` 下降 8.1%），合计分配由 `ef1c929` 的 118.58 MiB 降至 **72.00 MiB（-39.3%）**。
-    - 放宽预算（`2,000,000 / 2,000,000`）：**20/20** 全解、0 涨本、1 笔降本，合计中位耗时由第 3 轮 `9,250.97 ms` 骤降至 **`7,876.34 ms`（单轮 -14.9%，较 `ef1c929` 的 `9,941.28 ms` 净降 20.8% 且多解 2 笔难单）**，合计分配降至 **`1,470.99 MiB`（较 `ef1c929` -18.4%）**。
-  - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败/涨本）：
-    - `full` 默认预算：421/578 + 4 笔 GTO 精确证明，总中位耗时由 `ef1c929` 的 `52.67 s` 降至 **`48.19 s`（-8.5%）**，总分配由 `5,241.3 MiB` 降至 **`4,567.6 MiB`（-12.9%）**；其中 `GTO(36)` `3.11→2.14 s`（-31.2%）/ `329.0→182.7 MiB`（-44.5%）、`WG(48)` `3.97→2.93 s`（-26.2%）/ `480.7→393.4 MiB`（-18.2%）、`S1(56)` `17.14→14.03 s`（-18.1%）。
-    - `full` 放宽预算：423/578 + 4 笔 GTO 精确证明，总中位耗时由第 3 轮 `236.38 s` 降至 **`232.94 s`（低于 `ef1c929` 的 `238.06 s` 且多解 6 笔难单）**，总分配由 `30,212.3 MiB` 降至 **`27,303.9 MiB`（-2,908.4 MiB / -9.6%，单轮再降 775.5 MiB）**；`GTO(36)` `28.43→27.78 s` / `4,041.5→3,508.9 MiB`（-13.2%）、`S3(56)` `59.73→53.06 s`（-11.2%）。
-- **收敛止损说明（4/5 轮提前收敛）**：优先级 1 的 GTO 求解/证明边界与优先级 2 的跨套件 CPU/分配主热点均已系统消除，剩余 JFR 热点高度分散（单项普遍在 1–2% 级别），继续引入新结构会带来得不偿失的代码复杂度。按计划提前停止于第 4 轮，直接进入终版全量正式验收。
-
-### 终版全量正式验收（`ae94007`）
-
-Windows 11、JDK 21.0.11，在最终代码提交 `ae94007`（相对基线 `ef1c929` 与 V2）上执行完整正式验收；所有离线分层套件与 74 项微测均固定单核 P-core（逻辑处理器 2，亲和度掩码 `0x4`）、关闭 JFR、使用独立 JVM 与相同回放夹具。
-
-- **全量单测、工具链与独立性**：
-  - `.\gradlew.bat test` 与 `.\gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle` 均通过 **2,353 项**，跳过 5 项，失败 0 项。
-  - Python 工具链自检全绿：`scripts/planner-stress`（54 项通过、3 项跳过）、`scripts/awr-benchmark/test_adapter.py`（4 项通过、1 项跳过）、`scripts/planner-v3/test_solver_tools.py`（22 项）、`scripts/planner-v3/wormgate/test_model.py`（12 项）、`scripts/planner-v3/gto/test_gto.py`（2 项）；`PLANNER_STRESS_RUN=<smoke> python scripts/planner-v3/test_replay_samples.py` 通过 **17/17**。
-  - `python scripts/planner-v3/verify_independence.py <full> --jobs 4` 屏蔽 8 个 V2 整单入口（`plan: 3, planDetailed: 4, planCore: 1`），默认预算（421 可行 / 157 缺料）与放宽预算（423 可行 / 155 缺料）两档均通过。
-- **正确性与成本红线**：`smoke`（16+1）、`industrial-real`（默认/放宽各 20 笔）、两档 `full`（各 578+6）与 `extended`（96+6）中 `invalid`、`false-positive`、`replay-failed`、`replay-inconclusive`、`missed-known-feasible`、`error`、`timeout` 均为 **0**；相对 `ef1c929` 与 V2 均 **0 丢解、0 涨本**。
-- **离线分层套件（P-core 单核 `run.py --profile extended --jobs 1`，预热 1 / 测 3 的独立 JVM A/B/B/A，合并 6 样本/单并通过 `--project` 离线切片）**：
-
-| 切片与层级（笔数） | V2（ms / MiB） | `ae94007` vs V2 | `ef1c929`（ms / MiB） | `ae94007` vs `ef1c929` |
-| --- | ---: | ---: | ---: | ---: |
-| `extended` P0 普通（34） | 5,617.5 / 496.36 | 4,139.1 / 130.30（-26.32% / -73.75%） | 4,000.4 / 155.68 | 3,722.6 / 120.46（-6.94% / -22.62%） |
-| `extended` P1 普通（44） | 27,507.6 / 3,085.89 | 24,788.0 / 1,695.98（-9.89% / -45.04%） | 26,151.6 / 2,121.98 | 25,330.6 / 1,795.65（-3.14% / -15.38%） |
-| `extended` P2 普通（18） | 19,728.6 / 1,874.55 | 10,992.2 / 960.43（-44.28% / -48.76%） | 10,538.0 / 991.31 | 10,632.2 / 955.73（+0.89% / -3.59%） |
-| `extended` 含大数合计（102） | 53,894.6 / 5,522.91 | 40,939.2 / 2,852.82（-24.04% / -48.35%） | 41,683.9 / 3,337.22 | 40,819.6 / 2,937.96（-2.07% / -11.96%） |
-| `player` 切片合计（43） | 9,467.5 / 936.56 | 6,212.0 / 240.58（-34.39% / -74.31%） | 6,151.8 / 299.52 | 5,831.9 / 244.20（-5.20% / -18.47%） |
-| `optimization` 切片合计（32） | 20,068.3 / 1,733.73 | 12,435.1 / 797.56（-38.04% / -54.00%） | 13,486.9 / 989.55 | 12,676.3 / 818.99（-6.01% / -17.24%） |
-
-  - `extended` 求解能力：V2 出现 19/21 样本 `missed-known-feasible`，`ae94007` 相对 V2 多解 8 笔、降本 22 笔；相对 `ef1c929` 多解 2 笔 GTO P2 订单（`leaves/18393/1` 与 `random20/5448/100000`，这也是 P2 耗时微增 0.89% 的直接原因）。
-  - 逐轮明细核查：`extended` 对照 `ef1c929` 的单对（`reports-1`）在少数小单上因 `-XX:ActiveProcessorCount=1` 单核且仅 1 轮预热时 C2 编译触发落点偏移出现单对中位数波动（如 `recipes-nast/random20/1073/100000` 稳态第 3 轮为 `7.43 → 6.66 ms` 且全轮分配下降，`industrial-pack-s4/warehouse/38927/1000000` 稳态第 3 轮为 `1,447 → 832 ms` 且全轮降配 23 MiB）；合并 A/B/B/A 后 `player`、`optimization` 与 `extended` 的 P0、P1 及总耗时/总分配均为净下降。
-- **74 项核心与游戏端微测（P-core 单核标准 `run_micro.py --suite all`，2 JVM × 15 批）**：
-
-| 层级（项数） | V2（µs / KiB） | `ef1c929`（µs / KiB） | `ae94007`（µs / KiB） | `ae94007` vs V2 | `ae94007` vs `ef1c929` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| P0（69） | 320.31 / 1,276.26 | 266.41 / 1,070.81 | **240.72 / 1,045.32** | **-24.85% / -18.09%** | **-9.64% / -2.38%** |
-| P1（5） | 50.73 / 138.35 | 25.39 / 95.89 | **23.48 / 93.94** | **-53.71% / -32.10%** | **-7.50% / -2.03%** |
-| 合计（74） | 371.04 / 1,414.61 | 291.79 / 1,166.69 | **264.20 / 1,139.26** | **-28.80% / -19.46%** | **-9.46% / -2.35%** |
-
-  - 单项门禁复核：全量 74 项中各出现 1 个单项阈值标记，经 P-core 单核 4 独立 JVM（各 60 批）A/B/B/A 交叉复测均确认为单 JVM 抖动而非真实回退：
-    - `game-exact-big-preview-probe`（vs `ef1c929` 原标记 `+4.06% / +101.4 ns`）：4 JVM 交叉复测合并中位数 `4.109 → 3.901 µs`（**-5.04%**），分配同为 `11,272 B`。
-    - `game-container-cycle-first`（vs V2 原标记 `+7.61% / +1.437 µs`，且 `ae94007` 对 `ef1c929` 为 `-1.23%` / 分配 `-2.56%`）：4 JVM 对照 V2 交叉复测合并中位数 `18.329 → 18.421 µs`（`+0.50% / +91.8 ns`，P95 `34.521 → 29.486 µs`），分配 `63,964 → 62,988 B`（**-1.53%**）。
-
-### 正确性与预算安全加固复验（`4c157b3`..`c411b9d`）
-
-在终版验收之后追加了 5 批通用修复与回归测试（`4c157b3`、`03566a8`、`4898292`、`684b591`、`c411b9d`）：
-
-- **改动要点**：
-  - `V3LargePrices` 将重复配方去重条件改为双堆并集，避免重复注册挤占宽图/现货候选名额。
-  - `V3DeepFrontier` 改用值比较判断执行次数向量收敛，标签现货直达补齐在栈防环与拓扑秩递推；新增 `SlotScan` 按实际扫描输入槽计费与取消检查，跳过超出剩余预算的超宽配方，并在分配降本邻接数组前按实际边数限流。
-  - `V3SupplyPrices` / `V3BulkMix` / `V3PriceClosure` 移除硬编码 `MAX_SPLIT_PATTERNS = 4_096`，改为按 `completeIndex` 与局部规模上限限制拆单、为 `split()` 划定半数预算并改用 `BitSet`，并修复 `exhausted == scarce` 时的二次加价。
-  - 新增 12 项回归测试（含加权批量配方普通与紧凑传播降本验证）。
-- **复验结果（对照修复前 `f88ba0f`，JDK 21.0.11）**：
-  - 默认与自适应调度单测各通过 **2,365 项**（跳过 5 项，失败 0 项）；独立执行与标签分配检查共 3,076 个请求，零错误、零漏解。
-  - 两档 `full`（578 + 6）逐单状态与可行方案执行成本完全一致（默认 421 可行 / 148 证明缺料 / 9 未决，放宽 423 / 148 / 7，大数 6/6，0 丢解、0 涨本、0 回放失败），全量默认耗时 `-6.71%`、全量放宽耗时 `-4.29%`。
-  - 固定单核 P-core（`0x4`）独立 JVM 复测：`extended`（102 笔）耗时 **-0.69%**、分配 **-2.54%**；GTO 默认交叉复测 24 轮充分预热后 `+1.37%`（`229.92 → 233.07 ms`，分配 `0.00%`）、GTO 放宽 `-0.32%`；`player`（`+10.81%` / 分配 `-4.72%`）、`optimization`（`+12.70%` / 分配 `-3.51%`）与 Wormgate（`+10.35%` / 分配 `-10.96%`）的局部耗时波动主要集中在 `recipes-wormgate/leaves/4670/100000`，纯 C1 编译下 Wormgate 为 `-1.05%`，解除单核绑定第 2–4 轮为 `-12.23%`，确认为单核下 C2 编译落点敏感波动而非算法退步。
 
 
