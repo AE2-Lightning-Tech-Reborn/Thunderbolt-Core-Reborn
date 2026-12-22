@@ -146,7 +146,7 @@ Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`
   - `PrimaryInputIndex` 在 `scanReachableLarge` 与 `build` 中改用分块 `IntChunks`（4096 块，截断丢弃时零倍增拷贝，提交时精确展平）。
   - `V3LargePrices` 先比较堆顶再构造 `Choice`、复用候选/排序 scratch 列表、仅在需要时查询 `ordinaryStock`，并将 `candidates` / `tryPlan` 与 `V3DeepFrontier` 拆分为紧凑辅助方法，降低单核 JIT 编译与反优化开销；同步将 `PlannerGraphHelpers`、`V3StockSupport`、`V3LargeFrontier`、`V3RoutePolicy` 热点循环改为索引遍历。
 - **复现与实测（对比 `ef1c929` 与第 1 轮，JDK 21.0.11）**：
-  - 定向单测：`.\\gradlew.bat test --tests '*V3*' --tests '*CraftGraph*' --tests '*CraftPattern*' --tests '*ConsumptionIndex*' --tests '*PrimaryInputIndex*'` 全绿（含新增 `V3DeepFrontierTest` 2 项结构覆盖测试）。
+  - 定向单测：`.\gradlew.bat test --tests '*V3*' --tests '*CraftGraph*' --tests '*CraftPattern*' --tests '*ConsumptionIndex*' --tests '*PrimaryInputIndex*'` 全绿（含新增 `V3DeepFrontierTest` 2 项结构覆盖测试）。
   - `industrial-real`（默认预算 `65,536 / 262,144`，P-core 单核 `--jobs 1`）：保持 **20/20** 全解、0 涨本、6 笔降本，合计分配由 `ef1c929` 的 118.58 MiB（第 1 轮 101.16 MiB）降至 **72.10 MiB（相对 `ef1c929` -39.2%，相对第 1 轮 -28.7%）**；放宽预算（P-core `--jobs 1`）分配相对第 1 轮由 1,918.12 MiB 降至 1,840.01 MiB（-4.1%）。
   - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败）：`full` 默认预算 421/578 零差异，总中位耗时相对第 1 轮由 58.57 s 降至 **50.20 s（-14.3%，相对 `ef1c929` 52.67 s 仍低 4.7%）**；`full` 放宽预算 423/578，总中位耗时相对第 1 轮由 253.74 s 降至 **243.85 s（-3.9%）**，并行下 `industrial-pack-s1::warehouse/1030/4096` 出现的单次冷态墙钟抖动经 `--jobs 1 --warmup 1 --repeats 2` 复测确认稳定复现 `OPTIMIZED (1,120,443)`。
   - `extended --interleave --skip-big` 相对 `ef1c929`：P0 分配 -6.7%（258.95 → 241.60 MB）、耗时 -5.7%；P1 分配 -9.6%（3,176.48 → 2,872.45 MB），`recipes-wormgate` 耗时 -25.4%（2,213.8 → 1,650.7 ms）；GTO 10/10 全解。
@@ -161,7 +161,7 @@ Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`
   - `ByproductSchedule`：2 键副产物集合直接使用 `Set.of(first, key)`，`freezeByproductMap` 对 `HashSet` 直接包装 `Collections.unmodifiableSet` 避免 `Set.copyOf` 二次拷贝。
   - `V3CandidateBalance` 与 `FeedbackBootstrap`：取消 `copiedRows` 的 512 行池化上限并在 `child()` 中复用 `borrowRow()`，预分配映射容量与索引遍历；`FeedbackBootstrap` 跨分量缓存 `shortestInputDistances(graph, target)`。
 - **复现与实测（对比 `ef1c929` 与第 2 轮，JDK 21.0.11）**：
-  - 定向单测：`.\\gradlew.bat test --tests '*FeedbackFiringVectorTest*' --tests '*PositiveFeedbackIndexTest*' --tests '*ByproductScheduleMetadataTest*' --tests '*V3DeepFrontierTest*' --tests '*CandidateBalance*'` 全部通过（含新增 `long` 溢出回退 `BigInteger`、超宽表复用无脏数据、2/3 键集合不可变性 3 组单测）。
+  - 定向单测：`.\gradlew.bat test --tests '*FeedbackFiringVectorTest*' --tests '*PositiveFeedbackIndexTest*' --tests '*ByproductScheduleMetadataTest*' --tests '*V3DeepFrontierTest*' --tests '*CandidateBalance*'` 全部通过（含新增 `long` 溢出回退 `BigInteger`、超宽表复用无脏数据、2/3 键集合不可变性 3 组单测）。
   - `industrial-real`（P-core 单核 `--jobs 1`）：默认预算保持 **20/20**、72.10 MiB（较 `ef1c929` -39.2%）；放宽预算保持 **20/20**、0 涨本，合计分配由第 2 轮 1,840.01 MiB 降至 **1,510.55 MiB（单轮 -17.9% / -329.5 MiB）**，合计中位耗时由 9,815.25 ms 降至 **9,250.97 ms（-5.7%，较 `ef1c929` -6.9%）**。
   - `smoke` 与两档 `full`（578 + 6，`--jobs 4`，零错误/回放失败/涨本）：
     - `full` 默认预算：421/578，合计分配由 `ef1c929` 的 5,241.3 MiB（第 2 轮 4,799.7 MiB）降至 **4,632.1 MiB（较 `ef1c929` -11.6% / -609.2 MiB）**，其中 `WG(48)` 3.97→3.48 s（-12.3%）、`S1(56)` 17.14→14.64 s（-14.6%）、`GTO(36)` 分配 329.0→182.9 MiB（-44.4%）。
@@ -185,3 +185,38 @@ Wormgate 的 `random20/4670/1` 在 `9b3ed48` 上三次执行成本均为 154。`
     - `full` 默认预算：421/578 + 4 笔 GTO 精确证明，总中位耗时由 `ef1c929` 的 `52.67 s` 降至 **`48.19 s`（-8.5%）**，总分配由 `5,241.3 MiB` 降至 **`4,567.6 MiB`（-12.9%）**；其中 `GTO(36)` `3.11→2.14 s`（-31.2%）/ `329.0→182.7 MiB`（-44.5%）、`WG(48)` `3.97→2.93 s`（-26.2%）/ `480.7→393.4 MiB`（-18.2%）、`S1(56)` `17.14→14.03 s`（-18.1%）。
     - `full` 放宽预算：423/578 + 4 笔 GTO 精确证明，总中位耗时由第 3 轮 `236.38 s` 降至 **`232.94 s`（低于 `ef1c929` 的 `238.06 s` 且多解 6 笔难单）**，总分配由 `30,212.3 MiB` 降至 **`27,303.9 MiB`（-2,908.4 MiB / -9.6%，单轮再降 775.5 MiB）**；`GTO(36)` `28.43→27.78 s` / `4,041.5→3,508.9 MiB`（-13.2%）、`S3(56)` `59.73→53.06 s`（-11.2%）。
 - **收敛止损说明（4/5 轮提前收敛）**：优先级 1 的 GTO 求解/证明边界与优先级 2 的跨套件 CPU/分配主热点均已系统消除，剩余 JFR 热点高度分散（单项普遍在 1–2% 级别），继续引入新结构会带来得不偿失的代码复杂度。按计划提前停止于第 4 轮，直接进入终版全量正式验收。
+
+### 终版全量正式验收（`ae94007`）
+
+Windows 11、JDK 21.0.11，在最终代码提交 `ae94007`（相对基线 `ef1c929` 与 V2）上执行完整正式验收；所有离线分层套件与 74 项微测均固定单核 P-core（逻辑处理器 2，亲和度掩码 `0x4`）、关闭 JFR、使用独立 JVM 与相同回放夹具。
+
+- **全量单测、工具链与独立性**：
+  - `.\gradlew.bat test` 与 `.\gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle` 均通过 **2,353 项**，跳过 5 项，失败 0 项。
+  - Python 工具链自检全绿：`scripts/planner-stress`（54 项通过、3 项跳过）、`scripts/awr-benchmark/test_adapter.py`（4 项通过、1 项跳过）、`scripts/planner-v3/test_solver_tools.py`（22 项）、`scripts/planner-v3/wormgate/test_model.py`（12 项）、`scripts/planner-v3/gto/test_gto.py`（2 项）；`PLANNER_STRESS_RUN=<smoke> python scripts/planner-v3/test_replay_samples.py` 通过 **17/17**。
+  - `python scripts/planner-v3/verify_independence.py <full> --jobs 4` 屏蔽 8 个 V2 整单入口（`plan: 3, planDetailed: 4, planCore: 1`），默认预算（421 可行 / 157 缺料）与放宽预算（423 可行 / 155 缺料）两档均通过。
+- **正确性与成本红线**：`smoke`（16+1）、`industrial-real`（默认/放宽各 20 笔）、两档 `full`（各 578+6）与 `extended`（96+6）中 `invalid`、`false-positive`、`replay-failed`、`replay-inconclusive`、`missed-known-feasible`、`error`、`timeout` 均为 **0**；相对 `ef1c929` 与 V2 均 **0 丢解、0 涨本**。
+- **离线分层套件（P-core 单核 `run.py --profile extended --jobs 1`，预热 1 / 测 3 的独立 JVM A/B/B/A，合并 6 样本/单并通过 `--project` 离线切片）**：
+
+| 切片与层级（笔数） | V2（ms / MiB） | `ae94007` vs V2 | `ef1c929`（ms / MiB） | `ae94007` vs `ef1c929` |
+| --- | ---: | ---: | ---: | ---: |
+| `extended` P0 普通（34） | 5,617.5 / 496.36 | 4,139.1 / 130.30（-26.32% / -73.75%） | 4,000.4 / 155.68 | 3,722.6 / 120.46（-6.94% / -22.62%） |
+| `extended` P1 普通（44） | 27,507.6 / 3,085.89 | 24,788.0 / 1,695.98（-9.89% / -45.04%） | 26,151.6 / 2,121.98 | 25,330.6 / 1,795.65（-3.14% / -15.38%） |
+| `extended` P2 普通（18） | 19,728.6 / 1,874.55 | 10,992.2 / 960.43（-44.28% / -48.76%） | 10,538.0 / 991.31 | 10,632.2 / 955.73（+0.89% / -3.59%） |
+| `extended` 含大数合计（102） | 53,894.6 / 5,522.91 | 40,939.2 / 2,852.82（-24.04% / -48.35%） | 41,683.9 / 3,337.22 | 40,819.6 / 2,937.96（-2.07% / -11.96%） |
+| `player` 切片合计（43） | 9,467.5 / 936.56 | 6,212.0 / 240.58（-34.39% / -74.31%） | 6,151.8 / 299.52 | 5,831.9 / 244.20（-5.20% / -18.47%） |
+| `optimization` 切片合计（32） | 20,068.3 / 1,733.73 | 12,435.1 / 797.56（-38.04% / -54.00%） | 13,486.9 / 989.55 | 12,676.3 / 818.99（-6.01% / -17.24%） |
+
+  - `extended` 求解能力：V2 出现 19/21 样本 `missed-known-feasible`，`ae94007` 相对 V2 多解 8 笔、降本 22 笔；相对 `ef1c929` 多解 2 笔 GTO P2 订单（`leaves/18393/1` 与 `random20/5448/100000`，这也是 P2 耗时微增 0.89% 的直接原因）。
+  - 逐轮明细核查：`extended` 对照 `ef1c929` 的单对（`reports-1`）在少数小单上因 `-XX:ActiveProcessorCount=1` 单核且仅 1 轮预热时 C2 编译触发落点偏移出现单对中位数波动（如 `recipes-nast/random20/1073/100000` 稳态第 3 轮为 `7.43 → 6.66 ms` 且全轮分配下降，`industrial-pack-s4/warehouse/38927/1000000` 稳态第 3 轮为 `1,447 → 832 ms` 且全轮降配 23 MiB）；合并 A/B/B/A 后 `player`、`optimization` 与 `extended` 的 P0、P1 及总耗时/总分配均为净下降。
+- **74 项核心与游戏端微测（P-core 单核标准 `run_micro.py --suite all`，2 JVM × 15 批）**：
+
+| 层级（项数） | V2（µs / KiB） | `ef1c929`（µs / KiB） | `ae94007`（µs / KiB） | `ae94007` vs V2 | `ae94007` vs `ef1c929` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| P0（69） | 320.31 / 1,276.26 | 266.41 / 1,070.81 | **240.72 / 1,045.32** | **-24.85% / -18.09%** | **-9.64% / -2.38%** |
+| P1（5） | 50.73 / 138.35 | 25.39 / 95.89 | **23.48 / 93.94** | **-53.71% / -32.10%** | **-7.50% / -2.03%** |
+| 合计（74） | 371.04 / 1,414.61 | 291.79 / 1,166.69 | **264.20 / 1,139.26** | **-28.80% / -19.46%** | **-9.46% / -2.35%** |
+
+  - 单项门禁复核：全量 74 项中各出现 1 个单项阈值标记，经 P-core 单核 4 独立 JVM（各 60 批）A/B/B/A 交叉复测均确认为单 JVM 抖动而非真实回退：
+    - `game-exact-big-preview-probe`（vs `ef1c929` 原标记 `+4.06% / +101.4 ns`）：4 JVM 交叉复测合并中位数 `4.109 → 3.901 µs`（**-5.04%**），分配同为 `11,272 B`。
+    - `game-container-cycle-first`（vs V2 原标记 `+7.61% / +1.437 µs`，且 `ae94007` 对 `ef1c929` 为 `-1.23%` / 分配 `-2.56%`）：4 JVM 对照 V2 交叉复测合并中位数 `18.329 → 18.421 µs`（`+0.50% / +91.8 ns`，P95 `34.521 → 29.486 µs`），分配 `63,964 → 62,988 B`（**-1.53%**）。
+
