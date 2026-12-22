@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "id": "smoke-v2",
-  "query_count": 14,
+  "query_count": 16,
   "big_query_count": 1,
   "datasets": [
     {
@@ -94,6 +94,30 @@
           "name": "Blasting Upgrade",
           "tier": "P0",
           "scenarios": ["S10", "S11"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-wormgate",
+      "awr_sha256": "cc1e627e3cb7d658d19fb50193ca2c63555ea3922b7cf34293935bce005d74a2",
+      "queries": [
+        {
+          "key": "leaves/5205/100000",
+          "name": "Clear Glass Em Gray (enderio)",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-gto-expert",
+      "awr_sha256": "262d86bef00c976668f2fbd5d2c427704561c8c92d5ea362f9c5057bde9f9cc2",
+      "queries": [
+        {
+          "key": "leaves/11751/1",
+          "name": "Tritanium Rotor (gtceu)",
+          "tier": "P0",
+          "scenarios": ["S5", "S10"]
         }
       ]
     },

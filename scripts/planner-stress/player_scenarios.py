@@ -219,38 +219,23 @@ def build_tech_tree_dag(seed):
                 mid_stock[k] = max(mid_stock[k], v)
             proofs[("mid-partial", target, amount)] = ("feasible", blocks, cost)
 
-    # one-short: 1 unit short for adv_target amount=1 (strictly below demand potential for adv_target/1 and 257)
-    adv1_blocks = _dag_blocks(recipes, selected, adv_target, 1)
-    adv1_req, _, _ = _eval_blocks(recipes, adv1_blocks, adv_target, 1)
-    one_short = _cut_one_unit(adv1_req, w.potential, adv_target, 1)
-
-    # empty-preview: completely empty inventory
-    empty_preview = {}
-
-    stocks = {
-        "raw-ready": dict(raw_ready),
-        "mid-partial": dict(mid_stock),
-        "one-short": dict(one_short),
-        "empty-preview": dict(empty_preview),
-    }
-
-    # Evaluate feasibility of one-short and empty-preview per (target, amount)
+    stocks = {"raw-ready": dict(raw_ready), "mid-partial": dict(mid_stock), "empty-preview": {}}
     for target, amounts in targets_spec:
         for amount in amounts:
-            # empty-preview is always certified infeasible
             proofs[("empty-preview", target, amount)] = ("infeasible", None, None)
-            cap = sum(v * w.potential[k] for k, v in one_short.items())
-            dem = amount * w.potential[target]
-            if cap < dem:
-                proofs[("one-short", target, amount)] = ("infeasible", None, None)
-            else:
-                blocks = _dag_blocks(recipes, selected, target, amount, stock=one_short)
-                req, _, cost = _eval_blocks(recipes, blocks, target, amount)
-                if all(one_short.get(k, 0) >= v for k, v in req.items()):
-                    proofs[("one-short", target, amount)] = ("feasible", blocks, cost)
-                else:
-                    # Ensure strict certification for local_target if needed by using dedicated cut
-                    proofs[("one-short", target, amount)] = ("unknown", None, None)
+            # Supply batch remainders as intermediates so rounding cannot mask a one-ore deficit.
+            demand = Counter({target: amount})
+            steps = proofs[("raw-ready", target, amount)][1][0][1]
+            for recipe_id, _ in reversed(steps):
+                recipe = recipes[recipe_id]
+                count, demand[recipe.output] = divmod(demand[recipe.output], recipe.amount)
+                for key, qty in recipe.inputs.items():
+                    demand[key] += count * qty
+            ore = next(key for key in raws if demand[key] > 0)
+            demand[ore] -= 1
+            name = f"one-short-{amount}"
+            stocks[name] = dict(+demand)
+            proofs[(name, target, amount)] = ("infeasible", None, None)
 
     # Diverse exact BigInteger scenarios (Chapter 11.2)
     big_specs = []

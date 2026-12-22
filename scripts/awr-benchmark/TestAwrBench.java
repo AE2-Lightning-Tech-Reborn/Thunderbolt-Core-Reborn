@@ -38,24 +38,113 @@ public final class TestAwrBench {
         checkRow(joint, Map.of(0, 2L), 3, 1, 8, 2, 0); // Both outputs fund one downstream recipe.
         checkRow(joint, Map.of(0, 1L), 4, 1, 0, 0, 1); // Explicit tag, no real execution.
 
+        var firstOnly = read(false, false,
+                new Recipe(1, 3, 7, new long[][]{{2, 5}}, new long[][]{{0, 2}}),
+                new Recipe(3, 1, 1, new long[0][], new long[][]{{1, 3}, {2, 5}}),
+                new Recipe(4, 1, 0, new long[0][], new long[][]{{0, 1}}));
+        check(firstOnly.originals().size() == 3 && firstOnly.recipes().size() == 3,
+                "first-only retains one registered primary per recipe");
+        check(firstOnly.recipes().stream().noneMatch(p -> p.output() == 2),
+                "first-only does not register secondary-output anchors");
+        check(firstOnly.recipes().get(0).byproducts().equals(List.of(CraftOutput.of(2, 5))),
+                "first-only retains incidental outputs");
+        checkRow(firstOnly, Map.of(0, 2L), 3, 1, 8, 2, 0);
+        checkRow(firstOnly, Map.of(0, 1L), 4, 1, 0, 0, 1);
+        for (boolean useV3 : List.of(false, true)) {
+            var builder = CraftGraph.<Integer>builder().stock(0, 2);
+            firstOnly.recipes().forEach(builder::pattern);
+            var row = AwrBench.run(firstOnly, builder.build(), Map.of(0, 2L),
+                    new AwrBench.Query(2, "secondary-only", 5), "available", 10_000_000_000L, useV3);
+            check(Boolean.FALSE.equals(row.get("feasible")),
+                    "first-only cannot fire an undemanded primary for its side output: " + row);
+        }
+
         var seed = read(false, new Recipe(1, 2, 4, new long[][]{{2, 1}}, new long[][]{{1, 1}}));
         check(AwrBench.replay(seed, Map.of(0, BigInteger.TWO), Map.of(1, 1L), 2, 2).equals("pass"),
                 "returned/growing seed replay includes all outputs");
         check(AwrBench.replay(seed, Map.of(0, BigInteger.TWO), Map.of(), 2, 2).equals("stuck_inconclusive"),
                 "a balance-positive cycle cannot start without its seed");
+        var loop = read(false,
+                new Recipe(1, 1, 1, new long[][]{{2, 1}}, new long[][]{{0, 1}, {3, 1}}),
+                new Recipe(3, 1, 1, new long[0][], new long[][]{{2, 1}}));
+        var many = BigInteger.valueOf(100_000_000L);
+        var counts = Map.of(0, many, 1, many.subtract(BigInteger.ONE));
+        check(AwrBench.replay(loop, counts, Map.of(0, many.longValue(), 3, 1L), 1, many.longValue()).equals("pass"),
+                "long serial token return with one seed");
+        check(AwrBench.replay(loop, counts, Map.of(0, many.longValue() - 1, 3, 1L), 1, many.longValue())
+                .equals("stuck_inconclusive"), "repeated block cannot spend one extra feed");
+        var loss = read(false, new Recipe(1, 1, 1, new long[][]{{0, 1}}, new long[][]{{0, 2}, {2, 1}}),
+                new Recipe(2, 1, 1, new long[0][], new long[][]{{1, 1}}));
+        check(AwrBench.replay(loss, counts, Map.of(0, many.longValue(), 2, 1L), 1, 1)
+                .equals("stuck_inconclusive"), "nonnegative final balance cannot fund last two-unit prefix");
+        // Before the terminal draw, the seed doubles modulo the order's
+        // lot size. A fixed-length prefix need not align with that period.
+        // The independent replay may defer the sink, but must pay its last lot.
+        var competing = read(false,
+                new Recipe(1, 1, 1, new long[0][], new long[][]{{0, 11}}),
+                new Recipe(0, 2, 1, new long[0][], new long[][]{{0, 1}, {2, 1}}));
+        var fuel = many.multiply(BigInteger.valueOf(11));
+        var paid = Map.of(0, many, 1, fuel);
+        check(AwrBench.replay(competing, paid, Map.of(0, 1L, 2, fuel.longValue()), 1, many.longValue())
+                .equals("pass"), "defer a competing downstream withdrawal");
+        check(AwrBench.replay(competing, paid, Map.of(0, 1L, 2, fuel.longValue() - 1), 1, many.longValue())
+                .equals("stuck_inconclusive"), "deferral never fabricates missing upstream fuel");
+        check(AwrBench.replay(competing, Map.of(0, many.add(BigInteger.ONE), 1, fuel),
+                Map.of(0, 1L, 2, fuel.longValue()), 1, many.longValue() + 1)
+                .equals("stuck_inconclusive"), "a deferred withdrawal is still mandatory");
         var freeInput = read(false, new Recipe(1, 2, 3, new long[][]{{2, 1}}, new long[0][]));
         check(AwrBench.replay(freeInput, Map.of(0, BigInteger.ONE), Map.of(), 2, 1).equals("pass"),
                 "zero-input multi-output recipe");
         var legacy = read(true, new Recipe(1, 1, 1, new long[0][], new long[][]{{0, 1}}),
                 new Recipe(4, 1, 0, new long[0][], new long[][]{{0, 1}}));
+        checkRow(legacy, Map.of(0, 1L), 1, 1, 1, 1, 0);
         check(legacy.recipes().get(0).executionCost() == 1 && legacy.recipes().get(1).executionCost() == 0,
                 "legacy binary retains real versus tag cost");
         reject(new Recipe(1, 1, 0, new long[0][], new long[][]{{0, 1}}));
         reject(new Recipe(1, 1, 1, new long[][]{{1, 2}}, new long[][]{{0, 1}}));
         reject(new Recipe(4, 1, 0, new long[][]{{2, 1}}, new long[][]{{0, 1}}));
         checkSelection();
+        checkWorkers(joint);
         checkBigBench();
         System.out.println("PASS AWR adapter: legacy, weighted multi-output anchors, summed physical firings, tags, replay, big-bench, malformed input");
+    }
+
+    static void checkWorkers(AwrBench.InputGraph input) throws Exception {
+        var builder = CraftGraph.<Integer>builder();
+        input.recipes().forEach(builder::pattern);
+        var recipes = builder.build();
+        var stock = Map.of(0, 2L);
+        var stocked = AwrBench.stockView(input, recipes, stock);
+        var empty = AwrBench.stockView(input, recipes, Map.of());
+        var zero = AwrBench.stockView(input, recipes, Map.of(0, 0L));
+        check(zero.hasSameOrdinaryStock(Map.of(0, 0L)), "preserve explicit zero entry");
+        check(stocked.patternsFor(1) == empty.patternsFor(1) && stocked.patternsFor(1).get(0) == input.recipes().get(0),
+                "shared immutable routes and source identity");
+        check(stocked.exactStock(0).equals(BigInteger.TWO) && empty.stock(0) == 0, "independent stock views");
+        var query = new AwrBench.Query(3, "joint", 1);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < 12; i++) {
+                boolean useV3 = (i & 1) == 0;
+                boolean ready = i % 3 != 0;
+                tasks.add(pool.submit(() -> {
+                    var graph = ready ? stocked : empty;
+                    Map<Integer, Long> inventory = ready ? stock : Map.of();
+                    var timeout = AwrBench.run(input, graph, inventory, query, "additional", 0, useV3);
+                    check(timeout.get("status").equals("timeout"), "worker deadline");
+                    PlanningCancellation.check();
+                    var row = AwrBench.run(input, graph, inventory, query, "additional", 10_000_000_000L, useV3);
+                    check(row.get("feasible").equals(ready), "worker inventory isolation");
+                    check(row.get("replay").equals(ready ? "pass" : "not_feasible"), "worker replay");
+                    if (ready) check(row.get("cost").equals(BigInteger.valueOf(8)), "worker execution cost");
+                    if (AwrBench.ALLOCATION != null) check((long) row.get("allocated_bytes") > 0, "worker allocation");
+                }));
+            }
+            for (var task : tasks) task.get();
+        } finally {
+            AwrBench.closePool(pool);
+        }
     }
 
     static void checkBigBench() throws Exception {
@@ -177,11 +266,20 @@ public final class TestAwrBench {
 
     static void checkRow(AwrBench.InputGraph input, Map<Integer, Long> stock, int target, long amount,
                          long cost, long executions, long tags) {
+        checkRow(input, stock, target, amount, cost, executions, tags, false);
+        checkRow(input, stock, target, amount, cost, executions, tags, true);
+    }
+
+    static void checkRow(AwrBench.InputGraph input, Map<Integer, Long> stock, int target, long amount,
+                         long cost, long executions, long tags, boolean useV3) {
         var builder = CraftGraph.<Integer>builder();
         input.recipes().forEach(builder::pattern);
         stock.forEach(builder::stock);
         var row = AwrBench.run(input, builder.build(), stock,
-                new AwrBench.Query(target, "fixture", amount), "additional", 10_000_000_000L);
+                new AwrBench.Query(target, "fixture", amount), "additional", 10_000_000_000L, useV3);
+        check(row.containsKey("v3_path") == useV3 && row.containsKey("v3_status") == useV3
+                        && row.containsKey("v3_attempts") == useV3 && !row.containsKey("v2_incumbent_feasible"),
+                "planner path and status: " + row);
         check(row.get("status").equals("ok") && Boolean.TRUE.equals(row.get("balance_ok"))
                 && row.get("replay").equals("pass") && Boolean.TRUE.equals(row.get("cost_consistent")),
                 "certified fixture target " + target + ": " + row);
@@ -191,6 +289,10 @@ public final class TestAwrBench {
     }
 
     static AwrBench.InputGraph read(boolean legacy, Recipe... recipes) throws IOException {
+        return read(legacy, true, recipes);
+    }
+
+    static AwrBench.InputGraph read(boolean legacy, boolean allAnchors, Recipe... recipes) throws IOException {
         var path = Files.createTempFile("awr-adapter-test-", ".bin");
         try {
             try (var out = new DataOutputStream(Files.newOutputStream(path))) {
@@ -206,7 +308,7 @@ public final class TestAwrBench {
                     for (var item : recipe.inputs) { out.writeInt((int) item[0]); out.writeLong(item[1]); }
                 }
             }
-            return AwrBench.readGraph(path);
+            return AwrBench.readGraph(path, allAnchors);
         } finally {
             Files.deleteIfExists(path);
         }

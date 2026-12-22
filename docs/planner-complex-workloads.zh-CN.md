@@ -11,23 +11,25 @@
 
 `--planner` 仅选择普通请求的求解器。对照两版时，大数请求默认共用同一设置。AWR v1 和 AWR v3 指配方文件格式。
 
-完整离线输入由以下四部分组成，共 **630 笔普通请求 + 6 笔大数请求**：
+`full` 的离线输入由以下四部分组成，共 **578 笔普通请求 + 6 笔大数请求**：
 1. **4 类玩家常见场景图（26 普通 + 5 大数请求）**：直接映射 [玩家实际合成场景](tbv2-optimization-roadmap-and-acceptance.zh-CN.md#2-玩家实际游玩中的合成场景) 第 2.1–2.12 节，作为 `P0` 核心优化门禁；
-2. **`vanilla / small / nast / atm / wormgate` 五套真实整合包配方图（240 普通请求）**：其中 `recipes-wormgate`（星门归途 1.1.1）为 AWR v3 格式，保留真实多产物副产物、流体与 Mekanism 化学品（11,454 实物材料、11,965 含标签节点、22,343 条规范配方、1,473 个大 SCC 节点）；
-3. **S1–S4 大型工业整合包模拟图（256 普通 + 1 笔 S3 大数请求）**；
+2. **`vanilla / small / nast / atm / wormgate / gto-expert` 六套真实整合包配方图（220 普通请求）**：其中 `recipes-wormgate`（星门归途 1.1.1）为 AWR v3 格式，保留真实多产物副产物、流体与 Mekanism 化学品（11,454 实物材料、11,965 含标签节点、22,343 条规范配方、1,473 个大 SCC 节点）；
+3. **S1–S4 大型工业整合包模拟图（224 普通 + 1 笔 S3 大数请求）**；
 4. **6 类结构化压力图（108 普通请求）**。
 
 ## 运行档位
 
 | 档位 | 请求数 | 默认预热 / 测量 | 覆盖范围与用途 |
 | --- | ---: | --- | --- |
-| `smoke` | 15 + 1 大数 | 0 / 1 | 4 类玩家场景、四套真实图（含 `wormgate`）、6 类 S1 结构图、工业 S1 与 1 笔大数普通 DAG，快速回归 |
-| `player` | 34 + 5 大数 | 1 / 3 | 聚焦纯玩家高频场景（`player-*` 16+5）与五套真实图代表（18），日常玩家向专项调优 |
-| `optimization`（默认） | 26 + 3 大数 | 1 / 3 | 冻结分级核心集：**P0**（13 普通 + 2 大数）、**P1**（8 普通 + 1 大数）、**P2**（5 护栏），正式受控对照 |
-| `extended` | 86 + 6 大数 | 1 / 3 | 覆盖全部 4 类玩家场景（26+5）、五套真实图（32）、6 类 S3 结构图（12）、工业 S1/S3/S4（16+1） |
-| `full` | 630 + 6 大数 | 0 / 1 | 全量正确性、成本、库存、余额与独立物理回放验收；性能曲线显式传 `--warmup 1 --repeats 3` |
+| `smoke` | 16 + 1 大数 | 0 / 1 | 4 类玩家场景、五套真实图（含 `wormgate`、`gto-expert`）、6 类 S1 结构图、工业 S1 与 1 笔大数普通 DAG，快速回归 |
+| `player` | 38 + 5 大数 | 1 / 3 | 聚焦纯玩家高频场景（`player-*` 16+5）与六套真实图代表（22），日常玩家向专项调优 |
+| `optimization`（默认） | 29 + 3 大数 | 1 / 3 | 冻结分级核心集：**P0**（13 普通 + 2 大数）、**P1**（11 普通 + 1 大数）、**P2**（5 护栏），正式受控对照 |
+| `extended` | 96 + 6 大数 | 1 / 3 | 覆盖全部 4 类玩家场景（26+5）、六套真实图（42）、6 类 S3 结构图（12）、工业 S1/S3/S4（16+1） |
+| `industrial-real` | 20 | 1 / 3 | GTO 困难模式专项，16 种指定的工业目标，独立于 `full` 的随机抽样 |
+| `matrix` | 678 + 6 大数 | 0 / 1 | 复查原始抽样组合和全部工业冷启动见证，排查库存或求解路径变化 |
+| `full` | 578 + 6 大数 | 0 / 1 | 常规正确性、成本、库存、余额与独立物理回放验收；性能曲线显式传 `--warmup 1 --repeats 3` |
 
-冻结清单位于 `scripts/planner-stress/smoke-v2.json`、`player-v2.json`、`optimization-core-v2.json` 与 `optimization-v2.json`（保留 `*-v1.json` 供历史基线对照），固定 AWR 指纹、目标 ID、数量、库存、执行顺序与 `tier`（`P0 / P1 / P2`）标注。`player` 与 `optimization` 均为 `extended` 的真子集，可通过 `--project` 从单次 `extended` 测量直接离线切片。已知存在 FCO 墙钟双峰波动的 `industrial-pack-s3/warehouse/25963/1` 移出日常 `optimization` 核心计时集，保留在 `extended`（`P2`）与 `full` 中追踪。
+冻结清单位于 `scripts/planner-stress/smoke-v2.json`、`player-v2.json`、`optimization-core-v2.json`、`optimization-v2.json` 与 `industrial-real-v2.json`（保留 `*-v1.json` 供历史基线对照），固定 AWR 指纹、目标 ID、数量、库存、执行顺序与 `tier`（`P0 / P1 / P2`）标注。`player` 与 `optimization` 均为 `extended` 的真子集，可通过 `--project` 从单次 `extended` 测量直接离线切片。已知存在 FCO 墙钟双峰波动的 `industrial-pack-s3/warehouse/25963/1` 移出日常 `optimization` 核心计时集，保留在 `extended`（`P2`）与 `full` 中追踪。
 
 ## 数据集构成
 
@@ -37,7 +39,7 @@
 
 | 数据集 | 规模（物品 / 配方） | 对应玩家场景 | 覆盖库存与大数请求 |
 | --- | ---: | --- | --- |
-| `player-tech-tree-dag` | 1,545 / 1,237 | 第 1、2、3、4、11、12 章：跨层共享科技树、2/4/8 批次不整除、1,200 条无关目录噪声与局部简单单 | `raw-ready`、`mid-partial`（多层部分命中）、`one-short`（差一件缺料）、`empty-preview`（空库存预览）；另含 **4 笔大数**：超 `long` 多层 DAG（`2^63+17`）、中间量超 `long`（目标 `10^18` 上游溢出）、大数部分库存命中、大数精确缺料预览 |
+| `player-tech-tree-dag` | 1,545 / 1,237 | 第 1、2、3、4、11、12 章：跨层共享科技树、2/4/8 批次不整除、1,200 条无关目录噪声与局部简单单 | `raw-ready`、`mid-partial`（多层部分命中）、`one-short-1 / 64 / 257`（对应数量的订单各缺 1 个矿石）、`empty-preview`（空库存预览）；另含 **4 笔大数**：超 `long` 多层 DAG（`2^63+17`）、中间量超 `long`（目标 `10^18` 上游溢出）、大数部分库存命中、大数精确缺料预览 |
 | `player-sparse-alternatives` | 618 / 524 | 第 5、10 章：大型普通 DAG 中仅约 10% 关键节点含 2–4 条新旧机器/替代原料路线 + 400 条无关目录噪声 | `primary-ready`（高速优先路线）、`fallback-mix`（优先路线不足混合回退）、`all-short`（全路线势能不足） |
 | `player-compression-dag` | 270 / 228 | 第 7、11.2 章：4 种金属 9:1 多级压缩/解压双向小循环嵌入普通科技树 + 200 条目录噪声 | `scattered-tiers`（跨压缩等级分散库存）、`cycle-no-seed`（循环缺初始材料）；另含 **1 笔大数**：超 `long` 级压缩解压混合转换（`2^63+9`） |
 | `player-mixed-byproduct-tag` | 323 / 249 | 第 6、8 章：孤立无消费副产物、兄弟副产物协同复用、主产物部分现货、精确与标签模糊输入竞争 | `coop-stock`（副产物与标签联合满足 + 部分主产物现货）、`tag-short`（联合势能不足） |
@@ -64,7 +66,7 @@
 
 三种库存：`witness`（按预置执行顺序的最大前缀缺口配料）、`buffered`（`witness` 翻倍）、`resource-cut`（削减原料使库存势能严格低于目标势能，独立证明不可行）。
 
-### 4. 大型工业整合包模拟（256 普通 + 1 大数请求）
+### 4. 大型工业整合包模拟（224 普通 + 1 大数请求）
 
 由 `scripts/planner-stress/modpack.py` 生成（默认种子 `20261108`），融合多路批量、联合产物、8 成员标签、9:1 压缩解压、炉渣回收 SCC 与 8 条催化启动生产线（S1–S3 为 `P1`，超上限 S4 为 `P2`）：
 
@@ -75,7 +77,21 @@
 | S3 | 40 × 32 × 16 | 62,777 | 83,257 | 404,584 | 81,936 | 17,920 | 1, 4096（另附 `2^63+1` 量子计算机大数单） |
 | S4 | 40 × 48 × 16 | 94,137 | 124,857 | 606,824 | 122,896 | 26,880 | 4096, 1000000 |
 
-每档固定 8 个终端产品 × 2 个数量 × 4 种库存（`frontier`、`warehouse`、`cold-start`、`power-cut`）= 64 请求（S1–S4 共 256 请求，192 项已知可行、64 项独立能源势能不可行证明）。
+生成器为每档保留 8 个终端产品 × 2 个数量 × 4 种库存（`frontier`、`warehouse`、`cold-start`、`power-cut`）的全部 64 笔见证或证明。`matrix` 执行全部 256 笔。`full` 逐单比较冷启动和常规库存的见证步骤，仅当两者完全相同时省略冷启动单。默认种子每档运行 56 笔，合计 160 笔已知可行和 64 笔能源不足。冷启动见证一旦需要额外制造催化剂种子，相应订单就会自动进入 `full`。
+
+### 5. 真实整合包的抽样与复查
+
+`full-real-v2.json` 固定以下三张图的 AWR 指纹、目标、数量与库存组。NAST、ATM、星门归途各保留 48 笔。两档的 6 笔大数请求相同。
+
+| 数据集 | `full` | `matrix` | 常规档的覆盖重点 |
+| --- | ---: | ---: | --- |
+| Vanilla | 24 | 48 | 基础原料的 16 笔，随机库存的 7 笔和 1 笔空库存，覆盖批量取整、替代路线和缺料 |
+| Small | 16 | 48 | 保留 8 笔原始控制单，另选 8 笔钢材、钢质机壳、熔炉、铁门和纸等加工单 |
+| GTO Expert | 36 | 48 | 保留全部 32 笔有库存订单和 4 笔空库存预算探测 |
+
+`matrix` 使用 `make_plan.py` 的原始目标和库存组合。Small 的 8 笔增补单仅在 `full` 中成组运行，钢质机壳也进入 `player` 和 `extended`。若要同时覆盖原始矩阵与新增目标，先运行 `matrix`，再单独运行 `full --dataset recipes-small`。标记 `resource: true` 的目标根据同名 `.names.tsv` 校验材料 ID，运行器把合并后的目标表写入结果目录。
+
+科技树的三笔单件缺料测试各有独立库存。按批次取整留下的余数由库存中的中间件补齐，再扣除 1 个矿石。生成器验证材料势能不足，单测验证补回该矿石后可完成实物回放。两档都只运行有对应见证或证明的玩家订单。
 
 ## 准备输入与运行指南
 
@@ -83,11 +99,16 @@
 
 ### 1. 准备冻结输入与真实基线清单
 
+升级旧输入时，如果玩家目录只有 `stock.one-short.tsv`，请用 `player_scenarios.py` 生成到新目录并在 `--suite` 中替换旧目录。工业模拟图和真实图的原始基线计划可复用。新旧清单的耗时和求解总数不能直接比较，优化前后应使用相同档位、输入与预算。
+
 ```powershell
 $awrCorpus = 'recipes'
 $awBench = 'build/planner-stress-reader'
 
-foreach ($dataset in @('recipes-vanilla', 'recipes-small', 'recipes-nast', 'recipes-atm', 'recipes-wormgate')) {
+# 从本地运行时快照恢复 GTO 图。已有 .awr 和 .names.tsv 时可跳过。
+python scripts/planner-v3/gto/convert.py
+
+foreach ($dataset in @('recipes-vanilla', 'recipes-small', 'recipes-nast', 'recipes-atm', 'recipes-wormgate', 'recipes-gto-expert')) {
     python "$awBench/make_plan.py" --dataset $dataset `
         --awr "$awrCorpus/$dataset.awr" --names "$awrCorpus/$dataset.names.tsv" `
         --out-dir build/planner-stress-baseline-plans `
@@ -102,6 +123,24 @@ python scripts/planner-stress/generate.py --output build/planner-stress-suite
 python scripts/planner-stress/modpack.py --output build/planner-modpack-universal --scales 1 2 3
 python scripts/planner-stress/modpack.py --output build/planner-modpack-s4-inputs --scales 4
 ```
+
+#### GregTech Odyssey 困难模式
+
+`recipes-gto-expert` 使用 GregTech Odyssey 0.6.0-dev36（Minecraft 1.20.1，Forge 47.4.29）的原始 `expert` 预设，规则指纹为 `da91d41cae93ebd0`。显式指定 `--profile full --dataset recipes-gto-expert` 可单独运行 36 笔 P1 请求。换用 `--profile matrix` 即可交叉测试 8 个目标、2 个数量和 3 种库存的全部 48 笔请求。
+
+本地快照 `recipes/recipes-gto-expert.jsonl.gz` 来自数据包加载后的 GT 机器配方注册表和服务端常规合成、烹饪、切石配方。转换时按物品或流体标识及 NBT 区分材料，将可替换输入集合映射为虚拟标签，保留确定产物和副产物。图中假定机器、能源及不消耗的工具可用，忽略概率产出，排除概率消耗、空原料集合、无消耗或无确定产出的配方。
+
+日常档位从这 36 笔中选取请求。`smoke` 用 1 个 Tritanium 转子检查大图回放，`player` 加入铅管、HSS-G 导线和 AE2 包层线缆。`optimization` 在 `random20` 库存下测试各 100,000 件的导线、线缆和灰色染色玻璃，跟踪求解率与执行成本。`extended` 还包括带涂层的铱转子、钻石磨头和 Oleflex 催化剂，共 10 笔。
+
+`industrial-real` 使用同一张 AWR 图和库存，按材料 ID 指定电路、机电组件、机器、石化流体、铂族处理、矿物和聚变反应堆等目标。电动马达、石脑油、铂族泥粉和聚变反应堆分别测试 `leaves` 和 `random20` 两种库存。运行器核对资源名后将专项目标写入结果目录，保留基线目标文件。此档需独立运行。
+
+```powershell
+python scripts/planner-stress/run.py --profile industrial-real --planner v3 `
+    --awrlib build/planner-stress-reader/awrlib.py --corpus-dir recipes `
+    --baseline-plans build/planner-stress-baseline-plans --output build/gto-industrial-v3
+```
+
+旧版五套真实图输入可在常规档位加 `--exclude-dataset recipes-gto-expert`。冻结清单已更新，性能对照需使用相同清单重新生成基线。
 
 ### 2. 单元测试与工具链自检
 
@@ -121,13 +160,14 @@ python scripts/planner-stress/test_micro.py
 python scripts/awr-benchmark/test_adapter.py --awrlib "$awBench/awrlib.py"
 python scripts/planner-v3/test_solver_tools.py
 python scripts/planner-v3/wormgate/test_model.py
+python scripts/planner-v3/gto/test_gto.py
 ```
 
 ### 3. 离线基准与微测常用运行模式
 
 | 模式 | 典型命令参数 | 用途 | 门禁上限 |
 | --- | --- | --- | --- |
-| 快速回归 / 正确性筛查 | `--profile smoke/full --jobs 4` | 共享请求线程池快速跑通 15+1 或 630+6 正确性与回放（S4 仍独占 6 GiB JVM） | `REVIEW`（差异单须 `--jobs 1` 复核） |
+| 快速回归 / 正确性筛查 | `--profile smoke/full --jobs 4` | 共享请求线程池快速跑通 16+1 或 578+6 正确性与回放（S4 仍独占 6 GiB JVM） | `REVIEW`（差异单须 `--jobs 1` 复核） |
 | 复用固定 V2 基线 | `--freeze-v2` / `--reuse-v2`（可配 `--skip-big`） | 连续多轮迭代 V3 时冻结一次 V2 基线，自动校验源码边界/输入/配置一致 | `REVIEW` |
 | 日常热交错对照 | `--profile extended --interleave`（可配 `--skip-big`） | 单热 JVM 内加载一次图，相邻请求/轮次交换 V2/V3 顺序并校验 `pair_position` | `REVIEW` |
 | 三档离线切片 | `--project <extended/summary.json> [--compare ...]` | 从一次完整 `extended` 测量直接切出 `player / optimization / extended` 三份独立报告 | 继承源测量口径 |
@@ -136,7 +176,7 @@ python scripts/planner-v3/wormgate/test_model.py
 
 ### 抽测命令
 
-将 `JAVA_HOME` 指向 JDK 21。如果输入文件已经生成，直接从仓库根目录在同一个 PowerShell 窗口中运行下面两段命令。
+将 `JAVA_HOME` 指向 JDK 17。如果输入文件已经生成，直接从仓库根目录在同一个 PowerShell 窗口中运行下面两段命令。
 
 ```powershell
 $awrCorpus = 'recipes'
@@ -171,6 +211,11 @@ python scripts/planner-stress/run.py @plannerBenchArgs @limits --profile player 
 
 ```powershell
 # A. 两档工作量上限下的完整正确性检查
+# 核对当前输入和订单数，按需复查原始抽样矩阵
+python scripts/planner-stress/run.py @plannerBenchArgs --profile full --list
+python scripts/planner-stress/run.py @plannerBenchArgs --profile matrix --list
+python scripts/planner-stress/run.py @plannerBenchArgs --profile matrix --planner v3 --jobs 4 @limits --output build/planner-compare/matrix-default
+
 python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @limits --output build/planner-compare/full-default
 python scripts/planner-stress/run.py @plannerBenchArgs --planner v3 --profile full --jobs 4 @expanded --output build/planner-compare/full-expanded
 
@@ -229,7 +274,7 @@ python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOM
 | `solved` | 返回可行，且库存、配方身份、加权成本、物料余额及独立物理执行回放全部通过 |
 | `missed-known-feasible` | 存在可执行见证但规划返回缺料（单独保留 `budget_exhausted` 标记） |
 | `certified-shortage` | 外部势能或能源证明不可行，规划亦返回缺料（大数不可行须同时报告非空缺料清单） |
-| `missing` | 真实配方图返回缺料（无外部不可行证明） |
+| `missing` | 真实图未返回可执行计划。TB v3 的 `v3_statuses` 可区分 `PROVEN_INFEASIBLE`（已判定不可行）与 `UNRESOLVED`（未决），另查 `budget_exhausted` 确认是否用尽预算 |
 | `false-positive` / `invalid` | 违背不可行证明，或出现库存、配方、成本、余额、空缺料清单错误（运行器直接报错退出） |
 | `replay-inconclusive` / `replay-failed` | 声称可行但当前独立回放未通过或触及回放上限 |
 | `unverified` | 大数规划器未完成验证，该单单独列出并进入复核 |
@@ -253,8 +298,8 @@ python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOM
 | `scripts/planner-stress/verify_serial.py` | 对照单轮串行与并行全量 JSONL，列出差异请求和字段 |
 | `scripts/planner-stress/run_micro.py` | `CommonOrdersBench` 与 `GamePlanConversionBench` 统一运行（标准 / `--quick`）与分层对比门禁 |
 | `scripts/planner-stress/performance.py` | 规模增长、慢查询、线程分配排行与阶段计时报告 |
-| `scripts/planner-stress/profiles.py` | 档位定义、v2 分层冻结清单加载、Tier 推断与准备缓存逻辑 |
-| `scripts/planner-stress/*-v2.json` | 面向玩家常见场景的 `smoke / player / optimization / extended` v2 分层冻结清单 |
+| `scripts/planner-stress/profiles.py` | 档位定义、冻结清单加载、工业目标资源校验、Tier 推断与准备缓存逻辑 |
+| `scripts/planner-stress/*-v2.json` | 常规档位、真实工业专项和 `full` 精选真实图的分层冻结清单 |
 | `scripts/planner-stress/test_*.py` | 玩家场景、结构图、工业库、微测、性能统计与分层门禁单元测试 |
 | `scripts/awr-benchmark/AwrBench.java` | 公共规划调用、原图余额校验、物理执行回放与线程分配计量 |
 | `scripts/awr-benchmark/AwrBigBench.java` | 超 `long` 精确规划（`BigCraftingPlanner.plan`）独立入口、重复/整单块级见证校验、大数缺料与块序批量物理回放 |
@@ -266,8 +311,6 @@ python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOM
 
 ## 相关文档
 
-相关文档（含 Minecraft 1.21.1 NeoForge 上游测量）：
-
 - [独立求解与尽量合成的对照结果](planner-v3-independent.zh-CN.md)
 - [星门归途 1.1.0 循环配方验证](planner-v3-wormgate.zh-CN.md)
 - [NeoForge 下的 AE2 下单和 CPU 执行探针](../scripts/planner-v3/neo-probe/README.md)
@@ -275,11 +318,3 @@ python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOM
 - [TB v2 后续整体优化方向、玩家场景与验收标准](tbv2-optimization-roadmap-and-acceptance.zh-CN.md)
 - [TB v2 规划器优化汇总报告（2026-12-11）](tbv2-optimization-final-summary.zh-CN.md)
 - [TB v2 规划器优化对比报告（`alpha` vs 2026-12-05）](v2-solver-optimization-benchmark.zh-CN.md)
-
-## Forge 1.20.1 移植验证
-
-在 Java 17、Forge 47.1.3、AE2 15.4.10 下，`smoke` 的 10 笔请求得到 9 笔通过独立执行回放的订单和 1 笔预期的认证缺料。
-
-工业 S3 使用同一份输入、单工作线程、10 秒请求期限及 200 万图与搜索工作上限对照移植前的 `81d5345`。8 笔普通订单中，基线有 2 笔通过回放，移植后有 4 笔通过回放。其余 4 笔中，2 笔达到搜索上限且已有独立可行见证，2 笔由资源切割证书确认缺料。`2^63 + 1` 大数订单在基线超时，移植后通过独立执行回放。
-
-Java 17 上的大图首轮可行性预查按可达工作量分配 150–500 ms，同时受原有共享工作上限和外层截止时间约束。

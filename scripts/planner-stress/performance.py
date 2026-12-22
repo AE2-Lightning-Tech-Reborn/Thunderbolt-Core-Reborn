@@ -15,9 +15,10 @@ STRUCTURE = ("reachableWorkEstimate", "reachableItems", "reachablePatterns", "in
 def analyze(directory):
     directory = Path(directory)
     summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+    planner = summary.get("planner", "v2")
     raw = defaultdict(list)
     for dataset in summary["inputs"]:
-        for line in (directory / f"{dataset}.tb-v2.jsonl").read_text(encoding="utf-8").splitlines():
+        for line in (directory / f"{dataset}.tb-{planner}.jsonl").read_text(encoding="utf-8").splitlines():
             row = json.loads(line)
             if row.get("type") != "query":
                 continue
@@ -107,7 +108,7 @@ def analyze(directory):
             "exceeds_long_stock_items_range": [query.get("exceeds_long_stock_items_min"),
                                                query.get("exceeds_long_stock_items_max")],
         }
-    return {"schema": 1, "configuration": summary["configuration"], "inputs": summary["inputs"],
+    return {"schema": 1, "planner": planner, "configuration": summary["configuration"], "inputs": summary["inputs"],
             "aggregates": aggregates, "growth": growth, "queries": queries, "big_queries": big_queries,
             "slowest_queries": slowest, "largest_allocations": allocations}
 

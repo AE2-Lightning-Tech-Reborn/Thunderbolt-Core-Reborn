@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check sparse request identity, v2 player-oriented profiles, cache invalidation and tiered acceptance."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -10,12 +11,158 @@ import unittest
 sys.dont_write_bytecode = True
 import profiles
 import run
+import verify_serial
 
 
 class ProfileChecks(unittest.TestCase):
+    def test_compact_real_selection_retains_all_daily_controls(self):
+        _, panels = profiles.load_selection(profiles.HERE / "full-real-v2.json")
+        self.assertEqual({k: len(v["queries"]) for k, v in panels.items()},
+                         {"recipes-small": 16, "recipes-vanilla": 24, "recipes-gto-expert": 36})
+        for profile in ("smoke", "player", "optimization", "extended"):
+            _, entries = profiles.load_selection(profiles.SELECTIONS[profile])
+            for name, panel in panels.items():
+                self.assertEqual(panel["awr_sha256"], entries[name]["awr_sha256"])
+                frozen = {q["key"]: q["name"] for q in panel["queries"]}
+                for query in entries[name]["queries"]:
+                    self.assertEqual(frozen[query["key"]], query["name"])
+
+    def test_per_order_shortage_stock_does_not_expand_the_target_grid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "player"
+            case, = run.player_scenarios.generate_suite(root, families=["tech-tree-dag"])["cases"]
+            targets = profiles.read_targets(root / (case["dataset"] + ".targets.tsv"))
+            for compact in (True, False):
+                keys = profiles.suite_queries(case, targets, case["profiles"], compact=compact)
+                self.assertEqual(len(keys), 12)
+                self.assertEqual(set(keys), set(case["query_oracles"]))
+            with self.assertRaisesRegex(ValueError, "regenerate"):
+                profiles.suite_queries(case, targets, ["one-short"], compact=True)
+
+    def test_gto_orders_are_frozen_across_profiles(self):
+        dataset = "recipes-gto-expert"
+        _, extended = profiles.load_selection(profiles.SELECTIONS["extended"])
+        entry = extended[dataset]
+        for profile, count in (("smoke", 1), ("player", 4), ("optimization", 3), ("extended", 10)):
+            cases, _, _, selected = run.collect_entries([], Path("recipes"), False, profile, [dataset])
+            self.assertEqual(cases, [({"dataset": dataset, "family": f"baseline/{dataset}"}, Path("recipes"))])
+            self.assertEqual(selected[dataset]["awr_sha256"], entry["awr_sha256"])
+            self.assertEqual(len(selected[dataset]["queries"]), count)
+            for query in selected[dataset]["queries"]:
+                self.assertIn(query, entry["queries"])
+            with self.assertRaisesRegex(ValueError, "outside"):
+                run.collect_entries([], None, True, profile, [dataset])
+
+    def test_industrial_targets_verify_resource_and_reuse_handles_across_stocks(self):
+        _, _, _, selected = run.collect_entries([], Path("recipes"), False, "industrial-real")
+        self.assertEqual(list(selected), ["recipes-gto-expert"])
+        entry = selected["recipes-gto-expert"]
+        self.assertEqual(len(entry["queries"]), 20)
+        resources = {q["key"].split("/")[1]: q["name"] for q in entry["queries"]}
+        self.assertEqual(len(resources), 16)
+        self.assertTrue(any(name.startswith("fluid:") for name in resources.values()))
+        with tempfile.TemporaryDirectory() as directory:
+            names = Path(directory) / "names.tsv"
+            names.write_text("".join(f"{k}\t{v}\tlabel\n" for k, v in resources.items()), encoding="utf-8")
+            targets = profiles.resource_targets(entry["queries"], names)
+            self.assertEqual(len(targets), 16)
+            orders = profiles.select_queries(entry, targets, ["leaves", "random20"], entry["awr_sha256"])
+            self.assertEqual(orders, [q["key"] for q in entry["queries"]])
+            names.write_text(names.read_text().replace("gtceu:", "wrong:"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing or renamed"):
+                profiles.resource_targets(entry["queries"], names)
+
+    def test_serial_check_rejects_changed_limits_and_detects_cost_neutral_firing_and_big_block_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serial, parallel = Path(tmp) / "serial", Path(tmp) / "parallel"
+            selection = {"queries": {"d": ["s/1/1"]}, "big_queries": {"d": ["s/1/2"]}}
+            for directory, jobs in ((serial, 1), (parallel, 4)):
+                directory.mkdir()
+                flags = ["-Xmx3g", "-Xss16m", f"-XX:ActiveProcessorCount={jobs}", "-Dlimit=10"]
+                config = {"profile": "full", "repeats": 1, "warmup": 0, "jobs": jobs,
+                          "jvm_args": flags, "dataset_jvm_args": {"d": flags}}
+                summary = {"planner": "v3", "inputs": {"d": {}}, "configuration": config}
+                for amount, (kind, engine) in enumerate((("queries", "tb-v3"), ("big_queries", "tb-v2-big")), 1):
+                    summary[kind] = {f"d/s/1/{amount}": {"classification": {"solved": 1}}}
+                    header = {"type": "config", "config": engine, "dataset": "d", "query_count_per_pass": 1,
+                              "sources": {"tb_source_tree": "tree"}, "java": "21", "overrides": {}}
+                    row = {"type": "query", "config": engine, "dataset": "d", "stock": "s", "repeat": 0,
+                           "target": 1, "amount": amount, "plan_ms": jobs, "cost": 10, "replay": "pass"}
+                    if amount == 1:
+                        row["firings"] = [[jobs, 1]]
+                    else:
+                        row["program_blocks"] = jobs
+                    (directory / f"d.{engine}.jsonl").write_text(json.dumps(header) + "\n" + json.dumps(row))
+                (directory / "summary.json").write_text(json.dumps(summary))
+                (directory / "selection.json").write_text(json.dumps(selection))
+            self.assertEqual(verify_serial.verify(serial, parallel),
+                             {"d/s/1/1": ["firings"], "d/s/1/2": ["program_blocks"]})
+            flags[-1] = "-Dlimit=20"
+            (parallel / "summary.json").write_text(json.dumps(summary))
+            with self.assertRaisesRegex(ValueError, "settings"):
+                verify_serial.verify(serial, parallel)
+
+    def test_fixed_source_boundary_includes_shared_code_and_exact_template_dependencies(self):
+        adapter = run.load_adapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            planner = root / "src/main/java/com/moakiee/thunderbolt/core/crafting/planner"
+            planner.mkdir(parents=True)
+
+            def digest(big=False):
+                return run.v2_source_digest(adapter, root, big)
+
+            before = digest()
+            for name in ("V3Solver.java", "CraftPlannerV3.java"):
+                (planner / name).write_text("v3")
+                self.assertEqual(before, digest())
+                self.assertNotEqual(before, digest(True))
+            for path in (planner / "CraftPlannerV2.java", planner / "CraftGraph.java", root / "build.gradle"):
+                path.write_text("original")
+                original = digest()
+                path.write_text("modified")
+                self.assertNotEqual(original, digest())
+
+    def test_checked_v2_baseline_rejects_stale_settings_results_and_invalid_controls(self):
+        config = {"repeats": 3, "fixed_v2": {"source_sha256": "v2"}, "java_version": "21",
+                  "harness_sha256": "awr", "jvm_args": ["-Xmx3g"]}
+        inputs = {"graph": {"awr": "hash", "stocks": {"a": "original"}}}
+        row = {"samples": 3, "tier": "P1", "classification": {"solved": 3}, "cost_min": 10, "cost_max": 10,
+               "budget_exhausted": 0, "metrics": {"plan_ms": {"median": 100}}}
+        original = {"schema": 2, "planner": "v2", "configuration": config, "inputs": inputs,
+                    "queries": {"test": row}, "big_queries": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            path = out / "summary.json"
+            path.write_text(json.dumps(original), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "--freeze-v2"):
+                run.read_fixed_v2(path, config, inputs)
+            (out / "v2-baseline.json").write_text(json.dumps({"summary_sha256": profiles.digest_json(original)}))
+            saved = run.read_fixed_v2(path, config, inputs)
+            for key in ("fixed_v2", "java_version", "harness_sha256", "jvm_args", "repeats"):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    run.read_fixed_v2(path, {**config, key: "changed"}, inputs)
+            with self.assertRaises(ValueError):
+                run.read_fixed_v2(path, config, {"graph": {"stocks": {"a": "changed"}}})
+            for change in ({"planner": "v3"}, {"projected_from": "extended"}, {"queries": {}},
+                           {"big_queries": {"exact": {**row, "classification": {"unverified": 3}}}}):
+                with self.assertRaises(ValueError):
+                    run.validate_fixed_v2({**original, **change}, config, inputs)
+            current = {**original, "planner": "v3"}
+            run.write_comparison(out, saved, current)
+            report = json.loads((out / "acceptance.json").read_text())
+            self.assertEqual(report["verdict"], "REVIEW")
+            self.assertEqual(report["mode"], "reused-v2-baseline")
+            self.assertIn("fixed V2 baseline", (out / "comparison.md").read_text(encoding="utf-8"))
+            row["cost_max"] = 11
+            self.assertEqual(run.evaluate_acceptance(run.compare(saved, current))["verdict"], "FAIL")
+            path.write_text(json.dumps(original), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "changed"):
+                run.read_fixed_v2(path, config, inputs)
+
     def test_smoke_selects_player_real_and_small_graphs_with_one_big_order(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["smoke"])
-        self.assertEqual(selection["query_count"], 14)
+        self.assertEqual(selection["query_count"], 16)
         self.assertEqual(selection["big_query_count"], 1)
         self.assertEqual({n for n in entries if n.startswith("player-")},
                          {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
@@ -27,7 +174,7 @@ class ProfileChecks(unittest.TestCase):
 
     def test_player_profile_focuses_on_player_scenarios_and_real_corpora(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["player"])
-        self.assertEqual(selection["query_count"], 30)
+        self.assertEqual(selection["query_count"], 38)
         self.assertEqual(selection["big_query_count"], 5)
         self.assertEqual({n for n in entries if n.startswith("player-")},
                          {f"player-{f}-seed20261206" for f in run.player_scenarios.FAMILIES})
@@ -59,12 +206,13 @@ class ProfileChecks(unittest.TestCase):
     def test_core_is_tiered_subset_of_extended_covering_player_real_structural_and_industrial(self):
         selection, entries = profiles.load_selection(profiles.SELECTIONS["optimization"])
         _, extended = profiles.load_selection(profiles.SELECTIONS["extended"])
-        self.assertEqual(selection["query_count"], 24)
+        self.assertEqual(selection["query_count"], 29)
         self.assertEqual(selection["big_query_count"], 3)
         self.assertEqual(len([name for name in entries if name.startswith("player-")]), 4)
         self.assertEqual(len([name for name in entries if name.startswith("stress-")]), 6)
         self.assertEqual(len(entries["recipes-atm"]["queries"]), 3)
         self.assertEqual(len(entries["recipes-nast"]["queries"]), 1)
+        self.assertEqual(len(entries["recipes-wormgate"]["queries"]), 2)
         industrial = entries["industrial-pack-s3-seed20261108"]["queries"]
         self.assertEqual({q["key"].split("/")[0] for q in industrial}, {"frontier", "cold-start", "power-cut"})
         for name, entry in entries.items():
@@ -83,15 +231,16 @@ class ProfileChecks(unittest.TestCase):
         self.assertEqual(profiles.measurement_defaults("player"), (1, 3))
         self.assertEqual(profiles.measurement_defaults("extended"), (1, 3))
         self.assertEqual(profiles.measurement_defaults("full"), (0, 1))
+        self.assertEqual(profiles.measurement_defaults("matrix"), (0, 1))
         self.assertEqual(profiles.measurement_defaults("full", 1, 3), (1, 3))
         self.assertEqual(profiles.measurement_defaults("optimization", 0, 1), (0, 1))
 
     def test_frozen_extended_covers_player_corpora_structures_industrial_and_six_big_orders(self):
         selection, entries = profiles.load_selection()
-        self.assertEqual(selection["query_count"], 78)
+        self.assertEqual(selection["query_count"], 96)
         self.assertEqual(selection["big_query_count"], 6)
         self.assertEqual(sum(len(entries[n]["queries"]) for n in entries if n.startswith("player-")), 26)
-        self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8])
+        self.assertEqual([len(entries[n]["queries"]) for n in run.BASELINES], [4, 4, 8, 8, 8, 10])
         structures = [n for n in entries if n.startswith("stress-")]
         self.assertEqual(len(structures), 6)
         self.assertTrue(all(len(entries[n]["queries"]) == 2 for n in structures))
@@ -140,6 +289,35 @@ class ProfileChecks(unittest.TestCase):
             compared = run.compare(summary, summary)
             self.assertTrue(compared[full_key]["timing_comparable"])
             self.assertIn("replay_ms", compared[full_key]["metrics"])
+
+            v3 = {**ordinary, "config": "tb-v3", "profile": "tb-v3", "v3_path": "DELEGATED",
+                  "v3_status": "FEASIBLE", "dataset": "s3", "target_name": "x"}
+            path = root / "s3.tb-v3.jsonl"
+            def summarize_v3(row):
+                path.write_text("\n".join(json.dumps(r) for r in [
+                    {**v3, "type": "warmup", "repeat": -1, "v3_path": "WARMUP"}, row,
+                    {**row, "repeat": 1}, {**row, "repeat": 2}]), encoding="utf-8")
+                return run.summarize(root, [case], summary["configuration"], planner="v3")
+            candidate = summarize_v3(v3)
+            self.assertEqual(candidate["v3_paths"], {"DELEGATED": 3})
+            self.assertEqual(candidate["v3_statuses"], {"FEASIBLE": 3})
+            self.assertEqual(candidate["big_queries"], summary["big_queries"])
+            compared = run.compare(summary, candidate)
+            self.assertTrue(compared[full_key]["control"])
+            self.assertEqual(run.evaluate_acceptance(compared)["tiers"]["P1"]["time_before_ms"], 1.0)
+            changed = summarize_v3({**v3, "used_stock": {"2": 3}})
+            self.assertIn("behavior-change", run.compare(summary, changed)["s3/frontier/1/1"]["review_reasons"])
+            with self.assertRaisesRegex(ValueError, "missing V3"):
+                summarize_v3({**v3, "v3_status": None})
+            with self.assertRaisesRegex(ValueError, "expected tb-v3"):
+                summarize_v3(ordinary)
+
+    def test_v3_status_must_agree_with_plan_and_witness(self):
+        row = {"feasible": False, "status": "missing", "v3_status": "PROVEN_INFEASIBLE"}
+        self.assertEqual(run.classify(row, "feasible"), "invalid")
+        self.assertEqual(run.classify(row, "infeasible"), "certified-shortage")
+        self.assertEqual(run.classify({**row, "v3_status": "FEASIBLE"}, "unknown"), "invalid")
+        self.assertEqual(run.classify({**row, "v3_status": "UNRESOLVED"}, "feasible"), "missed-known-feasible")
 
     def test_sparse_selection_preserves_order_and_rejects_changed_inputs(self):
         entry = {"dataset": "toy", "awr_sha256": "sha", "queries": [
@@ -203,9 +381,96 @@ class ProfileChecks(unittest.TestCase):
             case["profiles"]["witness"]["expected"] = "infeasible"
             binary, _, _ = prepare()
             self.assertEqual(len(calls), 4)
-            binary.write_bytes(b"corrupted")
+            stamp = binary.stat()
+            binary.write_bytes(b"x" * stamp.st_size)
+            os.utime(binary, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
             with self.assertRaisesRegex(ValueError, "invalid graph cache"):
                 prepare()
+
+    def test_projection_rebuilds_frozen_order_stock_tiers_and_full_gate(self):
+        frozen, entries = profiles.load_selection(profiles.SELECTIONS["extended"])
+        config = {"profile": "extended", "repeats": 3, "selection_sha256": profiles.digest_json(frozen),
+                  "dataset_jvm_args": {n: [n] for n in entries}}
+        source = {"configuration": config, "inputs": {}, "queries": {}, "big_queries": {}, "planner": "v3"}
+        for name, entry in entries.items():
+            fingerprint = {"awr": entry["awr_sha256"]}
+            source["inputs"][name] = fingerprint
+            for kind, stocks in (("queries", "stocks"), ("big_queries", "big_stocks")):
+                for query in entry.get(kind, ()):
+                    stock, target, amount = query["key"].split("/")
+                    fingerprint.setdefault(stocks, {})[stock] = stock
+                    row = {"tier": "P2", "family": name, "target_name": query["name"], "samples": 3,
+                           "scale": None, "classification": {"solved": 3}, "budget_exhausted": 0,
+                           "v3_paths": {"DAG": 3}, "v3_statuses": {"FEASIBLE": 3}, "scenarios": ["old"],
+                           "metrics": {"plan_ms": {"median": 2}}, "cost_min": 10, "cost_max": 10}
+                    if kind == "big_queries":
+                        row.update(witness_ref=query.get("witness_ref"), exceeds_long_stock_items_min=0,
+                                   exceeds_long_stock_items_max=0)
+                    source[kind][f"{name}/{query['key']}"] = row
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "summary.json"
+            path.write_text(json.dumps(source, sort_keys=True), encoding="utf-8")
+            run.project_reports(path, path, root / "reports")
+            for profile in ("player", "optimization", "extended"):
+                dest = root / "reports" / profile
+                _, selected = profiles.load_selection(profiles.SELECTIONS[profile])
+                expected, big = profiles.selection_metadata(selected)
+                result = run.project_summary(source, profile)
+                self.assertEqual(list(expected), list(result["queries"]))
+                self.assertEqual(list(big), list(result["big_queries"]))
+                self.assertEqual(result["v3_paths"], {"DAG": 3 * len(expected)})
+                for k, meta in expected.items():
+                    self.assertEqual(result["queries"][k]["tier"], meta["tier"])
+                    self.assertEqual(result["queries"][k].get("scenarios", []), meta["scenarios"])
+                for name, fingerprint in result["inputs"].items():
+                    self.assertEqual(set(fingerprint["stocks"]),
+                                     {q["key"].split("/")[0] for q in selected[name]["queries"]})
+                comp = run.compare(result, result)
+                self.assertEqual(json.loads((dest / "summary.json").read_text(encoding="utf-8")), result)
+                self.assertEqual(json.loads((dest / "acceptance.json").read_text(encoding="utf-8")),
+                                 run.evaluate_acceptance(comp))
+                self.assertEqual((dest / "comparison.md").read_text(encoding="utf-8"), run.comparison_markdown(comp))
+                with self.assertRaisesRegex(ValueError, "origins"):
+                    run.compare(result, {**result, "projected_from": None})
+            source["big_queries"].clear()
+            path.write_text(json.dumps(source), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "big_queries"):
+                run.read_extended(path)
+            config["skip_big"] = True
+            path.write_text(json.dumps(source), encoding="utf-8")
+            partial = run.project_summary(run.read_extended(path), "optimization")
+            self.assertFalse(partial["big_queries"])
+            self.assertFalse(any("big_stocks" in f for f in partial["inputs"].values()))
+            next(iter(source["queries"].values()))["samples"] = 1
+            path.write_text(json.dumps(source), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "incomplete samples"):
+                run.read_extended(path)
+
+    def test_interleaved_order_and_partial_or_shared_gate(self):
+        config = {"warmup": 1, "repeats": 3, "interleave": True}
+        rows = [{"type": "warmup" if i < 0 else "query", "stock": "s", "target": target, "amount": 1,
+                 "repeat": i, "pair_position": 1 + ((i + target - 1) % 2)}
+                for i in range(-1, 3) for target in (1, 2)]
+        keys = ["s/1/1", "s/2/1"]
+        run.validate_pair_order(rows, keys, config, "v2")
+        with self.assertRaisesRegex(ValueError, "pair order"):
+            run.validate_pair_order(rows, keys, config, "v3")
+        for row in rows:
+            row["pair_position"] = 3 - row["pair_position"]
+        run.validate_pair_order(rows, keys, config, "v3")
+        sample = {"samples": 3, "tier": "P1", "classification": {"solved": 3}, "cost_min": 10, "cost_max": 10,
+                  "budget_exhausted": 0, "metrics": {"plan_ms": {"median": 100}}}
+        for mode in (config, {"skip_big": True}):
+            summary = {"configuration": mode, "inputs": {}, "queries": {"test": sample}}
+            comparison = run.compare(summary, summary)
+            self.assertEqual(run.evaluate_acceptance(comparison)["verdict"], "REVIEW")
+            if mode.get("interleave"):
+                self.assertFalse(comparison["test"]["timing_comparable"])
+            else:
+                self.assertIn("--skip-big", run.comparison_markdown(comparison))
+            comparison["test"]["cost_after"] = [11, 11]
+            self.assertEqual(run.evaluate_acceptance(comparison)["verdict"], "FAIL")
 
     def test_summary_rejects_substituted_queries_and_duplicate_repeats(self):
         with tempfile.TemporaryDirectory() as directory:

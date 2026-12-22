@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run TB v2 against AW's own prepared AWR graph and saved query manifests."""
+"""Run TB v2 or the experimental v3 against AW's prepared AWR graph and saved query manifests."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +14,7 @@ import shlex
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -221,8 +222,8 @@ def external_classpath(cache_dir, env):
         entries = [item for item in cached.read_text(encoding="utf-8").strip().split(os.pathsep) if item]
         if entries and all(Path(item).exists() for item in entries):
             return os.pathsep.join(entries), key
-    init = cp_dir / f"{key}.init.gradle"
-    raw = cp_dir / f"{key}.raw.txt"
+    init = cp_dir / f"{key}.{os.getpid()}.init.gradle"
+    raw = cp_dir / f"{key}.{os.getpid()}.raw.txt"
     init.write_text("""allprojects {
     afterEvaluate { project ->
         if (project == rootProject) {
@@ -237,7 +238,7 @@ def external_classpath(cache_dir, env):
 }
 """, encoding="utf-8")
     wrapper = REPO / ("gradlew.bat" if os.name == "nt" else "gradlew")
-    checked_run([wrapper, "--no-daemon", "-I", init,
+    checked_run([wrapper, "-I", init,
                  "-DawrBenchmark.classpathFile=" + str(raw), "awrBenchmarkExternalClasspath"],
                 cwd=REPO, env=env)
     entries = []
@@ -254,7 +255,7 @@ def external_classpath(cache_dir, env):
     if not entries:
         raise RuntimeError("resolved external classpath is empty")
     joined = os.pathsep.join(entries)
-    tmp = cp_dir / f"{key}.tmp.txt"
+    tmp = cp_dir / f"{key}.{os.getpid()}.tmp.txt"
     tmp.write_text(joined, encoding="utf-8")
     tmp.replace(cached)
     init.unlink(missing_ok=True)
@@ -262,54 +263,57 @@ def external_classpath(cache_dir, env):
     return joined, key
 
 
-def build_cached_classpath(out, cache_dir, javac, java_version, env, extra_sources=()):
-    """Compile src/main/java + extra_sources directly via javac, cached by source/deps/JDK fingerprint."""
-    ext_cp, deps_key = external_classpath(cache_dir, env)
-    extra = [Path(p).resolve() for p in extra_sources]
-    digest = hashlib.sha256()
-    digest.update(b"tb-direct-javac-v1\0")
-    digest.update(tb_source_hash()["sha256"].encode("utf-8") + b"\0")
-    digest.update(deps_key.encode("utf-8") + b"\0")
-    digest.update(java_version.encode("utf-8") + b"\0")
-    for path in extra:
-        digest.update(path.as_posix().encode("utf-8") + b"\0")
-        digest.update(bytes.fromhex(sha256(path)))
-    compile_key = digest.hexdigest()
-    target_dir = cache_dir / "compiled" / compile_key
-    classes_dir = target_dir / "classes"
-    marker = target_dir / "compiled.json"
-    if not (marker.is_file() and classes_dir.is_dir()):
-        target_dir.mkdir(parents=True, exist_ok=True)
-        if classes_dir.exists():
-            import shutil
-            shutil.rmtree(classes_dir)
-        classes_dir.mkdir(parents=True)
-        java_files = sorted((REPO / "src" / "main" / "java").rglob("*.java")) + extra
-        argfile = target_dir / f"sources.{os.getpid()}.txt"
-        argfile.write_text("\n".join(f'"{str(p).replace(chr(92), "/")}"' for p in java_files) + "\n",
-                           encoding="utf-8")
+def compile_cached(cache, key, sources, cp, javac, env):
+    target = cache / key
+    if (target / "compiled.json").is_file() and (target / "classes").is_dir():
+        print(f"Reusing cached compiled classes ({key[:12]})", flush=True)
+        return target / "classes"
+    cache.mkdir(parents=True, exist_ok=True)
+    # Publish only a complete tree. Concurrent runs may compile the same key.
+    with tempfile.TemporaryDirectory(dir=cache) as scratch:
+        staging = Path(scratch) / "output"
+        classes = staging / "classes"
+        classes.mkdir(parents=True)
+        files = list(sources)
+        argfile = Path(scratch) / "sources.txt"
+        argfile.write_text("".join(f'"{p.as_posix()}"\n' for p in files), encoding="utf-8")
+        print(f"Compiling {len(files)} Java sources directly with javac (cache miss)", flush=True)
+        subprocess.run([javac, "--release", "17", "-proc:none", "-encoding", "UTF-8",
+                        "-cp", cp, "-d", classes, f"@{argfile}"], cwd=REPO, env=env, check=True)
+        (staging / "compiled.json").write_text(json.dumps({"compile_key": key, "files": len(files)}) + "\n",
+                                               encoding="utf-8")
         try:
-            print(f"Compiling {len(java_files)} Java sources directly with javac (cache miss)", flush=True)
-            subprocess.run([javac, "--release", "17", "-proc:none", "-encoding", "UTF-8",
-                            "-cp", ext_cp, "-d", classes_dir, f"@{argfile}"],
-                           cwd=REPO, env=env, check=True)
-            marker.write_text(json.dumps({"compile_key": compile_key, "files": len(java_files)}, indent=2) + "\n",
-                              encoding="utf-8")
-        except Exception:
-            import shutil
-            shutil.rmtree(classes_dir, ignore_errors=True)
-            raise
-        finally:
-            argfile.unlink(missing_ok=True)
-    else:
-        print(f"Reusing cached compiled classes ({compile_key[:12]})", flush=True)
-    full_cp = str(classes_dir) + os.pathsep + ext_cp
-    (out / "classpath.txt").write_text(full_cp, encoding="utf-8")
-    return full_cp
+            staging.rename(target)
+        except OSError:
+            if not ((target / "compiled.json").is_file() and (target / "classes").is_dir()):
+                raise
+    return target / "classes"
+
+
+def build_cached_classpath(out, cache_dir, javac, java_version, env, extra_sources=(), source_tree=None):
+    """Share project classes across fixtures. Recompile fixtures whenever their project changes."""
+    ext_cp, deps_key = external_classpath(cache_dir, env)
+    tree = source_tree or tb_source_hash()
+    digest = hashlib.sha256(b"tb-direct-javac-v2\0")
+    for value in (tree["sha256"], deps_key, ext_cp, str(javac), java_version):
+        digest.update(value.encode("utf-8") + b"\0")
+    cache = cache_dir / "compiled"
+    main = compile_cached(cache, digest.hexdigest(), (REPO / "src/main/java").rglob("*.java"), ext_cp, javac, env)
+    cp = str(main) + os.pathsep + ext_cp
+    if extra_sources:
+        extra = [Path(p).resolve() for p in extra_sources]
+        for path in extra:
+            digest.update(path.as_posix().encode("utf-8") + b"\0")
+            digest.update(bytes.fromhex(sha256(path)))
+        fixtures = compile_cached(cache, digest.hexdigest(), extra, cp, javac, env)
+        cp = str(fixtures) + os.pathsep + cp
+    (out / "classpath.txt").write_text(cp, encoding="utf-8")
+    return cp
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--planner", choices=("v2", "v3"), default="v2", help="ordinary planner (default: v2)")
     parser.add_argument("--aw-root", type=Path, help="optional AW checkout for reader/data/manifest defaults and revision metadata")
     parser.add_argument("--awrlib", type=Path, help="explicit trusted awrlib.py; overrides AW_ROOT/bench/awrlib.py")
     parser.add_argument("--datasets", default="recipes-vanilla", help="comma-separated manifest/data basenames")
@@ -321,7 +325,10 @@ def main():
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--time-limit", type=float, default=40, help="cooperative planning deadline in seconds per query")
     parser.add_argument("--target-stock", choices=("additional", "available"), default="additional")
+    parser.add_argument("--output-anchors", choices=("all", "first"), default="all",
+                        help="eligible primary outputs per physical recipe (default: all)")
     args = parser.parse_args()
+    engine = f"tb-{args.planner}"
     if args.warmup < 0 or args.repeats < 1 or not math.isfinite(args.time_limit) or not 0 < args.time_limit <= 3600:
         parser.error("warmup must be >=0, repeats >=1, and time-limit in (0, 3600]")
     datasets = args.datasets.split(",")
@@ -354,13 +361,14 @@ def main():
         manifest = {"awr": source(awr), "meta": source(meta), "targets": source(targets),
                     "stocks": {name: source(path) for name, path in stocks.items()},
                     "normalized": source(normalized)}
-        config = {"type": "config", "dataset": dataset, "profile": "tb-v2", "config": "tb-v2",
+        config = {"type": "config", "dataset": dataset, "profile": engine, "config": engine,
                   "target_stock_policy": args.target_stock, "warmup_passes": args.warmup,
+                  "output_anchors": args.output_anchors,
                   "repeats": args.repeats, "time_limit_seconds": args.time_limit,
                   "counts": counts, "normalize_ms": normalize_ms, "versions": versions,
                   "sources": sources, "manifest": manifest, "input_path": str(normalized),
                   "targets_path": str(targets), "stock_paths": {name: str(p) for name, p in stocks.items()},
-                  "output_path": str(out / (dataset + ".tb-v2.jsonl")),
+                  "output_path": str(out / f"{dataset}.{engine}.jsonl"),
                   "item_id_base": 1, "recipe_id_base": 0,
                   "recipe_ids": "AW Graph.prepare() order", "tag_policy": "explicit nReal, pure 1:1, cost=0",
                   "normalized_schema": NORMALIZED_VERSION,
@@ -368,7 +376,9 @@ def main():
                   "recipe_exec_unit": "physical_prepared_recipe_executions_excluding_tags",
                   "cost_policy": "sum Recipe.cost * physical executions; v1/v2 real default=1, tags=0",
                   "recipe_exec_policy": "unweighted physical executions excluding tags, compatible with old AW cost",
-                  "multi_output_policy": "one full-output projection per anchor; sum firings by original recipe id",
+                  "multi_output_policy": ("one full-output projection per anchor; sum firings by original recipe id"
+                                          if args.output_anchors == "all" else
+                                          "only the serialized first output is primary; retain all physical outputs"),
                   "workstations": "recipe registry metadata; no capacity or inventory charge",
                   "firings_include_tag_transfers": True, "jvm_arguments": ["-Xmx3g", "-Xss16m"]}
         path = run_dir / "config.json"

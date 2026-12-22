@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "id": "optimization-core-v2",
-  "query_count": 24,
+  "query_count": 29,
   "big_query_count": 3,
   "datasets": [
     {
@@ -21,7 +21,7 @@
           "scenarios": ["S2", "S3", "S11"]
         },
         {
-          "key": "one-short/1502/1",
+          "key": "one-short-1/1502/1",
           "name": "player/advanced-machine",
           "tier": "P0",
           "scenarios": ["S3", "S4"]
@@ -159,6 +159,48 @@
       ]
     },
     {
+      "dataset": "recipes-wormgate",
+      "awr_sha256": "cc1e627e3cb7d658d19fb50193ca2c63555ea3922b7cf34293935bce005d74a2",
+      "queries": [
+        {
+          "key": "leaves/4670/100000",
+          "name": "Brown Fan Dyeing Catalyst (create_connected)",
+          "tier": "P0",
+          "scenarios": ["S10", "S11"]
+        },
+        {
+          "key": "none/4670/1",
+          "name": "Brown Fan Dyeing Catalyst (create_connected)",
+          "tier": "P1",
+          "scenarios": ["S4", "S10"]
+        }
+      ]
+    },
+    {
+      "dataset": "recipes-gto-expert",
+      "awr_sha256": "262d86bef00c976668f2fbd5d2c427704561c8c92d5ea362f9c5057bde9f9cc2",
+      "queries": [
+        {
+          "key": "random20/6473/100000",
+          "name": "Hssg Single Wire (gtceu)",
+          "tier": "P1",
+          "scenarios": ["S3", "S5", "S10", "S11"]
+        },
+        {
+          "key": "random20/2055/100000",
+          "name": "Light Gray Covered Cable (ae2)",
+          "tier": "P1",
+          "scenarios": ["S3", "S10", "S11"]
+        },
+        {
+          "key": "random20/22803/100000",
+          "name": "Gray Stained Glass (minecraft)",
+          "tier": "P1",
+          "scenarios": ["S3", "S10", "S11"]
+        }
+      ]
+    },
+    {
       "dataset": "stress-byproduct-mesh-s3-seed20261106",
       "awr_sha256": "eb66853d807d1b857245d4667b723e1473187e51efb7d0ee67a3c2de581fa25d",
       "queries": [
@@ -236,8 +278,8 @@
           "scenarios": ["S10"]
         },
         {
-          "key": "cold-start/25964/4096",
-          "name": "endgame/orbital-frame",
+          "key": "cold-start/25967/4096",
+          "name": "endgame/quantum-computer",
           "tier": "P1",
           "scenarios": ["S9", "S10"]
         },
