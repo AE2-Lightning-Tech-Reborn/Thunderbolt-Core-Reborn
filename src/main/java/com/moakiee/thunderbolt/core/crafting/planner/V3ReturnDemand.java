@@ -119,20 +119,21 @@ final class V3ReturnDemand<K> {
                 if (plan != null || budget.refused) return plan;
                 continue;
             }
-            var plan = project(entry.getKey(), entry.getValue(), false);
+            var quotes = new V3ReturnQuotes<>(graph, skip, assembly.start, entry.getKey(),
+                    assembly.other, demand, pricing, false);
+            var plan = project(entry.getValue(), quotes);
             if (plan != null || budget.refused) return plan;
             // Only a known conflict justifies looking through stocked inputs.
             // Try the smaller inventory-funded bill before opening its suppliers.
             if (pricing == Pricing.LOT) {
-                plan = project(entry.getKey(), entry.getValue(), true);
+                plan = project(entry.getValue(), quotes.reopen());
                 if (plan != null || budget.refused) return plan;
             }
         }
         return null;
     }
 
-    private CraftPlan<K> project(K source, List<Route<K>> options, boolean expand) {
-        var quotes = new V3ReturnQuotes<>(graph, skip, assembly.start, source, assembly.other, demand, pricing, expand);
+    private CraftPlan<K> project(List<Route<K>> options, V3ReturnQuotes<K> quotes) {
         while (quotes.advance(budget)) {
             // Only a connection to a funded sale can access completion work.
             budget = completion;
@@ -153,6 +154,8 @@ final class V3ReturnDemand<K> {
         if (alias == null) return null;
         var quotes = new V3ReturnQuotes<>(graph, cut, assembly.start, source, assembly.other, demand, pricing, true);
         if (!quotes.advance(budget)) return null;
+        if (!mix.order(base, quotes.deliveries(), budget) || !budget.spend(options.size())) return null;
+        options.sort(Comparator.comparingLong(Route::reserve));
         long remaining = (long) quotes.deliveries().size() * options.size();
         for (var delivery : quotes.deliveries()) {
             for (var route : options) {

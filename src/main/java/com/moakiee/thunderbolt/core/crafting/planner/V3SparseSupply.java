@@ -247,6 +247,16 @@ final class V3SparseSupply<K> {
             for (int i = visited[j] - 1; i < length; i++) cycle.add(model.columns.get(walk[i]).route.output());
             var mix = split ? mix(product, cycle) : null;
             if (budget.refused) return false;
+            if (mix != null && product == mix.product()) {
+                // The split has two different roles. Keep the other finisher
+                // for the independent repair even if the cyclic one came first.
+                for (var p : mix.support()) {
+                    if (p != product && p.output().equals(product.output())) {
+                        product = p;
+                        break;
+                    }
+                }
+            }
             conflict = new Conflict<>(product, cycle, model.hasJointReturn, mix);
             if (mode == Mode.PARTIAL) support = firstSupport();
         }
@@ -293,8 +303,8 @@ final class V3SparseSupply<K> {
         return List.copyOf(routes);
     }
 
-    // If the relaxation pays for a second finishing route from the cycle,
-    // keep its lot size as a quotation hint. Never bind the integral split.
+    // Look at every selected finisher, including the first one. The largest
+    // cycle-funded whole lot is a pricing hint, never a bound on the split.
     private V3ReturnMix<K> mix(CraftPattern<K> product, Set<K> cycle) {
         if (size > V3ResidualProof.MAX_RECIPES || !budget.spend(size)) return null;
         var support = new ArrayList<CraftPattern<K>>(size);
@@ -305,7 +315,7 @@ final class V3SparseSupply<K> {
             int j = selected[i];
             var p = model.columns.get(j).route;
             support.add(p);
-            if (p == product || !p.output().equals(product.output())) continue;
+            if (!p.output().equals(product.output())) continue;
             double value = dictionary.value(j);
             if (!(value >= batches + 1 && value <= NUMERIC_LIMIT)) continue;
             if (!budget.spend(p.inputs().size())) return null;

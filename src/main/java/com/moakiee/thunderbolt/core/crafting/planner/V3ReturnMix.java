@@ -2,8 +2,10 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 
@@ -13,6 +15,32 @@ import java.util.Set;
  * funded loop. Only the reference demand uses the fractional split.
  */
 record V3ReturnMix<K>(CraftPattern<K> product, K start, long batches, List<CraftPattern<K>> support) {
+    // A branch that meets the existing bill can share its whole-lot surplus.
+    // Count each shared material once, so repeating the same purchase deeper
+    // in the path does not improve its rank. This changes trial order only.
+    boolean order(Set<CraftPattern<K>> base, List<V3ReturnQuotes.Offer<K>> deliveries, CraftPlannerV3.Budget budget) {
+        if (deliveries.size() < 2) return true;
+        var bill = new HashSet<K>();
+        for (var p : base) {
+            if (!budget.spend(1 + p.inputs().size())) return false;
+            bill.add(p.output());
+            for (var in : p.inputs()) bill.add(in.key());
+        }
+        var overlap = new IdentityHashMap<V3ReturnQuotes.Offer<K>, Double>();
+        var shared = new HashSet<K>();
+        for (var delivery : deliveries) {
+            PlanningCancellation.check();
+            var path = delivery.path();
+            if (!budget.spend(1 + path.size())) return false;
+            shared.clear();
+            for (var p : path) if (bill.contains(p.output())) shared.add(p.output());
+            overlap.put(delivery, (double) shared.size() / Math.max(1, path.size()));
+        }
+        deliveries.sort(Comparator.<V3ReturnQuotes.Offer<K>>comparingDouble(overlap::get).reversed()
+                .thenComparingInt(d -> d.path().size()));
+        return true;
+    }
+
     boolean attach(K other, K source, Set<K> cut, Set<CraftPattern<K>> selected, CraftPlannerV3.Budget budget) {
         if (!budget.spend(support.size())) return false;
         var byOutput = new HashMap<K, List<CraftPattern<K>>>();

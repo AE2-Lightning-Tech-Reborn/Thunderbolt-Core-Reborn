@@ -416,6 +416,67 @@ class V3JoinedSupplyTest {
     }
 
     @Test
+    void equallyPricedReturnUsesTheFinerLotInBothRegistrationOrders() {
+        var small = new CraftPattern<>("blend", 1, List.of(of("source", 1)), new Object());
+        var bulk = new CraftPattern<>("blend", 1_024, List.of(of("source", 1_024)), new Object());
+        for (var first : List.of(small, bulk)) {
+            var graph = CraftGraph.<String>builder().pattern(first).pattern(first == small ? bulk : small)
+                    .pattern("part", 1, List.of(of("blend", 1))).build();
+            var quotes = new V3ReturnQuotes<>(graph, java.util.Set.of(), "feed", "source", "part", 11,
+                    V3ReturnDemand.Pricing.LOT, false);
+            assertTrue(quotes.advance(new CraftPlannerV3.Budget(512)));
+            assertSame(small, quotes.deliveries().getFirst().path().getLast());
+        }
+    }
+
+    @Test
+    void expandedQuotesPreferAnIndependentPurchaseOverAnotherDrawFromTheLoop() {
+        var shared = new CraftPattern<>("blend", 1, List.of(of("source", 1), of("feed", 2)), new Object());
+        var independent = new CraftPattern<>("blend", 1, List.of(of("source", 1), of("raw", 2)), new Object());
+        for (var first : List.of(shared, independent)) {
+            var graph = CraftGraph.<String>builder().stock("raw", 24)
+                    .pattern(first).pattern(first == shared ? independent : shared)
+                    .pattern("part", 1, List.of(of("blend", 1))).build();
+            var quotes = new V3ReturnQuotes<>(graph, java.util.Set.of("feed"), "feed", "source", "part", 11,
+                    V3ReturnDemand.Pricing.LOT, true);
+            assertTrue(quotes.advance(new CraftPlannerV3.Budget(512)));
+            var delivery = quotes.deliveries().getFirst();
+            assertEquals(0, delivery.feedRate());
+            assertSame(independent, delivery.path().getLast());
+        }
+    }
+
+    @Test
+    void reopeningReusesOnlyCompletedScansAndRepricesTheBlockedInputs() {
+        var graph = CraftGraph.<String>builder().stock("reserve", 2)
+                .pattern("part", 1, List.of(of("component", 1)))
+                .pattern("component", 1, List.of(of("source", 1), of("feed", 1)))
+                .pattern("component", 1, List.of(of("source", 1), of("absent", 1)))
+                .pattern("component", 1, List.of(of("reserve", 1)))
+                .pattern("reserve", 1, List.of(of("source", 2))).build();
+        var skip = java.util.Set.of("feed", "absent");
+        var initial = new V3ReturnQuotes<>(graph, skip, "feed", "source", "part", 10,
+                V3ReturnDemand.Pricing.LOT, false);
+        assertFalse(initial.advance(new CraftPlannerV3.Budget(512)));
+        var cached = initial.reopen();
+        var fresh = new V3ReturnQuotes<>(graph, skip, "feed", "source", "part", 10,
+                V3ReturnDemand.Pricing.LOT, true);
+        var retry = new CraftPlannerV3.Budget(512);
+        var full = new CraftPlannerV3.Budget(512);
+        assertTrue(fresh.advance(full));
+        assertTrue(cached.advance(retry));
+        assertEquals(fresh.deliveries(), cached.deliveries());
+        assertTrue(retry.used < full.used);
+        assertTrue(initial.deliveries().isEmpty());
+        var interrupted = new V3ReturnQuotes<>(graph, skip, "feed", "source", "part", 10,
+                V3ReturnDemand.Pricing.LOT, false);
+        assertFalse(interrupted.advance(new CraftPlannerV3.Budget(8)));
+        var resumed = interrupted.reopen();
+        assertTrue(resumed.advance(new CraftPlannerV3.Budget(512)));
+        assertEquals(fresh.deliveries(), resumed.deliveries());
+    }
+
+    @Test
     void aDependencyFilterCollisionCannotSuppressAnUnrelatedReturnRoute() {
         // Enqueue 63 unrelated keys between the target and a real input.
         // A modulo-64 filter hit requires checking the actual path.

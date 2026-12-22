@@ -14,13 +14,15 @@ import java.util.Set;
  * inputs and the original graph decides whether they can actually fire.
  */
 final class V3ReturnQuotes<K> {
-    record Offer<K>(long capacity, double rate, int branches, List<CraftPattern<K>> path, long inputs) {}
+    record Offer<K>(long capacity, double rate, int branches, List<CraftPattern<K>> path, long inputs,
+            double feedRate) {}
 
     private final CraftGraph<K> graph;
     private final Set<K> skip;
     private final K feed, source, target;
     private final long demand;
     private final boolean lotPricing, expand, mixed;
+    private final Map<K, List<CraftPattern<K>>> reviewed;
     private final Map<K, Long> required = new HashMap<>();
     private final Map<K, Offer<K>> stock = new HashMap<>();
     private final Map<K, Offer<K>> supply = new HashMap<>();
@@ -33,6 +35,13 @@ final class V3ReturnQuotes<K> {
 
     V3ReturnQuotes(CraftGraph<K> graph, Set<K> skip, K feed, K source, K target, long demand,
             V3ReturnDemand.Pricing pricing, boolean expand) {
+        this(graph, skip, feed, source, target, demand, pricing, expand,
+                pricing == V3ReturnDemand.Pricing.LOT && !expand ? new HashMap<>() : null);
+    }
+
+    private V3ReturnQuotes(CraftGraph<K> graph, Set<K> skip, K feed, K source, K target, long demand,
+            V3ReturnDemand.Pricing pricing, boolean expand, Map<K, List<CraftPattern<K>>> reviewed) {
+        this.reviewed = reviewed;
         this.graph = graph;
         this.skip = skip;
         this.feed = feed;
@@ -42,6 +51,14 @@ final class V3ReturnQuotes<K> {
         this.lotPricing = pricing != V3ReturnDemand.Pricing.PREFIX;
         this.mixed = pricing == V3ReturnDemand.Pricing.MIXED;
         this.expand = expand;
+    }
+
+    // Share structural checks only with the retry of this exact bill. The
+    // queue, required lots, offers and paths all depend on the stock boundary.
+    V3ReturnQuotes<K> reopen() {
+        if (!lotPricing || mixed || expand) throw new IllegalStateException("not a first lot quote");
+        return new V3ReturnQuotes<>(graph, skip, feed, source, target, demand, V3ReturnDemand.Pricing.LOT,
+                true, reviewed);
     }
 
     Offer<K> stock(K key) { return stock.get(key); }
@@ -77,17 +94,27 @@ final class V3ReturnQuotes<K> {
             for (; pos < end; pos++) {
                 PlanningCancellation.check();
                 K key = queue.get(pos);
-                var choices = graph.patternsFor(key);
                 long lot = !expand ? 1 : required.getOrDefault(key, demand);
                 if (key.equals(source) || skip.contains(key) || graph.ordinaryStock(key) >= lot) continue;
+                var cached = reviewed == null ? null : reviewed.get(key);
+                var choices = cached != null ? cached : graph.patternsFor(key);
+                var scanned = reviewed != null && !expand ? new ArrayList<CraftPattern<K>>() : null;
                 outer: for (var p : choices) {
                     if (!budget.spend()) return false;
-                    if (!p.byproducts().isEmpty() || V3ResidualProof.slots(p) > V3ResidualProof.MAX_SLOTS) continue;
-                    if (!budget.spend(3 * p.inputs().size())) return false;
-                    if (!V3StockSupport.ordinary(p)) continue;
-                    for (var in : p.inputs()) {
-                        if (skip.contains(in.key()) && (!expand
-                                || !in.key().equals(feed) && graph.ordinaryStock(in.key()) == 0)) continue outer;
+                    if (cached == null) {
+                        if (!p.byproducts().isEmpty() || V3ResidualProof.slots(p) > V3ResidualProof.MAX_SLOTS) continue;
+                        if (!budget.spend(3 * p.inputs().size())) return false;
+                        if (!V3StockSupport.ordinary(p)) continue;
+                        boolean blocked = false;
+                        for (var in : p.inputs()) {
+                            if (!skip.contains(in.key())) continue;
+                            if (!in.key().equals(feed) && graph.ordinaryStock(in.key()) == 0) continue outer;
+                            blocked = true;
+                        }
+                        if (scanned != null) scanned.add(p);
+                        if (!expand && blocked) continue;
+                    } else if (!budget.spend(p.inputs().size())) {
+                        return false;
                     }
                     routes.add(p);
                     // Back-propagate a reference lot for each intermediate.
@@ -101,6 +128,7 @@ final class V3ReturnQuotes<K> {
                         enqueue(in.key());
                     }
                 }
+                if (scanned != null) reviewed.put(key, scanned);
             }
             if (!ids.containsKey(source) || pos < queue.size() && (lotPricing || routes.size() < threshold)) continue;
             threshold = Math.max(1, routes.size()) * 2;
@@ -117,9 +145,9 @@ final class V3ReturnQuotes<K> {
         for (var key : queue) {
             if (!budget.spend()) return false;
             long count = graph.ordinaryStock(key);
-            if (count > 0) stock.put(key, new Offer<>(count, 0, 0, List.of(), 0));
+            if (count > 0) stock.put(key, new Offer<>(count, 0, 0, List.of(), 0, 0));
         }
-        supply.put(source, new Offer<>(Sat.SAT, 1, 0, List.of(), 0));
+        supply.put(source, new Offer<>(Sat.SAT, 1, 0, List.of(), 0, 0));
         var consumers = new HashMap<K, List<Integer>>();
         for (int j = 0; j < routes.size(); j++) {
             if (!budget.spend(1 + routes.get(j).inputs().size())) return false;
@@ -134,7 +162,7 @@ final class V3ReturnQuotes<K> {
             // ordinary integer model must fund all competing draws together.
             var starter = stock.get(feed);
             stock.put(feed, new Offer<>(Sat.SAT, 0, 0, starter == null ? List.of() : starter.path,
-                    starter == null ? 0 : starter.inputs));
+                    starter == null ? 0 : starter.inputs, 1));
         }
         return propagate(true, consumers);
     }
@@ -164,7 +192,7 @@ final class V3ReturnQuotes<K> {
             }
             var old = stock.get(entry.getKey());
             if (old == null || total > old.capacity)
-                stock.put(entry.getKey(), new Offer<>(total, 0, 0, List.copyOf(choices.values()), inputs));
+                stock.put(entry.getKey(), new Offer<>(total, 0, 0, List.copyOf(choices.values()), inputs, 0));
         }
         return true;
     }
@@ -248,6 +276,7 @@ final class V3ReturnQuotes<K> {
             int branches = 0;
             int size = 1;
             double price = 0;
+            double feedRate = 0;
             for (var in : p.inputs()) {
                 if (!budget.spend()) return next;
                 var child = active ? quote(in.key(), in.amount(), batches) : null;
@@ -256,14 +285,17 @@ final class V3ReturnQuotes<K> {
                 if (child == null || child.capacity < in.amount()) continue outer;
                 cap = Math.min(cap, child.capacity / in.amount());
                 price += child.rate * in.amount();
+                feedRate += (in.key().equals(feed) ? 1 : child.feedRate) * in.amount();
                 size += child.path.size();
             }
             if (size > V3ResidualProof.MAX_RECIPES || active && branches == 0) continue;
             cap = Sat.mul(cap, p.outputAmount());
             price /= p.outputAmount();
+            feedRate /= p.outputAmount();
             var best = next.getOrDefault(p.output(), dest.get(p.output()));
             boolean terminal = active && p.output().equals(target) && cap >= demand && price > 0;
-            boolean better = best == null || prefer(best, cap, price, branches, size, active, lot);
+            boolean better = best == null
+                    || prefer(best, cap, price, branches, size, active, lot, p.outputAmount(), feedRate);
             if (!terminal && !better) continue;
             var steps = new ArrayList<CraftPattern<K>>(size);
             steps.add(p);
@@ -282,7 +314,7 @@ final class V3ReturnQuotes<K> {
                 if (!budget.spend(1 + child.path.size() / 8)) return next;
                 steps.addAll(child.path);
             }
-            var offer = new Offer<>(cap, price, branches, steps, dependencies);
+            var offer = new Offer<>(cap, price, branches, steps, dependencies, feedRate);
             if (terminal) deliveries.add(offer);
             if (better) next.put(p.output(), offer);
         }
@@ -305,14 +337,21 @@ final class V3ReturnQuotes<K> {
         return false;
     }
 
-    private boolean prefer(Offer<K> best, long cap, double price, int branches, int size, boolean active, long lot) {
+    private boolean prefer(Offer<K> best, long cap, double price, int branches, int size, boolean active, long lot,
+            long batch, double feedRate) {
         if (!active) return cap > best.capacity;
         if (Math.min(lot, cap) != Math.min(lot, best.capacity)) return cap > best.capacity;
         // A larger rate absorbs more of the jointly produced surplus instead
         // of spending other inventory. At the destination keep all funded
         // alternatives and rank them by the actual whole-lot payment.
         if (!lotPricing && price != best.rate) return price > best.rate;
+        // Expanded pricing treats the loop as a supplier with unlimited
+        // capacity. A second draw from it still competes with the finisher.
+        if (expand && feedRate != best.feedRate) return feedRate < best.feedRate;
         if (branches != best.branches) return branches > best.branches;
-        return size < best.path.size();
+        if (size != best.path.size()) return size < best.path.size();
+        // Equally funded routes can require very different initial payments.
+        // A smaller output lot leaves more freedom at an integral join.
+        return batch < best.path.getFirst().outputAmount();
     }
 }

@@ -169,6 +169,39 @@ final class V3SeedExchange<K> {
             }
             if (queue.size() > V3ResidualProof.MAX_RECIPES) return null;
         }
-        return V3CandidateBalance.joined(graph, queue, support.size(), target, amount, List.of(), budget);
+        var plan = V3CandidateBalance.joined(graph, queue, support.size(), target, amount, List.of(), budget);
+        if (plan != null || budget.refused) return plan;
+        // Equal unit yields need not be interchangeable at startup. Rebuild
+        // the small model with finer purchases only when the first one fails.
+        var finer = new LinkedHashSet<CraftPattern<K>>();
+        boolean changed = false;
+        int required = 0;
+        for (int i = 0; i < queue.size(); i++) {
+            var p = queue.get(i);
+            var candidate = finerLot(p);
+            if (budget.refused) return null;
+            changed |= candidate != p;
+            finer.add(candidate);
+            if (i < support.size()) required = finer.size();
+        }
+        return changed ? V3CandidateBalance.joined(graph, new ArrayList<>(finer), required, target, amount,
+                List.of(), budget) : null;
+    }
+
+    private CraftPattern<K> finerLot(CraftPattern<K> route) {
+        if (route.inputs().size() != 1) return route;
+        var input = route.inputs().getFirst();
+        if (input.amount() <= 1) return route;
+        var best = route;
+        for (var p : graph.patternsFor(route.output())) {
+            PlanningCancellation.check();
+            if (!budget.spend()) break;
+            if (p.outputAmount() >= best.outputAmount() || !V3StockPurchase.unary(p)) continue;
+            var in = p.inputs().getFirst();
+            if (!in.key().equals(input.key()) || input.amount() % in.amount() != 0) continue;
+            long scale = input.amount() / in.amount();
+            if (route.outputAmount() % scale == 0 && route.outputAmount() / scale == p.outputAmount()) best = p;
+        }
+        return best;
     }
 }

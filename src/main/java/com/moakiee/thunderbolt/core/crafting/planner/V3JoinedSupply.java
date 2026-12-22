@@ -328,15 +328,34 @@ final class V3JoinedSupply<K> {
         }
         if (!SmallConservativeSearch.conservative(new ArrayList<>(keys), core)) return extend(path, start, assembly, anchor, slots);
         var selected = new LinkedHashSet<>(path);
+        List<CraftPattern<K>> dependent = List.of();
         if (!alternatives.isEmpty()) {
-            if (!budget.spend(alternatives.size())) return null;
-            selected.addAll(alternatives);
+            dependent = new ArrayList<>();
+            // A fractional purchase paid from this loop's side output can
+            // starve startup. First fund it independently, then allow those
+            // optional purchases if the independent projection fails.
+            for (var p : alternatives) {
+                if (!budget.spend(1 + p.inputs().size())) return null;
+                boolean needsReturn = false;
+                for (var in : p.inputs()) {
+                    if (produced.contains(in.key()) && !states.contains(in.key())) {
+                        needsReturn = true;
+                        break;
+                    }
+                }
+                if (needsReturn && !selected.contains(p)) dependent.add(p);
+                else selected.add(p);
+            }
         }
         if (!fund(path, states, produced, selected)) return null;
         if (assembly != null)
             return V3ReturnDemand.solve(graph, assembly, amount, path, selected, states, start, budget, completion, pricing, mix);
         var plan = V3CandidateBalance.joined(graph, new ArrayList<>(selected), path.size(),
                 target, amount, List.of(), budget);
+        if (plan == null && !budget.refused && !dependent.isEmpty() && selected.addAll(dependent)) {
+            plan = V3CandidateBalance.joined(graph, new ArrayList<>(selected), path.size(),
+                    target, amount, List.of(), budget);
+        }
         if (plan == null || !alternatives.isEmpty() || selected.size() == core.size()) return plan;
         return improve(plan, selected, core.keySet(), states);
     }
