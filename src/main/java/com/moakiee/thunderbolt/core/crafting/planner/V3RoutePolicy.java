@@ -188,8 +188,10 @@ final class V3RoutePolicy<K> {
             if (extra >= Sat.SAT) return false;
             stock.put(by.key(), extra);
         }
-        for (var slot : route.inputs()) {
+        var inputs = route.inputs();
+        for (int si = 0, iLen = inputs.size(); si < iLen; si++) {
             if (!budget.spend()) return false;
+            var slot = inputs.get(si);
             long units = Sat.mul(times, slot.amount());
             if (loop != null && slot.key().equals(loop.seed())) {
                 if (total != times) continue; // Already requested the one initial seed.
@@ -212,8 +214,10 @@ final class V3RoutePolicy<K> {
         Rank rank = null;
         Map<K, Long> draws = null;
         var routes = graph.patternsFor(key);
+        int rLen = routes.size();
         candidate:
-        for (var route : routes) {
+        for (int ri = 0; ri < rLen; ri++) {
+            var route = routes.get(ri);
             if (!budget.spend()) return null;
             if (support != null && (cycles.internalSeedRoute(route)
                     || support.depth(route) == Integer.MAX_VALUE || closesCycle(key, route))) continue;
@@ -221,26 +225,32 @@ final class V3RoutePolicy<K> {
             if (route.hasStatefulInputs() || !route.executionSlots().isEmpty()
                     || !CraftPlannerV3.bounded(route.exactOutputAmount(), route.outputAmount())
                     || !route.output().equals(key)) continue;
-            if (routes.size() == 1) return validateOnlyRoute(route);
+            if (rLen == 1) return validateOnlyRoute(route);
             long times = Sat.ceilDiv(need, route.outputAmount());
             int joint = 0;
             double pressure = 0;
             double inputUnits = 0;
             boolean ready = true;
             if (draws != null) draws.clear();
-            for (var by : route.byproducts()) {
+            boolean ordinaryBounded = route.isOrdinaryBounded();
+            var byproducts = route.byproducts();
+            for (int bi = 0, bLen = byproducts.size(); bi < bLen; bi++) {
                 if (!budget.spend()) return null;
-                if (!CraftPlannerV3.bounded(by.exactAmount(), by.amount())) continue candidate;
+                var by = byproducts.get(bi);
+                if (!ordinaryBounded && !CraftPlannerV3.bounded(by.exactAmount(), by.amount())) continue candidate;
                 if (pending.containsKey(by.key())) joint++;
             }
-            for (var input : route.inputs()) {
+            var inputs = route.inputs();
+            int iLen = inputs.size();
+            for (int si = 0; si < iLen; si++) {
                 if (!budget.spend()) return null;
-                if (!CraftPlannerV3.bounded(input.exactAmount(), input.amount())) continue candidate;
+                var input = inputs.get(si);
+                if (!ordinaryBounded && !CraftPlannerV3.bounded(input.exactAmount(), input.amount())) continue candidate;
                 inputUnits += input.amount();
                 long required = Sat.mul(input.amount(), times);
                 long available = available(input.key());
                 if (available < required) ready = false;
-                if (ready && route.inputs().size() > 1) {
+                if (ready && iLen > 1) {
                     // Repeated slots draw from one inventory even when each fits on its own.
                     if (draws == null) draws = new HashMap<>();
                     if (draws.merge(input.key(), required, Sat::add) > available) ready = false;

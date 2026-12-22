@@ -46,30 +46,40 @@ final class V3StockSupport<K> {
                     ? Collections.newSetFromMap(new IdentityHashMap<CraftPattern<K>, Boolean>(Math.min(routes.size(), 32))) : null;
             var choices = new ArrayList<CraftPattern<K>>(Math.min(routes.size(), 32));
             result.routes.put(key, choices);
-            for (var pattern : routes) {
-                if (!budget.spend(1 + pattern.inputs().size() + pattern.byproducts().size())) return null;
+            for (int ri = 0, rLen = routes.size(); ri < rLen; ri++) {
+                var pattern = routes.get(ri);
+                var inputs = pattern.inputs();
+                int inSize = inputs.size();
+                if (!budget.spend(1 + inSize + pattern.byproducts().size())) return null;
                 if (distinct != null && !distinct.add(pattern) || !ordinary(pattern) || !key.equals(pattern.output())) continue;
                 choices.add(pattern);
-                if (pattern.inputs().isEmpty()) sources.add(pattern);
-                for (var input : pattern.inputs()) {
-                    dependents.computeIfAbsent(input.key(), ignored -> new ArrayList<>()).add(pattern);
-                    if (seen.add(input.key())) pending.addLast(input.key());
+                if (inSize == 0) sources.add(pattern);
+                for (int si = 0; si < inSize; si++) {
+                    K inKey = inputs.get(si).key();
+                    dependents.computeIfAbsent(inKey, ignored -> new ArrayList<>()).add(pattern);
+                    if (seen.add(inKey)) pending.addLast(inKey);
                 }
             }
         }
-        for (var pattern : sources) {
+        for (int i = 0, n = sources.size(); i < n; i++) {
+            var pattern = sources.get(i);
             result.offer(pattern.output(), 1, ready, queued);
-            for (var side : pattern.byproducts()) result.offer(side.key(), 1, ready, queued);
+            var sides = pattern.byproducts();
+            for (int b = 0, bLen = sides.size(); b < bLen; b++) result.offer(sides.get(b).key(), 1, ready, queued);
         }
         while (!ready.isEmpty()) {
             PlanningCancellation.check();
             K key = ready.removeFirst();
             queued.remove(key);
-            for (var route : dependents.getOrDefault(key, List.of())) {
-                if (!budget.spend(1 + route.inputs().size() + route.byproducts().size())) return null;
+            var deps = dependents.get(key);
+            if (deps == null) continue;
+            for (int di = 0, dLen = deps.size(); di < dLen; di++) {
+                var route = deps.get(di);
+                var sides = route.byproducts();
+                if (!budget.spend(1 + route.inputs().size() + sides.size())) return null;
                 int level = result.depth(route);
                 result.offer(route.output(), level, ready, queued);
-                for (var side : route.byproducts()) result.offer(side.key(), level, ready, queued);
+                for (int b = 0, bLen = sides.size(); b < bLen; b++) result.offer(sides.get(b).key(), level, ready, queued);
             }
         }
         return result;
@@ -85,10 +95,11 @@ final class V3StockSupport<K> {
 
     int depth(CraftPattern<K> pattern) {
         int level = 0;
-        for (var input : pattern.inputs()) {
-            var d = depth.get(input.key());
+        var inputs = pattern.inputs();
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            var d = depth.get(inputs.get(i).key());
             if (d == null) return Integer.MAX_VALUE;
-            level = Math.max(level, d);
+            if (d > level) level = d;
         }
         return level + 1;
     }
@@ -172,29 +183,25 @@ final class V3StockSupport<K> {
     static <K> boolean returnsInput(CraftPattern<K> pattern) {
         var sides = pattern.byproducts();
         var inputs = pattern.inputs();
-        if (sides.isEmpty() || inputs.isEmpty()) return false;
-        if (sides.size() == 1) {
-            K side = sides.getFirst().key();
-            for (var in : inputs) if (side.equals(in.key())) return true;
-        } else if (inputs.size() == 1) {
-            K key = inputs.getFirst().key();
-            for (var side : sides) if (key.equals(side.key())) return true;
-        } else {
-            var keys = new HashSet<K>();
-            for (var side : sides) keys.add(side.key());
-            for (var in : inputs) if (keys.contains(in.key())) return true;
+        int sLen = sides.size();
+        int iLen = inputs.size();
+        if (sLen == 0 || iLen == 0) return false;
+        if (sLen * iLen <= 32) {
+            for (int si = 0; si < sLen; si++) {
+                K side = sides.get(si).key();
+                for (int ii = 0; ii < iLen; ii++) {
+                    if (side.equals(inputs.get(ii).key())) return true;
+                }
+            }
+            return false;
         }
+        var keys = HashSet.<K>newHashSet(sLen);
+        for (int si = 0; si < sLen; si++) keys.add(sides.get(si).key());
+        for (int ii = 0; ii < iLen; ii++) if (keys.contains(inputs.get(ii).key())) return true;
         return false;
     }
 
-    @SuppressWarnings("deprecation")
     static boolean ordinary(CraftPattern<?> pattern) {
-        if (pattern.hasStatefulInputs() || !pattern.executionSlots().isEmpty()
-                || !CraftPlannerV3.bounded(pattern.exactOutputAmount(), pattern.outputAmount())) return false;
-        for (var input : pattern.inputs())
-            if (!CraftPlannerV3.bounded(input.exactAmount(), input.amount())) return false;
-        for (var side : pattern.byproducts())
-            if (!CraftPlannerV3.bounded(side.exactAmount(), side.amount())) return false;
-        return true;
+        return pattern.isOrdinaryBounded();
     }
 }
