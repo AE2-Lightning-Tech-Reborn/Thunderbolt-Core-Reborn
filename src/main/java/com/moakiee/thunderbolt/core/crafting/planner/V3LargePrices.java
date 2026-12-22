@@ -483,7 +483,9 @@ final class V3LargePrices<K> {
         candidate: for (int pi = 0; pi < allSize; pi++) {
             if (!budget.spend()) return List.of();
             var p = all.get(pi);
-            if (legacyActive.containsKey(p) && (readyActive == null || readyActive.containsKey(p))) continue;
+            // One visit evaluates both heaps. A later registration has the same scores
+            // and a worse tie-break, even if only one heap retained this identity.
+            if (legacyActive.containsKey(p) || readyActive != null && readyActive.containsKey(p)) continue;
             var inList = p.inputs();
             int inSize = inList.size();
             int bySize = p.byproducts().size();
