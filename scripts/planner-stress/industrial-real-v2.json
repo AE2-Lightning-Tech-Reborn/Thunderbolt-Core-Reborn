@@ -1,0 +1,34 @@
+{
+  "schema": 2,
+  "id": "industrial-real-v2",
+  "query_count": 20,
+  "big_query_count": 0,
+  "datasets": [
+    {
+      "dataset": "recipes-gto-expert",
+      "awr_sha256": "262d86bef00c976668f2fbd5d2c427704561c8c92d5ea362f9c5057bde9f9cc2",
+      "queries": [
+        {"key": "random20/4311/128", "name": "item:gtceu:basic_integrated_circuit", "tier": "P1", "scenarios": ["S2", "S10"]},
+        {"key": "random20/9719/64", "name": "item:gtceu:quantum_processor", "tier": "P1", "scenarios": ["S2", "S10"]},
+        {"key": "random20/9722/4", "name": "item:gtceu:quantum_processor_mainframe", "tier": "P2", "scenarios": ["S2", "S10"]},
+        {"key": "leaves/6625/64", "name": "item:gtceu:hv_electric_motor", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "random20/6625/64", "name": "item:gtceu:hv_electric_motor", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "random20/8293/16", "name": "item:gtceu:mv_electric_pump", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "random20/5869/8", "name": "item:gtceu:ev_robot_arm", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "random20/5849/32", "name": "item:gtceu:ev_machine_hull", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "random20/5459/1", "name": "item:gtceu:distillation_tower", "tier": "P1", "scenarios": ["S2", "S10"]},
+        {"key": "leaves/298/64000", "name": "fluid:gtceu:naphtha", "tier": "P1", "scenarios": ["S8", "S10"]},
+        {"key": "random20/298/64000", "name": "fluid:gtceu:naphtha", "tier": "P1", "scenarios": ["S8", "S10"]},
+        {"key": "random20/355/144000", "name": "fluid:gtceu:polyethylene", "tier": "P1", "scenarios": ["S8", "S10"]},
+        {"key": "random20/170/16000", "name": "fluid:gtceu:high_octane_gasoline", "tier": "P1", "scenarios": ["S2", "S10"]},
+        {"key": "leaves/9259/64", "name": "item:gtceu:platinum_group_sludge_dust", "tier": "P1", "scenarios": ["S8", "S10"]},
+        {"key": "random20/9259/64", "name": "item:gtceu:platinum_group_sludge_dust", "tier": "P1", "scenarios": ["S8", "S10"]},
+        {"key": "random20/9257/256", "name": "item:gtceu:platinum_dust", "tier": "P1", "scenarios": ["S8", "S10"]},
+        {"key": "leaves/5088/4096", "name": "item:gtceu:crushed_copper_ore", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "random20/8437/512", "name": "item:gtceu:naquadah_alloy_ingot", "tier": "P1", "scenarios": ["S5", "S10"]},
+        {"key": "leaves/7635/1", "name": "item:gtceu:luv_fusion_reactor", "tier": "P2", "scenarios": ["S2", "S10"]},
+        {"key": "random20/7635/1", "name": "item:gtceu:luv_fusion_reactor", "tier": "P2", "scenarios": ["S2", "S10"]}
+      ]
+    }
+  ]
+}
