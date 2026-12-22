@@ -787,6 +787,39 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void repeatedUnstockedRouteLeavesRoomForAnIndirectSupplier() {
+        var source = new Object();
+        var loop = new CraftPattern<>("X", 1, List.of(of("loop", 1)), source);
+        var indirect = new CraftPattern<>("X", 1, List.of(of("part", 2)), source);
+        var part = new CraftPattern<>("part", 1, List.of(of("ore", 1)), null);
+        var builder = CraftGraph.<String>builder().pattern("loop", 1, List.of(of("X", 1)))
+                .pattern(part).stock("ore", 6);
+        for (int i = 0; i < 2 * V3LargePrices.MAX_CHOICES; i++) builder.pattern(loop);
+        var graph = builder.pattern(indirect).build();
+        var plan = new V3LargePrices<>(graph, 3, new CraftPlannerV3.Budget(1_000)).tryPlan("X", g -> null);
+        assertNotNull(plan);
+        assertEquals(Map.of(indirect, 3L, part, 6L), plan.firings());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+    }
+
+    @Test
+    void repeatedReadyShortcutCannotCrowdOutAnotherStockedRoute() {
+        var builder = CraftGraph.<String>builder().stock("shared", 1).stock("raw", 3);
+        for (int i = 0; i < V3LargePrices.MAX_CHOICES; i++) {
+            builder.pattern("X", 1, List.of(of("blocked" + i, 1)))
+                    .pattern("blocked" + i, 1, List.of(of("missing", 1)));
+        }
+        // Each slot fits individually, but the two slots cannot share the same unit.
+        var overdrawn = new CraftPattern<>("X", 1, List.of(of("shared", 1), of("shared", 1)), null);
+        for (int i = 0; i < 8; i++) builder.pattern(overdrawn);
+        var valid = CraftPattern.weighted("X", 1, List.of(of("raw", 3)), List.of(), null, 2);
+        var graph = builder.pattern(valid).build();
+        var plan = new V3LargePrices<>(graph, 1, new CraftPlannerV3.Budget(8_192)).tryPlan("X", g -> null);
+        assertNotNull(plan);
+        assertEquals(Map.of(valid, 1L), plan.firings());
+    }
+
+    @Test
     void convertsWholeBundlesOnlyAfterReservingDirectDemand() {
         var a = CraftPattern.tagConversion("A", 2, "tag", "a");
         var b = CraftPattern.tagConversion("B", 3, "tag", "b");

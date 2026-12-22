@@ -85,6 +85,15 @@ final class V3LargeFrontier<K> {
         return new V3LargeFrontier<>(graph, budget, subset, true).run(target, amount, ignored -> null, () -> false);
     }
 
+    /** Build a bounded missing-items preview without launching pricing on an already proven shortage. */
+    static <K> CraftPlan<K> previewOnly(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        PlanningCancellation.check();
+        if (!admits(graph, target, amount)) return null;
+        var search = new V3LargeFrontier<>(graph, budget, Map.of(), true);
+        var answer = search.run(target, amount, ignored -> null, () -> true);
+        return answer == null ? search.preview : answer;
+    }
+
     /**
      * Retain routes from a replayed ceiling plan or leaf-only shortage. Recompute counts,
      * stocks and loop startup for each trial. A unit route can serve a new remainder.
@@ -152,7 +161,7 @@ final class V3LargeFrontier<K> {
             if (priced && primaryFeedback) return null;
             var next = new Layer();
             boolean bound = pending.tags.isEmpty() || new V3LargeTags<>(this, pending.material).bind(pending.tags);
-            if (preferred == null && bound && depth == 1 && !counts.isEmpty())
+            if ((preferred == null || preferred.isEmpty()) && bound && depth == 1 && !counts.isEmpty())
                 preview = intermediatePreview(target, amount);
             if (!bound || !pending.expandInto(next)) {
                 // A deeper shortage can be caused by an earlier, locally cheap choice.
@@ -399,21 +408,26 @@ final class V3LargeFrontier<K> {
                         || route.outputAmount() >= Sat.SAT || !key.equals(route.output())) continue;
                 long times = Sat.ceilDiv(need, route.outputAmount());
                 boolean joint = false;
-                for (var by : route.byproducts()) {
+                var byproducts = route.byproducts();
+                for (int bi = 0, bLen = byproducts.size(); bi < bLen; bi++) {
                     if (!budget.spend()) return null;
-                    if (material.getOrDefault(by.key(), 0L) > available(by.key())) joint = true;
+                    K byKey = byproducts.get(bi).key();
+                    if (material.getOrDefault(byKey, 0L) > available(byKey)) joint = true;
                 }
                 // Avoid chasing reverse conversions or unwanted co-products once a productive
                 // assembly is available. Stocked chains can instead benefit from unpacking.
-                boolean unary = route.inputs().size() == 1;
+                var inputs = route.inputs();
+                int iLen = inputs.size();
+                boolean unary = iLen == 1;
                 if (!stocked && !joint && best != null && best.priority >= ASSEMBLY
                         && !(firstLayer && unary && best.priority == READY)
-                        && (unary || !route.byproducts().isEmpty())) continue;
+                        && (unary || !byproducts.isEmpty())) continue;
 
                 double pressure = 0, fraction = 0;
                 boolean ready = true, raw = false, blocked = false, reverse = false;
-                for (var slot : route.inputs()) {
+                for (int si = 0; si < iLen; si++) {
                     if (!budget.spend()) return null;
+                    var slot = inputs.get(si);
                     K input = slot.key();
                     long units = Sat.mul(times, slot.amount());
                     boolean leaf = graph.patternsFor(input).isEmpty();

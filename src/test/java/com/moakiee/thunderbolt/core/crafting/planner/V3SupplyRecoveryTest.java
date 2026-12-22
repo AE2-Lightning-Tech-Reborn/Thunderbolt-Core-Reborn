@@ -99,6 +99,71 @@ class V3SupplyRecoveryTest {
     }
 
     @Test
+    void smallFinalSplitFitsEvenWithThousandsOfIrrelevantProducers() {
+        var left = new CraftPattern<>("X", 1, List.of(of("A", 1)), null);
+        var right = new CraftPattern<>("X", 1, List.of(of("B", 1)), null);
+        var builder = CraftGraph.<String>builder().pattern(left).pattern(right).stock("A", 1).stock("B", 1);
+        for (int i = 0; i < 4_096; i++) builder.pattern("A", 1, List.of(of("missing", i + 1)));
+        var graph = builder.build();
+        var index = ConsumptionIndex.build(graph, "X");
+        assertTrue(index.patterns.size() > 4_096);
+        var budget = new CraftPlannerV3.Budget(1_024);
+        var plan = V3SupplyPrices.recoverIndexed(graph, index, "X", 2, null, budget);
+        assertNotNull(plan);
+        assertEquals(Map.of(left, 1L, right, 1L), plan.firings());
+        assertEquals(Map.of("A", 1L, "B", 1L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 2));
+    }
+
+    @Test
+    void largeProjectionCanStillConnectANearbyUnindexedSource() {
+        var press = new CraftPattern<>("X", 1, List.of(of("ore", 2)), null);
+        var source = new CraftPattern<String>("ore", 3, List.of(), null);
+        var builder = CraftGraph.<String>builder().pattern(press).pattern("X", 1, List.of(of("A", 1)));
+        for (int i = 0; i < 4_096; i++) builder.pattern("A", 1, List.of(of("missing", i + 1)));
+        var projection = builder.build();
+        var index = ConsumptionIndex.build(projection, "X");
+        var budget = new CraftPlannerV3.Budget(1_024);
+        assertNull(V3SupplyPrices.recoverIndexed(projection, index, "X", 3, null, budget));
+        assertTrue(budget.remaining() > 512);
+        var graph = builder.pattern(source).build();
+        var plan = V3SupplyPrices.recover(graph, index, Map.of(), "X", 3, null, null, null,
+                new CraftPlannerV3.Budget(1_024));
+        assertNotNull(plan);
+        assertEquals(Map.of(press, 3L, source, 2L), plan.firings());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+    }
+
+    @Test
+    void oversizedResidualStopsAtTheQuantityModelLimit() {
+        var builder = CraftGraph.<String>builder().stock("ore", 100);
+        for (int i = 1; i <= 4_096; i++) builder.pattern("X", 1, List.of(of("ore", i)));
+        var budget = new CraftPlannerV3.Budget(8_192);
+        assertNull(V3PriceClosure.distribute(builder.build(), "X", 2, k -> false, budget));
+        assertTrue(budget.remaining() >= 8_192 - 2 * (V3BulkMix.MAX_PATTERNS + 1));
+    }
+
+    @Test
+    void repeatedPriceIncreasesPreserveMandatoryStockAndRedirectBulkDemand() {
+        var root = new CraftPattern<>("X", 1, List.of(of("A", 1), of("part", 1)), null);
+        var cheap = new CraftPattern<>("part", 1, List.of(of("A", 10)), null);
+        var alternate = CraftPattern.weighted("part", 1, List.of(of("B", 1)), List.of(), null, 2_000);
+        var builder = CraftGraph.<String>builder().pattern(root).pattern(cheap).pattern(alternate)
+                .stock("A", 10).stock("B", 1);
+        // Hard exclusion prevents X. Rebuilding the whole supply closure exceeds this budget.
+        for (int i = 0; i < 160; i++) builder.pattern("part", 1, List.of(of("absent", i + 1)));
+        var graph = builder.build();
+        var index = ConsumptionIndex.build(graph, "X");
+        assertNull(V3SupplyPrices.recoverIndexed(graph, index, "X", 1, null, new CraftPlannerV3.Budget(64)));
+        var plan = V3SupplyPrices.recover(graph, index, Map.of(), "X", 1, null, null, null,
+                new CraftPlannerV3.Budget(160));
+        assertNotNull(plan);
+        assertEquals(Map.of(root, 1L, alternate, 1L), plan.firings());
+        assertEquals(Map.of("A", 1L, "B", 1L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1));
+    }
+
+    @Test
     void lateBulkOfferCanImproveAnAlreadyFundedVectorWithoutClosingACycle() {
         var simple = new CraftPattern<>("part", 1, List.of(), "slow");
         var source = new CraftPattern<>("raw", 1, List.of(), "independent");

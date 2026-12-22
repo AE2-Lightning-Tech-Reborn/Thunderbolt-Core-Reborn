@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.google.common.collect.Maps;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -154,30 +155,48 @@ final class V3CandidateBalance<K> {
             List<V3BatchPresolve.Band<K>> bands, Demand<K> delivery) {
         PlanningCancellation.check();
         if (patterns.isEmpty() || patterns.size() > MAX_PATTERNS || amount <= 0 || amount > MAX_INPUT) return null;
-        var keys = new LinkedHashMap<K, Integer>();
+        int patSize = patterns.size();
+        var keys = Maps.<K, Integer>newLinkedHashMapWithExpectedSize(Math.min(MAX_KEYS, patSize * 2 + 2));
         keys.put(target, 0);
-        var distinct = Collections.newSetFromMap(new IdentityHashMap<CraftPattern<K>, Boolean>());
+        var distinct = Collections.newSetFromMap(new IdentityHashMap<CraftPattern<K>, Boolean>(patSize));
         // In the batch projection a raw input only needs a stock row. Other
         // searches retain their original relaxation and deterministic pivot order.
         boolean compact = branching == Branching.BATCH_FIRST || branching == Branching.MIXED_BATCHES;
-        var anchors = compact ? new LinkedHashMap<K, Integer>() : keys;
-        var producers = compact ? new int[patterns.size()] : null;
+        var anchors = compact ? Maps.<K, Integer>newLinkedHashMapWithExpectedSize(patSize) : keys;
+        var producers = compact ? new int[patSize] : null;
         int slots = 0;
-        for (var p : patterns) {
-            if (!budget.spend(1 + p.inputs().size() + p.byproducts().size()) || !distinct.add(p)) return null;
-            keys.computeIfAbsent(p.output(), ignored -> keys.size());
+        for (int pi = 0; pi < patSize; pi++) {
+            var p = patterns.get(pi);
+            var inputs = p.inputs();
+            var byproducts = p.byproducts();
+            int inLen = inputs.size();
+            int byLen = byproducts.size();
+            if (!budget.spend(1 + inLen + byLen) || !distinct.add(p)) return null;
+            K outKey = p.output();
+            if (!keys.containsKey(outKey)) keys.put(outKey, keys.size());
             if (p.outputAmount() > MAX_INPUT) return null;
-            if (compact) producers[anchors.computeIfAbsent(p.output(), ignored -> anchors.size())]++;
-            for (var input : p.inputs()) {
-                if (input.amount() > MAX_INPUT) return null;
-                keys.computeIfAbsent(input.key(), ignored -> keys.size());
+            if (compact) {
+                Integer aId = anchors.get(outKey);
+                if (aId == null) {
+                    aId = anchors.size();
+                    anchors.put(outKey, aId);
+                }
+                producers[aId]++;
             }
-            for (var side : p.byproducts()) if (side.amount() > MAX_INPUT) return null;
-            slots += p.inputs().size() + p.byproducts().size() + 1;
+            for (int si = 0; si < inLen; si++) {
+                var input = inputs.get(si);
+                if (input.amount() > MAX_INPUT) return null;
+                K inKey = input.key();
+                if (!keys.containsKey(inKey)) keys.put(inKey, keys.size());
+            }
+            for (int bi = 0; bi < byLen; bi++) if (byproducts.get(bi).amount() > MAX_INPUT) return null;
+            slots += inLen + byLen + 1;
         }
         int auxiliaries = 0;
-        for (var p : patterns)
+        for (int pi = 0; pi < patSize; pi++) {
+            var p = patterns.get(pi);
             if (p.outputAmount() > 1 && (!compact || producers[anchors.get(p.output())] > 1)) auxiliaries++;
+        }
         int nKeys = keys.size();
         int variables = patterns.size() + auxiliaries + (delivery == null ? 0 : 1);
         int rows = 1 + nKeys + anchors.size() + auxiliaries + quotas.size() + required + bands.size() * 2;
@@ -201,8 +220,8 @@ final class V3CandidateBalance<K> {
         }
         int auxiliary = patterns.size();
         int lastBatchRow = 1 + nKeys + anchors.size();
-        var columns = new IdentityHashMap<CraftPattern<K>, Integer>();
-        for (int i = 0; i < patterns.size(); i++) {
+        var columns = new IdentityHashMap<CraftPattern<K>, Integer>(patSize);
+        for (int i = 0; i < patSize; i++) {
             PlanningCancellation.check();
             var p = patterns.get(i);
             int column = i + 1;
@@ -212,13 +231,17 @@ final class V3CandidateBalance<K> {
             int anchor = anchors.get(p.output());
             var demand = table[1 + nKeys + anchor];
             demand[column] -= 1;
-            for (var input : p.inputs()) {
+            var inputs = p.inputs();
+            for (int si = 0, sLen = inputs.size(); si < sLen; si++) {
+                var input = inputs.get(si);
                 int row = 1 + keys.get(input.key());
                 table[row][column] -= input.amount();
                 var consumed = anchors.get(input.key());
                 if (consumed != null) table[1 + nKeys + consumed][column] += input.amount();
             }
-            for (var side : p.byproducts()) {
+            var byproducts = p.byproducts();
+            for (int bi = 0, bLen = byproducts.size(); bi < bLen; bi++) {
+                var side = byproducts.get(bi);
                 var key = keys.get(side.key());
                 if (key != null) table[1 + key][column] += side.amount();
             }
@@ -291,13 +314,20 @@ final class V3CandidateBalance<K> {
 
     // All rows in one search have the same width. A sibling may overwrite
     // discarded rows, never a row owned by a live ancestor.
-    private double[] copyRow(double[] source) {
-        if (copiedCount == MAX_KEYS) return source.clone();
-        if (copiedRows == null) copiedRows = new double[16][];
-        if (copiedCount == copiedRows.length) copiedRows = Arrays.copyOf(copiedRows, copiedCount * 2);
+    private double[] borrowRow(int width) {
+        if (copiedRows == null) copiedRows = new double[32][];
+        if (copiedCount == copiedRows.length) copiedRows = Arrays.copyOf(copiedRows, copiedCount << 1);
         int index = copiedCount++;
         double[] dest = copiedRows[index];
-        if (dest == null) return copiedRows[index] = source.clone();
+        if (dest == null) {
+            dest = new double[width];
+            copiedRows[index] = dest;
+        }
+        return dest;
+    }
+
+    private double[] copyRow(double[] source) {
+        double[] dest = borrowRow(source.length);
         System.arraycopy(source, 0, dest, 0, source.length);
         return dest;
     }
@@ -356,8 +386,9 @@ final class V3CandidateBalance<K> {
                     if (fixed.containsKey(patterns.get(id))) continue;
                     long n = counts.getOrDefault(patterns.get(id), 0L);
                     if (direction == 0 && n == 0 || direction == 1 && n >= MAX_INPUT) continue;
+                    int parentCopies = copiedCount;
                     var child = child(table, id, direction == 0 ? n - 1 : n + 1, direction == 1);
-                    var result = branch(child, depth);
+                    var result = branch(child, depth, parentCopies);
                     if (result != null || budget.refused || nodes >= MAX_NODES || rejections > MAX_REJECTIONS)
                         return result;
                 }
@@ -367,19 +398,25 @@ final class V3CandidateBalance<K> {
         if (depth == MAX_DEPTH) return null;
         for (int direction = 0; direction < 2; direction++) {
             boolean up = direction == 0;
+            int parentCopies = copiedCount;
             var child = child(table, table.basic[split - 1],
                     up ? Math.ceil(a[split][0]) : Math.floor(a[split][0]), up);
-            if (child == null) return null;
-            var result = branch(child, depth);
+            if (child == null) {
+                copiedCount = parentCopies;
+                return null;
+            }
+            var result = branch(child, depth, parentCopies);
             if (result != null || budget.refused || nodes >= MAX_NODES) return result;
         }
         return null;
     }
 
-    private CraftPlan<K> branch(Table child, int depth) {
-        if (child == null) return null;
+    private CraftPlan<K> branch(Table child, int depth, int parentCopies) {
+        if (child == null) {
+            copiedCount = parentCopies;
+            return null;
+        }
         long parentCells = liveCells;
-        int parentCopies = copiedCount;
         liveCells += branchCells(child.values.length);
         long starting = delivery == null ? 0 : delivery.amount;
         try {
@@ -409,18 +446,21 @@ final class V3CandidateBalance<K> {
         if (cells > MAX_TABLE_CELLS || liveCells + added > MAX_LIVE_CELLS
                 || !spendCells(budget, added)) return null;
         var values = Arrays.copyOf(parent.values, rows + 1);
-        values[rows] = new double[variables + 1];
+        double[] cut = borrowRow(variables + 1);
+        values[rows] = cut;
         int row = -1;
         for (int i = 0; i < parent.basic.length; i++) if (parent.basic[i] == variable) { row = i + 1; break; }
         if (row >= 0) {
-            double value = parent.values[row][0];
-            values[rows][0] = up ? value - bound : bound - value;
-            for (int column = 1; column <= variables; column++)
-                values[rows][column] = up ? parent.values[row][column] : -parent.values[row][column];
+            double[] src = parent.values[row];
+            double value = src[0];
+            cut[0] = up ? value - bound : bound - value;
+            if (up) System.arraycopy(src, 1, cut, 1, variables);
+            else for (int column = 1; column <= variables; column++) cut[column] = -src[column];
         } else {
-            values[rows][0] = up ? -bound : bound;
+            Arrays.fill(cut, 0.0);
+            cut[0] = up ? -bound : bound;
             for (int column = 1; column <= variables; column++)
-                if (parent.nonbasic[column - 1] == variable) values[rows][column] = up ? 1 : -1;
+                if (parent.nonbasic[column - 1] == variable) cut[column] = up ? 1 : -1;
         }
         var basic = Arrays.copyOf(parent.basic, rows);
         basic[rows - 1] = variables + rows - 1;

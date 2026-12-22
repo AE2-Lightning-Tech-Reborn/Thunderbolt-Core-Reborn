@@ -10,7 +10,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -265,9 +264,9 @@ final class PrimaryInputIndex<K> {
             }
             if (!deterministicDag && work > INDEX_MIN_WORK) {
                 Map<K, Integer> primitiveMap = PrimitiveMapOps.upgradeKeyIdMap(keyIds, Math.max(64, keys.size() * 2));
-                IntBuffer patternStarts = new IntBuffer(Math.max(64, keys.size() + 1));
-                IntBuffer inputStarts = new IntBuffer(Math.max(64, patCount + 1));
-                IntBuffer inputKeys = new IntBuffer(Math.max(64, inCount));
+                IntChunks patternStarts = new IntChunks(Math.max(64, keys.size() + 1));
+                IntChunks inputStarts = new IntChunks(Math.max(64, patCount + 1));
+                IntChunks inputKeys = new IntChunks(Math.max(256, inCount));
                 backfillPrefix(graph, keys, primitiveMap, true, k, patternStarts, inputStarts, inputKeys);
                 return scanReachableLarge(graph, maxWork, k + 1, keys, primitiveMap, dists,
                         patternStarts, inputStarts, inputKeys, work, patCount, inCount, bpCount, hasStateful, hasInputFree);
@@ -378,10 +377,10 @@ final class PrimaryInputIndex<K> {
     private static <K> EntryScan<K> scanReachableLarge(
             CraftGraph<K> graph, int maxWork, int startK,
             ArrayList<K> keys, Map<K, Integer> keyIds, IntBuffer dists,
-            IntBuffer patternStarts, IntBuffer inputStarts, IntBuffer inputKeys,
+            IntChunks patternStarts, IntChunks inputStarts, IntChunks inputKeys,
             long work, int patCount, int inCount, int bpCount, boolean hasStateful, boolean hasInputFree) {
         for (int k = startK; k < keys.size(); k++) {
-            PlanningCancellation.check();
+            if ((k & 255) == 0) PlanningCancellation.check();
             int nextDist = dists.data[k] + 1;
             if (++work > maxWork) return EntryScan.overLimit(maxWork);
             patternStarts.add(patCount);
@@ -400,10 +399,10 @@ final class PrimaryInputIndex<K> {
                     if (++work > maxWork) return EntryScan.overLimit(maxWork);
                     if (((inCount + slot) & 4095) == 0) PlanningCancellation.check();
                     K inKey = inputs.get(slot).key();
-                    int id = PrimitiveMapOps.getKeyId(keyIds, inKey);
+                    int nextId = keys.size();
+                    int id = PrimitiveMapOps.putKeyIdIfAbsent(keyIds, inKey, nextId);
                     if (id < 0) {
-                        id = keys.size();
-                        PrimitiveMapOps.putKeyId(keyIds, inKey, id);
+                        id = nextId;
                         keys.add(inKey);
                         dists.add(nextDist);
                     }
@@ -423,7 +422,7 @@ final class PrimaryInputIndex<K> {
         patternStarts.add(patCount);
         inputStarts.add(inCount);
         var index = new PrimaryInputIndex<>(keys, keyIds, true, dists.data, patCount, inCount,
-                patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
+                patternStarts.toArray(), inputStarts.toArray(), inputKeys.toArray(), hasStateful);
         return new EntryScan<>(finalWork, patCount, inCount, bpCount, hasStateful, hasInputFree, index.distancesMap(), index, null);
     }
 
@@ -451,7 +450,7 @@ final class PrimaryInputIndex<K> {
     }
 
     private static <K> void backfillPrefix(CraftGraph<K> graph, List<K> keys, Map<K, Integer> keyIds,
-            boolean primitiveKeyIds, int throughKey, IntBuffer patternStarts, IntBuffer inputStarts, IntBuffer inputKeys) {
+            boolean primitiveKeyIds, int throughKey, IntChunks patternStarts, IntChunks inputStarts, IntChunks inputKeys) {
         int pIdx = 0;
         for (int bk = 0; bk <= throughKey; bk++) {
             if ((bk & 255) == 0) PlanningCancellation.check();
@@ -486,9 +485,9 @@ final class PrimaryInputIndex<K> {
                 : (keyHint > 16 ? Maps.<K, Integer>newHashMapWithExpectedSize(keyHint) : new HashMap<>());
         var keys = new ArrayList<K>(keysCap);
         var dists = new IntBuffer(keysCap);
-        var patternStarts = new IntBuffer(Math.max(64, keysCap + 1));
-        var inputStarts = new IntBuffer(Math.max(64, keysCap + 1));
-        var inputKeys = new IntBuffer(Math.max(64, Math.min(keysCap * 2, 1 << 22)));
+        var patternStarts = new IntChunks(Math.max(64, keysCap + 1));
+        var inputStarts = new IntChunks(Math.max(64, keysCap + 1));
+        var inputKeys = new IntChunks(Math.max(256, Math.min(keysCap * 2, 1 << 22)));
         if (primitiveIds) PrimitiveMapOps.putKeyId(ids, target, 0);
         else ids.put(target, 0);
         keys.add(target);
@@ -496,7 +495,7 @@ final class PrimaryInputIndex<K> {
         int patCount = 0;
         boolean hasStateful = false;
         for (int k = 0; k < keys.size(); k++) {
-            PlanningCancellation.check();
+            if ((k & 255) == 0) PlanningCancellation.check();
             int nextDist = dists.data[k] + 1;
             patternStarts.add(patCount);
             var routes = graph.patternsFor(keys.get(k));
@@ -513,10 +512,10 @@ final class PrimaryInputIndex<K> {
                     K inKey = input.key();
                     int id;
                     if (primitiveIds) {
-                        id = PrimitiveMapOps.getKeyId(ids, inKey);
+                        int nextId = keys.size();
+                        id = PrimitiveMapOps.putKeyIdIfAbsent(ids, inKey, nextId);
                         if (id < 0) {
-                            id = keys.size();
-                            PrimitiveMapOps.putKeyId(ids, inKey, id);
+                            id = nextId;
                             keys.add(inKey);
                             dists.add(nextDist);
                         }
@@ -542,7 +541,7 @@ final class PrimaryInputIndex<K> {
         patternStarts.add(patCount);
         inputStarts.add(inputKeys.size);
         return new PrimaryInputIndex<>(keys, ids, primitiveIds, dists.data, patCount, inputKeys.size,
-                patternStarts.data, inputStarts.data, inputKeys.data, hasStateful);
+                patternStarts.toArray(), inputStarts.toArray(), inputKeys.toArray(), hasStateful);
     }
 
     /**
@@ -744,6 +743,58 @@ final class PrimaryInputIndex<K> {
         void add(int value) {
             if (size == data.length) data = Arrays.copyOf(data, Math.multiplyExact(size, 2));
             data[size++] = value;
+        }
+    }
+
+    /** Chunked int append buffer that avoids doubling copies during scan and trims exactly on commit. */
+    private static final class IntChunks {
+        private static final int MAX_CHUNK = 4096;
+        private int[][] chunks;
+        private int[] current;
+        private int chunkCount;
+        private int pos;
+        int size;
+
+        IntChunks(int initialCapacity) {
+            int cap = Math.max(64, Math.min(MAX_CHUNK, initialCapacity));
+            this.current = new int[cap];
+            this.chunks = new int[8][];
+            this.chunks[0] = this.current;
+            this.chunkCount = 1;
+        }
+
+        void add(int value) {
+            int[] cur = current;
+            int p = pos;
+            if (p == cur.length) {
+                cur = grow(cur.length);
+                p = 0;
+            }
+            cur[p] = value;
+            pos = p + 1;
+            size++;
+        }
+
+        private int[] grow(int prevLen) {
+            int nextLen = Math.min(MAX_CHUNK, prevLen << 2);
+            int[] next = new int[nextLen];
+            if (chunkCount == chunks.length) chunks = Arrays.copyOf(chunks, chunks.length << 1);
+            chunks[chunkCount++] = next;
+            current = next;
+            return next;
+        }
+
+        int[] toArray() {
+            if (chunkCount == 1) return current;
+            int[] out = new int[size];
+            int offset = 0;
+            for (int i = 0; i < chunkCount - 1; i++) {
+                int[] c = chunks[i];
+                System.arraycopy(c, 0, out, offset, c.length);
+                offset += c.length;
+            }
+            System.arraycopy(current, 0, out, offset, pos);
+            return out;
         }
     }
 }

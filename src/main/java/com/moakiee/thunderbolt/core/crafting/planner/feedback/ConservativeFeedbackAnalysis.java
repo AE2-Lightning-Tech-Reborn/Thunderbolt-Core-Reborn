@@ -13,7 +13,6 @@ import com.moakiee.thunderbolt.core.crafting.planner.flow.BoundedIntegerLinearSo
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -139,15 +138,151 @@ public final class ConservativeFeedbackAnalysis<K> {
         }
     }
 
+    /** Flat open-addressed checkpoint table reused across starting rotations on the primitive long replay path. */
+    private static final class LongReplayScratch {
+        final int stateCount;
+        final int patternCount;
+        final long[] remaining;
+        final long[] balance;
+        final long[] baseRequired;
+        private int[] slots;
+        private int[] usedSlots;
+        private int[] cursors;
+        private int[] hashes;
+        private long[] balancePool;
+        private long[] remainingPool;
+        private long[][] reqRefs;
+        int entryCount;
+        private int mask;
+        private int threshold;
+
+        LongReplayScratch(int stateCount, int patternCount, boolean allocateCheckpoints, int initialEntries) {
+            this.stateCount = stateCount;
+            this.patternCount = patternCount;
+            this.remaining = new long[patternCount];
+            this.balance = new long[stateCount];
+            this.baseRequired = new long[stateCount];
+            if (allocateCheckpoints) {
+                int entryCap = Math.max(16, initialEntries);
+                int tableCap = Integer.highestOneBit(Math.max(32, entryCap * 2 - 1)) << 1;
+                this.slots = new int[tableCap];
+                this.usedSlots = new int[entryCap];
+                this.cursors = new int[entryCap];
+                this.hashes = new int[entryCap];
+                this.balancePool = new long[entryCap * stateCount];
+                this.remainingPool = new long[entryCap * patternCount];
+                this.reqRefs = new long[entryCap][];
+                this.mask = tableCap - 1;
+                this.threshold = (tableCap * 3) >>> 2;
+            }
+        }
+
+        void reset(long[] initialFirings) {
+            System.arraycopy(initialFirings, 0, remaining, 0, patternCount);
+            Arrays.fill(balance, 0L);
+            Arrays.fill(baseRequired, 0L);
+            if (entryCount > 0) {
+                for (int i = 0; i < entryCount; i++) slots[usedSlots[i]] = 0;
+                Arrays.fill(reqRefs, 0, entryCount, null);
+                entryCount = 0;
+            }
+        }
+
+        /** Returns existing entry index ({@code >= 0}) on hit, or {@code -1} after inserting a new entry. */
+        int findOrPut(int cursor, long[] bal, long[] rem, long[] req) {
+            int hash = 31 * cursor + Arrays.hashCode(bal);
+            int spread = hash ^ (hash >>> 16);
+            int idx = spread & mask;
+            int sc = stateCount;
+            while (true) {
+                int encoded = slots[idx];
+                if (encoded == 0) break;
+                int e = encoded - 1;
+                if (hashes[e] == hash && cursors[e] == cursor
+                        && Arrays.equals(balancePool, e * sc, (e + 1) * sc, bal, 0, sc)) {
+                    return e;
+                }
+                idx = (idx + 1) & mask;
+            }
+            if (entryCount >= threshold) {
+                rehash();
+                idx = spread & mask;
+                while (slots[idx] != 0) idx = (idx + 1) & mask;
+            }
+            int e = entryCount;
+            if (e == cursors.length) growEntries();
+            cursors[e] = cursor;
+            hashes[e] = hash;
+            System.arraycopy(bal, 0, balancePool, e * sc, sc);
+            System.arraycopy(rem, 0, remainingPool, e * patternCount, patternCount);
+            reqRefs[e] = req;
+            slots[idx] = e + 1;
+            usedSlots[e] = idx;
+            entryCount = e + 1;
+            return -1;
+        }
+
+        void updateEntry(int e, long[] rem, long[] req) {
+            System.arraycopy(rem, 0, remainingPool, e * patternCount, patternCount);
+            reqRefs[e] = req;
+        }
+
+        private void growEntries() {
+            int newCap = cursors.length << 1;
+            usedSlots = Arrays.copyOf(usedSlots, newCap);
+            cursors = Arrays.copyOf(cursors, newCap);
+            hashes = Arrays.copyOf(hashes, newCap);
+            balancePool = Arrays.copyOf(balancePool, newCap * stateCount);
+            remainingPool = Arrays.copyOf(remainingPool, newCap * patternCount);
+            reqRefs = Arrays.copyOf(reqRefs, newCap);
+        }
+
+        private void rehash() {
+            int newCap = slots.length << 1;
+            int[] nextSlots = new int[newCap];
+            int newMask = newCap - 1;
+            for (int e = 0; e < entryCount; e++) {
+                int h = hashes[e];
+                int idx = (h ^ (h >>> 16)) & newMask;
+                while (nextSlots[idx] != 0) idx = (idx + 1) & newMask;
+                nextSlots[idx] = e + 1;
+                usedSlots[e] = idx;
+            }
+            slots = nextSlots;
+            mask = newMask;
+            threshold = (newCap * 3) >>> 2;
+        }
+    }
+
     /** Precompiled state-indexed arcs for one pattern during fallback replay and potential checks. */
     private static final class CompiledFallbackPattern {
         private final int[] consumedIds;
-        private final BigInteger[] consumedAmts;
+        private final long[] consumedLongs;
         private final int[] reqIds;
-        private final BigInteger[] reqAmts;
+        private final long[] reqLongs;
         private final int[] outIds;
-        private final BigInteger[] outAmts;
-        private final BigInteger[] seqLoss;
+        private final long[] outLongs;
+        private final long[] seqLossLongs;
+        private final boolean fitsLong;
+        private BigInteger[] consumedAmts;
+        private BigInteger[] reqAmts;
+        private BigInteger[] outAmts;
+        private BigInteger[] seqLoss;
+
+        private CompiledFallbackPattern(
+                int[] consumedIds, long[] consumedLongs,
+                int[] reqIds, long[] reqLongs,
+                int[] outIds, long[] outLongs,
+                long[] seqLossLongs) {
+            this.consumedIds = consumedIds;
+            this.consumedLongs = consumedLongs;
+            this.reqIds = reqIds;
+            this.reqLongs = reqLongs;
+            this.outIds = outIds;
+            this.outLongs = outLongs;
+            this.seqLossLongs = seqLossLongs;
+            this.fitsLong = true;
+        }
 
         private CompiledFallbackPattern(
                 int[] consumedIds, BigInteger[] consumedAmts,
@@ -155,12 +290,31 @@ public final class ConservativeFeedbackAnalysis<K> {
                 int[] outIds, BigInteger[] outAmts,
                 BigInteger[] seqLoss) {
             this.consumedIds = consumedIds;
-            this.consumedAmts = consumedAmts;
+            this.consumedLongs = null;
             this.reqIds = reqIds;
-            this.reqAmts = reqAmts;
+            this.reqLongs = null;
             this.outIds = outIds;
+            this.outLongs = null;
+            this.seqLossLongs = null;
+            this.fitsLong = false;
+            this.consumedAmts = consumedAmts;
+            this.reqAmts = reqAmts;
             this.outAmts = outAmts;
             this.seqLoss = seqLoss;
+        }
+
+        private void ensureBig() {
+            if (consumedAmts != null) return;
+            consumedAmts = toBigArray(consumedLongs);
+            reqAmts = toBigArray(reqLongs);
+            outAmts = toBigArray(outLongs);
+            seqLoss = toBigArray(seqLossLongs);
+        }
+
+        private static BigInteger[] toBigArray(long[] values) {
+            BigInteger[] out = new BigInteger[values.length];
+            for (int i = 0; i < values.length; i++) out[i] = BigInteger.valueOf(values[i]);
+            return out;
         }
     }
 
@@ -322,8 +476,12 @@ public final class ConservativeFeedbackAnalysis<K> {
     static <K> List<Set<K>> cyclicComponents(List<CraftPattern<K>> patterns) {
         int patternCount = patterns.size();
         if (patternCount == 0) return List.of();
-        ArrayList<K> nodeList = new ArrayList<>(Math.min(Math.max(16, patternCount), 65_536));
-        Map<K, Integer> nodeIds = Maps.newHashMapWithExpectedSize(Math.min(Math.max(16, patternCount), 65_536));
+        int cap = Math.min(Math.max(16, patternCount), 65_536);
+        ArrayList<K> nodeList = new ArrayList<>(cap);
+        boolean primitiveIds = patternCount > PrimitiveMapOps.LARGE_THRESHOLD;
+        Map<K, Integer> nodeIds = primitiveIds
+                ? PrimitiveMapOps.newKeyIdMap(cap)
+                : Maps.newHashMapWithExpectedSize(cap);
         int edgeCap = Math.max(16, patternCount * 2);
         int[] rawFrom = new int[edgeCap];
         int[] rawTo = new int[edgeCap];
@@ -331,9 +489,9 @@ public final class ConservativeFeedbackAnalysis<K> {
         int[] outBuf = new int[8];
 
         for (int p = 0; p < patternCount; p++) {
-            PlanningCancellation.check();
+            if ((p & 255) == 0) PlanningCancellation.check();
             CraftPattern<K> pattern = patterns.get(p);
-            int primaryId = internNode(pattern.output(), nodeIds, nodeList);
+            int primaryId = internNode(pattern.output(), nodeIds, nodeList, primitiveIds);
             var byproducts = pattern.byproducts();
             int bpSize = byproducts.size();
             int outCount = 1;
@@ -341,7 +499,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             if (bpSize > 0) {
                 if (outBuf.length < bpSize + 1) outBuf = new int[bpSize + 1];
                 for (int b = 0; b < bpSize; b++) {
-                    int bid = internNode(byproducts.get(b).key(), nodeIds, nodeList);
+                    int bid = internNode(byproducts.get(b).key(), nodeIds, nodeList, primitiveIds);
                     boolean dup = false;
                     for (int k = 0; k < outCount; k++) {
                         if (outBuf[k] == bid) { dup = true; break; }
@@ -352,7 +510,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             var inputs = pattern.inputs();
             for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
                 CraftInput<K> input = inputs.get(s);
-                int inId = internNode(input.key(), nodeIds, nodeList);
+                int inId = internNode(input.key(), nodeIds, nodeList, primitiveIds);
                 if (!isConsumedArc(input)) continue;
                 int needed = rawEdgeCount + outCount;
                 if (needed > rawFrom.length) {
@@ -395,6 +553,7 @@ public final class ConservativeFeedbackAnalysis<K> {
         boolean[] visited = new boolean[n];
         int[] dfsNode = new int[n];
         int[] dfsEdge = new int[n];
+        int dfsSteps = 0;
         for (int root = 0; root < n; root++) {
             if (visited[root]) continue;
             visited[root] = true;
@@ -402,7 +561,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             dfsNode[0] = root;
             dfsEdge[0] = dedupHead[root];
             while (sp >= 0) {
-                PlanningCancellation.check();
+                if ((dfsSteps++ & 1023) == 0) PlanningCancellation.check();
                 int u = dfsNode[sp];
                 int e = dfsEdge[sp];
                 if (e < dedupHead[u + 1]) {
@@ -444,7 +603,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             revStack[0] = root;
             int compSize = 0;
             while (sp >= 0) {
-                PlanningCancellation.check();
+                if ((dfsSteps++ & 1023) == 0) PlanningCancellation.check();
                 int u = revStack[sp--];
                 compBuf[compSize++] = u;
                 for (int e = revHead[u], end = revHead[u + 1]; e < end; e++) {
@@ -489,7 +648,15 @@ public final class ConservativeFeedbackAnalysis<K> {
         return uniqueEdges;
     }
 
-    private static <K> int internNode(K key, Map<K, Integer> nodeIds, ArrayList<K> nodeList) {
+    private static <K> int internNode(
+            K key, Map<K, Integer> nodeIds, ArrayList<K> nodeList, boolean primitiveIds) {
+        if (primitiveIds) {
+            int next = nodeList.size();
+            int existing = PrimitiveMapOps.putKeyIdIfAbsent(nodeIds, key, next);
+            if (existing >= 0) return existing;
+            nodeList.add(key);
+            return next;
+        }
         Integer existing = nodeIds.get(key);
         if (existing != null) return existing.intValue();
         int id = nodeList.size();
@@ -501,15 +668,23 @@ public final class ConservativeFeedbackAnalysis<K> {
     private static <K> List<CraftPattern<K>> stablePatterns(
             List<K> itemOrder,
             Map<K, List<CraftPattern<K>>> patternsByOutput) {
-        Set<CraftPattern<K>> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        List<CraftPattern<K>> result = new ArrayList<>();
-        for (int i = 0, n = itemOrder.size(); i < n; i++) {
-            PlanningCancellation.check();
-            var patterns = patternsByOutput.getOrDefault(itemOrder.get(i), List.of());
+        int n = itemOrder.size();
+        int total = 0;
+        for (int i = 0; i < n; i++) {
+            var patterns = patternsByOutput.get(itemOrder.get(i));
+            if (patterns != null) total += patterns.size();
+        }
+        if (total == 0) return List.of();
+        IdentityHashMap<CraftPattern<K>, Boolean> seen = new IdentityHashMap<>(total);
+        List<CraftPattern<K>> result = new ArrayList<>(total);
+        int step = 0;
+        for (int i = 0; i < n; i++) {
+            var patterns = patternsByOutput.get(itemOrder.get(i));
+            if (patterns == null) continue;
             for (int p = 0, pLen = patterns.size(); p < pLen; p++) {
-                PlanningCancellation.check();
+                if ((step++ & 255) == 0) PlanningCancellation.check();
                 CraftPattern<K> pattern = patterns.get(p);
-                if (seen.add(pattern)) result.add(pattern);
+                if (seen.put(pattern, Boolean.TRUE) == null) result.add(pattern);
             }
         }
         return result;
@@ -602,8 +777,13 @@ public final class ConservativeFeedbackAnalysis<K> {
         List<CraftPattern<K>> cyclePatterns = new ArrayList<>(cycle.size());
         for (Transition<K> transition : cycle) cyclePatterns.add(transition.pattern());
         List<K> stateOrder = new ArrayList<>(states);
-        stateOrder.sort(java.util.Comparator.comparingInt(
-                state -> itemRank.getOrDefault(state, Integer.MAX_VALUE)));
+        if (stateOrder.size() > 1) {
+            stateOrder.sort((a, b) -> {
+                Integer ra = itemRank.get(a);
+                Integer rb = itemRank.get(b);
+                return Integer.compare(ra != null ? ra : Integer.MAX_VALUE, rb != null ? rb : Integer.MAX_VALUE);
+            });
+        }
         return new Component<>(
                 states, stateOrder, cyclePatterns, cycle, firingVectors, hasExternalProducer);
     }
@@ -636,11 +816,14 @@ public final class ConservativeFeedbackAnalysis<K> {
             List<CraftPattern<K>> patterns,
             Map<K, Integer> itemRank) {
         List<CraftPattern<K>> internalPatterns = new ArrayList<>();
-        for (CraftPattern<K> pattern : patterns) {
+        for (int pi = 0, pLen = patterns.size(); pi < pLen; pi++) {
+            CraftPattern<K> pattern = patterns.get(pi);
             boolean hasConsumedInput = false;
             boolean hasReadInput = false;
             boolean hasOutput = states.contains(pattern.output());
-            for (CraftInput<K> input : pattern.inputs()) {
+            var inputs = pattern.inputs();
+            for (int si = 0, sLen = inputs.size(); si < sLen; si++) {
+                CraftInput<K> input = inputs.get(si);
                 if (!states.contains(input.key())) continue;
                 if (isConsumedArc(input)) {
                     hasConsumedInput = true;
@@ -650,8 +833,14 @@ public final class ConservativeFeedbackAnalysis<K> {
                     return null;
                 }
             }
-            for (CraftOutput<K> output : pattern.byproducts()) {
-                hasOutput |= states.contains(output.key());
+            if (!hasOutput) {
+                var byproducts = pattern.byproducts();
+                for (int bi = 0, bLen = byproducts.size(); bi < bLen; bi++) {
+                    if (states.contains(byproducts.get(bi).key())) {
+                        hasOutput = true;
+                        break;
+                    }
+                }
             }
             if (!hasOutput || (!hasConsumedInput && !hasReadInput)) continue;
             // A read arc cannot pay for newly produced state. Such a transition is a catalytic gain
@@ -661,8 +850,13 @@ public final class ConservativeFeedbackAnalysis<K> {
         }
         if (internalPatterns.isEmpty()) return null;
         List<K> stateOrder = new ArrayList<>(states);
-        stateOrder.sort(java.util.Comparator.comparingInt(
-                state -> itemRank.getOrDefault(state, Integer.MAX_VALUE)));
+        if (stateOrder.size() > 1) {
+            stateOrder.sort((a, b) -> {
+                Integer ra = itemRank.get(a);
+                Integer rb = itemRank.get(b);
+                return Integer.compare(ra != null ? ra : Integer.MAX_VALUE, rb != null ? rb : Integer.MAX_VALUE);
+            });
+        }
         Map<K, Long> potential = positiveNonGrowingPotential(stateOrder, internalPatterns);
         if (potential == null) return null;
         return new FallbackComponent<>(states, stateOrder, internalPatterns, potential);
@@ -690,6 +884,7 @@ public final class ConservativeFeedbackAnalysis<K> {
         BigInteger[] difference = new BigInteger[stateCount];
         for (int p = 0; p < compiled.length; p++) {
             CompiledFallbackPattern cp = compiled[p];
+            cp.ensureBig();
             Arrays.fill(difference, BigInteger.ZERO);
             for (int j = 0; j < cp.consumedIds.length; j++) {
                 int idx = cp.consumedIds[j];
@@ -749,6 +944,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             long[] weights, CompiledFallbackPattern[] compiled) {
         for (int p = 0; p < compiled.length; p++) {
             CompiledFallbackPattern cp = compiled[p];
+            cp.ensureBig();
             BigInteger consumed = BigInteger.ZERO;
             BigInteger produced = BigInteger.ZERO;
             for (int j = 0; j < cp.consumedIds.length; j++) {
@@ -958,21 +1154,51 @@ public final class ConservativeFeedbackAnalysis<K> {
             idx++;
         }
         CompiledFallbackPattern[] compiled = compileFallbackPatterns(active, stateIndex, stateCount);
+        boolean allLong = true;
+        for (int i = 0; i < compiled.length; i++) {
+            if (!compiled[i].fitsLong) {
+                allLong = false;
+                break;
+            }
+        }
         long[] initialFirings = new long[active.size()];
         for (int i = 0; i < active.size(); i++) {
             initialFirings[i] = fired.getOrDefault(active.get(i), 0L);
         }
-        Map<K, BigInteger> delta = fallbackDelta(stateKeys, compiled, initialFirings);
+        Map<K, BigInteger> delta = allLong
+                ? fallbackDeltaLong(stateKeys, compiled, initialFirings)
+                : null;
+        if (delta == null) delta = fallbackDelta(stateKeys, compiled, initialFirings);
 
         int starts = Math.min(active.size(), MAX_FALLBACK_STARTS);
         int replaySteps = Math.max(1, Math.min(MAX_FALLBACK_REPLAY_STEPS,
                 MAX_FALLBACK_PATTERN_PROBES / starts / active.size()));
+        boolean skipCheckpoints = allLong;
+        long totalFirings = 0L;
+        if (allLong) {
+            long halfSteps = replaySteps >>> 1;
+            for (int i = 0; i < initialFirings.length; i++) {
+                totalFirings += initialFirings[i];
+                if (totalFirings < 0L || totalFirings > halfSteps) {
+                    skipCheckpoints = false;
+                    break;
+                }
+            }
+        }
+        LongReplayScratch scratch = allLong
+                ? new LongReplayScratch(stateCount, active.size(), !skipCheckpoints, Math.min(replaySteps, 64))
+                : null;
         List<ScheduleOption<K>> result = new ArrayList<>(starts);
         Set<Map<K, BigInteger>> seen = new HashSet<>();
         for (int start = 0; start < starts; start++) {
             PlanningCancellation.check();
-            ScheduleOption<K> option = replayFallback(
-                    stateKeys, compiled, initialFirings, delta, start, replaySteps);
+            ScheduleOption<K> option = allLong
+                    ? replayFallbackLong(stateKeys, compiled, initialFirings, totalFirings, skipCheckpoints,
+                            delta, start, replaySteps, scratch)
+                    : null;
+            if (option == null) {
+                option = replayFallback(stateKeys, compiled, initialFirings, delta, start, replaySteps);
+            }
             if (seen.add(option.required())) result.add(option);
         }
         return List.copyOf(result);
@@ -982,9 +1208,11 @@ public final class ConservativeFeedbackAnalysis<K> {
             List<CraftPattern<K>> patterns, Map<K, Integer> stateIndex, int stateCount) {
         int count = patterns.size();
         CompiledFallbackPattern[] result = new CompiledFallbackPattern[count];
-        BigInteger[] consumed = new BigInteger[stateCount];
-        BigInteger[] read = new BigInteger[stateCount];
-        BigInteger[] output = new BigInteger[stateCount];
+        long[] consumed = new long[stateCount];
+        long[] read = new long[stateCount];
+        long[] output = new long[stateCount];
+        boolean[] hasConsumed = new boolean[stateCount];
+        boolean[] hasOut = new boolean[stateCount];
         int[] consumedOrder = new int[stateCount];
         int[] reqOrder = new int[stateCount];
         int[] outOrder = new int[stateCount];
@@ -992,6 +1220,7 @@ public final class ConservativeFeedbackAnalysis<K> {
         for (int p = 0; p < count; p++) {
             CraftPattern<K> pattern = patterns.get(p);
             int consumedLen = 0, reqLen = 0, outLen = 0;
+            boolean overflow = false;
             var inputs = pattern.inputs();
             for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
                 CraftInput<K> input = inputs.get(s);
@@ -999,20 +1228,24 @@ public final class ConservativeFeedbackAnalysis<K> {
                 if (sidObj == null) continue;
                 int sid = sidObj.intValue();
                 if (isConsumedArc(input)) {
-                    BigInteger amt = BigInteger.valueOf(input.amount());
-                    if (consumed[sid] == null) {
+                    long amt = input.amount();
+                    if (!hasConsumed[sid]) {
+                        hasConsumed[sid] = true;
                         consumed[sid] = amt;
                         consumedOrder[consumedLen++] = sid;
                     } else {
-                        consumed[sid] = consumed[sid].add(amt);
+                        long sum = consumed[sid] + amt;
+                        if (sum < 0L) overflow = true;
+                        consumed[sid] = sum;
                     }
                     if (!inReq[sid]) {
                         inReq[sid] = true;
                         reqOrder[reqLen++] = sid;
                     }
                 } else if (isReadArc(input)) {
-                    BigInteger amt = BigInteger.valueOf(input.amount());
-                    read[sid] = read[sid] == null ? amt : read[sid].add(amt);
+                    long sum = read[sid] + input.amount();
+                    if (sum < 0L) overflow = true;
+                    read[sid] = sum;
                 }
             }
             // Append read-only keys after consumed keys to preserve fallbackOneFiringRequirements order.
@@ -1030,7 +1263,8 @@ public final class ConservativeFeedbackAnalysis<K> {
             Integer primarySid = stateIndex.get(pattern.output());
             if (primarySid != null) {
                 int sid = primarySid.intValue();
-                output[sid] = BigInteger.valueOf(pattern.outputAmount());
+                hasOut[sid] = true;
+                output[sid] = pattern.outputAmount();
                 outOrder[outLen++] = sid;
             }
             var byproducts = pattern.byproducts();
@@ -1039,47 +1273,454 @@ public final class ConservativeFeedbackAnalysis<K> {
                 Integer sidObj = stateIndex.get(bp.key());
                 if (sidObj == null) continue;
                 int sid = sidObj.intValue();
-                BigInteger amt = BigInteger.valueOf(bp.amount());
-                if (output[sid] == null) {
+                long amt = bp.amount();
+                if (!hasOut[sid]) {
+                    hasOut[sid] = true;
                     output[sid] = amt;
                     outOrder[outLen++] = sid;
                 } else {
-                    output[sid] = output[sid].add(amt);
+                    long sum = output[sid] + amt;
+                    if (sum < 0L) overflow = true;
+                    output[sid] = sum;
                 }
             }
 
-            int[] cIds = Arrays.copyOf(consumedOrder, consumedLen);
-            BigInteger[] cAmts = new BigInteger[consumedLen];
-            for (int i = 0; i < consumedLen; i++) cAmts[i] = consumed[cIds[i]];
-
-            int[] rIds = Arrays.copyOf(reqOrder, reqLen);
-            BigInteger[] rAmts = new BigInteger[reqLen];
-            BigInteger[] seqLoss = new BigInteger[reqLen];
-            for (int i = 0; i < reqLen; i++) {
-                int sid = rIds[i];
-                BigInteger c = consumed[sid] == null ? BigInteger.ZERO : consumed[sid];
-                BigInteger r = read[sid] == null ? BigInteger.ZERO : read[sid];
-                BigInteger o = output[sid] == null ? BigInteger.ZERO : output[sid];
-                rAmts[i] = c.add(r);
-                BigInteger loss = c.subtract(o);
-                seqLoss[i] = loss.signum() > 0 ? loss : BigInteger.ZERO;
+            if (!overflow) {
+                for (int i = 0; i < reqLen; i++) {
+                    int sid = reqOrder[i];
+                    if (consumed[sid] + read[sid] < 0L) {
+                        overflow = true;
+                        break;
+                    }
+                }
             }
 
-            int[] oIds = Arrays.copyOf(outOrder, outLen);
-            BigInteger[] oAmts = new BigInteger[outLen];
-            for (int i = 0; i < outLen; i++) oAmts[i] = output[oIds[i]];
+            if (overflow) {
+                result[p] = compileFallbackPatternBig(pattern, stateIndex, stateCount);
+            } else {
+                int[] cIds = Arrays.copyOf(consumedOrder, consumedLen);
+                long[] cLongs = new long[consumedLen];
+                for (int i = 0; i < consumedLen; i++) cLongs[i] = consumed[cIds[i]];
 
-            result[p] = new CompiledFallbackPattern(cIds, cAmts, rIds, rAmts, oIds, oAmts, seqLoss);
+                int[] rIds = Arrays.copyOf(reqOrder, reqLen);
+                long[] rLongs = new long[reqLen];
+                long[] seqLoss = new long[reqLen];
+                for (int i = 0; i < reqLen; i++) {
+                    int sid = rIds[i];
+                    long c = consumed[sid];
+                    rLongs[i] = c + read[sid];
+                    long loss = c - output[sid];
+                    seqLoss[i] = loss > 0L ? loss : 0L;
+                }
 
-            for (int i = 0; i < consumedLen; i++) consumed[cIds[i]] = null;
+                int[] oIds = Arrays.copyOf(outOrder, outLen);
+                long[] oLongs = new long[outLen];
+                for (int i = 0; i < outLen; i++) oLongs[i] = output[oIds[i]];
+
+                result[p] = new CompiledFallbackPattern(cIds, cLongs, rIds, rLongs, oIds, oLongs, seqLoss);
+            }
+
+            for (int i = 0; i < consumedLen; i++) {
+                int sid = consumedOrder[i];
+                consumed[sid] = 0L;
+                hasConsumed[sid] = false;
+            }
             for (int i = 0; i < reqLen; i++) {
-                int sid = rIds[i];
-                read[sid] = null;
+                int sid = reqOrder[i];
+                read[sid] = 0L;
                 inReq[sid] = false;
             }
-            for (int i = 0; i < outLen; i++) output[oIds[i]] = null;
+            for (int i = 0; i < outLen; i++) {
+                int sid = outOrder[i];
+                output[sid] = 0L;
+                hasOut[sid] = false;
+            }
         }
         return result;
+    }
+
+    private static <K> CompiledFallbackPattern compileFallbackPatternBig(
+            CraftPattern<K> pattern, Map<K, Integer> stateIndex, int stateCount) {
+        BigInteger[] consumed = new BigInteger[stateCount];
+        BigInteger[] read = new BigInteger[stateCount];
+        BigInteger[] output = new BigInteger[stateCount];
+        int[] consumedOrder = new int[stateCount];
+        int[] reqOrder = new int[stateCount];
+        int[] outOrder = new int[stateCount];
+        boolean[] inReq = new boolean[stateCount];
+        int consumedLen = 0, reqLen = 0, outLen = 0;
+        var inputs = pattern.inputs();
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
+            Integer sidObj = stateIndex.get(input.key());
+            if (sidObj == null) continue;
+            int sid = sidObj.intValue();
+            if (isConsumedArc(input)) {
+                BigInteger amt = BigInteger.valueOf(input.amount());
+                if (consumed[sid] == null) {
+                    consumed[sid] = amt;
+                    consumedOrder[consumedLen++] = sid;
+                } else {
+                    consumed[sid] = consumed[sid].add(amt);
+                }
+                if (!inReq[sid]) {
+                    inReq[sid] = true;
+                    reqOrder[reqLen++] = sid;
+                }
+            } else if (isReadArc(input)) {
+                BigInteger amt = BigInteger.valueOf(input.amount());
+                read[sid] = read[sid] == null ? amt : read[sid].add(amt);
+            }
+        }
+        for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+            CraftInput<K> input = inputs.get(s);
+            if (!isReadArc(input)) continue;
+            Integer sidObj = stateIndex.get(input.key());
+            if (sidObj == null) continue;
+            int sid = sidObj.intValue();
+            if (!inReq[sid]) {
+                inReq[sid] = true;
+                reqOrder[reqLen++] = sid;
+            }
+        }
+        Integer primarySid = stateIndex.get(pattern.output());
+        if (primarySid != null) {
+            int sid = primarySid.intValue();
+            output[sid] = BigInteger.valueOf(pattern.outputAmount());
+            outOrder[outLen++] = sid;
+        }
+        var byproducts = pattern.byproducts();
+        for (int b = 0, bLen = byproducts.size(); b < bLen; b++) {
+            CraftOutput<K> bp = byproducts.get(b);
+            Integer sidObj = stateIndex.get(bp.key());
+            if (sidObj == null) continue;
+            int sid = sidObj.intValue();
+            BigInteger amt = BigInteger.valueOf(bp.amount());
+            if (output[sid] == null) {
+                output[sid] = amt;
+                outOrder[outLen++] = sid;
+            } else {
+                output[sid] = output[sid].add(amt);
+            }
+        }
+        int[] cIds = Arrays.copyOf(consumedOrder, consumedLen);
+        BigInteger[] cAmts = new BigInteger[consumedLen];
+        for (int i = 0; i < consumedLen; i++) cAmts[i] = consumed[cIds[i]];
+
+        int[] rIds = Arrays.copyOf(reqOrder, reqLen);
+        BigInteger[] rAmts = new BigInteger[reqLen];
+        BigInteger[] seqLoss = new BigInteger[reqLen];
+        for (int i = 0; i < reqLen; i++) {
+            int sid = rIds[i];
+            BigInteger c = consumed[sid] == null ? BigInteger.ZERO : consumed[sid];
+            BigInteger r = read[sid] == null ? BigInteger.ZERO : read[sid];
+            BigInteger o = output[sid] == null ? BigInteger.ZERO : output[sid];
+            rAmts[i] = c.add(r);
+            BigInteger loss = c.subtract(o);
+            seqLoss[i] = loss.signum() > 0 ? loss : BigInteger.ZERO;
+        }
+
+        int[] oIds = Arrays.copyOf(outOrder, outLen);
+        BigInteger[] oAmts = new BigInteger[outLen];
+        for (int i = 0; i < outLen; i++) oAmts[i] = output[oIds[i]];
+
+        return new CompiledFallbackPattern(cIds, cAmts, rIds, rAmts, oIds, oAmts, seqLoss);
+    }
+
+    /** Exact primitive-long replay fast path; returns {@code null} on any long overflow so caller retries in BigInteger. */
+    private static <K> ScheduleOption<K> replayFallbackLong(
+            K[] stateKeys,
+            CompiledFallbackPattern[] patterns,
+            long[] initialFirings,
+            long totalFirings,
+            boolean skipCheckpoints,
+            Map<K, BigInteger> delta,
+            int start,
+            int replaySteps,
+            LongReplayScratch scratch) {
+        int patternCount = patterns.length;
+        int stateCount = stateKeys.length;
+        scratch.reset(initialFirings);
+        long[] remaining = scratch.remaining;
+        long[] balance = scratch.balance;
+        long[] required = scratch.baseRequired;
+        int cursor = start;
+        int steps = 0;
+        boolean seeded = false;
+        boolean requiredShared = false;
+        try {
+            if (skipCheckpoints) {
+                long remSum = totalFirings;
+                while (remSum > 0L && steps++ < replaySteps) {
+                    if ((steps & 63) == 0) PlanningCancellation.check();
+                    int selected = -1;
+                    for (int offset = 0; offset < patternCount; offset++) {
+                        int index = cursor + offset;
+                        if (index >= patternCount) index -= patternCount;
+                        if (remaining[index] <= 0L) continue;
+                        if (fallbackEnabledLong(patterns[index], balance)) {
+                            selected = index;
+                            break;
+                        }
+                    }
+                    if (selected < 0) {
+                        selected = seeded
+                                ? bestFallbackCutLong(patterns, remaining, balance, required, cursor)
+                                : nextRemaining(remaining, start);
+                        topUpFallbackLong(patterns[selected], 1L, balance, required, false);
+                        seeded = true;
+                        cursor = selected;
+                        continue;
+                    }
+                    fireFallbackLong(patterns[selected], 1L, balance);
+                    remaining[selected]--;
+                    remSum--;
+                    cursor = selected + 1 == patternCount ? 0 : selected + 1;
+                }
+            } else {
+                while (anyPositive(remaining) && steps++ < replaySteps) {
+                    if ((steps & 63) == 0) PlanningCancellation.check();
+                    int selected = -1;
+                    for (int offset = 0; offset < patternCount; offset++) {
+                        int index = cursor + offset;
+                        if (index >= patternCount) index -= patternCount;
+                        if (remaining[index] <= 0L) continue;
+                        if (fallbackEnabledLong(patterns[index], balance)) {
+                            selected = index;
+                            break;
+                        }
+                    }
+                    if (selected < 0) {
+                        selected = seeded
+                                ? bestFallbackCutLong(patterns, remaining, balance, required, cursor)
+                                : nextRemaining(remaining, start);
+                        if (requiredShared) {
+                            required = required.clone();
+                            requiredShared = false;
+                        }
+                        topUpFallbackLong(patterns[selected], 1L, balance, required, false);
+                        seeded = true;
+                        cursor = selected;
+                        continue;
+                    }
+
+                    int prevEntry = scratch.findOrPut(cursor, balance, remaining, required);
+                    if (prevEntry >= 0) {
+                        long[] updated = fastForwardRepeatedPrefixLong(
+                                scratch.remainingPool, prevEntry * patternCount, scratch.reqRefs[prevEntry],
+                                remaining, required);
+                        if (updated != null) {
+                            required = updated;
+                            scratch.updateEntry(prevEntry, remaining, required);
+                            requiredShared = true;
+                            continue;
+                        }
+                        scratch.updateEntry(prevEntry, remaining, required);
+                        requiredShared = true;
+                    } else {
+                        requiredShared = true;
+                    }
+
+                    fireFallbackLong(patterns[selected], 1L, balance);
+                    remaining[selected]--;
+                    cursor = selected + 1 == patternCount ? 0 : selected + 1;
+                }
+
+                if (anyPositive(remaining)) {
+                    for (int offset = 0; offset < patternCount; offset++) {
+                        int index = start + offset;
+                        if (index >= patternCount) index -= patternCount;
+                        long times = remaining[index];
+                        if (times <= 0L) continue;
+                        topUpFallbackLong(patterns[index], times, balance, required, true);
+                        fireFallbackLong(patterns[index], times, balance);
+                        remaining[index] = 0L;
+                    }
+                }
+            }
+        } catch (ArithmeticException overflow) {
+            return null;
+        }
+        Map<K, BigInteger> requiredMap = new LinkedHashMap<>();
+        for (int s = 0; s < stateCount; s++) {
+            if (required[s] > 0L) requiredMap.put(stateKeys[s], BigInteger.valueOf(required[s]));
+        }
+        return new ScheduleOption<>(requiredMap, delta);
+    }
+
+    private static long[] fastForwardRepeatedPrefixLong(
+            long[] remainingPool,
+            int prevRemOff,
+            long[] prevReq,
+            long[] remaining,
+            long[] required) {
+        long repetitions = Long.MAX_VALUE;
+        boolean progressed = false;
+        for (int i = 0; i < remaining.length; i++) {
+            long blockFirings = remainingPool[prevRemOff + i] - remaining[i];
+            if (blockFirings < 0L) return null;
+            if (blockFirings == 0L) continue;
+            progressed = true;
+            repetitions = Math.min(repetitions, remaining[i] / blockFirings);
+        }
+        if (!progressed || repetitions <= 0L || repetitions == Long.MAX_VALUE) return null;
+
+        int stateCount = required.length;
+        boolean hasTopUp = false;
+        for (int s = 0; s < stateCount; s++) {
+            long diff = required[s] - prevReq[s];
+            if (diff < 0L) return null;
+            if (diff > 0L) hasTopUp = true;
+        }
+        if (hasTopUp && --repetitions <= 0L) return null;
+
+        long[] result = required;
+        if (hasTopUp) {
+            long[] updated = required.clone();
+            for (int s = 0; s < stateCount; s++) {
+                long diff = required[s] - prevReq[s];
+                if (diff > 0L) {
+                    updated[s] = Math.addExact(updated[s], Math.multiplyExact(diff, repetitions));
+                }
+            }
+            result = updated;
+        }
+        for (int i = 0; i < remaining.length; i++) {
+            long blockFirings = remainingPool[prevRemOff + i] - remaining[i];
+            if (blockFirings != 0L) remaining[i] -= blockFirings * repetitions;
+        }
+        return result;
+    }
+
+    private static int bestFallbackCutLong(
+            CompiledFallbackPattern[] patterns,
+            long[] remaining,
+            long[] balance,
+            long[] required,
+            int start) {
+        int best = -1;
+        int bestNewKinds = Integer.MAX_VALUE;
+        int bestKinds = Integer.MAX_VALUE;
+        long bestTotal = Long.MAX_VALUE;
+        int patternCount = patterns.length;
+        for (int offset = 0; offset < patternCount; offset++) {
+            int index = (start + offset) % patternCount;
+            if (remaining[index] <= 0L) continue;
+            int newKinds = 0;
+            int kinds = 0;
+            long total = 0L;
+            CompiledFallbackPattern cp = patterns[index];
+            int[] reqIds = cp.reqIds;
+            long[] reqLongs = cp.reqLongs;
+            for (int j = 0; j < reqIds.length; j++) {
+                int sid = reqIds[j];
+                long shortage = reqLongs[j] - balance[sid];
+                if (shortage > 0L) {
+                    kinds++;
+                    if (required[sid] == 0L) newKinds++;
+                    total = Math.addExact(total, shortage);
+                }
+            }
+            if (best < 0 || newKinds < bestNewKinds
+                    || (newKinds == bestNewKinds && kinds < bestKinds)
+                    || (newKinds == bestNewKinds && kinds == bestKinds && total < bestTotal)) {
+                best = index;
+                bestNewKinds = newKinds;
+                bestKinds = kinds;
+                bestTotal = total;
+            }
+        }
+        if (best < 0) throw new IllegalStateException("firing count underflow");
+        return best;
+    }
+
+    private static boolean fallbackEnabledLong(CompiledFallbackPattern pattern, long[] balance) {
+        int[] reqIds = pattern.reqIds;
+        long[] reqLongs = pattern.reqLongs;
+        for (int j = 0; j < reqIds.length; j++) {
+            if (balance[reqIds[j]] < reqLongs[j]) return false;
+        }
+        return true;
+    }
+
+    private static void topUpFallbackLong(
+            CompiledFallbackPattern pattern,
+            long times,
+            long[] balance,
+            long[] required,
+            boolean sequentialBlock) {
+        int[] reqIds = pattern.reqIds;
+        long[] reqLongs = pattern.reqLongs;
+        long[] seqLoss = pattern.seqLossLongs;
+        long timesMinusOne = sequentialBlock ? times - 1L : 0L;
+        for (int j = 0; j < reqIds.length; j++) {
+            int sid = reqIds[j];
+            long demand = sequentialBlock
+                    ? Math.addExact(reqLongs[j], Math.multiplyExact(seqLoss[j], timesMinusOne))
+                    : (times == 1L ? reqLongs[j] : Math.multiplyExact(reqLongs[j], times));
+            long shortage = Math.subtractExact(demand, balance[sid]);
+            if (shortage <= 0L) continue;
+            balance[sid] = demand;
+            required[sid] = Math.addExact(required[sid], shortage);
+        }
+    }
+
+    private static void fireFallbackLong(
+            CompiledFallbackPattern pattern,
+            long times,
+            long[] balance) {
+        int[] cIds = pattern.consumedIds;
+        long[] cLongs = pattern.consumedLongs;
+        int[] oIds = pattern.outIds;
+        long[] oLongs = pattern.outLongs;
+        if (times == 1L) {
+            for (int j = 0; j < cIds.length; j++) {
+                int sid = cIds[j];
+                balance[sid] = Math.subtractExact(balance[sid], cLongs[j]);
+            }
+            for (int j = 0; j < oIds.length; j++) {
+                int sid = oIds[j];
+                balance[sid] = Math.addExact(balance[sid], oLongs[j]);
+            }
+            return;
+        }
+        for (int j = 0; j < cIds.length; j++) {
+            int sid = cIds[j];
+            balance[sid] = Math.subtractExact(balance[sid], Math.multiplyExact(cLongs[j], times));
+        }
+        for (int j = 0; j < oIds.length; j++) {
+            int sid = oIds[j];
+            balance[sid] = Math.addExact(balance[sid], Math.multiplyExact(oLongs[j], times));
+        }
+    }
+
+    private static <K> Map<K, BigInteger> fallbackDeltaLong(
+            K[] stateKeys,
+            CompiledFallbackPattern[] patterns,
+            long[] initialFirings) {
+        int stateCount = stateKeys.length;
+        long[] net = new long[stateCount];
+        try {
+            for (int p = 0; p < patterns.length; p++) {
+                long times = initialFirings[p];
+                CompiledFallbackPattern cp = patterns[p];
+                for (int j = 0; j < cp.consumedIds.length; j++) {
+                    int sid = cp.consumedIds[j];
+                    net[sid] = Math.subtractExact(net[sid], Math.multiplyExact(cp.consumedLongs[j], times));
+                }
+                for (int j = 0; j < cp.outIds.length; j++) {
+                    int sid = cp.outIds[j];
+                    net[sid] = Math.addExact(net[sid], Math.multiplyExact(cp.outLongs[j], times));
+                }
+            }
+        } catch (ArithmeticException overflow) {
+            return null;
+        }
+        Map<K, BigInteger> result = new LinkedHashMap<>();
+        for (int s = 0; s < stateCount; s++) {
+            if (net[s] != 0L) result.put(stateKeys[s], BigInteger.valueOf(net[s]));
+        }
+        return Map.copyOf(result);
     }
 
     private static <K> ScheduleOption<K> replayFallback(
@@ -1089,6 +1730,7 @@ public final class ConservativeFeedbackAnalysis<K> {
             Map<K, BigInteger> delta,
             int start,
             int replaySteps) {
+        for (int i = 0; i < patterns.length; i++) patterns[i].ensureBig();
         int patternCount = patterns.length;
         int stateCount = stateKeys.length;
         long[] remaining = initialFirings.clone();
@@ -1331,6 +1973,7 @@ public final class ConservativeFeedbackAnalysis<K> {
         for (int p = 0; p < patterns.length; p++) {
             BigInteger times = BigInteger.valueOf(initialFirings[p]);
             CompiledFallbackPattern cp = patterns[p];
+            cp.ensureBig();
             for (int j = 0; j < cp.consumedIds.length; j++) {
                 int sid = cp.consumedIds[j];
                 net[sid] = net[sid].subtract(cp.consumedAmts[j].multiply(times));
