@@ -53,6 +53,11 @@ public final class UnorderedByproductSafety {
         if (states == null || states.isEmpty() || states.contains(assembly.output())) return null;
         for (K component : components) if (states.contains(component)) return null;
         if (!hasRingStock(graph, used)) return null;
+        // Assembly inputs without active producers are raw reservations too.
+        // Never let a component consumed by another batch finance that batch.
+        var outputs = new HashSet<K>();
+        for (var pattern : counts.keySet()) outputs.add(pattern.output());
+        components.retainAll(outputs);
         return verifyTokenCounts(graph, counts, used, assembly, amount, components, states, tailStates != null);
     }
 
@@ -85,9 +90,13 @@ public final class UnorderedByproductSafety {
         if (!recordRingFirings(graph, counts, assembly, components, states, gross, produced, edges)) return null;
         for (var entry : gross.entrySet()) {
             K key = entry.getKey();
-            if (entry.getValue() - produced.getOrDefault(key, 0L) > used.getOrDefault(key, 0L)) return null;
+            // External materials must be paid in full at startup. Only token
+            // states, assembly inputs and the final product may rely on supply.
+            long supply = states.contains(key) || components.contains(key) || key.equals(assembly.output())
+                    ? produced.getOrDefault(key, 0L) : 0L;
+            if (entry.getValue() - supply > used.getOrDefault(key, 0L)) return null;
         }
-        if (!liveTokenFlows(edges, used, allowTails)) return null;
+        if (edges.isEmpty() || !liveTokenFlows(edges, used, allowTails)) return null;
         return new CraftPlan<>(true, true, Map.copyOf(counts), Map.copyOf(used), Map.of(), Map.of(),
                 Map.copyOf(gross), gross.size(), false);
     }
@@ -138,8 +147,12 @@ public final class UnorderedByproductSafety {
                 return false; // External inputs must be separately reserved, with no active producer.
             }
         }
-        if (from == null) return false;
+        // A batch consuming only reserved raw inputs is always enabled.
+        // It may feed the assembly but cannot create or divert a token.
+        if (from == null) return components.contains(pattern.output()) && pattern.byproducts().isEmpty()
+                && !pattern.inputs().isEmpty() && pattern.executionSlots().isEmpty();
         K next = pattern.output();
+        if (!components.contains(next) && !pattern.byproducts().isEmpty()) return false;
         if (components.contains(next)) {
             if (pattern.byproducts().size() != 1) return false;
             var returned = pattern.byproducts().get(0);
