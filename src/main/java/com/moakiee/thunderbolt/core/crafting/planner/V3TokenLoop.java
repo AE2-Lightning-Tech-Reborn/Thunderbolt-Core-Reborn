@@ -8,6 +8,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiFunction;
 
 /**
  * A productive firing consumes and refunds a seed bundle, either directly
@@ -26,7 +27,12 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
      */
     static <K> CraftPlan<K> returnedMember(CraftGraph<K> graph, K target, long amount,
             CraftPlannerV3.Budget budget) {
-        if (!graph.hasTagConversions() || !graph.hasByproducts() || !V3LargeFrontier.admits(graph, target, amount))
+        return returnedMember(graph, target, amount, budget, null);
+    }
+
+    static <K> CraftPlan<K> returnedMember(CraftGraph<K> graph, K target, long amount,
+            CraftPlannerV3.Budget budget, BiFunction<K, Long, CraftPlan<K>> starter) {
+        if (!graph.hasByproducts() || !V3LargeFrontier.admits(graph, target, amount))
             return null;
         long drawn = graph.ordinaryStock(target);
         if (drawn >= amount) return null;
@@ -59,7 +65,7 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
                         continue candidate;
                     if (!bind(graph, input, target, bill, returned, bindings, new HashSet<>(), budget)
                             && (budget.refused || !makeBundle(graph, input, target, times, bill,
-                                    returned, counts, available, budget))) {
+                                    returned, counts, available, budget, starter))) {
                         if (budget.refused) return null;
                         continue candidate;
                     }
@@ -69,7 +75,8 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
             if (counts.put(product, times) != null) continue;
             bindings.forEach((seed, conversion) -> {
                 available.merge(seed, returned.get(seed), Sat::add);
-                counts.merge(conversion, Sat.mul(times, bill.get(conversion.output())), Sat::add);
+                long copies = bill.get(conversion.output()) / conversion.outputAmount();
+                counts.merge(conversion, Sat.mul(times, copies), Sat::add);
             });
             // Two individually fundable bundles can compete with each other
             // or with the bulk feed. Check their combined reservation first.
@@ -84,12 +91,14 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
 
     private static <K> boolean repaid(CraftPattern<K> conversion, K target, Map<K, Long> bill,
             Map<K, Long> returned) {
-        if (conversion.executionCost() != 0 || conversion.inputs().size() != 1
-                || !conversion.byproducts().isEmpty() || conversion.outputAmount() != 1
-                || !V3StockSupport.ordinary(conversion)) return false;
+        // A paid conversion is just as reusable as a tag edge if its entire
+        // input bundle is refunded. Keep its real lot size and execution cost.
+        if (!V3StockPurchase.unary(conversion)) return false;
+        long units = bill.get(conversion.output());
+        if (units % conversion.outputAmount() != 0) return false;
         var member = conversion.inputs().getFirst();
         K seed = member.key();
-        long bundle = Sat.mul(bill.get(conversion.output()), member.amount());
+        long bundle = Sat.mul(units / conversion.outputAmount(), member.amount());
         return !seed.equals(target) && !bill.containsKey(seed) && bundle < Sat.SAT
                 && returned.getOrDefault(seed, 0L) == bundle;
     }
@@ -100,17 +109,48 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
     // catches competition for feed and startup that depends on the loop.
     private static <K> boolean makeBundle(CraftGraph<K> graph, K tag, K target, long times,
             Map<K, Long> bill, Map<K, Long> returned, Map<CraftPattern<K>, Long> counts,
-            Map<K, Long> available, CraftPlannerV3.Budget budget) {
+            Map<K, Long> available, CraftPlannerV3.Budget budget,
+            BiFunction<K, Long, CraftPlan<K>> starter) {
+        long units = bill.get(tag);
         var options = new ArrayList<CraftPattern<K>>();
-        for (var p : graph.patternsFor(tag)) {
+        for (var conversion : graph.patternsFor(tag)) {
             PlanningCancellation.check();
             if (!budget.spend()) return false;
-            if (repaid(p, target, bill, returned)
-                    && !graph.patternsFor(p.inputs().getFirst().key()).isEmpty()) options.add(p);
+            if (!repaid(conversion, target, bill, returned)) continue;
+            var input = conversion.inputs().getFirst();
+            long copies = units / conversion.outputAmount();
+            long need = Sat.mul(copies, input.amount());
+            boolean independent = false;
+            for (var source : graph.patternsFor(input.key())) {
+                PlanningCancellation.check();
+                if (!budget.spend(1 + source.inputs().size())) return false;
+                if (!V3StockSupport.ordinary(source)) continue;
+                // A stocked binding was tried above. With no initial member,
+                // spending the tag itself cannot fund this first conversion.
+                if (source.inputs().stream().anyMatch(slot -> tag.equals(slot.key()))) continue;
+                independent = true;
+                // No other manufactured starter can beat one paid execution
+                // followed by a zero-cost binding.
+                if (conversion.executionCost() == 0 && source.inputs().isEmpty()
+                        && source.byproducts().isEmpty() && source.outputAmount() >= need) {
+                    counts.merge(source, 1L, Sat::add);
+                    counts.merge(conversion, Sat.mul(times, copies), Sat::add);
+                    return true;
+                }
+                if (!graph.hasInputFreePattern() || conversion.executionCost() != 0) break;
+            }
+            if (independent) options.add(conversion);
         }
         if (options.isEmpty()) return false;
         var startup = graph.withSinglePatternOverride(tag, options, graph.hasByproducts(), false, true);
-        var plan = V3SupplyProjection.solve(startup, tag, bill.get(tag), budget, V3SupplyProjection.Scope.LOCAL);
+        var plan = V3SupplyProjection.solve(startup, tag, units, budget, V3SupplyProjection.Scope.LOCAL);
+        if (plan == null && starter != null && !budget.refused) {
+            plan = starter.apply(tag, units);
+            // The full index contains conversions outside this return bundle.
+            // Only the selected, fully repaid conversions can be repeated.
+            if (plan != null) for (var p : plan.firings().keySet())
+                if (tag.equals(p.output()) && !repaid(p, target, bill, returned)) return false;
+        }
         if (plan == null || plan.usedStock().containsKey(tag)) return false;
         for (var entry : plan.firings().entrySet()) {
             var p = entry.getKey();
@@ -122,7 +162,7 @@ record V3TokenLoop<K>(CraftPattern<K> product, long count, K seed, List<CraftPat
         return true;
     }
 
-    // Match unpaid tags to distinct, fully refunded bundles. Reassign an
+    // Match unpaid ingredients to distinct, fully refunded bundles. Reassign an
     // earlier binding along an augmenting path when two tags share a member.
     private static <K> boolean bind(CraftGraph<K> graph, K tag, K target, Map<K, Long> bill,
             Map<K, Long> returned, Map<K, CraftPattern<K>> bindings, HashSet<K> seen,

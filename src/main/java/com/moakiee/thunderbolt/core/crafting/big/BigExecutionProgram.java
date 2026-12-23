@@ -480,34 +480,62 @@ public record BigExecutionProgram<K>(
                     producers.computeIfAbsent(output.getKey(), ignored -> new ArrayList<>()).add(i);
             }
         }
-        var successors = new ArrayList<Set<Integer>>(recipes.size());
-        for (int i = 0; i < recipes.size(); i++) successors.add(new LinkedHashSet<>());
+        // A stocked intermediate may fund only a prefix of the consumer.
+        // Keep every dependency on a DAG so a partial withdrawal cannot
+        // split a sweep according to the iteration order of the count map.
+        var ordered = topological(counts, recipeArcs, recipes, producers, Map.of(), work);
+        if (ordered != null) return ordered;
+        // A real cycle may need an initially funded seed to break a back
+        // edge. Retry the original seeded order with the same physical arcs.
+        if (!supplied.isEmpty())
+            ordered = topological(counts, recipeArcs, recipes, producers, supplied, work);
+        return ordered != null ? ordered : counts;
+    }
+
+    private static <K> LinkedHashMap<CraftPattern<K>, BigInteger> topological(
+            Map<CraftPattern<K>, BigInteger> counts, Map<CraftPattern<K>, Summary<K>> recipeArcs,
+            List<CraftPattern<K>> recipes, Map<K, List<Integer>> producers, Map<K, BigInteger> supplied, int work) {
+        // Consumers are visited in order. Multiple materials linking
+        // the same producer and consumer are therefore consecutive in
+        // the producer's list, so only the last edge needs checking.
+        var successors = new ArrayList<List<Integer>>(Collections.nCopies(recipes.size(), null));
         var indegree = new int[recipes.size()];
         for (int consumer = 0; consumer < recipes.size(); consumer++) {
             PlanningCancellation.check();
             for (var requirement : recipeArcs.get(recipes.get(consumer)).required().entrySet()) {
                 var key = requirement.getKey();
-                if (++work > MAX_CERTIFICATE_WORK) return counts;
+                if (++work > MAX_CERTIFICATE_WORK) return null;
                 // Initial stock can start this process before its producers. Every actual firing
                 // still checks the current physical stock, including after that initial seed is used.
                 if (supplied.getOrDefault(key, ZERO).compareTo(requirement.getValue()) >= 0) continue;
                 for (int producer : producers.getOrDefault(key, List.of())) {
-                    if (++work > MAX_CERTIFICATE_WORK) return counts;
-                    if (successors.get(producer).add(consumer)) indegree[consumer]++;
+                    if (++work > MAX_CERTIFICATE_WORK) return null;
+                    var edges = successors.get(producer);
+                    if (edges == null) {
+                        edges = new ArrayList<>(1);
+                        successors.set(producer, edges);
+                    } else if (edges.getLast() == consumer) continue;
+                    edges.add(consumer);
+                    indegree[consumer]++;
                 }
             }
         }
-        var ready = new ArrayDeque<Integer>();
-        for (int i = 0; i < recipes.size(); i++) if (indegree[i] == 0) ready.add(i);
-        var ordered = new LinkedHashMap<CraftPattern<K>, BigInteger>();
-        while (!ready.isEmpty()) {
+        int[] ready = new int[recipes.size()];
+        int tail = 0;
+        for (int i = 0; i < recipes.size(); i++) if (indegree[i] == 0) ready[tail++] = i;
+        for (int i = 0; i < tail; i++) {
             PlanningCancellation.check();
-            int producer = ready.remove();
-            var recipe = recipes.get(producer);
-            ordered.put(recipe, counts.get(recipe));
-            for (int consumer : successors.get(producer))
-                if (--indegree[consumer] == 0) ready.add(consumer);
+            var edges = successors.get(ready[i]);
+            if (edges == null) continue;
+            for (int consumer : edges) if (--indegree[consumer] == 0) ready[tail++] = consumer;
         }
-        return ordered.size() == counts.size() ? ordered : counts;
+        if (tail != recipes.size()) return null;
+        var ordered = LinkedHashMap.<CraftPattern<K>, BigInteger>newLinkedHashMap(recipes.size());
+        for (int id : ready) {
+            PlanningCancellation.check();
+            var recipe = recipes.get(id);
+            ordered.put(recipe, counts.get(recipe));
+        }
+        return ordered;
     }
 }

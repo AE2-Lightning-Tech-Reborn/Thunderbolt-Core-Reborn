@@ -43,6 +43,57 @@ class V3CostSearchTest {
     }
 
     @Test
+    void aTagCanTakeASiblingButCannotStartByRecyclingItsConsumer() {
+        var member = CraftPattern.tagConversion("raw", "tag", null);
+        var fromTarget = CraftPattern.tagConversion("X", "tag", null);
+        var fromSibling = CraftPattern.tagConversion("part", "tag", null);
+        var part = new CraftPattern<>("part", 6, List.of(of("ore", 1)), "part");
+        var x = route(1, "tag", "part");
+        var builder = CraftGraph.<String>builder().pattern(member).pattern(part).pattern(x)
+                .pattern(fromTarget).stock("raw", 1).stock("ore", 1);
+        var graph = builder.build();
+        var plan = CraftPlannerV3.replay(graph, Map.of(member, 1L, part, 1L, x, 1L), "X", 1);
+        assertNotNull(plan);
+        assertTrue(V3CostSearch.forcedOrientation(graph, "X", plan, new CraftPlannerV3.Budget(128)));
+        assertFalse(V3CostSearch.forcedOrientation(graph, "X", plan, new CraftPlannerV3.Budget(1)));
+        var mixed = builder.pattern(fromSibling).build();
+        assertFalse(V3CostSearch.forcedOrientation(mixed, "X", plan, new CraftPlannerV3.Budget(128)));
+        assertNotNull(CraftPlannerV3.replay(mixed, Map.of(fromSibling, 1L, part, 1L, x, 1L), "X", 1));
+    }
+
+    @Test
+    void differentBatchSizesCompeteEvenWithJustOneRawMaterial() {
+        var large = new CraftPattern<>("X", 3, List.of(of("raw", 6)), "batch");
+        var single = route(1, "raw");
+        var builder = CraftGraph.<String>builder().pattern(large).stock("raw", 12);
+        var graph = builder.build();
+        var plan = CraftPlannerV3.replay(graph, Map.of(large, 2L), "X", 4);
+        assertNotNull(plan);
+        assertFalse(V3CostSearch.forcedOrientation(graph, "X", plan, new CraftPlannerV3.Budget(128)));
+        graph = builder.pattern("X", 1, List.of(of("X", 1))).build();
+        assertTrue(V3CostSearch.forcedOrientation(graph, "X", plan, new CraftPlannerV3.Budget(128)));
+        graph = builder.pattern(single).build();
+        assertFalse(V3CostSearch.forcedOrientation(graph, "X", plan, new CraftPlannerV3.Budget(128)));
+        var mixed = CraftPlannerV3.replay(graph, Map.of(large, 1L, single, 1L), "X", 4);
+        assertNotNull(mixed);
+        assertFalse(V3CostSearch.forcedOrientation(graph, "X", mixed, new CraftPlannerV3.Budget(128)));
+        assertEquals(Map.of("raw", 7L), mixed.usedStock());
+    }
+
+    @Test
+    void aRebuildableBufferAndJointOutputRetainTheIndependentOrientation() {
+        var use = route(5, "buffer");
+        var builder = CraftGraph.<String>builder().pattern(use).stock("buffer", 1)
+                .pattern("X", 1, List.of(of("X", 1)));
+        var graph = builder.pattern("buffer", 1, List.of(of("ore", 1))).build();
+        assertFalse(V3CostSearch.forcedOrientation(graph, "X", replay(graph, use), new CraftPlannerV3.Budget(128)));
+        var side = new CraftPattern<>("X", 1, List.of(of("ore", 1)), List.of(CraftOutput.of("B", 1)), "joint");
+        var joint = CraftGraph.<String>builder().stock("ore", 1).pattern(side)
+                .pattern("X", 1, List.of(of("X", 1))).build();
+        assertFalse(V3CostSearch.forcedOrientation(joint, "X", replay(joint, side), new CraftPlannerV3.Budget(128)));
+    }
+
+    @Test
     void onlyCheaperPricesWithAdditionalStockChoicesOrALargeGainGetAnEarlyPass() {
         var seed = route(20, "a", "b");
         var same = route(10, "a", "b");

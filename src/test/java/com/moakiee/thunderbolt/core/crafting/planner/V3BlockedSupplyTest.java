@@ -37,6 +37,42 @@ class V3BlockedSupplyTest {
     }
 
     @Test
+    void theFirstLotCanBeUnreachableEvenWhenEachIngredientHasAProducer() {
+        var builder = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("seed", 1)))
+                .pattern("seed", 2, List.of(of("seed", 1)))
+                .pattern("seed", 1, List.of(of("liquid", 8)))
+                .pattern("liquid", 1, List.of(of("gas", 1)))
+                .pattern("gas", 1, List.of(of("liquid", 1)))
+                .stock("liquid", 4).stock("gas", 3);
+        var graph = builder.build();
+        assertFalse(blocked(graph));
+        assertFalse(V3SupplyPotential.provesShortage(graph, "X", 1, new CraftPlannerV3.Budget(256)));
+        assertTrue(V3BlockedSupply.prove(graph, "X", 1, new CraftPlannerV3.Budget(256), true));
+        assertFalse(V3BlockedSupply.prove(graph, "X", 1, new CraftPlannerV3.Budget(6), true));
+        var side = builder.pattern("other", 1, List.of(of("ore", 1)), List.of(CraftOutput.of("gas", 1)))
+                .stock("ore", 1).build();
+        var smaller = builder.pattern("seed", 1, List.of(of("liquid", 7))).build();
+        for (var funded : List.of(graph.withAdditionalStock(Map.of("gas", 1L)), side, smaller)) {
+            assertFalse(V3BlockedSupply.prove(funded, "X", 1, new CraftPlannerV3.Budget(256), true));
+        }
+    }
+
+    @Test
+    void aLargeBatchProofCannotExcludeASmallerOutletOfTheSameMaterial() {
+        for (int liquid = 0; liquid <= 6; liquid++) for (int gas = 0; gas <= 6; gas++) {
+            var graph = CraftGraph.<String>builder().stock("liquid", liquid).stock("gas", gas)
+                    .pattern("liquid", 1, List.of(of("gas", 1)))
+                    .pattern("gas", 1, List.of(of("liquid", 1)))
+                    .pattern("X", 1, List.of(of("liquid", 8)))
+                    .pattern("Y", 1, List.of(of("liquid", 4)), List.of(CraftOutput.of("X", 1))).build();
+            var budget = new CraftPlannerV3.Budget(256);
+            assertEquals(liquid + gas < 4, V3BlockedSupply.prove(graph, "X", 1, budget, true));
+            assertFalse(budget.refused);
+        }
+    }
+
+    @Test
     void oneLongInputCannotHideAnUnstartedSibling() {
         var builder = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("a0", 1), of("loop", 1)))

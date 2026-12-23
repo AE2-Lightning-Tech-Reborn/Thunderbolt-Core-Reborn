@@ -197,6 +197,7 @@ public final class CraftPlannerV2<K> {
         boolean hasInputFreeProducer;
         private Map<K, Integer> inputDistances;
         private PrimaryInputIndex<K> primaryInputIndex;
+        private Map<CraftPattern<K>, Set<K>> fixedUncutFeedback;
         private PrimaryInputIndex.DeterministicOrdinaryDag<K> deterministicOrdinaryDag;
         private boolean deterministicOrdinaryDagUsed;
         boolean deterministicOrdinaryDagCompleted;
@@ -229,6 +230,37 @@ public final class CraftPlannerV2<K> {
             return preparedByOrientation.get(new Orientation<K>(List.of(), false));
         }
 
+        // A fixed ordinary orientation can fire only primary-input ancestors
+        // of the target. Every refill of one of their inputs is in that same
+        // closure. A byproduct alone does not introduce another consumer.
+        // Cache only the uncut facts. Each orientation rechecks its own cuts.
+        private Map<CraftPattern<K>, Set<K>> fixedUncutFeedback() {
+            if (fixedUncutFeedback != null) return fixedUncutFeedback;
+            if (!graph.hasByproducts()) return Map.of();
+            if (hasStatefulInputs || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()) return null;
+            var consumers = new IdentityHashMap<CraftPattern<K>, Set<K>>();
+            var refills = new HashMap<K, List<CraftPattern<K>>>();
+            int work = 0;
+            for (var key : inputDistances().keySet()) {
+                if ((work++ & 255) == 0) PlanningCancellation.check();
+                for (var pattern : graph.patternsFor(key)) {
+                    if ((work++ & 255) == 0) PlanningCancellation.check();
+                    if (pattern.byproducts().isEmpty()) continue;
+                    // recheck takes the candidate identities as keys and derives the
+                    // actual growing returns from all original refill alternatives.
+                    consumers.put(pattern, Set.of());
+                    for (var slot : pattern.inputs()) {
+                        if ((work++ & 255) == 0) PlanningCancellation.check();
+                        refills.computeIfAbsent(slot.key(), graph::patternsFor);
+                    }
+                }
+            }
+            var raw = new IdentityHashMap<CraftPattern<K>, Set<K>>();
+            PositiveFeedbackIndex.recheck(refills, consumers, raw);
+            fixedUncutFeedback = snapshotPatternValues(raw, Set::copyOf);
+            return fixedUncutFeedback;
+        }
+
         boolean canRebindSupply() {
             var prepared = defaultPreparation();
             return prepared != null && prepared.canRebindStock();
@@ -237,6 +269,7 @@ public final class CraftPlannerV2<K> {
         /** Only a stock overlay of the original graph may reuse its default orientation. */
         void prepareSupplyProbe(PlanningSession<K> source, CraftGraph<K> overlay, Map<K, Long> supplied) {
             shareTopologyFrom(source, overlay, source.target);
+            fixedUncutFeedback = source.fixedUncutFeedback;
             refinementProbe = new RefinementProbeState<>(source.replenishment, null, supplied);
             var key = new Orientation<K>(List.of(), false);
             var prepared = source.defaultPreparation();
@@ -891,6 +924,7 @@ public final class CraftPlannerV2<K> {
             case PRODUCIBLE -> 2;
         });
         var planner = allocator(session, key, DEFAULT_VISIT_CAP, budget, diagnostics);
+        if (planner.preparedGraph == null) planner.uncutPositiveFeedbackOutputs = session.fixedUncutFeedback();
         planner.certifiedGlobalInfeasible = certifiedShortage;
         planner.preserveCutOrder = order == AllocationOrder.DEFAULT;
         var raw = planner.run(session.target, amount, List.of(), session.admittedDagIndex(), verifyLinear);

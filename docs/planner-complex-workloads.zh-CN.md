@@ -312,6 +312,7 @@ python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOM
 ## 相关文档
 
 - [独立求解与尽量合成的对照结果](planner-v3-independent.zh-CN.md)
+- [V3 真实配方回放、预算与离线搜索排序实验](../scripts/planner-v3/search-study.zh-CN.md)
 - [星门归途 1.1.0 循环配方验证](planner-v3-wormgate.zh-CN.md)
 - [NeoForge 下的 AE2 下单和 CPU 执行探针](../scripts/planner-v3/neo-probe/README.md)
 - [V3 独立校验与 Oracle 使用说明](../scripts/planner-v3/README.md)

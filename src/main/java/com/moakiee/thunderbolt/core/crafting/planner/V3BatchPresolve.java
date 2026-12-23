@@ -49,6 +49,42 @@ final class V3BatchPresolve {
         }
     }
 
+    /** An optional startup estimate for mixed lots. Only replay can establish actual funding. */
+    record Funding<K>(long stock, Map<CraftPattern<K>, Double> net, CraftPattern<K> remainder,
+            List<CraftPattern<K>> outlets) {
+        int rows() { return outlets.isEmpty() ? 1 : 2; }
+
+        boolean write(double[][] table, int start, Map<CraftPattern<K>, Integer> columns,
+                CraftPlannerV3.Budget budget) {
+            if (!budget.spend(net.size() + outlets.size())) return false;
+            if (stock < 0 || stock > V3CandidateBalance.MAX_INPUT) return false;
+            var row = table[start];
+            row[0] = stock;
+            for (var term : net.entrySet()) {
+                var id = columns.get(term.getKey());
+                if (id == null || !(Math.abs(term.getValue()) <= V3CandidateBalance.MAX_INPUT)) return false;
+                row[id] = term.getValue();
+            }
+            // Keep a link to the other stock replenishment that made
+            // the first solution work, without fixing its lot count.
+            if (!outlets.isEmpty()) {
+                var active = table[start + 1];
+                active[0] = -1;
+                for (var p : outlets) {
+                    var id = columns.get(p);
+                    if (id == null) return false;
+                    active[id] = 1;
+                }
+            }
+            return true;
+        }
+
+        int priority(CraftPattern<K> p) {
+            if (p.byproducts().isEmpty()) return 0;
+            return net.getOrDefault(p, 0.0) < 0 ? 2 : 1;
+        }
+    }
+
     /**
      * For b+A*x >= 0, maximize every term except one over its current interval.
      * The remaining term gives a necessary integer bound. When both bounds meet,

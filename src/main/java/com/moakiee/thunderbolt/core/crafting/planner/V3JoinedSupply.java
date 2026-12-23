@@ -23,20 +23,92 @@ final class V3JoinedSupply<K> {
     private final CraftGraph<K> graph;
     private final K target;
     private final long amount;
-    private final CraftPlannerV3.Budget budget;
+    private final CraftPlannerV3.Budget budget, completion;
+    private boolean mayNest;
+    private List<CraftPattern<K>> alternatives = List.of();
+    private final V3ReturnDemand.Pricing pricing;
+    private V3ReturnMix<K> mix;
     private final Map<K, Boolean> refundReachable = new HashMap<>();
 
     static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount,
             CraftPlannerV3.Budget budget) {
+        return solve(graph, target, amount, budget, budget);
+    }
+
+    static <K> CraftPlan<K> solve(CraftGraph<K> graph, K target, long amount,
+            CraftPlannerV3.Budget budget, CraftPlannerV3.Budget completion) {
         if (!V3LargeFrontier.admits(graph, target, amount) || graph.ordinaryStock(target) >= amount) return null;
-        var search = new V3JoinedSupply<>(graph, target, amount, budget);
+        var search = new V3JoinedSupply<>(graph, target, amount, budget, completion);
         var plan = search.find(target, null);
         if (plan != null || budget.refused) return plan;
+        plan = search.assembly();
+        if (plan != null || completion.refused) return plan;
+        return search.mayNest ? new V3NestedSupply<>(graph, target, amount, completion).nested(null) : null;
+    }
+
+    static <K> CraftPlan<K> repair(CraftGraph<K> graph, K target, long amount, K start,
+            CraftPattern<K> product, CraftPlannerV3.Budget budget) {
+        return new V3JoinedSupply<>(graph, target, amount, budget, budget, V3ReturnDemand.Pricing.LOT)
+                .find(start, product);
+    }
+
+    static <K> CraftPlan<K> mixed(CraftGraph<K> graph, K target, long amount,
+            V3ReturnMix<K> mix, CraftPlannerV3.Budget budget) {
+        var search = new V3JoinedSupply<>(graph, target, amount, budget, budget, V3ReturnDemand.Pricing.MIXED);
+        search.mix = mix;
+        return search.find(mix.start(), mix.product());
+    }
+
+    // Trace a primary-input path back to the requested product through the
+    // positive columns of the relaxation. Only this path is mandatory. Keep
+    // the other supply choices available for paying for the complete lot.
+    static <K> CraftPlan<K> returnTarget(CraftGraph<K> graph, K target, long amount,
+            List<CraftPattern<K>> active, CraftPlannerV3.Budget budget) {
+        var byOutput = new HashMap<K, List<CraftPattern<K>>>();
+        for (var p : active) byOutput.computeIfAbsent(p.output(), k -> new ArrayList<>()).add(p);
+        var queue = new ArrayDeque<K>();
+        var parent = new HashMap<K, CraftPattern<K>>();
+        queue.add(target);
+        while (!queue.isEmpty()) {
+            PlanningCancellation.check();
+            K key = queue.remove();
+            for (var p : byOutput.getOrDefault(key, List.of())) {
+                if (!budget.spend(V3ResidualProof.slots(p))) return null;
+                for (var in : p.inputs()) {
+                    if (in.key().equals(target)) {
+                        if (p.byproducts().isEmpty()) continue;
+                        if (!budget.spend(parent.size())) return null;
+                        var chain = new ArrayList<CraftPattern<K>>();
+                        chain.add(p);
+                        int slots = V3ResidualProof.slots(p);
+                        for (var prev = parent.get(key); prev != null; prev = parent.get(prev.output())) {
+                            chain.add(prev);
+                            slots += V3ResidualProof.slots(prev);
+                        }
+                        if (slots > V3ResidualProof.MAX_SLOTS) continue;
+                        Collections.reverse(chain.subList(1, chain.size()));
+                        var search = new V3JoinedSupply<>(graph, target, amount, budget, budget);
+                        search.alternatives = active;
+                        return search.extend(chain, target, null, key, slots);
+                    }
+                    if (parent.putIfAbsent(in.key(), p) == null) queue.add(in.key());
+                }
+            }
+        }
+        return null;
+    }
+
+    static <K> CraftPlan<K> assembly(CraftGraph<K> graph, K part, long need, CraftPlannerV3.Budget budget) {
+        return new V3JoinedSupply<>(graph, part, need, budget, budget).assembly();
+    }
+
+    private CraftPlan<K> assembly() {
         for (var product : graph.patternsFor(target)) {
-            if (!search.admit(product, 0)) {
+            if (!admit(product, 0)) {
                 if (budget.refused) return null;
                 continue;
             }
+            if (V3StockPurchase.unary(product) && graph.patternsFor(target).size() == 1) mayNest = true;
             if (product.inputs().size() < 2 || !V3StockSupport.ordinary(product)) continue;
             // Assembly feedback needs two distinct short inputs. Merge duplicate
             // slots before charging inventory, including stock of the final product.
@@ -49,7 +121,11 @@ final class V3JoinedSupply<K> {
                 var e = it.next();
                 long stock = graph.ordinaryStock(e.getKey());
                 if (Sat.mul(batches, e.getValue()) <= stock) it.remove();
-                else if (stock == 0) unstocked++;
+                else {
+                    if (stock == 0) unstocked++;
+                    var suppliers = graph.patternsFor(e.getKey());
+                    if (suppliers.size() == 1 && V3StockPurchase.unary(suppliers.getFirst())) mayNest = true;
+                }
             }
             if (bill.size() < 2 || unstocked == 0) continue;
 
@@ -59,18 +135,26 @@ final class V3JoinedSupply<K> {
             for (K key : bill.keySet()) {
                 if (!budget.spend()) return null;
                 if (unstocked == 1 && graph.ordinaryStock(key) == 0) continue;
-                plan = search.find(key, product);
+                var plan = find(key, product);
                 if (plan != null || budget.refused) return plan;
             }
         }
         return null;
     }
 
-    private V3JoinedSupply(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+    private V3JoinedSupply(CraftGraph<K> graph, K target, long amount,
+            CraftPlannerV3.Budget budget, CraftPlannerV3.Budget completion) {
+        this(graph, target, amount, budget, completion, V3ReturnDemand.Pricing.PREFIX);
+    }
+
+    private V3JoinedSupply(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
+            CraftPlannerV3.Budget completion, V3ReturnDemand.Pricing pricing) {
+        this.pricing = pricing;
         this.graph = graph;
         this.target = target;
         this.amount = amount;
         this.budget = budget;
+        this.completion = completion;
     }
 
     // Only mandatory recipes count against the path limit. The balance solver
@@ -244,12 +328,35 @@ final class V3JoinedSupply<K> {
         }
         if (!SmallConservativeSearch.conservative(new ArrayList<>(keys), core)) return extend(path, start, assembly, anchor, slots);
         var selected = new LinkedHashSet<>(path);
+        List<CraftPattern<K>> dependent = List.of();
+        if (!alternatives.isEmpty()) {
+            dependent = new ArrayList<>();
+            // A fractional purchase paid from this loop's side output can
+            // starve startup. First fund it independently, then allow those
+            // optional purchases if the independent projection fails.
+            for (var p : alternatives) {
+                if (!budget.spend(1 + p.inputs().size())) return null;
+                boolean needsReturn = false;
+                for (var in : p.inputs()) {
+                    if (produced.contains(in.key()) && !states.contains(in.key())) {
+                        needsReturn = true;
+                        break;
+                    }
+                }
+                if (needsReturn && !selected.contains(p)) dependent.add(p);
+                else selected.add(p);
+            }
+        }
         if (!fund(path, states, produced, selected)) return null;
         if (assembly != null)
-            return V3ReturnDemand.solve(graph, assembly, amount, path, selected, states, start, budget);
+            return V3ReturnDemand.solve(graph, assembly, amount, path, selected, states, start, budget, completion, pricing, mix);
         var plan = V3CandidateBalance.joined(graph, new ArrayList<>(selected), path.size(),
                 target, amount, List.of(), budget);
-        if (plan == null || selected.size() == core.size()) return plan;
+        if (plan == null && !budget.refused && !dependent.isEmpty() && selected.addAll(dependent)) {
+            plan = V3CandidateBalance.joined(graph, new ArrayList<>(selected), path.size(),
+                    target, amount, List.of(), budget);
+        }
+        if (plan == null || !alternatives.isEmpty() || selected.size() == core.size()) return plan;
         return improve(plan, selected, core.keySet(), states);
     }
 
