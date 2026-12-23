@@ -30,6 +30,25 @@ class BigExecutionProgramTest {
     }
 
     @Test
+    void partialIntermediateStockDoesNotSplitAWholeOrderDag() {
+        var source = new CraftPattern<>("part", 1, List.of(CraftInput.of("raw", 1)), null);
+        var consumer = new CraftPattern<>("goal", 1, List.of(CraftInput.of("part", 1)), null);
+        var partial = N.divide(BigInteger.TWO);
+        var stock = Map.of("part", partial, "raw", partial);
+        for (boolean reverse : List.of(false, true)) {
+            var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
+            if (reverse) counts.put(consumer, N);
+            counts.put(source, partial);
+            if (!reverse) counts.put(consumer, N);
+            var program = BigExecutionProgram.certify(counts, stock).orElseThrow();
+            assertEquals(1, program.blocks().size());
+            assertSame(source, program.blocks().get(0).steps().get(0).recipe());
+            assertEquals(stock, program.required());
+            assertCounts(program, counts);
+        }
+    }
+
+    @Test
     void thousandLevelCompressionChainCertifiesOneExactOrder() {
         var target = BigInteger.valueOf(9).multiply(BigInteger.TEN.pow(99));
         var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
@@ -47,6 +66,20 @@ class BigExecutionProgramTest {
         assertEquals(1000, program.blocks().get(0).steps().size());
         assertCounts(program, counts);
         assertTrue(BigExecutionProgram.certify(counts, Map.of("p0", raw.subtract(BigInteger.ONE))).isEmpty());
+    }
+
+    @Test
+    void aSharedPredecessorLinkCountsOnceForSeveralInputs() {
+        var source = new CraftPattern<>("A", 1, List.of(CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("B", 1)), null);
+        var merge = new CraftPattern<>("goal", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)), null);
+        var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
+        counts.put(merge, N);
+        counts.put(source, N);
+        var program = BigExecutionProgram.certify(counts, Map.of("raw", N)).orElseThrow();
+        assertEquals(1, program.blocks().size());
+        assertSame(source, program.blocks().get(0).steps().get(0).recipe());
+        assertCounts(program, counts);
     }
 
     @Test
