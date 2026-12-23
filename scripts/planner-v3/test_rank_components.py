@@ -85,6 +85,11 @@ class RankComponentsTest(unittest.TestCase):
         self.assertEqual(1, report["second"]["found"])
         self.assertEqual(1, report["second"]["cheaper"])
         self.assertEqual(-4, report["second"]["delta"])
+        failed = report["second_on_failed"]
+        self.assertEqual((3, 1, 4 * 17), (failed["solved"], failed["additional"], failed["work"]))
+        self.assertNotIn("cheaper", failed)
+        self.assertEqual(failed, report["second_on_none"])
+        self.assertEqual(report["fixed"], report["second_on_cutoff"])
         self.assertEqual(6 * 17, report["mlp/cheapest"][7]["retry"]["work"])
         self.assertEqual(3 * 17, report["logistic/pass"][7]["first"]["work"])
         for model in ("logistic", "mlp"):
@@ -114,6 +119,28 @@ class RankComponentsTest(unittest.TestCase):
             probe.replace_once("twice twice", "twice", "once")
         with self.assertRaises(ValueError):
             probe.instrument(self.root, 1)
+
+    def test_pairwise_training_excludes_ties_but_scores_every_order(self):
+        def pair(pack, target, costs):
+            return [row | {"features": " ".join([str(i)] + ["1"] * 20)}
+                    for i, row in enumerate(self.order(pack, target, costs))]
+
+        orders = {"a": pair("one", 1, (6, 2)), "b": pair("two", 2, (1, 1)),
+                  "c": pair("two", 3, (None, None)), "d": pair("two", 4, (None, 0))}
+        report = branches.pairwise(orders, {}, [7])
+        self.assertEqual((86, 4, 2), (report["features"], report["pairs"], report["informative"]))
+        for model in ("logistic", "mlp"):
+            result = report[model][7]
+            self.assertEqual((3, 1, 8 * 17), tuple(result["retry"][k] for k in ("solved", "cheaper", "work")))
+            self.assertEqual((3, 2, 6 * 17), tuple(result["failed"][k] for k in ("solved", "additional", "work")))
+            self.assertNotIn("pricier", result["guarded"])
+            self.assertNotIn("lost", result["guarded"])
+        # Only the test pack has a decisive pair. The other pack's ties
+        # provide no signal, so the model must keep the original first.
+        tied = branches.pairwise({"a": orders["a"]}, {"b": orders["b"], "c": orders["c"]}, [7])
+        self.assertEqual(branches.score({"a": orders["a"]}, {}), tied["mlp"][7]["first"])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            branches.pairwise(orders, orders, [7])
 
 
 if __name__ == "__main__":

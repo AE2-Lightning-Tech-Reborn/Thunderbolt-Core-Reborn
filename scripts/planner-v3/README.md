@@ -10,6 +10,7 @@ batches, startup stock and the real orders below.
 | Maximum craftable quantity | [Bounds](quantity-oracle.md) · [Large orders](large-quantity.md) · [Adapter](adapter-quantity.md) · [Adapter oracle](adapter-oracle.md) |
 | Joint outputs, tags and physical execution | [Joint components](joint-components.md) · [Tags](tag-oracle.md) · [Execution](execution-oracle.md) |
 | Recipe data and inventory | [Dye and replenishment](dye.md) · [Wormgate tools](wormgate/README.md) · [Wormgate results](../../docs/planner-v3-wormgate.zh-CN.md) |
+| Work allocation, recipe workloads and offline search ranking | [Coordination](coordination.md) · [Search study and reproduction](search-study.zh-CN.md) |
 
 ## Replay the December 19 AWR samples
 
@@ -291,6 +292,19 @@ python3 -B scripts/planner-v3/screen.py "$classes/supply.csv" --json "$classes/s
 `SUPPLY` runs the local supply projection and eligible expanded retry. `FRONTIER_SUPPLY`
 builds a new supply index with the frontier scope on each attempt. No method inherits
 another's plan or budget. The default set of eight methods remains unchanged.
+
+`DEEP` and `WIDEN` also run on the original producers. Enable them with
+`-Dbench.methods='DEEP|WIDEN'`. The optional `-Dbench.entryFeatures=true` adds
+pre-search features for the [offline ranking experiment](search-study.zh-CN.md).
+The branch probe compiles temporary copies of the search and probe classes. Use
+the same revision for the source, classpath and control run. Only the offline
+ranking scripts need NumPy.
+
+Use `rank_branches.py --pairwise` to learn from comparisons with different
+outcomes. Evaluation still counts every order and charges both searches
+when a branch is retried. `study_sample.py` draws extra physical outputs
+without replacement. Its `--retry-from` option checks a complete default run
+and selects only unresolved orders for a new `--search-work` limit.
 
 Each method starts with the same original graph and inventory. Each optional attempt has a cooperative 500 ms cap and up to one million search units. A successful result must replay against the physical recipes. The optional JVM argument `-Dbench.methods='PRICED|JOINT'` limits the screen to matching components. The summed hit counts overlap. A unique hit is one executable answer where every other measured method failed to produce one. The cheapest column includes ties. The screen measures candidate coverage. Methods build different indexes, and cold starts and time cutoffs affect the timings.
 

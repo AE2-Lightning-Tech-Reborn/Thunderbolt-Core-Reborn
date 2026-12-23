@@ -129,6 +129,11 @@ def evaluate(test, training, seeds):
                "retry_features": retry_x.shape[1], "retry_examples": len(retry_x),
                "fixed": score(test, {}), "oracle": score(test, oracle),
                "second": score(test, dict.fromkeys(eligible, 1), retry=True)}
+    # Keep a paid plan for the coverage-only comparison. A failed branch
+    # can stop after exploring its choices or because it exhausted work.
+    for name, outcomes in (("failed", {"none", "cutoff"}), ("none", {"none"}), ("cutoff", {"cutoff"})):
+        picks = {key: 1 for key in eligible if test[key][0]["status"] in outcomes}
+        summary["second_on_" + name] = score(test, picks, retry=True)
     for width, model in ((0, "logistic"), (16, "mlp")):
         for seed in seeds:
             prediction, _ = holdout(x, y, packs, width, seed)
@@ -150,18 +155,71 @@ def evaluate(test, training, seeds):
     return summary
 
 
+def pairwise(test, training, seeds):
+    """Compare each alternative to the original using only the two pre-search states."""
+    if test.keys() & training.keys():
+        raise ValueError("duplicate requests across screens")
+    x, y, packs, choices = [], [], [], {}
+    for key, rows in (test | training).items():
+        if len(rows) < 2:
+            continue
+        original = rows[0]
+        start = len(x)
+        feature = branch_features(original)
+        base = int(original["cost"]) if original["status"] == "pass" else None
+        for row in rows[1:]:
+            other = branch_features(row)
+            x.append([*describe(original), *feature, *other, *(other - feature)])
+            cost = int(row["cost"]) if row["status"] == "pass" else None
+            # Both failed or delivered at equal cost. Still score the pair
+            # at test time, but don't train on this uninformative outcome.
+            y.append(-1 if cost == base else int(cost is not None and (base is None or cost < base)))
+            packs.append(original["dataset"])
+        if key in test:
+            choices[key] = slice(start, len(x))
+    if not choices or len(set(packs)) < 2:
+        raise ValueError("need eligible branches in the scored data and at least two packs")
+    x, y, packs = map(np.array, (x, y, packs))
+    output = {"features": x.shape[1], "pairs": len(x), "informative": int((y >= 0).sum())}
+    for width, model in ((0, "logistic"), (16, "mlp")):
+        output[model] = {}
+        for seed in seeds:
+            # Leave ties on the original branch, including packs for which
+            # the other packs supply no disagreement to learn from.
+            weights = np.full(len(x), 0.5)
+            for pack in sorted(set(packs)):
+                train = (packs != pack) & (y >= 0)
+                if train.any():
+                    weights[packs == pack] = fit(x[train], y[train, None], x[packs == pack], width, seed)[:, 0]
+            first, retry, failed = {}, {}, {}
+            for key, s in choices.items():
+                selected = int(np.argmax(weights[s]))
+                if weights[s][selected] > 0.5:
+                    first[key] = 1 + selected
+                retry[key] = 1 + selected
+                if test[key][0]["status"] != "pass":
+                    failed[key] = 1 + selected
+            output[model][seed] = {
+                "first": score(test, first), "retry": score(test, retry, retry=True),
+                "failed": score(test, failed, retry=True),
+                "guarded": score(test, first | failed, retry=True)}
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("branches", type=Path)
     parser.add_argument("screen", type=Path, help="matching unmodified ComponentProbe CSV including WIDEN")
     parser.add_argument("--training", type=Path, nargs=2, metavar=("BRANCHES", "SCREEN"))
     parser.add_argument("--seeds", type=int, nargs="+", default=[20261223])
+    parser.add_argument("--pairwise", action="store_true", help="train on non-tied comparisons to the first branch")
     args = parser.parse_args()
     test = read(args.branches, args.screen)
     extra = read(*args.training) if args.training else {work: {} for work in test}
     if test.keys() != extra.keys():
         raise ValueError("unmatched branch checkpoints")
-    print(json.dumps({w: evaluate(test[w], extra[w], args.seeds) for w in sorted(test)}, indent=2))
+    experiment = pairwise if args.pairwise else evaluate
+    print(json.dumps({w: experiment(test[w], extra[w], args.seeds) for w in sorted(test)}, indent=2))
 
 
 if __name__ == "__main__":
