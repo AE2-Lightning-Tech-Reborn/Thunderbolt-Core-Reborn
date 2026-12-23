@@ -203,7 +203,7 @@ final class V3FrontierSearch<K> {
             if (compact == null) return;
             boolean finalBit = smaller && (amount & 1L) != 0;
             boolean retry = retained != null && session.witnessedAmount() == 0;
-            var slice = new Budget(shared, compact.searchLimit(shared.remaining, !reused, retry, finalBit));
+            var slice = new Budget(shared, compact.searchLimit(amount, shared.remaining, !reused, retry, finalBit));
             var recovered = compact.tryPlan(graph, target, amount, slice);
             if (recovered != null) preview = recovered;
             else if (!reused && preview != null && compact.canRepair(slice))
@@ -241,22 +241,28 @@ final class V3FrontierSearch<K> {
 
         // A cut can be reopened only when its ordering lost alternatives.
         // In a quantity walk keep an already funded prefix and its remaining probes.
-        private V3DeepFrontier.Attempt<K> shortlist(boolean alternative) {
+        private V3DeepFrontier.Attempt<K> shortlist() {
             if (smaller || shared.remaining < (direct ? 4_096 : 32_768)) return null;
-            int limit = direct ? (alternative ? shared.remaining * 3 / 4 : shared.remaining)
-                    : Math.min(shared.remaining / 3, CraftPlannerV3.MAX_COST_WORK);
+            int limit = direct ? shared.remaining : Math.min(shared.remaining / 3, CraftPlannerV3.MAX_COST_WORK);
             boolean mayWiden = direct || session.witness() == null && preview != null && preview.usedStock().isEmpty();
-            var attempt = V3DeepFrontier.shortlist(graph, target, amount, new Budget(shared, limit), mayWiden);
+            var alternative = mayWiden ? V3DeepFrontier.Alternative.WIDEN : V3DeepFrontier.Alternative.QUANTITY;
+            var attempt = V3DeepFrontier.shortlist(graph, target, amount, new Budget(shared, limit), alternative);
             accept(Path.FRONTIER, attempt.plan());
             return mayWiden && attempt.truncated() && (direct || attempt.flexibleFinish()) ? attempt : null;
         }
 
         private void expand(V3LargePrices.Recovery<K> recovery) {
             boolean retry = recovery != null && recovery.hasAlternative();
-            var cut = shortlist(retry);
-            if (best == null && retry && shared.remaining > 0)
+            var cut = shortlist();
+            // A stock-dependent projection can spend a whole DFS pass just
+            // estimating coverage. Prefer an actual alternative when we have
+            // a resumable bill. Keep the original order for funded vectors.
+            boolean widenFirst = retry && direct && cut != null && cut.canResume() && recovery.stockDependent();
+            if (best == null && retry && !widenFirst && shared.remaining > 0)
                 accept(Path.FRONTIER, recovery.retry(graph, target, amount,
                         new Budget(shared, shared.remaining), cut != null));
+            // Actual allocation conflicts can often be fixed on the existing
+            // index, independently of the price projection's reachability.
             if (best == null && !smaller && supply != null) {
                 int reserve = direct ? 0 : supply.budget.remaining();
                 if (shared.remaining > reserve)
@@ -273,6 +279,8 @@ final class V3FrontierSearch<K> {
                 if (best == null) accept(Path.FRONTIER, cut.resume());
                 else repair = cut;
             }
+            if (best == null && widenFirst && shared.remaining > 0)
+                accept(Path.FRONTIER, recovery.retry(graph, target, amount, new Budget(shared, shared.remaining)));
             if (best == null && firstQuantity && session.witness() == null
                     && supply != null && shared.remaining <= supply.budget.remaining())
                 quantity(supply.budget);

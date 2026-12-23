@@ -100,12 +100,19 @@ final class V3LargePrices<K> {
         private Map<CraftPattern<K>, CraftPattern<K>> originals;
         private final BiConsumer<Long, CraftPlan<K>> partial;
         private boolean[] supplied;
+        private boolean inputFree;
 
         Recovery(BiConsumer<Long, CraftPlan<K>> partial) { this.partial = partial; }
 
         boolean hasAlternative() { return funded() || index != null; }
 
         boolean funded() { return counts != null; }
+
+        // Pricing exhausted the inventory policies on a projection with no
+        // autonomous source. An omitted producer may still close the bill.
+        boolean stockDependent() {
+            return index != null && supplied != null && !inputFree && !funded();
+        }
 
         CraftPlan<K> retry(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
             return retry(graph, target, amount, budget, false);
@@ -176,6 +183,7 @@ final class V3LargePrices<K> {
                     retain ? supplied -> recovery.supplied = supplied : null);
             if (retain && index.isCompiled()) {
                 recovery.index = index.get(projection, target);
+                recovery.inputFree = projection.hasInputFreePattern();
                 recovery.inventory = index.ordinaryInventory(recovery.index);
                 recovery.originals = originals;
             }
@@ -530,9 +538,11 @@ final class V3LargePrices<K> {
             boolean allStocked = readyHeap != null && inSize > 0;
             double maxFrac = 0.0;
             double legacyScore = p.executionCost();
-            long rawInSum = 0L;
-            long reqBatches = Sat.ceilDiv(amount, p.outputAmount());
-            long minBatches = isRoot ? reqBatches : Math.max(reqBatches, Math.min(amount, 32L));
+            // A root quote knows its exact lot count. The same intermediate
+            // may be drawn by several branches. Require at least one lot of
+            // headroom per doubling of the request before adding a shortcut.
+            long batches = Sat.ceilDiv(amount, p.outputAmount());
+            if (!isRoot) batches = Math.max(batches, Long.SIZE - Long.numberOfLeadingZeros(amount));
             for (int si = 0; si < inSize; si++) {
                 if (!budget.spend()) return List.of();
                 var slot = inList.get(si);
@@ -545,11 +555,10 @@ final class V3LargePrices<K> {
                     direct = graph.ordinaryStock(inKey);
                     if (direct < slot.amount()) continue candidate;
                 }
-                rawInSum = Sat.add(rawInSum, slot.amount());
                 legacyScore += slot.amount() + 1.0 / (1.0 + routes.size());
                 if (allStocked) {
                     if (direct < 0L) direct = graph.ordinaryStock(inKey);
-                    long needed = Sat.mul(minBatches, slot.amount());
+                    long needed = Sat.mul(batches, slot.amount());
                     long avail = direct >= needed ? direct : availableStock(inKey);
                     if (budget.refused) return List.of();
                     if (avail >= needed) {
@@ -564,7 +573,7 @@ final class V3LargePrices<K> {
             double legacyPrimary = legacyScore / Math.min(amount, p.outputAmount());
             if (legacyHeap.size() == MAX_CHOICES) shortlisted = true;
             offerBounded(legacyHeap, MAX_CHOICES, legacyActive, p, legacyPrimary, 0.0, seq);
-            if (allStocked && (bySize == 0 || Sat.mul(p.outputAmount(), 16L) >= rawInSum)) {
+            if (allStocked && (batches == 1 || leadingOutput(p))) {
                 long denom = isRoot ? Math.min(amount, p.outputAmount()) : p.outputAmount();
                 double unitExec = (double) p.executionCost() / Math.max(1L, denom);
                 offerBounded(readyHeap, MAX_READY_QUOTA, readyActive, p, unitExec, maxFrac, seq);
@@ -595,5 +604,15 @@ final class V3LargePrices<K> {
             }
         }
         return result;
+    }
+
+    // Only the extra stocked shortlist favours leading yields. Keep both
+    // orientations of a pair: a single co-product gives no consensus on a
+    // minor outlet. The normal candidate heap still sees every anchor.
+    private static boolean leadingOutput(CraftPattern<?> p) {
+        if (p.byproducts().size() < 2) return true;
+        int larger = 0;
+        for (var side : p.byproducts()) if (side.amount() > p.outputAmount()) larger++;
+        return larger <= p.byproducts().size() / 2;
     }
 }

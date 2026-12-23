@@ -97,27 +97,25 @@ final class V3CompactProjection<K> {
         return true;
     }
 
-    // The joint integer search already reserves half of its slice. Let the first
-    // request spend more on co-products while leaving room for later quantity probes.
-    int searchLimit(int remaining, boolean first, boolean retry, boolean finalBit) {
-        // A final probe has no later bits to fund. Keep the usual half slice when
-        // that already covers the full minimum search budget, even on wide DAGs.
-        if (finalBit && remaining / 2 < 16_384) return Math.min(remaining, 16_384);
-        // Without a witness, allow a half slice up to 512 work short of the
-        // 4,096 joint admission floor to borrow the difference from later probes.
-        if (retry && material == null && remaining >= 7_168 && remaining < 8_192) return 4_096;
-        // The ordinary quantity solve and a truncated supply table can both run on
-        // a crowded projection. Reserve at least 2,048 work for later quantity bits.
-        boolean extend = material == null ? remaining >= 12_288
-                : batches != null && batches.crowded() && remaining >= 8_192;
-        return Math.min(131_072, first && extend ? remaining - remaining / 4 : remaining / 2);
+    // Split by live searches, then lend enough to start a joint model if
+    // another pass can still replay this projection. A last bit has no successor.
+    int searchLimit(long amount, int remaining, boolean first, boolean retry, boolean finalBit) {
+        if (finalBit) return remaining;
+        int share = remaining / 2;
+        if (first && (material == null || batches != null && batches.crowded())) {
+            int reserve = Math.max(minimumWork(amount), remaining / 4);
+            share = Math.max(share, remaining - reserve);
+        }
+        if (retry && material == null && remaining >= V3BulkMix.MIN_MODEL_WORK + 2 * width)
+            share = Math.max(share, V3BulkMix.MIN_MODEL_WORK);
+        return share;
     }
 
     // A cached supply table needs no new enumeration. The ordinary half slice
     // must cover setup, original-graph replay and at least one search step.
     int minimumWork(long amount) {
         return batches != null && batches.hasRows() && amount <= V3CompactBatches.MAX_UNITS
-                ? 4 * width + 2 : 2_048;
+                ? 4 * width + 2 : V3BulkMix.MIN_MODEL_WORK / 2;
     }
 
     CraftPlan<K> tryPlan(CraftGraph<K> original, K target, long amount, CraftPlannerV3.Budget budget) {
@@ -164,7 +162,7 @@ final class V3CompactProjection<K> {
         // as the leaf deficit. Other probes share the same counter.
         if (!original.patternsFor(deficit.getKey()).isEmpty()
                 || original.ordinaryStock(deficit.getKey()) < deficit.getValue()) return null;
-        if (budget.remaining() < 4_096 + 2 * width || !budget.spend(2 * width)) return null;
+        if (budget.remaining() < V3BulkMix.MIN_MODEL_WORK + 2 * width || !budget.spend(2 * width)) return null;
         var selected = new HashMap<K, List<CraftPattern<K>>>();
         boolean changed = false;
         for (var key : index.keys) {

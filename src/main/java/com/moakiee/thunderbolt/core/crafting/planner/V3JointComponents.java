@@ -25,7 +25,6 @@ import java.util.Map;
 final class V3JointComponents<K> {
     private static final int MAX_LOCAL_PATTERNS = 24;
     private static final int MAX_SHAPES = 32;
-    private static final int MIN_WORK = 4_096;
 
     private static final class Part<K> {
         final List<CraftInput<K>> inputs = new ArrayList<>();
@@ -86,8 +85,8 @@ final class V3JointComponents<K> {
         var initial = run.choices();
         if (initial != null && initial.optimal()) return initial;
         // In a short slice reserve one whole search instead of starting several local ones.
-        if (!run.parts.isEmpty() && (budget.remaining() < MIN_WORK
-                || budget.remaining() < 2 * MIN_WORK && V3BulkMix.admitsJoint(index)))
+        if (!run.parts.isEmpty() && (budget.remaining() < V3BulkMix.MIN_MODEL_WORK
+                || budget.remaining() < 2 * V3BulkMix.MIN_MODEL_WORK && V3BulkMix.admitsJoint(index)))
             return prefer(initial, run.together());
         var separate = prefer(initial, run.combine());
         if (separate != null && separate.optimal()) return separate;
@@ -485,7 +484,7 @@ final class V3JointComponents<K> {
             var result = V3BulkMix.tryJointResult(local, target, amount, order, budget);
             return result != null && result.optimal() ? result.plan() : null;
         }
-        if (budget.remaining() < MIN_WORK) return null;
+        if (budget.remaining() < V3BulkMix.MIN_MODEL_WORK) return null;
         var material = V3MaterialSearch.compileAdmitted(local, target, order);
         if (material == null) return null;
         var result = material.solve(amount, budget);

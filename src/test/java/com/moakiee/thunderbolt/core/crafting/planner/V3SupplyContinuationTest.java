@@ -10,6 +10,36 @@ import java.util.concurrent.CancellationException;
 import org.junit.jupiter.api.Test;
 
 class V3SupplyContinuationTest {
+    @Test
+    void stockPressureIsIndependentOfUnitsAndRepeatedBillsIncreaseThePremium() {
+        double initial = V3SupplyPrices.raise(3, 3, 9, 4, 0);
+        assertTrue(initial > 3);
+        assertEquals(initial, V3SupplyPrices.raise(3, 3, 9_000_000, 4_000_000, 0));
+        assertEquals(initial, V3SupplyPrices.raise(3, initial, 3, 4, 9));
+        double next = V3SupplyPrices.raise(3, initial, 9, 4, 9);
+        assertEquals(initial * initial / 3, next);
+        assertTrue(V3SupplyPrices.raise(3, next, 9, 4, 9)
+                > V3SupplyPrices.raise(3, next, 9, 4, 8));
+        double capped = V3SupplyPrices.raise(1, next, Sat.SAT, 1, 9);
+        assertEquals(capped, V3SupplyPrices.raise(1, capped, Sat.SAT, 1, Sat.SAT));
+        assertTrue(Double.isFinite(V3SupplyPrices.raise(Double.MAX_VALUE, Double.MAX_VALUE, Sat.SAT, 1, 0)));
+    }
+
+    @Test
+    void compactSearchNeverBorrowsFromTheNextProbeOnAPlateau() {
+        var graph = CraftGraph.<String>builder().stock("input", 15)
+                .pattern("X", 1, List.of(of("input", 1))).build();
+        var compact = V3CompactProjection.compile(graph, "X", new CraftPlannerV3.Budget(1_024));
+        assertNotNull(compact);
+        int previous = 0;
+        for (int remaining = 0; remaining <= 16_384; remaining++) {
+            int share = compact.searchLimit(7, remaining, false, true, false);
+            assertTrue(share >= previous && share <= remaining);
+            assertEquals(remaining, compact.searchLimit(7, remaining, false, true, true));
+            previous = share;
+        }
+    }
+
     private static CraftGraph<String> growth(long stock, long raw) {
         return CraftGraph.<String>builder().stock("X", stock).stock("ore", raw)
                 .pattern("X", 3, List.of(of("X", 1), of("feed", 1), of("feed", 2)))
@@ -165,7 +195,7 @@ class V3SupplyContinuationTest {
         assertFalse(paused.canResume());
         assertNull(paused.resume());
         var full = new CraftPlannerV3.Budget(16_384);
-        var continuous = V3DeepFrontier.shortlist(graph, "X", 1, full, false);
+        var continuous = V3DeepFrontier.shortlist(graph, "X", 1, full, V3DeepFrontier.Alternative.NONE);
         assertEquals(continuous.plan().firings(), plan.firings());
         assertEquals(full.used, work.used);
         var spent = new CraftPlannerV3.Budget(before);

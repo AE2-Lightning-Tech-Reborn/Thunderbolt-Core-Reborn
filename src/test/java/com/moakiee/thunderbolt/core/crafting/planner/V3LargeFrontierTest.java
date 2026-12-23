@@ -820,6 +820,23 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void aFundedPairCanSupplyItsSmallerOutputBeyondTheShortlist() {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < V3LargePrices.MAX_CHOICES; i++) {
+            builder.pattern("X", 1, List.of(of("blocked" + i, 1)))
+                    .pattern("blocked" + i, 1, List.of(of("missing", 1)));
+        }
+        // A fluid input and co-product can use much larger units than X.
+        var pair = CraftPattern.weighted("X", 1, List.of(of("feed", 1_000)),
+                List.of(CraftOutput.of("residue", 900)), "pair", 1);
+        var graph = builder.pattern(pair).stock("feed", 3_000).build();
+        var plan = new V3LargePrices<>(graph, 3, new CraftPlannerV3.Budget(8_192)).tryPlan("X", g -> null);
+        assertNotNull(plan);
+        assertEquals(Map.of(pair, 3L), plan.firings());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+    }
+
+    @Test
     void convertsWholeBundlesOnlyAfterReservingDirectDemand() {
         var a = CraftPattern.tagConversion("A", 2, "tag", "a");
         var b = CraftPattern.tagConversion("B", 3, "tag", "b");

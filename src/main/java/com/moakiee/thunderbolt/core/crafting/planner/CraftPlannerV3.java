@@ -430,6 +430,16 @@ final class CraftPlannerV3 {
             // Retain the ranked alternative unless there is little to gain or the
             // priced plan already exposes a wide choice of stocked intermediates.
             boolean usePrice = best == null && priced != null && !partialAssemblyStock();
+            // A stock-supported cone often gives a tight lower bound. A
+            // reachable input-free factory opens competing production chains
+            // outside that cone. Keep the work for comparing those chains.
+            if (usePrice && session.requested == 0 && !cache.hasInputFreeProducer
+                    && work > V3MaterialSearch.MAX_GRAPH_WORK
+                    && V3ExecutionBound.tight(graph, target, amount, priced, new Budget(shared,
+                            Math.min(FIXED_PROBE_WORK, shared.remaining / 2)))) {
+                accept(Path.PRICED, priced);
+                return finish();
+            }
             if (usePrice && V3CostSearch.startWithPrice(graph, priced, work)) {
                 accept(Path.PRICED, priced);
                 preferFixedRegions = true;
@@ -505,9 +515,7 @@ final class CraftPlannerV3 {
         }
 
         private CraftPlan<K> provenShortage(CraftPlan<K> verifiedPreview) {
-            path = Path.CAPACITY;
-            attempts.add(path);
-            status = Status.PROVEN_INFEASIBLE;
+            markCapacityShortage();
             if (verifiedPreview != null) best = verifiedPreview;
             else allocate();
             if (best == null && cycleSupply != null && cycleSupply.sharedShortage() && preview != null
@@ -785,14 +793,22 @@ final class CraftPlannerV3 {
         }
 
         private CraftPlan<K> largeGraph() {
+            if (session.requested == 0 && graph.hasByproducts() && !graph.hasSameOrdinaryStock(Map.of())
+                    && V3LargeFrontier.admits(graph, target, amount)) {
+                var local = V3ExecutionBound.local(graph, target, amount,
+                        new Budget(shared, Math.min(FIXED_PROBE_WORK, shared.remaining / 2)));
+                if (local != null) {
+                    attempts.add(Path.FRONTIER);
+                    accept(Path.FRONTIER, local);
+                    return finish();
+                }
+            }
             if (session.frontier == null) session.frontier = new V3FrontierSearch<>(graph, target, session, shared);
             var result = session.frontier.solve(amount, reused, attempts,
                     (reduced, reserve) -> region(reduced, reserve, null), this::ordinary, this::quickFrontierProof);
             cutoff |= result.cutoff();
             if (result.path() == Path.CAPACITY) {
-                status = Status.PROVEN_INFEASIBLE;
-                path = Path.CAPACITY;
-                attempts.add(path);
+                markCapacityShortage();
                 best = result.plan();
                 return best == null ? shortFrontier() : finish();
             }
@@ -882,7 +898,7 @@ final class CraftPlannerV3 {
                 if (graph.hasByproducts()) accept(Path.OPTIMIZED, largeCandidate(this::trimPaidBatches));
             }
             // Let the funded plan claim its normal cost improvements first.
-            if (repair != null && shared.remaining > 0) accept(Path.FRONTIER, repair.resume());
+            if (repair != null && shared.remaining > 0) accept(Path.FRONTIER, repair.improveCost());
             return finish();
         }
 
@@ -1505,11 +1521,12 @@ final class CraftPlannerV3 {
                 if (priced != null) accept(Path.PRICED, priced);
                 else if (!attempts.contains(Path.PRICED)) price();
                 // A price policy for the next bit may miss the split used by
-                // the previous one. Reuse that split when a full pass no longer fits.
+                // the previous one. Extend the witness before rebuilding a
+                // policy, even when enough work remains for a complete scan.
                 if (best == null && amount > session.plannedAmount && amount < session.requested
-                        && session.planned != null && shared.remaining < work) {
+                        && session.planned != null) {
                     accept(Path.QUANTITY, V3LotExtension.extend(graph, target, amount,
-                            session.plannedAmount, session.planned, new Budget(shared, shared.remaining)));
+                            session.plannedAmount, session.planned, new Budget(shared, Math.min(work, shared.remaining))));
                     if (best != null) return;
                 }
                 if (best == null && shared.remaining > 0) {
@@ -1613,9 +1630,7 @@ final class CraftPlannerV3 {
             if (plan == null) return false;
             if (!session.rememberMaximum(upper, plan)) return false;
             session.triedQuantity = true;
-            status = Status.PROVEN_INFEASIBLE;
-            path = Path.CAPACITY;
-            attempts.add(path);
+            markCapacityShortage();
             return true;
         }
 
@@ -2122,10 +2137,14 @@ final class CraftPlannerV3 {
                 proved = V3SparsePotential.reprice(graph, target, amount, new Budget(shared, shared.remaining - reserve));
             }
             if (!proved) return false;
+            markCapacityShortage();
+            return true;
+        }
+
+        private void markCapacityShortage() {
             status = Status.PROVEN_INFEASIBLE;
             path = Path.CAPACITY;
             attempts.add(path);
-            return true;
         }
 
         private CraftPlan<K> finish() {
@@ -2136,7 +2155,15 @@ final class CraftPlannerV3 {
             if (best.feasible()) {
                 status = Status.FEASIBLE;
             } else if (status != Status.PROVEN_INFEASIBLE) {
-                materialShortage(shared.remaining, false);
+                // Only an admitted direct order can spend the unused balance
+                // on additional proofs. Preserve rejected scans and the
+                // remaining work for a quantity probe.
+                if (!materialShortage(shared.remaining, false) && session.requested == 0
+                        && work <= CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK && shared.remaining > 0 && ordinary()) {
+                    var budget = new Budget(shared, shared.remaining);
+                    if (V3FrontierLimit.dispatchUpper(graph, target, amount, budget) < amount
+                            || V3BlockedSupply.prove(graph, target, amount, budget, true)) markCapacityShortage();
+                }
                 if (cutoff && status != Status.PROVEN_INFEASIBLE) {
                     path = Path.CUTOFF;
                     best = CraftPlannerV2.markBudgetExhausted(best);
