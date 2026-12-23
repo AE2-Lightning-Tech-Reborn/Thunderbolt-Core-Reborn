@@ -49,14 +49,7 @@ public final class FeedbackBootstrap<K> {
      * inventory unless some fired acyclic producer supplies either state from outside the pair.
      */
     public Result<K> check(CraftPlan<K> plan, K target, long amount) {
-        Map<K, List<CraftPattern<K>>> firedByOutput = new HashMap<>();
-        for (Map.Entry<CraftPattern<K>, Long> entry : plan.firings().entrySet()) {
-            if (entry.getValue() > 0) {
-                firedByOutput.computeIfAbsent(entry.getKey().output(), ignored -> new ArrayList<>())
-                        .add(entry.getKey());
-            }
-        }
-
+        Map<K, List<CraftPattern<K>>> firedByOutput = null;
         Map<K, Long> used = new HashMap<>(plan.usedStock());
         Map<K, Long> missing = new HashMap<>(plan.missing());
         Set<Set<K>> handled = new java.util.HashSet<>();
@@ -72,6 +65,9 @@ public final class FeedbackBootstrap<K> {
                 if (remainder == null) continue;
                 if (transition.key().equals(remainder)) continue;
 
+                // Only a state transition needs a reverse lookup. Ordinary
+                // byproduct plans still go through the prefix checks below.
+                if (firedByOutput == null) firedByOutput = indexFirings(plan);
                 long refillRequirement = Long.MAX_VALUE;
                 var refills = firedByOutput.get(transition.key());
                 if (refills != null) {
@@ -119,6 +115,14 @@ public final class FeedbackBootstrap<K> {
                 plan.usedReusableStock(), missing, plan.grossDemand(), plan.itemsProcessed(),
                 plan.budgetExhausted());
         return new Result<>(checked, seedShortfalls);
+    }
+
+    private static <K> Map<K, List<CraftPattern<K>>> indexFirings(CraftPlan<K> plan) {
+        Map<K, List<CraftPattern<K>>> fired = new HashMap<>();
+        plan.firings().forEach((pattern, count) -> {
+            if (count > 0) fired.computeIfAbsent(pattern.output(), ignored -> new ArrayList<>(1)).add(pattern);
+        });
+        return fired;
     }
 
     private boolean hasExternalBootstrapProducer(
@@ -327,17 +331,15 @@ public final class FeedbackBootstrap<K> {
             Map<CraftPattern<K>, Long> fired,
             K target,
             long targetAmount) {
-        Map<K, BigInteger> externalSupply = externalFeedbackSupply(
-                states, componentPatterns, fired);
-        Map<K, BigInteger> externalDemand = externalFeedbackDemand(
-                states, componentPatterns, fired, target, targetAmount);
-        Map<K, Integer> distances;
-        if (cachedDistances != null && target.equals(cachedDistanceTarget)) {
-            distances = cachedDistances;
-        } else {
-            distances = shortestInputDistances(graph, target);
+        if (options.isEmpty()) return null;
+        var internal = new HashSet<>(componentPatterns);
+        Map<K, BigInteger> externalSupply = externalFeedbackSupply(states, internal, fired);
+        Map<K, BigInteger> externalDemand = externalFeedbackDemand(states, internal, fired, target, targetAmount);
+        // Graph distance only breaks ties between different schedules.
+        boolean compare = options.size() > 1;
+        if (compare && (cachedDistances == null || !target.equals(cachedDistanceTarget))) {
+            cachedDistances = shortestInputDistances(graph, target);
             cachedDistanceTarget = target;
-            cachedDistances = distances;
         }
         FeedbackRequirement<K> best = null;
         for (ConservativeFeedbackAnalysis.ScheduleOption<K> option : options) {
@@ -358,9 +360,10 @@ public final class FeedbackBootstrap<K> {
                     amounts.put(key, required);
                     firstRank = Math.min(firstRank, rank);
                 }
+                if (!compare) continue;
                 long stock = graph.stock(key);
                 long shortage = Math.max(0L, required - stock);
-                int distance = distances.getOrDefault(key, Integer.MAX_VALUE);
+                int distance = cachedDistances.getOrDefault(key, Integer.MAX_VALUE);
                 if (shortage > 0L) {
                     missingByDistance.merge(distance, shortage, Sat::add);
                 }
@@ -369,6 +372,7 @@ public final class FeedbackBootstrap<K> {
                     usedByDistance.merge(distance, stockUsed, Sat::add);
                 }
             }
+            if (!compare) return amounts;
             FeedbackRequirement<K> candidate = new FeedbackRequirement<>(
                     amounts,
                     java.util.Collections.unmodifiableNavigableMap(missingByDistance),
@@ -464,10 +468,9 @@ public final class FeedbackBootstrap<K> {
     /** Supply that can be scheduled before the feedback component without consuming its state. */
     private Map<K, BigInteger> externalFeedbackSupply(
             Set<K> states,
-            List<CraftPattern<K>> componentPatterns,
+            Set<CraftPattern<K>> internal,
             Map<CraftPattern<K>, Long> fired) {
         Map<K, BigInteger> result = new HashMap<>();
-        Set<CraftPattern<K>> internal = new HashSet<>(componentPatterns);
         for (Map.Entry<CraftPattern<K>, Long> entry : fired.entrySet()) {
             CraftPattern<K> pattern = entry.getKey();
             long times = entry.getValue();
@@ -499,12 +502,11 @@ public final class FeedbackBootstrap<K> {
     /** Demand scheduled after the feedback component, including the top-level requested state. */
     private Map<K, BigInteger> externalFeedbackDemand(
             Set<K> states,
-            List<CraftPattern<K>> componentPatterns,
+            Set<CraftPattern<K>> internal,
             Map<CraftPattern<K>, Long> fired,
             K target,
             long targetAmount) {
         Map<K, BigInteger> result = new HashMap<>();
-        Set<CraftPattern<K>> internal = new HashSet<>(componentPatterns);
         if (states.contains(target) && targetAmount > 0L) {
             result.put(target, BigInteger.valueOf(targetAmount));
         }

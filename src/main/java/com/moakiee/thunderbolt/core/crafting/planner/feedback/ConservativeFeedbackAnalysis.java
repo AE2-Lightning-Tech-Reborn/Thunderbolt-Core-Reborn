@@ -1524,6 +1524,9 @@ public final class ConservativeFeedbackAnalysis<K> {
                     fireFallbackLong(patterns[selected], 1L, balance);
                     remaining[selected]--;
                     cursor = selected + 1 == patternCount ? 0 : selected + 1;
+                    if (steps == patternCount + (seeded ? 1 : 0) && cursor == start && scratch.entryCount == patternCount) {
+                        steps += advanceGrowingRotations(scratch, required, start, replaySteps - steps);
+                    }
                 }
 
                 if (anyPositive(remaining)) {
@@ -1546,6 +1549,35 @@ public final class ConservativeFeedbackAnalysis<K> {
             if (required[s] > 0L) requiredMap.put(stateKeys[s], BigInteger.valueOf(required[s]));
         }
         return new ScheduleOption<>(requiredMap, delta);
+    }
+
+    /**
+     * A complete first rotation in cursor order can repeat without a new
+     * top-up when no balance fell. Strict growth in at least one state
+     * means that the checkpoint at each cursor can never repeat. Charge
+     * the skipped steps and keep the last rotation explicit, including
+     * its intermediate overflow checks. Never cross a change of active set.
+     */
+    private static int advanceGrowingRotations(LongReplayScratch scratch, long[] required, int start, int stepsLeft) {
+        int width = scratch.patternCount;
+        int rounds = stepsLeft / width - 1;
+        if (rounds <= 0 || scratch.reqRefs[0] != required) return 0;
+        int needed = Math.ceilDiv(stepsLeft, width);
+        for (int i = 0; i < width; i++) {
+            if (scratch.cursors[i] != (start + i) % width || scratch.remaining[i] < needed) return 0;
+        }
+        boolean growing = false;
+        for (int s = 0; s < scratch.stateCount; s++) {
+            if (scratch.balance[s] < scratch.balancePool[s]) return 0;
+            growing |= scratch.balance[s] > scratch.balancePool[s];
+        }
+        if (!growing) return 0;
+        for (int s = 0; s < scratch.stateCount; s++) {
+            long gain = scratch.balance[s] - scratch.balancePool[s];
+            scratch.balance[s] = Math.addExact(scratch.balance[s], Math.multiplyExact(gain, rounds));
+        }
+        for (int i = 0; i < width; i++) scratch.remaining[i] -= rounds;
+        return rounds * width;
     }
 
     private static long[] fastForwardRepeatedPrefixLong(

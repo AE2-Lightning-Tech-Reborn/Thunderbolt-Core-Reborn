@@ -28,6 +28,11 @@ final class ConservativeRingSearch {
     /** A small shape check on original routes. The complete check follows only candidate rings. */
     static <K> CraftPattern<K> candidateAssembly(CraftGraph<K> graph, PrimaryInputIndex<K> index,
             K target, long amount) {
+        return candidateAssembly(graph, index, target, amount, false);
+    }
+
+    static <K> CraftPattern<K> candidateAssembly(CraftGraph<K> graph, PrimaryInputIndex<K> index,
+            K target, long amount, boolean mixed) {
         if (!graph.hasByproducts() || amount <= 0 || amount >= Sat.SAT) return null;
         var routes = graph.patternsFor(target);
         if (routes.size() != 1) return null;
@@ -36,11 +41,15 @@ final class ConservativeRingSearch {
         if (assembly.hasStatefulInputs() || !assembly.byproducts().isEmpty()
                 || assembly.executionCost() == 0 || inputs.isEmpty() || inputs.size() > MAX_COMPONENTS)
             return null;
-        var component = graph.patternsFor(inputs.getFirst().key());
-        if (component.isEmpty() || component.size() > 2 || !productiveShape(component.getFirst())
-                || graph.stock(target) >= amount || index != null && index.hasStatefulInputs) return null;
-        // Traverse the first complete ring before allocating round or search structures.
-        return walkRing(graph, index, component, null) == null ? null : assembly;
+        if (graph.stock(target) >= amount || index != null && index.hasStatefulInputs) return null;
+        // A mixed bill can begin with an ordinary component. Require a
+        // complete ring before allocating the per-component search tables.
+        for (var input : inputs) {
+            var routesForInput = tokenRoutes(graph.patternsFor(input.key()), mixed);
+            if (walkRing(graph, index, routesForInput, null) != null) return assembly;
+            if (!mixed) break;
+        }
+        return null;
     }
 
     static <K> CraftPlan<K> tryPlan(CraftGraph<K> graph, PrimaryInputIndex<K> index,
@@ -51,23 +60,28 @@ final class ConservativeRingSearch {
 
     static <K> SearchResult<K> tryPlanWithCertificate(CraftGraph<K> graph, PrimaryInputIndex<K> index,
             CraftPattern<K> assembly, long amount, IntPredicate work) {
+        return tryPlanWithCertificate(graph, index, assembly, amount, work, false);
+    }
+
+    static <K> SearchResult<K> tryPlanWithCertificate(CraftGraph<K> graph, PrimaryInputIndex<K> index,
+            CraftPattern<K> assembly, long amount, IntPredicate work, boolean mixed) {
         try {
-            return search(graph, index, assembly, amount, work);
+            return search(graph, index, assembly, amount, work, mixed);
         } catch (ArithmeticException outOfRange) {
             return null;
         }
     }
 
     private static <K> SearchResult<K> search(CraftGraph<K> graph, PrimaryInputIndex<K> index,
-            CraftPattern<K> assembly, long amount, IntPredicate work) {
+            CraftPattern<K> assembly, long amount, IntPredicate work, boolean mixed) {
         long targetStock = graph.stock(assembly.output());
         long batches = Sat.ceilDiv(amount - targetStock, exact(assembly.exactOutputAmount()));
         var used = new HashMap<K, Long>();
         if (targetStock > 0) used.put(assembly.output(), targetStock);
         var states = new HashSet<K>();
-        var rings = discoverRings(graph, index, assembly, batches, used, states, work);
+        var rings = discoverRings(graph, index, assembly, batches, used, states, work, mixed);
         if (rings == null) return null;
-        var search = new Allocation<>(graph, rings, work);
+        var search = new Allocation<>(graph, rings, used, work);
         if (!search.solve()) return null;
         if (rings.stream().anyMatch(Ring::seedAtStart)) {
             var tail = search.expand(assembly, batches, amount, new HashMap<>(used), states);
@@ -80,7 +94,7 @@ final class ConservativeRingSearch {
     }
 
     private static <K> List<Ring<K>> discoverRings(CraftGraph<K> graph, PrimaryInputIndex<K> index,
-            CraftPattern<K> assembly, long batches, Map<K, Long> used, Set<K> states, IntPredicate work) {
+            CraftPattern<K> assembly, long batches, Map<K, Long> used, Set<K> states, IntPredicate work, boolean mixed) {
         var components = new HashSet<K>();
         var rings = new ArrayList<Ring<K>>();
         for (var input : assembly.inputs()) {
@@ -90,26 +104,73 @@ final class ConservativeRingSearch {
             long fromStock = Math.min(graph.stock(component), demand);
             if (fromStock > 0) used.put(component, fromStock);
             if (fromStock == demand) continue;
-            var ring = discoverRing(graph, index, component, demand - fromStock, states, work);
+            var ring = discoverRing(graph, index, component, demand - fromStock, states, work, mixed);
             if (ring == null) return null;
             rings.add(ring);
         }
-        if (rings.isEmpty() || states.contains(assembly.output())) return null;
+        if (states.isEmpty() || states.contains(assembly.output())) return null;
         for (K component : components) if (states.contains(component)) return null;
         return rings;
     }
 
     private static <K> Ring<K> discoverRing(CraftGraph<K> graph, PrimaryInputIndex<K> index, K component,
-            long needed, Set<K> states, IntPredicate work) {
+            long needed, Set<K> states, IntPredicate work, boolean mixed) {
         var routes = graph.patternsFor(component);
         var backwards = new ArrayList<CraftPattern<K>>();
-        K start = walkRing(graph, index, routes, backwards);
-        if (start == null || !registerStates(start, backwards, states) || !work.test(backwards.size() + 1)) return null;
+        var products = tokenRoutes(routes, mixed);
+        K start = walkRing(graph, index, products, backwards);
         var steps = backwards.reversed();
-        K seed = stockedSeed(graph, start, steps);
-        if (seed == null) return null;
-        var first = round(routes.getFirst(), start, seed, steps);
-        var second = routes.size() == 2 ? round(routes.getLast(), start, seed, steps) : null;
+        K seed = start == null ? null : stockedSeed(graph, start, steps);
+        if (seed == null) return mixed ? directComponent(graph, index, routes, needed, work) : null;
+        if (!registerStates(start, backwards, states) || !work.test(steps.size() + 1)) return null;
+        var first = round(products.getFirst(), start, seed, steps);
+        Round<K> second = null;
+        if (products.size() == 2) {
+            second = round(products.getLast(), start, seed, steps);
+        } else if (routes.size() == 2) {
+            var other = routes.getFirst() == products.getFirst() ? routes.getLast() : routes.getFirst();
+            if (direct(graph, index, other)) {
+                if (!work.test(1 + other.inputs().size())) return null;
+                second = round(other, null, null, List.of());
+            }
+        }
+        return ordered(steps, seed, needed, first, second);
+    }
+
+    // Remove a possible direct sibling only for token topology discovery.
+    // Its raw bill still competes with every selected route in Allocation.
+    private static <K> List<CraftPattern<K>> tokenRoutes(List<CraftPattern<K>> routes, boolean mixed) {
+        if (!mixed || routes.size() != 2) return routes;
+        var first = routes.getFirst();
+        var second = routes.getLast();
+        if (first.byproducts().isEmpty() == second.byproducts().isEmpty()) return routes;
+        return List.of(first.byproducts().isEmpty() ? second : first);
+    }
+
+    private static <K> boolean direct(CraftGraph<K> graph, PrimaryInputIndex<K> index, CraftPattern<K> route) {
+        if (!route.byproducts().isEmpty() || route.executionCost() <= 0 || !route.isOrdinaryBounded()
+                || route.inputs().isEmpty() || route.inputs().size() > MAX_INPUTS) return false;
+        for (var input : route.inputs()) if (hasProducer(graph, index, input.key())) return false;
+        return true;
+    }
+
+    // A direct batch has no token or return path. Its raw withdrawals compete
+    // in exactly the same allocation as the productive steps of all rings.
+    private static <K> Ring<K> directComponent(CraftGraph<K> graph, PrimaryInputIndex<K> index,
+            List<CraftPattern<K>> routes, long needed, IntPredicate work) {
+        if (routes.isEmpty() || routes.size() > 2) return null;
+        Round<K> first = null, second = null;
+        for (var route : routes) {
+            if (!direct(graph, index, route)) continue;
+            if (!work.test(1 + route.inputs().size())) return null;
+            var batch = round(route, null, null, List.of());
+            if (first == null) first = batch;
+            else second = batch;
+        }
+        return first == null ? null : ordered(List.of(), null, needed, first, second);
+    }
+
+    private static <K> Ring<K> ordered(List<CraftPattern<K>> steps, K seed, long needed, Round<K> first, Round<K> second) {
         if (second != null && second.precedes(first)) {
             return new Ring<>(steps, seed, needed, second, first, minimumInputs(second, first, needed));
         }
@@ -250,7 +311,7 @@ final class ConservativeRingSearch {
         var delta = new HashMap<K, Long>();
         // The pure return path can start at the stocked state, wrapping at the productive step.
         // Its steps only move the token, so the first raw debit and sole net change are at production.
-        required.put(seed, 1L);
+        if (seed != null) required.put(seed, 1L);
         for (var input : product.inputs()) {
             if (input.key().equals(start)) continue;
             required.merge(input.key(), exact(input.exactAmount()), Math::addExact);
@@ -288,7 +349,7 @@ final class ConservativeRingSearch {
     private record Ring<K>(List<CraftPattern<K>> steps, K seed, long needed, Round<K> first, Round<K> second,
             Map<K, Long> minimumInputs) {
         boolean seedAtStart() {
-            return seed.equals(steps.getLast().output());
+            return !steps.isEmpty() && seed.equals(steps.getLast().output());
         }
     }
 
@@ -324,7 +385,7 @@ final class ConservativeRingSearch {
         final long[] secondCounts;
         int choices = MAX_CHOICES;
 
-        Allocation(CraftGraph<K> graph, List<Ring<K>> rings, IntPredicate work) {
+        Allocation(CraftGraph<K> graph, List<Ring<K>> rings, Map<K, Long> reserved, IntPredicate work) {
             this.graph = graph;
             this.rings = rings;
             this.work = work;
@@ -335,6 +396,8 @@ final class ConservativeRingSearch {
                 if (ring.second != null) addRawStock(ring.second);
                 ring.minimumInputs.forEach((key, n) -> futureMinimum.merge(key, n, Math::addExact));
             }
+            // Assembly leaves can be shared with both direct and token batches.
+            reserved.forEach((key, n) -> available.computeIfPresent(key, (k, stock) -> stock - n));
         }
 
         private void addRawStock(Round<K> round) {
@@ -359,7 +422,14 @@ final class ConservativeRingSearch {
             if (ring.second == null) {
                 if (upper >= lower && tryCandidate(i, ring, onlyFirst, onlyFirst, units)) return true;
             } else if (upper >= lower) {
-                long preferred = bestFirstCount(ring, upper);
+                var interval = projectStock(ring, upper);
+                if (!interval.nonempty()) {
+                    changeMinimum(ring, 1);
+                    return false;
+                }
+                lower = interval.low.longValueExact();
+                upper = interval.high.longValueExact();
+                long preferred = Math.max(lower, bestFirstCount(ring, upper));
                 if (tryCandidate(i, ring, preferred, onlyFirst, units)) return true;
                 for (long count = upper; count >= lower && choices > 0; count--) {
                     if (count != preferred && tryCandidate(i, ring, count, onlyFirst, units)) return true;
@@ -367,6 +437,26 @@ final class ConservativeRingSearch {
             }
             changeMinimum(ring, 1);
             return false;
+        }
+
+        // With x and y batches producing u and v units, ux + vy >= demand.
+        // Eliminate y from each ax + by <= stock. This is a necessary interval
+        // only. Check the rounded second batch count against every debit below.
+        private IntegerInterval projectStock(Ring<K> ring, long upper) {
+            var range = new IntegerInterval(BigInteger.ZERO, BigInteger.valueOf(upper));
+            var u = ring.first.product.exactOutputAmount();
+            var v = ring.second.product.exactOutputAmount();
+            for (var entry : ring.second.delta.entrySet()) {
+                if (entry.getValue() >= 0) continue;
+                K key = entry.getKey();
+                long stock = available.get(key) - futureMinimum.getOrDefault(key, 0L);
+                long a = -ring.first.delta.getOrDefault(key, 0L);
+                long b = -entry.getValue();
+                var slope = BigInteger.valueOf(a).multiply(v).subtract(BigInteger.valueOf(b).multiply(u));
+                var room = BigInteger.valueOf(stock).multiply(v).subtract(weighted(b, ring.needed));
+                if (!range.atMost(slope, room)) break;
+            }
+            return range;
         }
 
         private boolean tryCandidate(int i, Ring<K> ring, long count, long onlyFirst, long units) {
@@ -438,6 +528,10 @@ final class ConservativeRingSearch {
                 if (consumed > 0) used.put(key, consumed);
             });
             if (!work.test(counts.size())) return null;
+            // The cheapest split may use only the direct alternatives.
+            // With no active token, use the ordinary DAG certificate.
+            if (counts.keySet().stream().allMatch(p -> p.byproducts().isEmpty()))
+                return MaterialDagReplay.tryPlan(graph, counts, assembly.output(), amount);
             var safe = tailStates == null
                     ? UnorderedByproductSafety.protectTokenRings(graph, counts, used, assembly, amount)
                     : UnorderedByproductSafety.protectTokenRingTails(graph, counts, used, assembly, amount, tailStates);
@@ -449,8 +543,13 @@ final class ConservativeRingSearch {
             var ring = rings.get(i);
             long first = firstCounts[i], second = secondCounts[i];
             BigInteger cost = expandProduct(ring.first, first, counts).add(expandProduct(ring.second, second, counts));
+            if (ring.steps.isEmpty()) return cost;
+            long tokenBatches = ring.first.product.byproducts().isEmpty() ? 0 : first;
+            if (second > 0 && !ring.second.product.byproducts().isEmpty())
+                tokenBatches = Math.addExact(tokenBatches, second);
+            if (tokenBatches == 0) return cost;
             boolean tail = allowTail && ring.seedAtStart();
-            long returns = Math.addExact(first, second) - (tail ? 1L : 0L);
+            long returns = tokenBatches - (tail ? 1L : 0L);
             long savedCost = 0L;
             for (var step : ring.steps) {
                 if (returns > 0L) counts.put(step, returns);
@@ -680,6 +779,10 @@ final class ConservativeRingSearch {
 
     private static <K> boolean hasSingleTokenAndShortestReturn(CraftGraph<K> graph, Ring<K> ring) {
         if (!ring.seedAtStart() || graph.stock(ring.seed) != 1L) return false;
+        // A direct alternative may avoid the return cost entirely.
+        if (graph.patternsFor(ring.first.product.output()).size() != (ring.second == null ? 1 : 2)
+                || ring.first.product.byproducts().isEmpty()
+                || ring.second != null && ring.second.product.byproducts().isEmpty()) return false;
         int stepsCount = ring.steps.size();
         if (stepsCount == 0) return false;
         K successor = ring.first.product.byproducts().getFirst().key();
