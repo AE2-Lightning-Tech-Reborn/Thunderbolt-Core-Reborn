@@ -823,7 +823,7 @@ final class CraftPlannerV3 {
             }
             best = result.plan();
             path = result.path();
-            return finishFrontier(result.repair());
+            return finishFrontier(result);
         }
 
         private boolean quickFrontierProof(CraftPlan<K> proposal) {
@@ -887,7 +887,7 @@ final class CraftPlannerV3 {
             return finish();
         }
 
-        private CraftPlan<K> finishFrontier(V3DeepFrontier.Attempt<K> repair) {
+        private CraftPlan<K> finishFrontier(V3FrontierSearch.Result<K> result) {
             if (session.requested > amount + 1 && !session.triedQuantity && graph.hasByproducts()
                     && shared.remaining >= 8_192 && best.usedReusableStock().isEmpty()) {
                 session.triedQuantity = true;
@@ -902,8 +902,15 @@ final class CraftPlannerV3 {
                             graph, target, amount, best, new Budget(shared, shared.remaining), this::region)));
                 if (graph.hasByproducts()) accept(Path.OPTIMIZED, largeCandidate(this::trimPaidBatches));
             }
-            // Let the funded plan claim its normal cost improvements first.
-            if (repair != null && shared.remaining > 0) accept(Path.FRONTIER, repair.improveCost());
+            // The original bill gets its batch improvements first. Repricing
+            // a multi-step bill may expose different side-output credits.
+            if (result.prices() != null && shared.remaining > 0 && best.firings().size() > 1) {
+                var paid = best;
+                accept(Path.OPTIMIZED, largeCandidate(() -> result.prices().improve(graph, target, amount, paid,
+                        new Budget(shared, shared.remaining))));
+                if (best != paid && graph.hasByproducts()) accept(Path.OPTIMIZED, largeCandidate(this::trimPaidBatches));
+            }
+            if (result.repair() != null && shared.remaining > 0) accept(Path.FRONTIER, result.repair().improveCost());
             return finish();
         }
 

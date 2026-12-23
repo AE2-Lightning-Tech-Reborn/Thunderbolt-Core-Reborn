@@ -23,8 +23,9 @@ final class V3FrontierSearch<K> {
 
     // FRONTIER and SUPPLY carry verified plans. CAPACITY carries a proven
     // shortage. SKIPPED is an optional preview and makes no negative claim.
-    record Result<K>(Path path, CraftPlan<K> plan, boolean cutoff, V3DeepFrontier.Attempt<K> repair) {
-        Result(Path path, CraftPlan<K> plan, boolean cutoff) { this(path, plan, cutoff, null); }
+    record Result<K>(Path path, CraftPlan<K> plan, boolean cutoff, V3DeepFrontier.Attempt<K> repair,
+            V3LargePrices.Recovery<K> prices) {
+        Result(Path path, CraftPlan<K> plan, boolean cutoff) { this(path, plan, cutoff, null, null); }
     }
 
     private final CraftGraph<K> graph;
@@ -112,13 +113,18 @@ final class V3FrontierSearch<K> {
                 retain(preview);
             accept(Path.FRONTIER, preview);
             recovery = compareSupply(recovery);
+            // A paid full request needs no further quantity probes. Apply
+            // the same cost pass to a successful first probe, but never
+            // spend the remaining work of a smaller trial on it.
+            if ((direct || firstQuantity) && best != null && recovery != null && recovery.canReprice())
+                return new Result<>(path, best, cutoff, null, recovery);
             if (best != null || path == Path.CAPACITY || quickProof.test(preview)) return result();
             expand(recovery);
             return result();
         }
 
         private Result<K> result() {
-            return new Result<>(path, best != null ? best : preview, cutoff, repair);
+            return new Result<>(path, best != null ? best : preview, cutoff, repair, null);
         }
 
         private void accept(Path source, CraftPlan<K> candidate) {

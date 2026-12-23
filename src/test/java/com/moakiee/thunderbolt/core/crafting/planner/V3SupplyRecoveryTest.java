@@ -181,6 +181,33 @@ class V3SupplyRecoveryTest {
     }
 
     @Test
+    void anIndexedFrontierCanRepriceAPaidBillWithoutLosingTheOriginalByproducts() {
+        var root = new CraftPattern<>("X", 1, List.of(of("part", 1)), "finish");
+        var slow = new CraftPattern<>("part", 1, List.of(of("ore", 1)), "slow");
+        var bulk = new CraftPattern<>("part", 100, List.of(of("ore", 2)),
+                List.of(CraftOutput.of("scrap", 1)), "bulk");
+        var builder = CraftGraph.<String>builder().stock("ore", 100).pattern(root).pattern(slow).pattern(bulk);
+        for (int i = 1; i <= V3LargePrices.MAX_CHOICES; i++)
+            builder.pattern("part", 1, List.of(of("ore", i + 2)));
+        var graph = builder.build();
+        var paid = CraftPlannerV3.replay(graph, Map.of(root, 100L, slow, 100L), "X", 100);
+        assertNotNull(paid);
+        var recovery = new V3LargePrices.Recovery<String>(null);
+        var budget = new CraftPlannerV3.Budget(8_192);
+        assertFalse(recovery.canReprice());
+        new V3LargePrices<>(graph, 100, budget).tryPlan("X", ignored -> null, recovery);
+        assertTrue(recovery.canReprice());
+        assertSame(paid, recovery.improve(graph, "X", 100, paid, budget.slice(1)));
+        var cheaper = recovery.improve(graph, "X", 100, paid, budget);
+        assertEquals(Map.of(root, 100L, bulk, 1L), cheaper.firings());
+        assertEquals(BigInteger.valueOf(101), cheaper.executionCount());
+        assertEquals(Map.of("ore", 2L), cheaper.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, cheaper.firings(), "X", 100));
+        assertSame(cheaper, recovery.improve(graph, "X", 100, cheaper, budget));
+        assertFalse(budget.refused);
+    }
+
+    @Test
     void lateBulkOfferCanImproveAnAlreadyFundedVectorWithoutClosingACycle() {
         var simple = new CraftPattern<>("part", 1, List.of(), "slow");
         var source = new CraftPattern<>("raw", 1, List.of(), "independent");

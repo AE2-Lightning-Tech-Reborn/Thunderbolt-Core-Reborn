@@ -108,6 +108,16 @@ final class V3LargePrices<K> {
 
         boolean funded() { return counts != null; }
 
+        boolean canReprice() { return index != null && inventory != null; }
+
+        // The projection paid for both the topology and the stock snapshot.
+        // Keep the executed plan if a new offer fails or costs more.
+        CraftPlan<K> improve(CraftGraph<K> graph, K target, long amount, CraftPlan<K> paid,
+                CraftPlannerV3.Budget budget) {
+            if (!canReprice()) return paid;
+            return V3SupplyPrices.recover(graph, index, originals, target, amount, paid, inventory, null, budget);
+        }
+
         // Pricing exhausted the inventory policies on a projection with no
         // autonomous source. An omitted producer may still close the bill.
         boolean stockDependent() {
