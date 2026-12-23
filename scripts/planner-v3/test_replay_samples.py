@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import compare_samples
 import replay_samples as replay
+import study_sample
 import verify_independence as independence
 import verify_sample_bounds as bounds
 import verify_shortages as verify
@@ -30,6 +31,73 @@ class SamplesTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.data = json.loads(replay.MANIFEST.read_text(encoding="utf-8"))
+
+    def test_study_draws_disjoint_outputs_in_a_stable_order(self):
+        pool = list(range(1, 1201))
+        exclude = {1, 4, 7}
+        groups = list(study_sample.cohorts("recipes-wormgate", pool, exclude))
+        self.assertEqual(groups, list(study_sample.cohorts("recipes-wormgate", reversed(pool), exclude)))
+        self.assertEqual([len(group) for _, group, _ in groups], [96, 96, 768, 96])
+        self.assertEqual([amounts[1] for _, _, amounts in groups], [64, 64, 97, 127])
+        seen = set(exclude)
+        for _, handles, _ in groups:
+            self.assertEqual(sorted(set(handles)), handles)
+            self.assertTrue(seen.isdisjoint(handles))
+            seen.update(handles)
+        self.assertEqual(len(list(study_sample.cohorts("recipes-small", pool, exclude))), 3)
+        with self.assertRaises(ValueError):
+            list(study_sample.cohorts("recipes-small", range(50), exclude))
+
+    def test_study_samples_side_products_but_excludes_tags_and_reference_targets(self):
+        folder = self.root / "recipes-sample"
+        folder.mkdir()
+        source = folder / "config.json"
+        graph = folder / "input.bin"
+        # Two reserved outputs, 288 side outputs and one virtual tag.
+        graph.write_bytes(struct.pack(">iiiii", -0x415752, 2, 290, 291, 1)
+                          + struct.pack(">iqii", 0, 1, 1, 290)
+                          + b"".join(struct.pack(">iq", k, 1) for k in range(1, 291)) + struct.pack(">i", 0))
+        source.write_text(json.dumps(dict(dataset=folder.name, config="tb-v3", target_stock_policy="additional",
+                                          input_path=str(graph), counts={"n_real": 290})), encoding="utf-8")
+        (self.root / "recipes-sample.targets.tsv").write_text("# targets\n1\tfirst\n", encoding="utf-8")
+        industrial = {"datasets": [{"dataset": folder.name, "queries": [{"key": "leaves/2/10"}]}]}
+        orders = list(study_sample.prepare(source, self.root, self.root / "draw", industrial))
+        self.assertEqual(len(orders), 3)
+        self.assertEqual({h for _, _, q in orders for _, h, _ in q}, set(range(3, 291)))
+        for path, output, queries in orders:
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(cfg["output_path"], str(output))
+            self.assertEqual(len(queries), 576)
+            self.assertEqual(cfg["output_anchors"], "all")
+            self.assertEqual(cfg["jvm_arguments"], study_sample.jvm_arguments(262144))
+            self.assertEqual(set(cfg["query_selection"]), {f"{s}/{h}/{n}" for s, h, n in queries})
+
+    def test_budget_retry_only_selects_pending_rows_from_an_identical_draw(self):
+        folder = self.root / "recipes-test"
+        folder.mkdir()
+        cfg = dict(dataset=folder.name, config="tb-v3", target_stock_policy="additional", output_anchors="all",
+                   input_path="input.bin", stock_paths={"leaves": "stock.bin"}, counts={"n_real": 5},
+                   query_selection=["leaves/3/1", "leaves/1/1", "leaves/2/1"])
+        (folder / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        queries = [("leaves", h, 1) for h in (3, 1, 2)]
+        row = dict(type="query", dataset=folder.name, config="tb-v3", stock="leaves", amount=1,
+                   target_stock_policy="additional", target_stock=0, effective_amount=1, status="missing",
+                   timeout=False, feasible=False, v3_path="CUTOFF", v3_status="UNRESOLVED", plan_ms=1,
+                   diagnostics=dict(consumedSearchBudget=2, configuredSearchBudget=262144), v3_work=2)
+        data = [dict(row, target=1, v3_status="PROVEN_INFEASIBLE"), dict(row, target=2), dict(row, target=3)]
+        with contextlib.redirect_stdout(io.StringIO()):
+            for budget in (262144, 16384):
+                row["diagnostics"]["configuredSearchBudget"] = budget
+                (self.root / "recipes-test.jsonl").write_text("".join(json.dumps(v) + "\n" for v in data))
+                if budget == 262144:
+                    self.assertEqual(study_sample.pending(queries, cfg, self.root), [queries[0], queries[2]])
+                else:
+                    with self.assertRaisesRegex(ValueError, "default-budget"):
+                        study_sample.pending(queries, cfg, self.root)
+        with self.assertRaisesRegex(ValueError, "inconsistent stock_paths"):
+            study_sample.pending(queries, dict(cfg, stock_paths={}), self.root)
+        with self.assertRaisesRegex(ValueError, "full baseline"):
+            study_sample.pending(queries[:-1], cfg, self.root)
 
     def test_probe_admission_and_additional_demand(self):
         if self.run_path is None:

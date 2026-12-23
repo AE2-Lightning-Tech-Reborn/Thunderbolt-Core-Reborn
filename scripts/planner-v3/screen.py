@@ -69,7 +69,7 @@ def summarize_groups(attempts, field):
     return {name: summarize(group) for name, group in sorted(groups.items())}
 
 
-def screen(path, output=None):
+def load_checkpoints(path):
     checkpoints = defaultdict(lambda: defaultdict(dict))
     with path.open(newline="") as source:
         for row in csv.DictReader(source):
@@ -87,6 +87,11 @@ def screen(path, output=None):
             attempts[key][method] = row
     if not checkpoints:
         raise ValueError("empty screen")
+    return checkpoints
+
+
+def screen(path, output=None):
+    checkpoints = load_checkpoints(path)
     result = {}
     reference = None
     for budget, attempts in sorted(checkpoints.items()):

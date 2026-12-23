@@ -9,6 +9,50 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class V3ReplenishmentTest {
+    @Test
+    void aRefundedBathNeedsOnlyOneBatchBeyondAllCompetingDraws() {
+        for (long n : List.of(1L, 3L, 1_000_000L)) {
+            for (boolean reversed : List.of(false, true)) {
+                var inputs = List.of(of("bath", 1), of("ore", 1));
+                var graph = CraftGraph.<String>builder().stock("bath", n).stock("ore", n)
+                        .pattern("powder", 1, reversed ? inputs.reversed() : inputs, List.of(CraftOutput.of("bath", 1)))
+                        .pattern("crystal", 1, List.of(of("bath", 1)))
+                        .pattern("X", 1, List.of(of("powder", 1), of("crystal", 1))).build();
+                var answer = CraftPlannerV3.solve(graph, "X", n);
+                var plan = answer.planning().plan();
+                assertFalse(plan.feasible());
+                assertEquals(Map.of("bath", 1L), plan.missing());
+                assertEquals(n, plan.usedStock().get("bath"));
+                assertNull(MaterialDagReplay.tryFeedbackPlan(graph, plan.firings(), "X", n,
+                        new CraftPlannerV3.Budget(4_096)));
+                var funded = graph.withAdditionalOrdinaryStock(plan.missing());
+                assertNotNull(MaterialDagReplay.tryFeedbackPlan(funded, plan.firings(), "X", n,
+                        new CraftPlannerV3.Budget(4_096)));
+                assertTrue(new CraftPlannerV3.Session<String>().gamePlan(funded, "X", n).feasible());
+            }
+        }
+    }
+
+    @Test
+    void repeatedSlotsPayNetLossPlusTheRefundHeldByTheLastBatch() {
+        var graph = CraftGraph.<String>builder().stock("bath", 5).stock("ore", 5)
+                .pattern("X", 1, List.of(of("bath", 1), of("ore", 1), of("bath", 2)),
+                        List.of(CraftOutput.of("bath", 1), CraftOutput.of("bath", 1))).build();
+        var route = graph.patternsFor("X").getFirst();
+        var counts = Map.of(route, 5L);
+        var gross = Map.of("bath", 10L);
+        var paid = MaterialDagReplay.tryFeedbackPlan(graph.withAdditionalOrdinaryStock(gross), counts, "X", 5,
+                new CraftPlannerV3.Budget(4_096));
+        assertNotNull(paid);
+        var initial = MissingRefinement.suppliedPlan(graph, paid, gross, paid);
+        var reduced = V3Replenishment.returnedStock(graph, "X", 5, initial, new CraftPlannerV3.Budget(4_096));
+        assertEquals(Map.of("bath", 2L), reduced.missing());
+        assertEquals(Map.of("bath", 5L, "ore", 5L), reduced.usedStock());
+        assertSame(initial, V3Replenishment.returnedStock(graph, "X", 5, initial, new CraftPlannerV3.Budget(1)));
+        assertNull(MaterialDagReplay.tryFeedbackPlan(graph.withAdditionalOrdinaryStock(Map.of("bath", 1L)),
+                counts, "X", 5, new CraftPlannerV3.Budget(4_096)));
+    }
+
     private static CraftPlan<String> preview(CraftGraph<String> graph, CraftPattern<String> route,
             Map<String, Long> missing) {
         var ready = CraftPlannerV3.replay(graph.withAdditionalOrdinaryStock(missing), Map.of(route, 1L), "X", 1);

@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.TreeMap;
 
 /**
  * Offline CRAFT_LESS walk over a frozen AWR sample. Each order owns one session.
@@ -15,6 +16,7 @@ import java.util.HashMap;
  * withdrawals. This checks the planner, without AE2 host conversion or a tick deadline.
  */
 public final class PartialSampleProbe {
+    private static final boolean EXPORT = Boolean.getBoolean("tb.v3.exportPartialWitness");
     private final CraftPlannerV3.Session<Integer> session = new CraftPlannerV3.Session<>();
     private final AwrBench.InputGraph input;
     private final CraftGraph<Integer> graph;
@@ -24,6 +26,8 @@ public final class PartialSampleProbe {
     private CraftPlannerV3.Status firstStatus;
     private CraftPlannerV3.Path firstPath;
     private BigInteger firstCost;
+    private CraftPlan<Integer> witness;
+    private long witnessedAmount;
 
     private PartialSampleProbe(AwrBench.InputGraph input, CraftGraph<Integer> graph, int target) {
         this.input = input;
@@ -67,8 +71,38 @@ public final class PartialSampleProbe {
         String replay = AwrBench.replay(input, AwrBench.physicalFirings(plan), plan.usedStock(), target, amount);
         if (!"pass".equals(replay)) throw new AssertionError("replay at " + amount + " returned " + replay);
         if (probes == 1) firstCost = cost;
+        if (EXPORT && amount > witnessedAmount) {
+            witness = plan;
+            witnessedAmount = amount;
+        }
         replays++;
         return true;
+    }
+
+    // Keep the requested amount on the outer row. The nested order uses
+    // the actually delivered increment, as expected by physical replay.
+    private void export(JsonObject row, long initial, long delivered) {
+        if (witness == null || delivered != witnessedAmount) throw new AssertionError("missing delivery witness");
+        var order = new JsonObject();
+        for (var name : new String[] {"dataset", "stock", "target", "target_stock"}) order.add(name, row.get(name));
+        order.addProperty("amount", delivered - initial);
+        order.addProperty("effective_amount", delivered);
+        order.addProperty("cost", witness.executionCount().toString());
+        var used = new TreeMap<Integer, Long>();
+        witness.usedStock().forEach((k, v) -> used.put(k + 1, v));
+        order.add("used_stock", AwrBench.JSON.toJsonTree(used));
+        var physical = new TreeMap<Integer, Long>();
+        var oriented = new java.util.ArrayList<long[]>();
+        witness.firings().forEach((p, n) -> {
+            int id = ((AwrBench.PhysicalRecipe) p.source()).id();
+            physical.merge(id, n, Math::addExact);
+            oriented.add(new long[] {id, p.output(), n});
+        });
+        oriented.sort(java.util.Arrays::compare);
+        order.add("oriented", AwrBench.JSON.toJsonTree(oriented));
+        order.add("firings", AwrBench.JSON.toJsonTree(physical.entrySet().stream()
+                .map(e -> new long[] {e.getKey(), e.getValue()}).toList()));
+        row.add("witness", order);
     }
 
     private long walk(long requested) {
@@ -133,6 +167,7 @@ public final class PartialSampleProbe {
                 row.addProperty("first_work", trial.firstWork);
                 row.addProperty("first_status", trial.firstStatus.name());
                 row.addProperty("first_path", trial.firstPath.name());
+                if (EXPORT && delivered > initial) trial.export(row, initial, delivered);
                 if (trial.firstCost != null) row.addProperty("first_cost", trial.firstCost);
                 out.println(row);
             }

@@ -9,6 +9,10 @@ import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Budget;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Path;
 
 import java.math.BigInteger;
+import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
 
@@ -218,6 +222,70 @@ final class V3CostSearch<K> {
         if (alternate != null && alternate != seed && canContinue() && alternate.firings().size() > 1
                 && !sameFirings(seed, alternate))
             improve(alternate, false, REGION_ALTERNATIVES);
+    }
+
+    /**
+     * Skip a second orientation only if there is an actual cycle in the
+     * priced materials and every competing producer on those materials
+     * would close a cycle. An acyclic bill, a choice of batch sizes or
+     * another active tag member still benefits from independent ranking.
+     * Local substitutions remain available. This is no optimality claim.
+     */
+    static <K> boolean forcedOrientation(CraftGraph<K> graph, K target, CraftPlan<K> priced, Budget budget) {
+        if (priced.usedStock().isEmpty() || !budget.spend(priced.usedStock().size())
+                || !budget.spend(priced.firings().size())) return false;
+        for (K key : priced.usedStock().keySet()) {
+            PlanningCancellation.check();
+            if (!graph.patternsFor(key).isEmpty() || graph.maySupplyAsSide(key)) return false;
+        }
+        var chosen = new HashMap<K, CraftPattern<K>>();
+        for (var route : priced.firings().keySet()) {
+            PlanningCancellation.check();
+            if (!route.byproducts().isEmpty() || chosen.put(route.output(), route) != null) return false;
+        }
+        // Charge in demand order, independent of the identity map's iteration order.
+        var pending = new ArrayDeque<K>();
+        var visited = new HashSet<K>();
+        pending.add(target);
+        boolean cycle = false;
+        while (!pending.isEmpty()) {
+            PlanningCancellation.check();
+            K key = pending.remove();
+            var route = chosen.get(key);
+            if (route == null || !visited.add(key)) continue;
+            var alternatives = graph.patternsFor(key);
+            if (!budget.spend(alternatives.size()) || !budget.spend(route.inputs().size())) return false;
+            routes: for (var other : alternatives) {
+                if (other == route) continue;
+                if (!budget.spend(other.inputs().size())) return false;
+                for (var slot : other.inputs()) {
+                    if (!priced.grossDemand().containsKey(slot.key())) continue routes;
+                }
+                if (!closesCycle(other, chosen, budget)) return false;
+                cycle = true;
+            }
+            for (var slot : route.inputs()) pending.add(slot.key());
+        }
+        return cycle && visited.size() == chosen.size();
+    }
+
+    // A tag can include the target itself. If an alternative needs its
+    // own output through the selected DAG it cannot replace that route
+    // alone. Changing several routes together remains a local search.
+    private static <K> boolean closesCycle(CraftPattern<K> other, Map<K, CraftPattern<K>> chosen, Budget budget) {
+        var pending = new ArrayDeque<K>();
+        var visited = new HashSet<K>();
+        for (var slot : other.inputs()) pending.add(slot.key());
+        while (!pending.isEmpty()) {
+            PlanningCancellation.check();
+            K key = pending.remove();
+            if (key.equals(other.output())) return true;
+            var next = chosen.get(key);
+            if (next == null || !visited.add(key)) continue;
+            if (!budget.spend(next.inputs().size())) return false;
+            for (var slot : next.inputs()) pending.add(slot.key());
+        }
+        return false;
     }
 
     // This only decides which witness to improve first. A short price by itself

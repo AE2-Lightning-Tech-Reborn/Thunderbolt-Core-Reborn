@@ -180,6 +180,83 @@ class V3ResidualProofTest {
     }
 
     @Test
+    void lastRefundFromDifferentBatchSizesMustPrecedeTheFinalSeedDraw() {
+        var source = new CraftPattern<>("dust", 2, List.of(of("seed", 1)),
+                List.of(CraftOutput.of("spent", 1)), "source");
+        var recycle = recipe("seed", 1, of("spent", 1));
+        var pack = recipe("pack", 1, of("dust", 2));
+        var single = new CraftPattern<>("Y", 1, List.of(of("pack", 1)),
+                List.of(CraftOutput.of("dust", 1)), "single");
+        var pair = new CraftPattern<>("Y", 2, List.of(of("pack", 2)),
+                List.of(CraftOutput.of("dust", 2)), "pair");
+        var finish = recipe("X", 1, of("Y", 4), of("seed", 1));
+        var patterns = List.of(source, recycle, pack, single, pair, finish);
+        var builder = CraftGraph.<String>builder().stock("seed", 1);
+        patterns.forEach(builder::pattern);
+        var graph = builder.build();
+
+        // Two supply batches cannot fund the last refund. With four,
+        // finish can consume the seed before the last supply batch.
+        // Three fund either refund and force all supplies before finish.
+        for (long n = 2; n <= 4; n++) {
+            var counts = new LinkedHashMap<CraftPattern<String>, Long>();
+            var times = List.of(n, n, 4L, 2L, 1L, 1L);
+            for (int i = 0; i < patterns.size(); i++) counts.put(patterns.get(i), times.get(i));
+            boolean safe = allOrders(patterns, new ArrayList<>(times), Map.of("seed", 1L), new HashSet<>());
+            assertEquals(n == 3, safe);
+            var plan = MaterialDagReplay.tryFeedbackPlan(graph, counts, "X", 1, new CraftPlannerV3.Budget(2_048));
+            assertEquals(safe, plan != null);
+            if (safe) {
+                assertNull(MaterialDagReplay.tryFeedbackPlan(graph, counts, "X", 1, new CraftPlannerV3.Budget(128)));
+                Thread.currentThread().interrupt();
+                try {
+                    assertThrows(CancellationException.class, () -> MaterialDagReplay.tryFeedbackPlan(
+                            graph, counts, "X", 1, new CraftPlannerV3.Budget(2_048)));
+                } finally {
+                    Thread.interrupted();
+                }
+            }
+        }
+    }
+
+    @Test
+    void unequalRefundYieldsNeverCertifyABlockedDispatch() {
+        var source = new CraftPattern<>("dust", 2, List.of(of("seed", 1)),
+                List.of(CraftOutput.of("spent", 1)), "source");
+        var recycle = recipe("seed", 1, of("spent", 1));
+        var pack = recipe("pack", 1, of("dust", 2));
+        var fine = new CraftPattern<>("Y", 1, List.of(of("pack", 1)), List.of(CraftOutput.of("dust", 1)), "fine");
+        var finish = recipe("X", 1, of("Y", 1), of("seed", 1));
+        int certified = 0, blocked = 0;
+        for (int yield = 1; yield <= 4; yield++) {
+            var bulk = new CraftPattern<>("Y", yield, List.of(of("pack", 2)),
+                    List.of(CraftOutput.of("dust", 2)), "bulk");
+            var patterns = List.of(source, recycle, pack, fine, bulk, finish);
+            for (long lots = 1; lots <= 3; lots++) {
+                long goal = lots + yield;
+                for (long n = 2; n <= 5; n++) for (long seed = goal; seed <= goal + 2; seed++) {
+                    var builder = CraftGraph.<String>builder().stock("seed", seed);
+                    var counts = new LinkedHashMap<CraftPattern<String>, Long>();
+                    var times = List.of(n, n, lots + 2, lots, 1L, goal);
+                    for (int i = 0; i < patterns.size(); i++) {
+                        counts.put(patterns.get(i), times.get(i));
+                        builder.pattern(patterns.get(i));
+                    }
+                    var plan = MaterialDagReplay.tryFeedbackPlan(builder.build(), counts, "X", goal,
+                            new CraftPlannerV3.Budget(8_192));
+                    boolean safe = allOrders(patterns, new ArrayList<>(times), Map.of("seed", seed), new HashSet<>());
+                    if (plan != null) {
+                        assertTrue(safe, "unsafe refund mix " + times + " at stock " + seed);
+                        certified++;
+                    }
+                    if (!safe) blocked++;
+                }
+            }
+        }
+        assertTrue(certified > 0 && blocked > 0);
+    }
+
+    @Test
     void generatedBillsNeverCertifyAnUnsafeDispatch() {
         var random = new java.util.Random(914_753L);
         var keys = List.of("A", "B", "C");
