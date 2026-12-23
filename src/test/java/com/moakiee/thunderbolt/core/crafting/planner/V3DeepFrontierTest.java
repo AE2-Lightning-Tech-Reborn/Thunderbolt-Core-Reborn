@@ -112,6 +112,35 @@ class V3DeepFrontierTest {
     }
 
     @Test
+    void oneDifferentFirstChoiceCanKeepAStockThatTheFailedBillExcluded() {
+        // All slots fit separately. Most routes take the same unit twice.
+        // Banning all three overdrawn ores also bans the only paid route.
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < 128; i++) {
+            String a = "A" + i, b = "B" + i, c = "C" + i;
+            builder.stock(a, 1).stock(b, 1).stock(c, 1)
+                    .pattern("X", 1, List.of(of(a, 1), of(a, 1), of(b, 1), of(b, 1), of(c, 1), of(c, 1)));
+            if (i == 0) {
+                builder.stock("a", 1).stock("b", 1).stock("c", 1)
+                        .pattern("X", 1, List.of(of(a, 1), of("a", 1), of(b, 1), of("b", 1), of(c, 1), of("c", 1)));
+            }
+        }
+        var graph = builder.build();
+        var shared = new CraftPlannerV3.Budget(1_024);
+        var cut = V3DeepFrontier.shortlist(graph, "X", 1, shared);
+        assertNull(cut.plan());
+        assertTrue(cut.canResume());
+        var tiny = shared.slice(1);
+        assertNull(cut.widen(tiny));
+        assertTrue(tiny.used <= 1);
+        var plan = cut.widen(shared.slice(shared.remaining()));
+        assertNotNull(plan);
+        assertEquals(Map.of("A0", 1L, "B0", 1L, "C0", 1L, "a", 1L, "b", 1L, "c", 1L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1));
+        assertFalse(shared.refused);
+    }
+
+    @Test
     void unchangedLargeFiringCountsStopAtTheSameRoundAsSmallCounts() {
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("ore", 1))).stock("ore", 1).build();
