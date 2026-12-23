@@ -15,19 +15,30 @@ final class V3BlockedSupply<K> {
     private static final int MAX_DEPTH = 48;
     private final CraftGraph<K> graph;
     private final CraftPlannerV3.Budget budget;
+    private final boolean checkBatches;
     private final Set<K> blocked = new HashSet<>();
     private final Set<K> unknown = new HashSet<>();
     private final ArrayList<K> trail = new ArrayList<>();
 
-    private V3BlockedSupply(CraftGraph<K> graph, CraftPlannerV3.Budget budget) {
+    V3BlockedSupply(CraftGraph<K> graph, CraftPlannerV3.Budget budget) {
+        this(graph, budget, false);
+    }
+
+    private V3BlockedSupply(CraftGraph<K> graph, CraftPlannerV3.Budget budget, boolean checkBatches) {
         this.graph = graph;
         this.budget = budget;
+        this.checkBatches = checkBatches;
     }
 
     static <K> boolean prove(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        return prove(graph, target, amount, budget, false);
+    }
+
+    static <K> boolean prove(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
+            boolean checkBatches) {
         if (amount >= Sat.SAT || graph.stock(target) >= amount || graph.hasHostFeedbackSeeds()
                 || !graph.seedOnlyKeys().isEmpty()) return false;
-        return new V3BlockedSupply<>(graph, budget).blocked(target, 0, 0) && !budget.refused;
+        return new V3BlockedSupply<>(graph, budget, checkBatches).blocked(target, 0, 0) && !budget.refused;
     }
 
     static <K> int workLimit(CraftGraph<K> graph, K target, int remaining) {
@@ -70,9 +81,32 @@ final class V3BlockedSupply<K> {
             if (route.hasStatefulInputs() || !route.executionSlots().isEmpty()
                     || route.inputs().size() >= budget.remaining() - reserve
                     || !budget.spend(1 + route.inputs().size())) return false;
-            if (!needsBlockedInput(route.inputs(), depth, reserve)) return false;
+            if (needsBlockedInput(route.inputs(), depth, reserve)) continue;
+            if (!checkBatches || !unfundedBatch(route.inputs(), reserve)) return false;
         }
         return true;
+    }
+
+    // An input can be producible yet never reach the quantity needed to
+    // start one firing. Price that slot on the full graph, independently of
+    // all tentative blocked keys. A bound excludes only this recipe, never
+    // another consumer that can start with a smaller batch.
+    private boolean unfundedBatch(List<CraftInput<K>> inputs, int reserve) {
+        for (var slot : inputs) {
+            PlanningCancellation.check();
+            if (budget.remaining() <= reserve || !budget.spend()) return false;
+            if (slot.amount() > 1 && graph.stock(slot.key()) < slot.amount()
+                    && CraftPlannerV3.bounded(slot.exactAmount(), slot.amount())
+                    && V3SupplyPotential.provesShortage(graph, slot.key(), slot.amount(),
+                            budget.slice(budget.remaining() - reserve))) return true;
+        }
+        return false;
+    }
+
+    // Caller has charged the input scan. Only completed blocked sets are
+    // shared across recipes. An interrupted proof cannot exclude a supplier.
+    boolean cannotStart(CraftPattern<K> pattern) {
+        return needsBlockedInput(pattern.inputs(), 0, 0) && !budget.refused;
     }
 
     private boolean needsBlockedInput(List<CraftInput<K>> inputs, int depth, int reserve) {

@@ -45,7 +45,7 @@ final class V3QuantityProjection {
     // minimum solve. Only reserve work for a projection that would fit.
     static int orderingWork(PrimaryInputIndex<?> index, int available) {
         long width = (long) index.keys.size() + index.patternCount + index.inputCount;
-        return 4 * width + 4_096 <= available ? (int) (2 * width) : 0;
+        return 4 * width + V3BulkMix.MIN_MODEL_WORK <= available ? (int) (2 * width) : 0;
     }
 
     static <K> V3QuantitySearch.Batch<K> largest(CraftGraph<K> graph, K target, long amount,

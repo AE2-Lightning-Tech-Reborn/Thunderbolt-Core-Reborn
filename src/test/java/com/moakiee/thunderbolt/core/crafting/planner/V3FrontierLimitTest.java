@@ -12,6 +12,70 @@ import java.util.Random;
 import org.junit.jupiter.api.Test;
 
 class V3FrontierLimitTest {
+    private static long dispatch(CraftGraph<String> graph) {
+        return V3FrontierLimit.dispatchUpper(graph, "X", 1_000, new CraftPlannerV3.Budget(128));
+    }
+
+    @Test
+    void forcingWholeLotsFirstAllowsWithdrawingLessThanAllStock() {
+        var builder = CraftGraph.<String>builder().stock("R", 10).stock("X", 1)
+                .pattern("X", 1, List.of(of("R", 4)))
+                .pattern("R", 4, List.of(of("X", 1)))
+                .pattern("R", 8, List.of(of("R", 1), of("fuel", 3)));
+        var graph = builder.build();
+        // Drawing seven R leaves three seeds worth two lots each.
+        // Drawing ten R leaves only two. Unpacking a lot makes no gain.
+        assertEquals(8, dispatch(graph));
+        assertEquals(1_000, V3FrontierLimit.dispatchUpper(graph, "X", 1_000, new CraftPlannerV3.Budget(1)));
+        assertEquals(1_000, dispatch(graph.withSinglePatternOverride("X", graph.patternsFor("X"), true, false, false)));
+        assertEquals(1_000, dispatch(builder.pattern("other", 1, List.of(of("ore", 1)),
+                List.of(CraftOutput.of("R", 1))).build()));
+    }
+
+    @Test
+    void arbitraryDispatchBoundNeverExcludesAnExhaustivelySafeVector() {
+        int checked = 0;
+        for (int lot = 2; lot <= 4; lot++) for (int made = 1; made <= 2; made++)
+            for (int seed = 1; seed <= lot; seed++) for (int refill = 1; refill <= 2 * lot; refill++)
+                for (int stock = 0; stock <= 2 * lot; stock++) {
+                    var graph = CraftGraph.<String>builder().stock("R", stock)
+                            .pattern("X", made, List.of(of("R", lot)))
+                            .pattern("R", lot, List.of(of("X", made)))
+                            .pattern("R", refill, List.of(of("R", seed))).build();
+                    long bound = dispatch(graph);
+                    if (bound == 1_000) continue;
+                    for (int packed = 1; packed <= 5; packed++) for (int reverse = 0; reverse <= 1; reverse++)
+                        for (int grow = 0; grow <= 3; grow++) {
+                            if ((packed - reverse) * made <= bound) continue;
+                            checked++;
+                            for (int draw = 0; draw <= stock; draw++)
+                                assertFalse(allOrders(draw, 0, packed, reverse, grow, lot, seed, refill));
+                        }
+                }
+        assertTrue(checked > 1_000);
+    }
+
+    // Count target inventory in whole lots. Every enabled next firing
+    // must admit completion, including firings that undo prior packing.
+    private static boolean allOrders(int input, int output, int pack, int undo, int grow,
+            int lot, int seed, int refill) {
+        if (pack + undo + grow == 0) return true;
+        boolean enabled = false;
+        if (pack > 0 && input >= lot) {
+            enabled = true;
+            if (!allOrders(input - lot, output + 1, pack - 1, undo, grow, lot, seed, refill)) return false;
+        }
+        if (undo > 0 && output > 0) {
+            enabled = true;
+            if (!allOrders(input + lot, output - 1, pack, undo - 1, grow, lot, seed, refill)) return false;
+        }
+        if (grow > 0 && input >= seed) {
+            enabled = true;
+            if (!allOrders(input - seed + refill, output, pack, undo, grow - 1, lot, seed, refill)) return false;
+        }
+        return enabled;
+    }
+
     @Test
     void roundsTheAchievableIncreaseOnlyForASingleProducer() {
         var builder = CraftGraph.<String>builder().stock("R", 10)

@@ -1,6 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
 import com.google.common.collect.Maps;
+
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -23,13 +24,87 @@ import java.util.PriorityQueue;
  */
 final class V3DeepFrontier<K> {
     private static final int MAX_DEPTH = 64;
-    private static final int MAX_OUTER_ROUNDS = 24;
     private static final int MAX_ELIGIBLE_CACHE = 96;
-    private static final int[] BUCKET_CAPS = {16, 16, 16, 16, 16, 16};
+    private enum Tier { READY, ASSEMBLY, CONVERSION, JOINT, CONTESTED, SIDE_CONVERSION }
+
+    private static final int TIERS = Tier.values().length;
     private static final int MAX_SIDES = 64;
-    private static final int[] PASS_LIMITS = {8, 16, 32, 64};
+    private static final int MAX_SORTED_INPUTS = 64;
+    private static final int CANDIDATES_PER_WORK = 8;
     private static final int SLOTS_PER_WORK = 32;
 
+    // The initial pass bounds each tier separately. If it ran out of
+    // candidates, the caller may use leftover work to score a whole list.
+    private enum Mode { SHORTLIST, FULL_LOTS, EXPANDED }
+    private enum Expansion { DIRECT, QUANTITY, SECOND_CHOICE }
+    // A feasibility search without an alternative owns the rest of its slice.
+    enum Alternative { NONE, WIDEN, QUANTITY, INCUMBENT }
+
+    record Attempt<K>(CraftPlan<K> plan, boolean truncated, boolean flexibleFinish, V3DeepFrontier<K> search) {
+        CraftPlan<K> widen(CraftPlannerV3.Budget budget) {
+            return search.catalog.widen(budget, Expansion.DIRECT, canResume() ? search.pricingProgress() : null);
+        }
+
+        CraftPlan<K> widenForQuantity(CraftPlannerV3.Budget budget) {
+            return search.catalog.widen(budget, Expansion.QUANTITY, null);
+        }
+
+        boolean canResume() { return search.paused != null && search.budget.remaining() > 0; }
+
+        CraftPlan<K> resume() { return canResume() ? search.run(Alternative.NONE) : null; }
+
+        CraftPlan<K> improveCost() { return canResume() ? search.run(Alternative.INCUMBENT) : null; }
+    }
+
+    // Only complete, structural eligibility can cross passes. In particular,
+    // failure at one lot size, a penalty and a back-edge all belong to one DFS.
+    private static final class Catalog<K> {
+        final CraftGraph<K> graph;
+        final K target;
+        final long amount;
+        final Map<K, Eligible<K>> complete = new HashMap<>();
+
+        Catalog(CraftGraph<K> graph, K target, long amount) {
+            this.graph = graph;
+            this.target = target;
+            this.amount = amount;
+        }
+
+        CraftPlan<K> widen(CraftPlannerV3.Budget budget, Expansion expansion, V3FrontierPricing.Progress progress) {
+            int available = budget.remaining();
+            boolean priceUnion = expansion != Expansion.QUANTITY;
+            var full = new V3DeepFrontier<>(this, budget, Mode.FULL_LOTS);
+            full.secondChoice = expansion == Expansion.SECOND_CHOICE;
+            var plan = full.run(Alternative.NONE);
+            // Reprice a concrete conflict immediately. If no complete DAG
+            // emerged, collect the mixed-lot subtrees before pricing the union.
+            if (!budget.refused && (plan != null ? priceUnion : full.stockConflict))
+                plan = full.reprice(plan, true, plan == null ? progress : null);
+            if (plan != null || budget.refused || budget.remaining() == 0 || progress != null && progress.stalled())
+                return plan;
+            var expanded = new V3DeepFrontier<>(this, budget, Mode.EXPANDED);
+            plan = expanded.run(Alternative.NONE);
+            if (priceUnion && plan == null && !budget.refused) plan = expanded.reprice(null, true, null);
+            // If both widths rejected exactly the same firings, change the first
+            // genuine choice once. A fresh catalog isolates the alternate DAG.
+            if (plan != null || progress == null || budget.refused || full.rejected == null
+                    || expanded.rejected == null || !sameFirings(full.rejected, expanded.rejected)) return plan;
+            int spent = available - budget.remaining();
+            if (spent <= 0 || spent > budget.remaining()) return null;
+            return new Catalog<>(graph, target, amount).widen(budget.slice(spent), Expansion.SECOND_CHOICE, null);
+        }
+    }
+
+    private final Mode mode;
+    private final int initialWork;
+    private final Catalog<K> catalog;
+    private final int width;
+    private boolean truncated, flexibleFinish, stockConflict;
+    private boolean secondChoice, relaxationWorsened;
+    private Map<CraftPattern<K>, Long> rejected;
+    private Allocation<K> paused;
+    private int pausedRound;
+    private int nextWidth;
     private final CraftGraph<K> graph;
     private final boolean hasTags;
     private final K target;
@@ -51,16 +126,20 @@ final class V3DeepFrontier<K> {
     private final ArrayList<Scored<K>> scoredScratch = new ArrayList<>();
 
     private record Eligible<K>(List<CraftPattern<K>> routes, boolean truncated) {}
-    private record Scored<K>(CraftPattern<K> route, int tier, double p1, double p2, double p3, int sequence) {}
+    private record Scored<K>(CraftPattern<K> route, Tier tier, double p1, double p2, double p3, int sequence) {}
     private record Ordered<K>(List<CraftPattern<K>> routes, boolean skippedTemp) {}
     private record Allocation<K>(CraftPlan<K> plan, List<K> overdrawn, HashMap<K, Long> demand,
             IdentityHashMap<CraftPattern<K>, Long> counts) {}
 
-    private V3DeepFrontier(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
-        this.graph = graph;
+    private V3DeepFrontier(Catalog<K> catalog, CraftPlannerV3.Budget budget, Mode mode) {
+        this.catalog = catalog;
+        this.mode = mode;
+        initialWork = budget.remaining();
+        this.width = mode == Mode.SHORTLIST ? MAX_ELIGIBLE_CACHE : Math.max(MAX_ELIGIBLE_CACHE, budget.remaining());
+        this.graph = catalog.graph;
         this.hasTags = graph.hasTagConversions();
-        this.target = target;
-        this.amount = amount;
+        this.target = catalog.target;
+        this.amount = catalog.amount;
         this.budget = budget;
         this.scan = new SlotScan(budget);
     }
@@ -95,19 +174,55 @@ final class V3DeepFrontier<K> {
         PlanningCancellation.check();
         if (amount <= 0 || amount >= Sat.SAT || !V3LargeFrontier.admits(graph, target, amount)
                 || budget.remaining() <= 0) return null;
-        return new V3DeepFrontier<>(graph, target, amount, budget).run();
+        return shortlist(graph, target, amount, budget, Alternative.NONE).plan;
     }
 
-    private record Offer(int key, int pat, double price) {}
+    static <K> Attempt<K> shortlist(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        return shortlist(graph, target, amount, budget, Alternative.WIDEN);
+    }
 
-    private CraftPlan<K> run() {
+    // All callers have already admitted this target and quantity.
+    static <K> Attempt<K> shortlist(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget,
+            Alternative alternative) {
+        var catalog = new Catalog<>(graph, target, amount);
+        var search = new V3DeepFrontier<>(catalog, budget, Mode.SHORTLIST);
+        var plan = search.run(alternative);
+        return new Attempt<>(plan, search.truncated, search.flexibleFinish, search);
+    }
+
+    static <K> CraftPlan<K> widen(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+        // A short pile blocks a proposed lot, even when it could pay for
+        // a smaller one. Discard that pass's choices and negative cache
+        // before considering mixed lots. Neither pass proves a shortage.
+        return new Catalog<>(graph, target, amount).widen(budget, Expansion.DIRECT, null);
+    }
+
+    private V3FrontierPricing.Progress pricingProgress() {
+        // A depleted intermediate can be made again. Leave all iterations
+        // available for finding its supplier. For raw stock, use the smaller
+        // of the observed cost per DFS round and cost per contested material.
+        for (K key : paused.overdrawn) {
+            PlanningCancellation.check();
+            if (!graph.patternsFor(key).isEmpty()) return new V3FrontierPricing.Progress(budget.used, 0);
+        }
+        int work = budget.used / Math.max(paused.overdrawn.size(), pausedRound + 1);
+        return new V3FrontierPricing.Progress(budget.used, Math.max(1, work));
+    }
+
+    private CraftPlan<K> run(Alternative alternative) {
         List<K> lastHardAvoided = null;
         HashMap<K, Double> lastShadow = null;
         Map<CraftPattern<K>, Long> prevCounts = null;
         boolean hardMode = true;
-        for (int round = 0; round < MAX_OUTER_ROUNDS && budget.remaining() > 0 && !budget.refused; round++) {
+        int started = budget.used, previous = 0;
+        // A paid plan already exists on a cost retry. A plateau may
+        // consume up to the work that found it, including the wider pass.
+        int reconsiderAt = alternative == Alternative.INCUMBENT ? initialWork - budget.remaining() : 0;
+        int bestBill = Integer.MAX_VALUE, lastMove = started;
+        double bestGap = Double.POSITIVE_INFINITY;
+        for (int round = pausedRound; budget.remaining() > 0 && !budget.refused; round++) {
             PlanningCancellation.check();
-            boolean solved = findDag();
+            boolean solved = paused != null || findDag();
             if (budget.refused) return null;
             if (!solved) {
                 if (lastHardAvoided != null && lastShadow != null) {
@@ -123,10 +238,52 @@ final class V3DeepFrontier<K> {
                 }
                 return null;
             }
-            var result = allocateAndVerify();
+            var result = paused != null ? paused : allocateAndVerify();
+            paused = null;
             if (result == null) return null;
-            if (result.plan != null) return improvePlan(result.plan);
-            if (result.overdrawn.isEmpty()) return null;
+            if (result.plan != null) return reprice(result.plan, false, null);
+            int conflicts = result.overdrawn.size();
+            if (conflicts == 0) return null;
+            stockConflict = true;
+            // Once all suppliers are visible, switching to another leaf
+            // with the same deficit is a job for joint allocation.
+            if (mode != Mode.SHORTLIST && round > 0 && conflicts >= previous) {
+                rejected = result.counts;
+                relaxationWorsened = !hardMode && conflicts > previous;
+                return null;
+            }
+            // A first DAG supplies the cost per contested material. On a
+            // plateau, count how many whole inventories the worst draw
+            // needs. A tiny relative change that still requires the same
+            // number of stocks should not restart the search window.
+            if (round == 0 && alternative != Alternative.NONE) {
+                reconsiderAt = Java17Compat.ceilDiv(budget.used - started, conflicts);
+                started = budget.used;
+            }
+            if (reconsiderAt > 0) {
+                double gap = worstShortage(result, alternative);
+                if (conflicts < bestBill || conflicts == bestBill && gap < bestGap) {
+                    bestGap = gap;
+                    bestBill = conflicts;
+                    lastMove = budget.used;
+                }
+                boolean stalled = budget.used - lastMove >= reconsiderAt;
+                boolean worse = conflicts > previous && budget.used - started >= reconsiderAt;
+                // A falling conflict count can be progress even while the
+                // bill is still worse than an earlier local minimum.
+                if (alternative == Alternative.WIDEN && truncated && conflicts >= previous && (worse || stalled)) {
+                    // Hard exclusions and the rejected bill are sufficient
+                    // to resume. A shadow-price relaxation is local to a pass.
+                    if (hardMode) {
+                        paused = result;
+                        pausedRound = round;
+                    }
+                    return null;
+                }
+                if (stalled && (alternative == Alternative.QUANTITY || alternative == Alternative.INCUMBENT))
+                    return null;
+            }
+            previous = conflicts;
             if (!hardMode && prevCounts != null && sameFirings(prevCounts, result.counts)) return null;
             prevCounts = result.counts;
             lastShadow = computeShadowPenalties(result.overdrawn, result.demand);
@@ -144,10 +301,25 @@ final class V3DeepFrontier<K> {
         return null;
     }
 
-    // IdentityMaps.equals also compares boxed counts by identity.
+    private double worstShortage(Allocation<K> allocation, Alternative alternative) {
+        double gap = 0;
+        for (K key : allocation.overdrawn) {
+            long stock = graph.ordinaryStock(key);
+            long demand = allocation.demand.get(key);
+            // A fractional gain can still raise the quantity bound when a
+            // smaller request is allowed to consume the same inventory.
+            if (alternative == Alternative.QUANTITY) gap = Math.max(gap, (double) (demand - stock) / demand);
+            else if (stock == 0) return Double.POSITIVE_INFINITY;
+            else gap = Math.max(gap, Sat.ceilDiv(demand, stock));
+        }
+        return gap;
+    }
+
+    // IdentityHashMap.equals also compares boxed counts by identity.
     private static <K> boolean sameFirings(Map<CraftPattern<K>, Long> previous, Map<CraftPattern<K>, Long> current) {
         if (previous.size() != current.size()) return false;
         for (var entry : current.entrySet()) {
+            PlanningCancellation.check();
             if (!entry.getValue().equals(previous.get(entry.getKey()))) return false;
         }
         return true;
@@ -155,7 +327,10 @@ final class V3DeepFrontier<K> {
 
     private boolean findDag() {
         if (solvedRank.containsKey(target)) return true;
-        for (int candLimit : PASS_LIMITS) {
+        // Start with a single scoring block. Double only when a visited
+        // list had another candidate, never past the observed list width.
+        for (int candLimit = CANDIDATES_PER_WORK; ; candLimit = (int) Math.min(nextWidth, 2L * candLimit)) {
+            nextWidth = 0;
             while (!budget.refused && budget.remaining() > 0) {
                 PlanningCancellation.check();
                 failedPass.clear();
@@ -166,8 +341,9 @@ final class V3DeepFrontier<K> {
                 if (budget.refused || solvedRank.size() == before) break;
             }
             if (budget.refused) return false;
+            nextWidth = Math.min(nextWidth, width);
+            if (nextWidth <= candLimit) return solvedRank.containsKey(target);
         }
-        return solvedRank.containsKey(target);
     }
 
     // Returns >= 0 (strict DAG rank) on success, -1 if exhaustively dead under current avoidLeaves,
@@ -186,7 +362,7 @@ final class V3DeepFrontier<K> {
             return 0;
         }
         if (graph.patternsFor(key).isEmpty()) {
-            if (directStock > 0) {
+            if (directStock > 0 && (mode != Mode.FULL_LOTS || directStock >= req)) {
                 solvedRank.put(key, 0);
                 return 0;
             }
@@ -231,7 +407,7 @@ final class V3DeepFrontier<K> {
             return -2;
         }
         // Fall back to partial or penalized direct stock only after crafting alternatives fail.
-        if (directStock > 0) {
+        if (directStock > 0 && (mode != Mode.FULL_LOTS || directStock >= req)) {
             onStack.remove(key);
             solvedRank.put(key, 0);
             return 0;
@@ -254,6 +430,14 @@ final class V3DeepFrontier<K> {
             var p = cands.get(ci);
             var inputs = p.inputs();
             int inSize = inputs.size();
+            // Resolve the scarcest ingredient first. A DFS may encounter
+            // the same intermediate through a much smaller sibling demand.
+            if (mode != Mode.SHORTLIST && inSize > 1 && inSize <= MAX_SORTED_INPUTS) {
+                if (!scan.charge(inSize)) return -2;
+                inputs = new ArrayList<>(inputs);
+                inputs.sort(Comparator.<CraftInput<K>>comparingLong(i -> graph.ordinaryStock(i.key()) / i.amount())
+                        .thenComparingInt(i -> graph.patternsFor(i.key()).size()));
+            }
             long times = Sat.ceilDiv(req, p.outputAmount());
             int maxInRank = 0;
             boolean ok = true;
@@ -323,7 +507,7 @@ final class V3DeepFrontier<K> {
     }
 
     private static <K> int compareScored(Scored<K> a, Scored<K> b) {
-        int c = Integer.compare(a.tier, b.tier);
+        int c = a.tier.compareTo(b.tier);
         if (c != 0) return c;
         c = Double.compare(a.p1, b.p1);
         if (c != 0) return c;
@@ -337,11 +521,22 @@ final class V3DeepFrontier<K> {
     private Eligible<K> computeEligible(K key) {
         var all = graph.patternsFor(key);
         int allSize = all.size();
-        boolean bucketed = allSize > MAX_ELIGIBLE_CACHE;
+        boolean bucketed = allSize > width;
+        if (!bucketed && mode != Mode.SHORTLIST) {
+            var known = catalog.complete.get(key);
+            if (known != null) {
+                eligibleCache.put(key, known);
+                return known;
+            }
+        }
         Comparator<Scored<K>> worstFirst = (a, b) -> compareScored(b, a);
         @SuppressWarnings("unchecked")
-        PriorityQueue<Scored<K>>[] buckets = bucketed ? new PriorityQueue[BUCKET_CAPS.length] : null;
-        var flat = bucketed ? null : new ArrayList<CraftPattern<K>>(allSize);
+        PriorityQueue<Scored<K>>[] buckets = bucketed ? new PriorityQueue[TIERS] : null;
+        // Do not materialize wide lists larger than a subsequent pass could
+        // possibly use. The candidate ranking and replay remain separately charged.
+        var flat = bucketed && allSize > budget.remaining() ? null
+                : new ArrayList<CraftPattern<K>>(Math.min(MAX_ELIGIBLE_CACHE, allSize));
+        boolean complete = flat != null;
         boolean truncated = false;
         int seq = 0;
 
@@ -357,8 +552,12 @@ final class V3DeepFrontier<K> {
             if (p.executionCost() == 0 && inSize != 1) continue;
             // Final replay alone costs one unit per slot. Skip unaffordable columns
             // before scanning them, leaving the remaining work for other routes.
-            if (1L + inSize + bySize > budget.remaining()) continue;
+            if (1L + inSize + bySize > budget.remaining()) {
+                complete = false;
+                continue;
+            }
 
+            boolean flexible = key.equals(target) && inSize > 0;
             boolean allReady = true;
             double maxFrac = 0.0;
             int unstockedDeg = 0;
@@ -370,6 +569,7 @@ final class V3DeepFrontier<K> {
                 var inRoutes = graph.patternsFor(inKey);
                 long direct = graph.ordinaryStock(inKey);
                 if (inRoutes.isEmpty() && direct < slot.amount()) continue candidate;
+                if (inRoutes.size() < 2) flexible = false;
                 if (!bucketed) continue;
                 boolean checkTag = hasTags && direct == 0
                         && !(inSize == 1 && bySize > 0) && inRoutes.size() <= 64
@@ -384,10 +584,9 @@ final class V3DeepFrontier<K> {
                     unstockedDeg += inRoutes.size();
                 }
             }
-            if (!bucketed) {
-                flat.add(p);
-                continue;
-            }
+            flexibleFinish |= flexible;
+            if (flat != null) flat.add(p);
+            if (!bucketed) continue;
             var item = scoreEligible(p, inSize, bySize, allReady, maxFrac, unstockedDeg, seq++);
             if (offerBucket(buckets, item, worstFirst)) truncated = true;
         }
@@ -402,7 +601,10 @@ final class V3DeepFrontier<K> {
         } else {
             routes = flat;
         }
+        this.truncated |= truncated;
         var result = new Eligible<K>(routes, truncated);
+        if (complete && mode != Mode.EXPANDED)
+            catalog.complete.put(key, bucketed ? new Eligible<>(flat, false) : result);
         eligibleCache.put(key, result);
         return result;
     }
@@ -414,30 +616,31 @@ final class V3DeepFrontier<K> {
             var slot = p.inputs().get(0);
             long stk = graph.ordinaryStock(slot.key());
             if (stk >= slot.amount()) {
-                return new Scored<>(p, 4, -1.0, -(double) (stk / slot.amount()), 0.0, seq);
+                return new Scored<>(p, Tier.CONTESTED, -1.0, -(double) (stk / slot.amount()), 0.0, seq);
             }
-            return new Scored<>(p, 4, 0.0, graph.patternsFor(slot.key()).size(), 0.0, seq);
+            return new Scored<>(p, Tier.CONTESTED, 0.0, graph.patternsFor(slot.key()).size(), 0.0, seq);
         }
         if (allReady) {
-            return new Scored<>(p, 0, maxFrac / Math.max(1L, p.outputAmount()), unitExec, bySize, seq);
+            return new Scored<>(p, Tier.READY, maxFrac / Math.max(1L, p.outputAmount()), unitExec, bySize, seq);
         }
         if (inSize >= 2 && bySize == 0) {
-            return new Scored<>(p, 1, inSize, unstockedDeg, unitExec, seq);
+            return new Scored<>(p, Tier.ASSEMBLY, inSize, unstockedDeg, unitExec, seq);
         }
         if (bySize == 0) {
-            return new Scored<>(p, 2, unstockedDeg, unitExec, 0.0, seq);
+            return new Scored<>(p, Tier.CONVERSION, unstockedDeg, unitExec, 0.0, seq);
         }
         if (inSize >= 2) {
-            return new Scored<>(p, 3, bySize, unstockedDeg, inSize, seq);
+            return new Scored<>(p, Tier.JOINT, bySize, unstockedDeg, inSize, seq);
         }
-        return new Scored<>(p, 5, bySize, unstockedDeg, unitExec, seq);
+        return new Scored<>(p, Tier.SIDE_CONVERSION, bySize, unstockedDeg, unitExec, seq);
     }
 
     private static <K> boolean offerBucket(PriorityQueue<Scored<K>>[] buckets, Scored<K> item,
             Comparator<Scored<K>> worstFirst) {
-        int bucket = item.tier;
+        int bucket = item.tier.ordinal();
         var q = buckets[bucket];
-        int cap = BUCKET_CAPS[bucket];
+        // Divide the per-key cache evenly across distinct route classes.
+        int cap = MAX_ELIGIBLE_CACHE / TIERS;
         if (q == null) {
             q = new PriorityQueue<>(cap, worstFirst);
             buckets[bucket] = q;
@@ -475,7 +678,7 @@ final class V3DeepFrontier<K> {
             }
             return new Ordered<>(all, skipped);
         }
-        if (len > 8 && !budget.spend(len >> 3)) return null;
+        if (len > CANDIDATES_PER_WORK && !budget.spend(len / CANDIDATES_PER_WORK)) return null;
 
         boolean isTarget = key.equals(target);
         boolean skippedTemp = eligible.truncated;
@@ -484,6 +687,7 @@ final class V3DeepFrontier<K> {
         int seq = 0;
 
         candidate: for (int pi = 0; pi < len; pi++) {
+            if ((pi & 255) == 255) PlanningCancellation.check();
             var p = all.get(pi);
             var inputs = p.inputs();
             int inSize = inputs.size();
@@ -506,7 +710,9 @@ final class V3DeepFrontier<K> {
                 if (deadGlobal.contains(inKey)) continue candidate;
                 Double pen = keyPenalty.get(inKey);
                 if (pen != null) inPenalty += pen * slot.amount();
-                if (solvedRank.containsKey(inKey)) {
+                Integer rank = solvedRank.get(inKey);
+                if (rank != null && (mode == Mode.SHORTLIST || rank > 0 || graph.ordinaryStock(inKey)
+                        >= Sat.mul(Sat.ceilDiv(needHint, p.outputAmount()), slot.amount()))) {
                     solvedOrStocked++;
                     continue;
                 }
@@ -534,7 +740,14 @@ final class V3DeepFrontier<K> {
 
         scored.sort(V3DeepFrontier::compareScored);
         int keep = Math.min(candLimit, scored.size());
-        if (scored.size() > candLimit) skippedTemp = true;
+        if (secondChoice && keep > 1) {
+            secondChoice = false;
+            java.util.Collections.swap(scored, 0, 1);
+        }
+        if (scored.size() > candLimit) {
+            skippedTemp = true;
+            nextWidth = Math.max(nextWidth, scored.size());
+        }
         var routes = new ArrayList<CraftPattern<K>>(keep);
         for (int i = 0; i < keep; i++) routes.add(scored.get(i).route);
         return new Ordered<>(routes, skippedTemp);
@@ -550,23 +763,23 @@ final class V3DeepFrontier<K> {
         double unitExec = (double) p.executionCost() / Math.max(1L, denom);
         if (allReady && inPenalty == 0.0) {
             long batches = Sat.ceilDiv(needHint, p.outputAmount());
-            int tier = (maxFrac == 0.0 || maxFrac * batches <= 1.0) ? 0 : 4;
+            var tier = (maxFrac == 0.0 || maxFrac * batches <= 1.0) ? Tier.READY : Tier.CONTESTED;
             return new Scored<>(p, tier, maxFrac / Math.max(1L, p.outputAmount()), unitExec, bySize, seq);
         }
         if (inPenalty > 0.0) {
-            int tier = inSize == 1 && bySize > 0 ? 5 : 4;
+            var tier = inSize == 1 && bySize > 0 ? Tier.SIDE_CONVERSION : Tier.CONTESTED;
             return new Scored<>(p, tier, inPenalty / Math.max(1L, p.outputAmount()), unstockedDeg, unitExec, seq);
         }
         if (inSize >= 2 && bySize == 0) {
-            return new Scored<>(p, 1, -(double) solvedOrStocked / inSize, inSize, unstockedDeg, seq);
+            return new Scored<>(p, Tier.ASSEMBLY, -(double) solvedOrStocked / inSize, inSize, unstockedDeg, seq);
         }
         if (bySize == 0) {
-            return new Scored<>(p, 2, unstockedDeg, unitExec, 0.0, seq);
+            return new Scored<>(p, Tier.CONVERSION, unstockedDeg, unitExec, 0.0, seq);
         }
         if (inSize >= 2) {
-            return new Scored<>(p, 3, bySize, -(double) solvedOrStocked / inSize, unstockedDeg, seq);
+            return new Scored<>(p, Tier.JOINT, bySize, -(double) solvedOrStocked / inSize, unstockedDeg, seq);
         }
-        return new Scored<>(p, 5, bySize, unstockedDeg, unitExec, seq);
+        return new Scored<>(p, Tier.SIDE_CONVERSION, bySize, unstockedDeg, unitExec, seq);
     }
 
     private Scored<K> classifyTagCandidate(CraftPattern<K> p, long needHint, double inPenalty, int seq) {
@@ -574,16 +787,16 @@ final class V3DeepFrontier<K> {
         K mem = slot.key();
         long stk = avoidLeaves.contains(mem) ? 0L : graph.ordinaryStock(mem);
         if (stk >= slot.amount() && inPenalty == 0.0) {
-            int tier = (stk / slot.amount()) >= needHint ? 0 : 4;
+            var tier = (stk / slot.amount()) >= needHint ? Tier.READY : Tier.CONTESTED;
             return new Scored<>(p, tier, -(double) (stk / slot.amount()), 0.0, 0.0, seq);
         }
         if (solvedRank.containsKey(mem) && inPenalty == 0.0) {
-            return new Scored<>(p, 0, 0.0, solvedRank.get(mem), 0.0, seq);
+            return new Scored<>(p, Tier.READY, 0.0, solvedRank.get(mem), 0.0, seq);
         }
         if (inPenalty > 0.0) {
-            return new Scored<>(p, 4, inPenalty, graph.patternsFor(mem).size(), 0.0, seq);
+            return new Scored<>(p, Tier.CONTESTED, inPenalty, graph.patternsFor(mem).size(), 0.0, seq);
         }
-        return new Scored<>(p, 2, graph.patternsFor(mem).size(), 0.0, 0.0, seq);
+        return new Scored<>(p, Tier.CONVERSION, graph.patternsFor(mem).size(), 0.0, 0.0, seq);
     }
 
     private Allocation<K> allocateAndVerify() {
@@ -645,55 +858,27 @@ final class V3DeepFrontier<K> {
         return plan == null ? null : new Allocation<>(plan, List.of(), demand, counts);
     }
 
-    private record ImproveGraph<K>(int rootId, long[] stk, ArrayList<CraftPattern<K>> pats,
-            int[] patOut, int[] inStart, int[] inKeyId, long[] inAmt, int[] head, int[] consumer) {}
-
-    // Compact unit-cost Dijkstra relaxation over already-solved keys and their cached eligible
-    // alternatives. Settling each key once guarantees a fresh acyclic DAG that swaps tiny-batch
-    // or high-cost DFS routes for cheaper bulk alternatives without re-scanning the full graph.
-    private CraftPlan<K> improvePlan(CraftPlan<K> incumbent) {
-        if (budget.remaining() < 2_048 || solvedRank.size() < 2) return incumbent;
-        var optBudget = budget.slice(Math.min(16_384, budget.remaining() / 2));
-        var ig = buildImproveGraph(optBudget);
-        if (ig == null) return incumbent;
-
-        int n = ig.stk.length;
-        int m = ig.pats.size();
-        double[] stockPrice = new double[n];
-        for (int k = 0; k < n; k++) {
-            if ((k & 255) == 255) PlanningCancellation.check();
-            stockPrice[k] = k != ig.rootId && ig.stk[k] > 0 ? 0.0 : Double.POSITIVE_INFINITY;
-        }
-        double[] dist = new double[n];
-        boolean[] settled = new boolean[n];
-        int[] via = new int[n];
-        int[] order = new int[n];
-        int[] wait = new int[m];
-        var pq = new PriorityQueue<Offer>(Comparator.comparingDouble(Offer::price).thenComparingInt(Offer::key));
-        CraftPlan<K> best = incumbent;
-
-        for (int round = 0; round < 5 && optBudget.remaining() > 0 && !optBudget.refused; round++) {
-            if (!optBudget.spend(Java17Compat.ceilDiv(n + m + ig.consumer.length, 16))) break;
-            int settledCount = runImproveDijkstra(ig, stockPrice, dist, settled, via, order, wait, pq);
-            if (!settled[ig.rootId]) break;
-
-            long[] demand = new long[n];
-            var counts = new IdentityHashMap<CraftPattern<K>, Long>();
-            int allocStatus = allocateImproved(ig, order, settledCount, via, demand, counts);
-            if (allocStatus < 0) break;
-            if (allocStatus == 0) {
-                var candidate = V3SupplyPrices.replay(graph, counts, target, amount, optBudget);
-                if (candidate != null && new PlanImprovement<>(best).improvedCost(candidate) != null)
-                    best = candidate;
-                break;
-            }
-            if (!raiseImproveStockPrices(ig.stk, demand, via, stockPrice)) break;
-        }
-        return best;
+    // Dijkstra on the union of solved subtrees and fully scanned alternatives.
+    // The prices merely select a DAG. Exact allocation and replay are mandatory
+    // even when that DAG replaces a failed attempt.
+    private CraftPlan<K> reprice(CraftPlan<K> incumbent, boolean union, V3FrontierPricing.Progress progress) {
+        if (budget.remaining() < 2_048 || solvedRank.size() < 2 && (!union || catalog.complete.size() < 2))
+            return incumbent;
+        int work = union && incumbent == null ? budget.remaining() : Math.min(16_384, budget.remaining() / 2);
+        var optBudget = budget.slice(work);
+        if (progress != null) progress.beforePricing(budget.used, budget.remaining());
+        // If softening exclusions increased conflicts, price only the
+        // current pass. The earlier routes remain in the resumable DFS.
+        var alternatives = progress != null && relaxationWorsened ? eligibleCache : catalog.complete;
+        var ig = buildImproveGraph(optBudget, union, alternatives);
+        return ig == null ? incumbent : new V3FrontierPricing<>(ig, amount)
+                .improve(graph, target, incumbent, union, optBudget, progress);
     }
 
-    private ImproveGraph<K> buildImproveGraph(CraftPlannerV3.Budget optBudget) {
-        if (!optBudget.spend(Java17Compat.ceilDiv(solvedRank.size(), 8))) return null;
+    private V3FrontierPricing.Graph<K> buildImproveGraph(CraftPlannerV3.Budget optBudget, boolean union,
+            Map<K, Eligible<K>> alternatives) {
+        int entries = solvedRank.size() + (union ? alternatives.size() : 0);
+        if (!optBudget.spend(Java17Compat.ceilDiv(entries, 8))) return null;
         var optScan = new SlotScan(optBudget);
         var keys = new ArrayList<K>(solvedRank.size());
         var keyIds = Maps.<K, Integer>newHashMapWithExpectedSize(solvedRank.size());
@@ -701,6 +886,12 @@ final class V3DeepFrontier<K> {
             if ((keys.size() & 255) == 255) PlanningCancellation.check();
             keyIds.put(k, keys.size());
             keys.add(k);
+        }
+        if (union) {
+            for (K key : alternatives.keySet()) {
+                PlanningCancellation.check();
+                if (keyIds.putIfAbsent(key, keys.size()) == null) keys.add(key);
+            }
         }
         int rootId = keyIds.getOrDefault(target, -1);
         if (rootId < 0) return null;
@@ -716,7 +907,7 @@ final class V3DeepFrontier<K> {
                 pats.add(ch);
                 edges += ch.inputs().size();
             }
-            var elig = eligibleCache.get(k);
+            var elig = union ? alternatives.getOrDefault(k, eligibleCache.get(k)) : eligibleCache.get(k);
             if (elig == null) continue;
             var routes = elig.routes;
             if (!optScan.charge(routes.size())) return null;
@@ -730,7 +921,7 @@ final class V3DeepFrontier<K> {
                     if (!optScan.visit(si)) return null;
                     K inKey = inputs.get(si).key();
                     if (!keyIds.containsKey(inKey)) {
-                        if (!avoidLeaves.contains(inKey) && !inKey.equals(target)
+                        if ((union || !avoidLeaves.contains(inKey)) && !inKey.equals(target)
                                 && graph.ordinaryStock(inKey) >= inputs.get(si).amount()) {
                             keyIds.put(inKey, keys.size());
                             keys.add(inKey);
@@ -794,111 +985,7 @@ final class V3DeepFrontier<K> {
                 consumer[fill[inKeyId[e]]++] = p;
             }
         }
-        return new ImproveGraph<>(rootId, stk, pats, patOut, inStart, inKeyId, inAmt, head, consumer);
-    }
-
-    private int runImproveDijkstra(ImproveGraph<K> ig, double[] stockPrice, double[] dist,
-            boolean[] settled, int[] via, int[] order, int[] wait, PriorityQueue<Offer> pq) {
-        int n = ig.stk.length;
-        int m = ig.pats.size();
-        Arrays.fill(dist, Double.POSITIVE_INFINITY);
-        Arrays.fill(settled, false);
-        pq.clear();
-        int settledCount = 0;
-        for (int k = 0; k < n; k++) {
-            if ((k & 255) == 255) PlanningCancellation.check();
-            if (k == ig.rootId || !Double.isFinite(stockPrice[k])) continue;
-            dist[k] = stockPrice[k];
-            pq.add(new Offer(k, -1, stockPrice[k]));
-        }
-        for (int p = 0; p < m; p++) {
-            if ((p & 255) == 255) PlanningCancellation.check();
-            int w = ig.inStart[p + 1] - ig.inStart[p];
-            wait[p] = w;
-            if (w == 0) {
-                int out = ig.patOut[p];
-                var pat = ig.pats.get(p);
-                double denom = out == ig.rootId ? Math.min(amount, pat.outputAmount()) : pat.outputAmount();
-                double pr = pat.executionCost() / Math.max(1.0, denom);
-                if (pr < dist[out]) {
-                    dist[out] = pr;
-                    pq.add(new Offer(out, p, pr));
-                }
-            }
-        }
-        int visits = 0;
-        while (!pq.isEmpty()) {
-            if ((++visits & 255) == 0) PlanningCancellation.check();
-            var next = pq.remove();
-            int k = next.key;
-            if (settled[k]) continue;
-            settled[k] = true;
-            via[k] = next.pat;
-            order[settledCount++] = k;
-            if (k == ig.rootId) break;
-            for (int c = ig.head[k], cEnd = ig.head[k + 1]; c < cEnd; c++) {
-                if ((++visits & 255) == 0) PlanningCancellation.check();
-                int p = ig.consumer[c];
-                int out = ig.patOut[p];
-                if (settled[out] || --wait[p] != 0) continue;
-                var pat = ig.pats.get(p);
-                double cost = pat.executionCost();
-                for (int e = ig.inStart[p], eEnd = ig.inStart[p + 1]; e < eEnd; e++) {
-                    if ((++visits & 255) == 0) PlanningCancellation.check();
-                    cost += ig.inAmt[e] * dist[ig.inKeyId[e]];
-                }
-                double denom = out == ig.rootId ? Math.min(amount, pat.outputAmount()) : pat.outputAmount();
-                double pr = cost / Math.max(1.0, denom);
-                if (pr < dist[out]) {
-                    dist[out] = pr;
-                    pq.add(new Offer(out, p, pr));
-                }
-            }
-        }
-        return settledCount;
-    }
-
-    // Returns 0 if feasible, 1 if overdrawn stock, -1 if saturated.
-    private int allocateImproved(ImproveGraph<K> ig, int[] order, int settledCount, int[] via,
-            long[] demand, IdentityHashMap<CraftPattern<K>, Long> counts) {
-        demand[ig.rootId] = amount;
-        boolean over = false;
-        for (int i = settledCount - 1; i >= 0; i--) {
-            if ((i & 255) == 255) PlanningCancellation.check();
-            int k = order[i];
-            long req = demand[k];
-            if (req <= ig.stk[k]) continue;
-            int p = via[k];
-            if (p < 0) {
-                over = true;
-                continue;
-            }
-            var pat = ig.pats.get(p);
-            long times = Sat.ceilDiv(req - ig.stk[k], pat.outputAmount());
-            if (counts.merge(pat, times, Sat::add) >= Sat.SAT) return -1;
-            for (int e = ig.inStart[p], eEnd = ig.inStart[p + 1]; e < eEnd; e++) {
-                if ((e & 255) == 255) PlanningCancellation.check();
-                int ik = ig.inKeyId[e];
-                demand[ik] = Sat.add(demand[ik], Sat.mul(times, ig.inAmt[e]));
-                if (demand[ik] >= Sat.SAT) return -1;
-            }
-        }
-        return over ? 1 : 0;
-    }
-
-    private boolean raiseImproveStockPrices(long[] stk, long[] demand, int[] via, double[] stockPrice) {
-        boolean raised = false;
-        for (int k = 0; k < stk.length; k++) {
-            if ((k & 255) == 255) PlanningCancellation.check();
-            if (demand[k] > stk[k] && via[k] < 0 && stk[k] > 0 && Double.isFinite(stockPrice[k])) {
-                double ratio = Math.max(8.0, Math.min(1024.0, (double) demand[k] / stk[k]));
-                double base = stockPrice[k] == 0.0 ? Math.max(1.0, (double) amount / stk[k]) : stockPrice[k];
-                double next = base * ratio;
-                stockPrice[k] = Double.isFinite(next) ? next : Double.POSITIVE_INFINITY;
-                raised = true;
-            }
-        }
-        return raised;
+        return new V3FrontierPricing.Graph<>(rootId, stk, pats, patOut, inStart, inKeyId, inAmt, head, consumer);
     }
 
     private HashMap<K, Double> computeShadowPenalties(List<K> overdrawn, HashMap<K, Long> demand) {
@@ -908,9 +995,8 @@ final class V3DeepFrontier<K> {
             if ((i & 255) == 255) PlanningCancellation.check();
             K leaf = overdrawn.get(i);
             long stk = Math.max(1L, graph.ordinaryStock(leaf));
-            double ratio = Math.max(8.0, Math.min(1024.0, (double) demand.getOrDefault(leaf, stk) / stk));
-            double base = Math.max(1.0, keyPenalty.getOrDefault(leaf, 1.0));
-            shadow.put(leaf, Math.min(1e12, base * ratio));
+            double price = keyPenalty.getOrDefault(leaf, 1.0);
+            shadow.put(leaf, V3SupplyPrices.raise(1, price, demand.get(leaf), stk, 0));
         }
         var active = new ArrayList<>(chosen.keySet());
         active.sort(Comparator.comparingInt(k -> solvedRank.getOrDefault(k, 0)));
@@ -928,7 +1014,7 @@ final class V3DeepFrontier<K> {
                 Double child = shadow.get(slot.key());
                 if (child != null) sum += child * slot.amount();
             }
-            if (sum > 0.0) shadow.put(k, Math.min(1e12, sum / Math.max(1L, p.outputAmount())));
+            if (sum > 0.0) shadow.put(k, Math.min(Sat.SAT, sum / p.outputAmount()));
         }
         return shadow;
     }
@@ -936,7 +1022,7 @@ final class V3DeepFrontier<K> {
     private void applyShadowPenalties(HashMap<K, Double> shadow) {
         for (var entry : shadow.entrySet()) {
             K k = entry.getKey();
-            double next = Math.min(1e12, keyPenalty.getOrDefault(k, 0.0) + entry.getValue());
+            double next = Math.min(Sat.SAT, keyPenalty.getOrDefault(k, 0.0) + entry.getValue());
             keyPenalty.put(k, next);
         }
     }

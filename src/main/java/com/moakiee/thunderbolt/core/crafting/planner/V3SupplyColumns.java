@@ -42,6 +42,7 @@ final class V3SupplyColumns<K> {
     final int[] keys, source, order, row;
     final long[] stock;
     int rows, sources;
+    boolean hasJointReturn;
     private final CraftPattern<K>[] routes;
     private final int[] first, next, owner, waiting;
     private final int[] pending;
@@ -76,7 +77,25 @@ final class V3SupplyColumns<K> {
 
     CraftPattern<K> sourceRoute(int key) { return routes[source[key]]; }
 
+    static boolean fitsSlots(CraftPattern<?> route) {
+        return route.inputs().size() <= MAX_SLOTS && route.byproducts().size() <= MAX_SLOTS - route.inputs().size();
+    }
+
     boolean collect() {
+        return collect(null, false);
+    }
+
+    boolean collectWithTargetReturn() {
+        return collect(null, true);
+    }
+
+    boolean collectInputs(CraftPattern<K> product) {
+        return collect(product, false);
+    }
+
+    // A self-consuming product is excluded as an ordinary supply column.
+    // Its other inputs can still be priced jointly on the independent graph.
+    private boolean collect(CraftPattern<K> product, boolean returnTarget) {
         int n = stock.length;
         for (int k = 0; k < n; k++) {
             if ((k & 127) == 0) PlanningCancellation.check();
@@ -85,7 +104,7 @@ final class V3SupplyColumns<K> {
             int p = index.patternStarts[k];
             for (var route : graph.patternsFor(key)) {
                 int id = p++;
-                if (route.inputs().size() > MAX_SLOTS || route.byproducts().size() > MAX_SLOTS - route.inputs().size()
+                if (!fitsSlots(route)
                         || !key.equals(route.output()) || !V3StockSupport.ordinary(route)) continue;
                 if (!route.byproducts().isEmpty() && !budget.spend(route.byproducts().size())) return false;
                 boolean usable = route.outputAmount() <= V3SparseSupply.NUMERIC_LIMIT;
@@ -93,7 +112,12 @@ final class V3SupplyColumns<K> {
                 for (var side : route.byproducts()) if (side.amount() > V3SparseSupply.NUMERIC_LIMIT) usable = false;
                 for (int at = index.inputStarts[id]; at < index.inputStarts[id + 1]; at++) {
                     int input = index.inputKeys[at];
-                    if (input == 0 || input == k) usable = false;
+                    if (input == k) usable = false;
+                    if (input == 0) {
+                        boolean joint = k != 0 && !route.byproducts().isEmpty();
+                        hasJointReturn |= joint;
+                        if (!returnTarget || !joint) usable = false;
+                    }
                 }
                 if (usable) routes[id] = route;
             }
@@ -111,6 +135,17 @@ final class V3SupplyColumns<K> {
         row[0] = 0;
         queue[0] = 0;
         rows = 1;
+        if (product != null) {
+            if (!budget.spend(product.inputs().size())) return false;
+            for (var input : product.inputs()) {
+                int k = index.keyId(input.key());
+                if (k < 0) return false;
+                if (source[k] >= 0 || row[k] >= 0) continue;
+                if (rows >= MAX_ROWS) return false;
+                row[k] = rows;
+                queue[rows++] = k;
+            }
+        }
         var groups = new ArrayList<Group<K>>();
         var physical = new IdentityHashMap<Object, Group<K>>();
         for (int at = 0; at < rows; at++) {

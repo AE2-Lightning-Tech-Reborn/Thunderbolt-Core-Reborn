@@ -2,14 +2,85 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * A conservative cap on one target's output, derived only from leaf materials
- * that every route must consume. It rules out whole orders and CRAFT_LESS quantity bits.
- * It never authorizes a plan or proves the best feasible quantity by itself.
+ * Conservative caps on one target's output from mandatory leaf draws or
+ * a legal dispatch order. They can rule out whole orders and CRAFT_LESS quantity bits.
+ * A cap never authorizes a plan or proves the best feasible quantity by itself.
  */
 final class V3FrontierLimit {
     private V3FrontierLimit() {}
+
+    /**
+     * A safe plan must survive dispatching the sole unary target recipe
+     * whenever possible. For b inputs per lot worth a outputs, value x
+     * inputs at floor(x/b) * a + (x % b) * price. Dispatching a lot
+     * preserves this value plus the target balance. Before any other
+     * firing x is less than b, or no target firings remain.
+     *
+     * A refill making q*b + r inputs for s inputs and t targets must
+     * therefore pay q*a - t from s - r units of residue. Decline if the
+     * residue can grow. Recipes producing neither key can only lower the
+     * balance. This is not a bound for a scheduler enforcing a fixed order.
+     */
+    static <K> long dispatchUpper(CraftGraph<K> graph, K target, long requested, CraftPlannerV3.Budget budget) {
+        var roots = graph.patternsFor(target);
+        if (roots.size() != 1 || graph.hasHostFeedbackSeeds() || !graph.seedOnlyKeys().isEmpty()
+                || !graph.reusableStock().isEmpty() || graph.sideProducers(target) == null
+                || !graph.sideProducers(target).isEmpty() || requested >= Sat.SAT || !budget.spend()) return requested;
+        var root = roots.get(0);
+        if (!V3StockSupport.ordinary(root) || root.inputs().size() != 1 || root.executionCost() == 0) return requested;
+        var slot = root.inputs().get(0);
+        K key = slot.key();
+        long available = graph.stock(key), lot = slot.amount(), yield = root.outputAmount();
+        if (key.equals(target) || graph.maySupplyAsSide(key) || available >= Sat.SAT) return requested;
+        long price = 0;
+        for (var route : graph.patternsFor(key)) {
+            PlanningCancellation.check();
+            if (!V3StockSupport.ordinary(route) || route.inputs().size() >= budget.remaining()
+                    || !budget.spend(1 + route.inputs().size())) return requested;
+            long seed = 0, debit = 0;
+            int visits = 0;
+            for (var input : route.inputs()) {
+                if ((++visits & 255) == 0) PlanningCancellation.check();
+                if (key.equals(input.key())) seed = Sat.add(seed, input.amount());
+                if (target.equals(input.key())) debit = Sat.add(debit, input.amount());
+            }
+            if (seed >= lot) continue;
+            long residue = route.outputAmount() % lot;
+            long gain = Sat.mul(yield, route.outputAmount() / lot);
+            if (residue > seed || gain >= Sat.SAT) return requested;
+            if (gain <= debit) continue;
+            if (seed == residue) return requested;
+            price = Math.max(price, Sat.ceilDiv(gain - debit, seed - residue));
+        }
+        // The plan may withdraw less than all the stock. Within a lot
+        // the value is monotone, but crossing its boundary may lower it.
+        long lots = available / lot;
+        long value = Sat.add(Sat.mul(lots, yield), Sat.mul(available % lot, price));
+        if (lots > 0) value = Math.max(value, Sat.add(Sat.mul(lots - 1, yield), Sat.mul(lot - 1, price)));
+        return Math.min(requested, Sat.add(graph.stock(target), value));
+    }
+
+    static <K> boolean leafPreview(CraftGraph<K> graph, CraftPlan<K> candidate) {
+        if (candidate == null || candidate.firings().isEmpty() || candidate.missing().isEmpty()) return false;
+        for (K key : candidate.missing().keySet()) {
+            PlanningCancellation.check();
+            if (!graph.patternsFor(key).isEmpty()) return false;
+        }
+        return true;
+    }
+
+    // A partial admission still has the original target and side producers.
+    static <K> long mandatory(CraftGraph<K> graph, K target, long amount,
+            CraftPlannerV2.SharedCounterBudget shared, Set<CraftPlannerV3.Path> attempts) {
+        if (shared.remaining < 16_384) return amount;
+        attempts.add(CraftPlannerV3.Path.CAPACITY);
+        var budget = new CraftPlannerV3.Budget(shared, 2_048);
+        long bound = upper(graph, target, amount, budget);
+        return budget.refused ? amount : bound;
+    }
 
     static <K> long upper(CraftGraph<K> graph, K target, long requested, CraftPlannerV3.Budget budget) {
         if (graph.maySupplyAsSide(target) || graph.stock(target) >= Sat.SAT) return requested;

@@ -11,6 +11,39 @@ import java.util.concurrent.CancellationException;
 import org.junit.jupiter.api.Test;
 
 class V3SparseSupplyTest {
+    // Eliminating column zero fills the other rows. In the only row
+    // still in deficit, column one is dense and column nine is local.
+    private static V3SparseDictionary filled(int coefficient, double localPrice, int work) {
+        var table = new V3SparseDictionary(10, 16, new CraftPlannerV3.Budget(work));
+        table.supply(0, -100);
+        table.add(0, 0, 1);
+        for (int col = 1; col <= 8; col++) table.add(0, col, -1);
+        table.add(1, 0, -1);
+        table.add(1, 1, coefficient + 1);
+        table.add(1, 9, 1);
+        for (int row = 2; row < 16; row++) table.add(row, 0, 1);
+        table.cost(1, coefficient);
+        table.cost(9, localPrice);
+        return table;
+    }
+
+    @Test
+    void aSparseNumericalTieCanSaveAFullSubstitutionButCannotWeakenThePivot() {
+        var local = filled(1, 1 + 5e-10, 22);
+        assertTrue(local.solve());
+        assertEquals(100, local.value(9));
+        assertEquals(0, local.value(1));
+        var stronger = filled(2, 1, 128);
+        assertTrue(stronger.solve());
+        assertEquals(50, stronger.value(1));
+        assertEquals(0, stronger.value(9));
+        var cheaper = filled(1, 1 + 1e-6, 128);
+        assertTrue(cheaper.solve());
+        assertEquals(100, cheaper.value(1));
+        assertEquals(0, cheaper.value(9));
+        assertFalse(filled(1, 1, 19).solve());
+    }
+
     private static CraftPlan<String> solve(CraftGraph<String> graph, long amount) {
         return V3SparseSupply.tryPlan(graph, PrimaryInputIndex.build(graph, "X"), amount,
                 new CraftPlannerV3.Budget(131_072));

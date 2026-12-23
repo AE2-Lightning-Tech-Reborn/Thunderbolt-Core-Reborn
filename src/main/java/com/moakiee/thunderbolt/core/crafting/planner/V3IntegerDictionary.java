@@ -47,6 +47,20 @@ final class V3IntegerDictionary {
     private static final int MAX_DEPTH = 48;
     private static final int MAX_THRESHOLDS = 6;
     private static final int BASE_WORK = 65_536;
+
+    // Exact feasibility can also run the alternative tight-price basis.
+    static int workLimit(Mode mode) {
+        return workLimit(mode, BASE_WORK);
+    }
+
+    private static int workLimit(Mode mode, int limit) {
+        return mode == Mode.EXACT ? limit + Math.min(limit / 2, Integer.MAX_VALUE - limit) : limit;
+    }
+
+    static int tableWork(long cells) {
+        return (int) Math.min(Integer.MAX_VALUE, Java17Compat.ceilDiv(cells, 16));
+    }
+
     private final Mode mode;
     private final int variables;
     private final int width;
@@ -80,8 +94,7 @@ final class V3IntegerDictionary {
         this.idColumn = width - 1;
         this.budget = budget;
         this.mode = mode;
-        this.remaining = Math.min(mode == Mode.EXACT ? solverWorkLimit + solverWorkLimit / 2 : solverWorkLimit,
-                workLimit);
+        this.remaining = Math.min(workLimit(mode, solverWorkLimit), workLimit);
         this.counts = new long[patterns];
         this.allocation = remaining;
     }
@@ -217,7 +230,7 @@ final class V3IntegerDictionary {
         // Free bindings can hold the objective flat for many pivots. In wider cost
         // models reserve a fresh cost cut until we have a first integer solution.
         if (counts.length <= V3MaterialSearch.MAX_COST_PATTERNS) return search(root, 1, 0);
-        if (!spend(Java17Compat.ceilDiv(root.length, 16))) return false;
+        if (!spend(tableWork(root.length))) return false;
         retryReserve = remaining / 4;
         if (search(root.clone(), 1, 0)) return true;
         if (ceiling != Long.MAX_VALUE || retryReserve == 0) return false;
@@ -253,7 +266,7 @@ final class V3IntegerDictionary {
     }
 
     private boolean tryFixed(long[] root, Pass order) {
-        if (!spend(Java17Compat.ceilDiv(root.length, 16))) return false;
+        if (!spend(tableWork(root.length))) return false;
         pass = order;
         try {
             return search(root.clone(), 1, 0) || ceiling == 0;
@@ -270,7 +283,7 @@ final class V3IntegerDictionary {
         int reserve = mode == Mode.JOINT_QUANTITY ? remaining / 2 : remaining / 3;
         remaining -= reserve;
         for (int pass = 0; pass < MAX_THRESHOLDS; pass++) {
-            if (!spend(Java17Compat.ceilDiv(root.length, 16))) break;
+            if (!spend(tableWork(root.length))) break;
             deferred = Long.MAX_VALUE;
             if (!search(root.clone(), 1, 0)) break;
             if (deferred >= ceiling) return true;
@@ -288,7 +301,7 @@ final class V3IntegerDictionary {
     // lower bound even while a basic variable is negative. All pivot orders are bounded.
     private boolean search(long[] table, long scale, int depth) {
         // Charge by blocks of dictionary cells on each scan, including terminal nodes.
-        int charge = Java17Compat.ceilDiv(table.length, 16);
+        int charge = tableWork(table.length);
         while (true) {
             if (ceiling == Long.MAX_VALUE && remaining - charge < retryReserve) return false;
             if (!spend(charge)) return false;
@@ -406,10 +419,10 @@ final class V3IntegerDictionary {
 
         @Override public int minimumWork() {
             if (done || adaptiveOptimal || ceiling != Long.MAX_VALUE && ceiling == lowerBound) return 0;
-            if (!started) return Java17Compat.ceilDiv(root.length, 16);
+            if (!started) return tableWork(root.length);
             var frame = stack[depth];
             if (frame.candidate != null) return validationWork;
-            return frame.split != 0 ? 0 : Java17Compat.ceilDiv(frame.table.length, 16);
+            return frame.split != 0 ? 0 : tableWork(frame.table.length);
         }
 
         @Override public double prior(int spent) {
@@ -442,7 +455,7 @@ final class V3IntegerDictionary {
                 }
                 if (!started) {
                     if (basis == null) {
-                        if (!spend(Java17Compat.ceilDiv(root.length, 16))) return step(before, false);
+                        if (!spend(tableWork(root.length))) return step(before, false);
                         basis = new RootBasis(root.clone(), 1);
                         rootBases.put(rootOrder, basis);
                     }
@@ -488,7 +501,7 @@ final class V3IntegerDictionary {
                         stack[++depth] = new Frame(child, frame.scale);
                         continue;
                     }
-                    int charge = Java17Compat.ceilDiv(table.length, 16);
+                    int charge = tableWork(table.length);
                     if (before - remaining >= quantum || charge > remaining || charge > budget.remaining()) break;
                     if (!spend(charge)) break;
                     long bound = Java17Compat.ceilDiv(table[width], frame.scale);
@@ -598,7 +611,7 @@ final class V3IntegerDictionary {
         if (variables != counts.length + 1 || root[width] != 0
                 || root[width + variables] != 1 || root[variables] != variables) return false;
         for (int j = 1; j < variables; j++) if (root[width + j] != 0) return false;
-        int charge = Java17Compat.ceilDiv(root.length, 16);
+        int charge = tableWork(root.length);
         if (remaining - reserve < charge || !spend(charge)) return false;
         var table = root.clone();
         long scale = 1;

@@ -103,6 +103,10 @@ final class FeasibleConsumptionOptimizer {
         }
     }
 
+    // The first propagation uses the whole inventory. Later policies reuse
+    // its arrays, so retain only the target bit from the unrestricted pass.
+    record PrimaryReachability(boolean withStock, boolean[] restricted) {}
+
     /**
      * A cheap ordinary witness before compiling the full feedback graph. The pricing model uses
      * primary outputs only: a free byproduct is a valid dual relaxation, never a promised input.
@@ -115,7 +119,7 @@ final class FeasibleConsumptionOptimizer {
     }
 
     static <K> PrimaryResult<K> primaryPlan(CraftGraph<K> graph, K target, long amount,
-            IndexCache<K> cache, IntPredicate spendWork, Consumer<boolean[]> restricted) {
+            IndexCache<K> cache, IntPredicate spendWork, Consumer<PrimaryReachability> restricted) {
         if (amount <= 0 || amount >= Sat.SAT) return null;
         var empty = new CraftPlan<K>(true, true, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, false);
         var state = new Search<K>(graph, target, amount, empty, 0, ignored -> null, cache, spendWork, null);
@@ -128,6 +132,7 @@ final class FeasibleConsumptionOptimizer {
             state.index = cache.get(graph, target);
             if (state.index == null) return null;
             state.propagateStock();
+            boolean withStock = state.global.targetAvailable;
             long netDemand = Math.max(1L, amount - graph.stock(target));
             for (int phase = 0; phase < 3; phase++) {
                 if (phase != 0) {
@@ -189,7 +194,8 @@ final class FeasibleConsumptionOptimizer {
             }
             // Only the final completed policy owns the recycled reachability
             // arrays. A projection can use them to rank stock-dependent routes.
-            if (restrictedStock && restricted != null) restricted.accept(state.global.avail);
+            if (restrictedStock && restricted != null)
+                restricted.accept(new PrimaryReachability(withStock, state.global.avail));
         } catch (PrimaryWorkLimit | PlanningCancellation.OptionalWorkLimit exhausted) {
             // A completed witness survives optional exhaustion; external cancellation propagates.
         }

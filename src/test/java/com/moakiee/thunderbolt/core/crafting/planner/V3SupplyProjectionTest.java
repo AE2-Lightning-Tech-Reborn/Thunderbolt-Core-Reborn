@@ -40,6 +40,29 @@ class V3SupplyProjectionTest {
     }
 
     @Test
+    void twoShallowOffersCanNeedOneDeeperJointSupplier() {
+        var source = new Object();
+        var inputs = List.of(of("ore", 1), of("part", 1));
+        var graph = CraftGraph.<String>builder().stock("ore", 100)
+                .pattern("X", 1, List.of(of("A", 1), of("B", 1)))
+                .pattern("A", 1, List.of(of("ore", 1)))
+                .pattern("B", 1, List.of(of("ore", 1)))
+                .pattern(new CraftPattern<>("A", 1, inputs, List.of(CraftOutput.of("B", 1)), source))
+                .pattern(new CraftPattern<>("B", 1, inputs, List.of(CraftOutput.of("A", 1)), source))
+                .pattern("part", 1, List.of(of("blank", 1)))
+                .pattern("blank", 1, List.of()).build();
+        var budget = new CraftPlannerV3.Budget(32_768);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 100, index));
+        var plan = V3SupplyProjection.requote(graph, "X", 100, index, budget);
+        assertNotNull(plan);
+        assertEquals(Map.of("ore", 100L), plan.usedStock());
+        assertEquals(100, plan.firings().get(graph.patternsFor("part").get(0)));
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 100));
+        assertNull(V3SupplyProjection.requote(graph, "X", 100, index, budget));
+    }
+
+    @Test
     void bothFrontierEntryPointsRejectForeignStockAndIndexedSubtargets() {
         var graph = CraftGraph.<String>builder().stock("ore", 4)
                 .pattern("X", 1, List.of(of("part", 1)))
@@ -319,6 +342,31 @@ class V3SupplyProjectionTest {
             assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", amount));
             if (amount == 4) assertEquals(Map.of("wire", 1L, "ore", 3L), plan.usedStock());
         }
+        assertFalse(budget.refused);
+    }
+
+    @Test
+    void aFailedCyclicOfferMayRepriceItsActualLotOnceOnlyOnTheMatchingSnapshot() {
+        var graph = members("tag", 1).stock("scrap", 1).stock("ore", 32)
+                .pattern("X", 1, List.of(of("tag", 1), of("part", 1)))
+                .pattern("part", 1, List.of(of("scrap", 1)))
+                .pattern("part", 1, List.of(of("ore", 1)), List.of(CraftOutput.of("X", 1)))
+                .pattern("part", 1, List.of(of("wire", 1)))
+                .pattern("wire", 1, List.of(of("ingot", 1)))
+                .pattern("ingot", 1, List.of(of("ore", 1))).build();
+        var budget = new CraftPlannerV3.Budget(32_768);
+        var index = new V3SupplyProjection.Index<>(graph, "X", budget);
+        assertNull(V3SupplyProjection.frontier(graph, "X", 32, index));
+        int before = budget.used;
+        assertNull(V3SupplyProjection.requote(graph, "X", 31, index, budget));
+        assertThrows(IllegalArgumentException.class, () -> V3SupplyProjection.requote(
+                graph.withStockLimits(Map.of()), "X", 32, index, budget));
+        assertEquals(before, budget.used);
+        var plan = V3SupplyProjection.requote(graph, "X", 32, index, budget);
+        assertNotNull(plan);
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 32));
+        assertFalse(plan.firings().containsKey(graph.patternsFor("part").get(1)));
+        assertNull(V3SupplyProjection.requote(graph, "X", 32, index, budget));
         assertFalse(budget.refused);
     }
 }

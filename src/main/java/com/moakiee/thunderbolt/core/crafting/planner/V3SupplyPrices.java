@@ -5,10 +5,10 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.PriorityQueue;
 import java.util.function.BiConsumer;
 
 /**
@@ -20,7 +20,6 @@ import java.util.function.BiConsumer;
 final class V3SupplyPrices<K> {
     private static final int ROWS_PER_WORK = 32;
     private static final int MAX_POLICY_DEPTH = 64;
-    private static final int MAX_REPRICE_ROUNDS = 20;
     private final ConsumptionIndex<K> index;
     private final Map<CraftPattern<K>, CraftPattern<K>> originals;
     private final CraftGraph<K> graph;
@@ -30,15 +29,12 @@ final class V3SupplyPrices<K> {
     private final double[] prices;
     private final int[] waiting, via, order;
     private final boolean[] settled;
-    private final PriorityQueue<Offer> queue = new PriorityQueue<>(Comparator.comparingDouble(Offer::price)
-            .thenComparingInt(Offer::key).thenComparingInt(Offer::recipe));
+    private final V3PriceQueue queue;
     private int size;
     private boolean[] exhausted;
     private long[] lastDemand;
     private double quotedCost;
     private boolean revised;
-
-    private record Offer(int key, int recipe, double price) {}
 
     private V3SupplyPrices(CraftGraph<K> graph, ConsumptionIndex<K> index, K target, long amount,
             Map<CraftPattern<K>, CraftPattern<K>> originals, long[] inventory) {
@@ -53,12 +49,14 @@ final class V3SupplyPrices<K> {
         settled = new boolean[n];
         order = new int[n];
         via = new int[n];
+        queue = new V3PriceQueue(prices, via);
         waiting = new int[index.patterns.size()];
     }
 
     static <K> CraftPlan<K> recoverIndexed(CraftGraph<K> graph, ConsumptionIndex<K> index,
             K target, long amount, long[] inventory, CraftPlannerV3.Budget budget) {
-        return recover(graph, index, Map.of(), target, amount, null, inventory, null, budget, null, true);
+        return recover(graph, index, Map.of(), target, amount, null, inventory, null, budget,
+                null, Coverage.COMPLETE);
     }
 
     static <K> CraftPlan<K> recover(CraftGraph<K> graph, ConsumptionIndex<K> index,
@@ -70,13 +68,21 @@ final class V3SupplyPrices<K> {
     static <K> CraftPlan<K> recover(CraftGraph<K> graph, ConsumptionIndex<K> index,
             Map<CraftPattern<K>, CraftPattern<K>> originals, K target, long amount, CraftPlan<K> incumbent,
             long[] inventory, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget, boolean[] supplied) {
-        return recover(graph, index, originals, target, amount, incumbent, inventory, partial, budget, supplied, false);
+        return recover(graph, index, originals, target, amount, incumbent, inventory, partial, budget,
+                supplied, Coverage.UNKNOWN);
     }
 
-    private static <K> CraftPlan<K> recover(CraftGraph<K> graph, ConsumptionIndex<K> index,
+    // REOPENABLE is a shortlist with a second search ready to use the
+    // remaining work. STOCK_ONLY checks a warm index with no autonomous
+    // sources, leaving omitted suppliers to the independent wider search.
+    enum Coverage { COMPLETE, UNKNOWN, SHORTLISTED, REOPENABLE, STOCK_ONLY }
+
+    static <K> CraftPlan<K> recover(CraftGraph<K> graph, ConsumptionIndex<K> index,
             Map<CraftPattern<K>, CraftPattern<K>> originals, K target, long amount, CraftPlan<K> incumbent,
             long[] inventory, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget,
-            boolean[] supplied, boolean completeIndex) {
+            boolean[] supplied, Coverage coverage) {
+        boolean completeIndex = coverage == Coverage.COMPLETE;
+        boolean stockOnly = coverage == Coverage.STOCK_ONLY;
         int n = index.keys.size();
         if (inventory == null) {
             if (!budget.spend(n)) return incumbent;
@@ -95,10 +101,12 @@ final class V3SupplyPrices<K> {
         var search = new V3SupplyPrices<>(graph, index, target, amount, originals, inventory);
         long need = amount - search.stock[search.root];
         if (need <= 0) return incumbent;
+        if (stockOnly && (!search.coversFromStock(budget) || !budget.spend(work))) return incumbent;
         // A shortage in the projected lots does not disqualify a different
         // supplier in the full graph. Skip finite repricing and expand the
         // independently producible routes before dividing the remaining bill.
-        if (!quoteStock) return search.extend(target, partial, budget, completeIndex);
+        if (!quoteStock) return search.extend(target, partial, budget, completeIndex,
+                coverage == Coverage.REOPENABLE ? work : 0);
         boolean split = incumbent == null
                 && index.producerStart[search.root + 1] - index.producerStart[search.root] > 1;
         // First give competing final batches the chance to share cheap inventory.
@@ -108,9 +116,10 @@ final class V3SupplyPrices<K> {
         double weight = incumbent == null ? need : Math.max(need, incumbent.executionCount().doubleValue());
         if (!search.price(weight, budget)) {
             // The complete index already considered every primary producer with stock enabled.
-            if (completeIndex || incumbent != null || budget.refused || work > budget.remaining() || !budget.spend(work))
+            if (stockOnly || completeIndex || incumbent != null || budget.refused
+                    || work > budget.remaining() || !budget.spend(work))
                 return incumbent;
-            return search.extend(target, partial, budget, false);
+            return search.extend(target, partial, budget, false, 0);
         }
         var plan = search.allocate(target, budget);
         // Continue the existing queue only if the first integer bill failed.
@@ -139,10 +148,18 @@ final class V3SupplyPrices<K> {
         var firstDemand = search.lastDemand;
         if (scarce != null && work <= budget.remaining() && budget.spend(work)
                 && search.price(Math.max(search.quotedCost, weight), budget)) plan = search.allocate(target, budget);
-        if (plan == null && scarce != null && !budget.refused)
+        if (stockOnly && plan == null) return null;
+        // Only a deliberately truncated frontier is known to have omitted suppliers.
+        // Give them a chance before repeatedly raising prices on a lossy projection.
+        boolean expandFirst = coverage == Coverage.SHORTLISTED || coverage == Coverage.REOPENABLE;
+        if (!expandFirst && plan == null && scarce != null && !budget.refused)
             plan = search.reprice(target, scarce, firstDemand, Math.max(search.quotedCost, weight), work, budget);
         if (plan == null && !budget.refused && work <= budget.remaining() && budget.spend(work))
-            plan = search.extend(target, partial, budget, completeIndex);
+            plan = search.extend(target, partial, budget, completeIndex, 0);
+        if (expandFirst && plan == null && scarce != null && !budget.refused) {
+            var rounds = partial == null ? budget : budget.slice(budget.remaining() - n);
+            plan = search.reprice(target, scarce, firstDemand, Math.max(search.quotedCost, weight), work, rounds);
+        }
         if (plan == null || scarce == null) return plan;
         return search.refine(target, plan, scarce, weight, work, budget.slice(budget.remaining() / 2));
     }
@@ -224,9 +241,16 @@ final class V3SupplyPrices<K> {
         return !budget.refused;
     }
 
-    private double overdrawFactor(long[] demand, int k) {
-        if (demand == null || stock[k] <= 0 || demand[k] <= stock[k]) return 8.0;
-        return Math.max(8.0, Math.min(1024.0, (double) demand[k] / stock[k]));
+    // Penalize relative pressure quadratically. The same bill in different
+    // units produces the same multiplier. If an identical draw survives a
+    // price increase, double the log premium to bracket the next alternative.
+    static double raise(double base, double price, long demand, long stock, long previous) {
+        if (stock <= 0 || demand <= stock || !(base > 0) || !Double.isFinite(base)) return price;
+        double pressure = 1 + (double) demand / stock;
+        double factor = pressure * pressure;
+        if (previous == demand) factor = Math.max(factor, price / base);
+        double cap = Math.min(Double.MAX_VALUE, base * Sat.SAT);
+        return Math.max(price, Math.min(cap, Math.max(price, base) * factor));
     }
 
     // Multiplicative stock-pressure repricing on the already indexed primary graph.
@@ -234,44 +258,40 @@ final class V3SupplyPrices<K> {
     // usable while steering high-consumption branches onto alternative stocked routes.
     private CraftPlan<K> reprice(K target, boolean[] scarce, long[] firstDemand, double baseWeight,
             int work, CraftPlannerV3.Budget budget) {
+        // A saturated allocation may stop after discovering a shortage
+        // but before computing the complete bill.
+        if (firstDemand == null || exhausted != null && lastDemand == null) return null;
         double weight = Double.isFinite(baseWeight) && baseWeight > 0 ? baseWeight : Math.max(1.0, amount);
         var stockPrice = new double[stock.length];
         for (int k = 0; k < stock.length; k++) {
             if ((k & 255) == 0) PlanningCancellation.check();
-            stockPrice[k] = k != root && stock[k] > 0 ? weight / stock[k] : Double.POSITIVE_INFINITY;
-        }
-        for (int k = 0; k < scarce.length; k++) {
-            if (scarce[k] && Double.isFinite(stockPrice[k])) {
-                double next = stockPrice[k] * overdrawFactor(firstDemand, k);
-                stockPrice[k] = Double.isFinite(next) ? next : Double.POSITIVE_INFINITY;
+            double base = k != root && stock[k] > 0 ? weight / stock[k] : Double.POSITIVE_INFINITY;
+            stockPrice[k] = scarce[k] ? raise(base, base, firstDemand[k], stock[k], 0) : base;
+            // A failed hard exclusion can leave the first bill in place. Charge it once.
+            if (exhausted != null && exhausted != scarce && exhausted[k]) {
+                scarce[k] = true;
+                stockPrice[k] = raise(base, stockPrice[k], lastDemand[k], stock[k], firstDemand[k]);
             }
         }
-        // A failed hard exclusion leaves the first bill in place. Charge it once.
-        if (exhausted != null && exhausted != scarce) {
-            for (int k = 0; k < exhausted.length; k++) {
-                if (exhausted[k] && Double.isFinite(stockPrice[k])) {
-                    scarce[k] = true;
-                    double next = stockPrice[k] * overdrawFactor(lastDemand, k);
-                    stockPrice[k] = Double.isFinite(next) ? next : Double.POSITIVE_INFINITY;
-                }
-            }
-        }
-        for (int round = 0; round < MAX_REPRICE_ROUNDS; round++) {
-            if (work > budget.remaining() || !budget.spend(work)) break;
+        // A changing bottleneck can cycle through many different bills.
+        // Allow one full repricing per doubling of the indexed search space.
+        long width = (long) index.patterns.size() + stock.length;
+        for (; width > 0 && work <= budget.remaining() && budget.spend(work); width >>>= 1) {
+            long[] previous = lastDemand;
             if (!priceCustom(stockPrice, budget)) break;
             var candidate = allocate(target, budget);
             if (candidate != null) return candidate;
-            if (exhausted == null || budget.refused) break;
+            if (exhausted == null || lastDemand == null || budget.refused) break;
             boolean raised = false;
             for (int k = 0; k < exhausted.length; k++) {
                 if ((k & 255) == 0) PlanningCancellation.check();
                 if (!exhausted[k]) continue;
                 scarce[k] = true;
-                if (Double.isFinite(stockPrice[k])) {
-                    double next = stockPrice[k] * overdrawFactor(lastDemand, k);
-                    stockPrice[k] = Double.isFinite(next) ? next : Double.POSITIVE_INFINITY;
-                    raised = true;
-                }
+                if (!Double.isFinite(stockPrice[k])) continue;
+                double next = raise(weight / stock[k], stockPrice[k], lastDemand[k], stock[k],
+                        previous == null ? 0 : previous[k]);
+                raised |= next > stockPrice[k];
+                stockPrice[k] = next;
             }
             if (!raised) break;
         }
@@ -282,10 +302,7 @@ final class V3SupplyPrices<K> {
         int key = index.out[p];
         double denom = key == root ? Math.min(amount, index.outAmount[p]) : index.outAmount[p];
         double price = (index.executionCost[p] + inputCost) / denom;
-        if (price < prices[key]) {
-            prices[key] = price;
-            queue.add(new Offer(key, p, price));
-        }
+        queue.offer(key, p, price);
     }
 
     private int initWaiting(int p) {
@@ -300,16 +317,39 @@ final class V3SupplyPrices<K> {
         return wait;
     }
 
+    // Quote all reachable inputs, including those outside the cheapest root
+    // policy. The result belongs to one stock snapshot and one probe.
+    static <K> V3SupplyPrices<K> quoteInputs(CraftGraph<K> graph, ConsumptionIndex<K> index, K target,
+            long amount, long[] stock, double weight, CraftPlannerV3.Budget budget) {
+        int width = index.keys.size() + index.patterns.size() + index.needKey.length;
+        if (!budget.spend(Java17Compat.ceilDiv(width, ROWS_PER_WORK))) return null;
+        var search = new V3SupplyPrices<>(graph, index, target, amount, Map.of(), stock);
+        search.price(weight, budget, true);
+        return budget.refused ? null : search;
+    }
+
+    double unitCost(int key) { return prices[key]; }
+
+    CraftPattern<K> supplier(int key) {
+        return !settled[key] || via[key] < 0 ? null : original(via[key]);
+    }
+
+    void discountLots(CraftPlannerV3.Budget budget) {
+        relax(budget, true);
+    }
+
     private boolean price(double weight, CraftPlannerV3.Budget budget) {
-        Arrays.fill(prices, Double.POSITIVE_INFINITY);
+        return price(weight, budget, false);
+    }
+
+    private boolean price(double weight, CraftPlannerV3.Budget budget, boolean all) {
         Arrays.fill(settled, false);
-        queue.clear();
+        queue.reset();
         size = 0;
         for (int k = 0; k < stock.length; k++) {
             if ((k & 255) == 0) PlanningCancellation.check();
             if (!Double.isFinite(weight) || k == root || exhausted != null && exhausted[k] || stock[k] <= 0) continue;
-            prices[k] = weight / stock[k];
-            queue.add(new Offer(k, -1, prices[k]));
+            queue.offer(k, -1, weight / stock[k]);
         }
         for (int p = 0; p < waiting.length; p++) {
             if ((p & 255) == 0) PlanningCancellation.check();
@@ -317,21 +357,19 @@ final class V3SupplyPrices<K> {
             waiting[p] = wait;
             if (wait == 0) offer(p, 0);
         }
-        return settle(false, budget);
+        return settle(all, budget);
     }
 
     private boolean priceCustom(double[] stockPrice, CraftPlannerV3.Budget budget) {
-        Arrays.fill(prices, Double.POSITIVE_INFINITY);
         Arrays.fill(settled, false);
-        queue.clear();
+        queue.reset();
         size = 0;
         for (int k = 0; k < stock.length; k++) {
             if ((k & 255) == 0) PlanningCancellation.check();
             if (k == root || stock[k] <= 0) continue;
             double p = stockPrice[k];
             if (!Double.isFinite(p)) continue;
-            prices[k] = p;
-            queue.add(new Offer(k, -1, p));
+            queue.offer(k, -1, p);
         }
         for (int p = 0; p < waiting.length; p++) {
             if ((p & 255) == 0) PlanningCancellation.check();
@@ -342,23 +380,47 @@ final class V3SupplyPrices<K> {
         return settle(false, budget);
     }
 
+    // Specialization of V3PriceClosure.covers for an ordinary, entirely
+    // stock-dependent projection. The first propagation already built all
+    // consumer edges. Reuse the pricing buffers and settle the largest lots
+    // first (negative units in the min-heap). The next price() resets them.
+    private boolean coversFromStock(CraftPlannerV3.Budget budget) {
+        queue.reset();
+        for (int k = 0; k < stock.length; k++) {
+            if ((k & 255) == 0) PlanningCancellation.check();
+            if (k != root && stock[k] > 0) queue.offer(k, k, -(double) stock[k]);
+        }
+        for (int p = 0; p < waiting.length; p++) {
+            if ((p & 255) == 0) PlanningCancellation.check();
+            waiting[p] = index.useStart[p + 1] - index.useStart[p];
+        }
+        return settle(false, budget, new double[stock.length]);
+    }
+
     private boolean settle(boolean split, CraftPlannerV3.Budget budget) {
+        return settle(split, budget, null);
+    }
+
+    private boolean settle(boolean split, CraftPlannerV3.Budget budget, double[] bestLot) {
         var topology = index.fullTopology();
+        double covered = stock[root];
         int visits = 0;
         while (!queue.isEmpty()) {
             if ((++visits & 255) == 0) PlanningCancellation.check();
-            var next = queue.remove();
-            int k = next.key;
-            if (settled[k]) continue;
+            int k = queue.remove();
             if (!budget.spend()) return false;
             settled[k] = true;
-            via[k] = next.recipe;
             order[size++] = k;
             if (k == root && !split) break;
             for (int a = topology.consumerStart()[k]; a < topology.consumerStart()[k + 1]; a++) {
                 if ((++visits & 255) == 0) PlanningCancellation.check();
                 int p = topology.patterns()[topology.consumer()[a]];
                 if (settled[index.out[p]] || --waiting[p] != 0) continue;
+                if (bestLot != null) {
+                    covered += offerLot(p, bestLot);
+                    if (covered >= amount) return true;
+                    continue;
+                }
                 double cost = 0;
                 for (int i = index.useStart[p]; i < index.useStart[p + 1]; i++) {
                     if ((++visits & 255) == 0) PlanningCancellation.check();
@@ -368,6 +430,34 @@ final class V3SupplyPrices<K> {
             }
         }
         return settled[root];
+    }
+
+    // A tag and its member can quote the same units. Credit only the
+    // strongest conversion per limiting pile at the root. This estimate
+    // only schedules a quote. Allocation and replay still check every draw.
+    private double offerLot(int p, double[] bestLot) {
+        int origin = -1;
+        double batches = Double.POSITIVE_INFINITY;
+        for (int i = index.useStart[p]; i < index.useStart[p + 1]; i++) {
+            if ((i & 255) == 0) PlanningCancellation.check();
+            int k = index.useKey[i];
+            double capacity = Math.floor(-prices[k] / index.useAmount[i]);
+            if (capacity < batches) {
+                batches = capacity;
+                origin = via[k];
+            }
+        }
+        if (origin < 0 || batches <= 0) return 0;
+        int out = index.out[p];
+        double units = batches * index.outAmount[p];
+        if (out != root) {
+            queue.offer(out, origin, -(stock[out] + units));
+            return 0;
+        }
+        double previous = bestLot[origin];
+        if (units <= previous) return 0;
+        bestLot[origin] = units;
+        return units - previous;
     }
 
     private CraftPattern<K> original(int p) {
@@ -422,19 +512,89 @@ final class V3SupplyPrices<K> {
         return replay(graph, counts, target, quantity, budget);
     }
 
+    // A sufficient condition for an input to need inventory in the
+    // stock-free projection. Grow a set containing one prerequisite of
+    // every route into the set. Even with every outside input available
+    // there is no first firing. Failure to find a set says nothing.
+    private boolean needsStock(K target, CraftPlannerV3.Budget budget) {
+        route: for (var p : graph.patternsFor(target)) {
+            PlanningCancellation.check();
+            if (!budget.spend(1 + p.inputs().size())) return false;
+            // A single closed input suffices to block an unlimited lot.
+            // Test short supplier lists first, as in the recursive closure.
+            // A wide sibling can otherwise spend this pass by itself.
+            var inputs = p.inputs();
+            if (inputs.size() > 1) {
+                int levels = Integer.SIZE - Integer.numberOfLeadingZeros(inputs.size() - 1);
+                if (!budget.spend((int) Java17Compat.ceilDiv((long) inputs.size() * levels, ROWS_PER_WORK))) return false;
+                inputs = new ArrayList<>(inputs);
+                inputs.sort(Comparator.comparingInt(in -> graph.patternsFor(in.key()).size()));
+            }
+            for (var in : inputs) {
+                int id = index.keyId(in.key());
+                if (id >= 0 && settled[id]) continue;
+                if (closed(in.key(), target, budget)) continue route;
+                if (budget.refused) return false;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private boolean closed(K key, K target, CraftPlannerV3.Budget budget) {
+        var seen = new HashSet<K>();
+        var keys = new ArrayList<K>();
+        seen.add(target);
+        seen.add(key);
+        keys.add(key);
+        for (int at = 0; at < keys.size(); at++) {
+            PlanningCancellation.check();
+            var routes = graph.patternsFor(keys.get(at));
+            if (!budget.spend(1 + routes.size())) return false;
+            for (var p : routes) {
+                if (!budget.spend(p.inputs().size())) return false;
+                K dependency = null;
+                int fewest = Integer.MAX_VALUE;
+                for (var in : p.inputs()) {
+                    K input = in.key();
+                    if (seen.contains(input)) {
+                        dependency = input;
+                        break;
+                    }
+                    int id = index.keyId(input);
+                    if (id >= 0 && settled[id]) continue;
+                    int degree = graph.patternsFor(input).size();
+                    if (degree < fewest) {
+                        fewest = degree;
+                        dependency = input;
+                    }
+                }
+                if (dependency == null) return false;
+                if (seen.add(dependency)) keys.add(dependency);
+            }
+        }
+        return true;
+    }
+
     // Separate unlimited production from inventory. A failed offer can mean
     // either that a producer was left out or that several finite lots must mix.
     private CraftPlan<K> extend(K target, BiConsumer<Long, CraftPlan<K>> partial, CraftPlannerV3.Budget budget,
-            boolean completeIndex) {
+            boolean completeIndex, int checkWork) {
         if (price(Double.POSITIVE_INFINITY, budget)) return allocate(target, budget);
         if (budget.refused) return null;
         // Do not spend the last stock scan chasing missing suppliers when
         // the host also accepts a reduced order. Unused work stays shared.
         int reserve = partial == null ? 0 : Math.min(stock.length, budget.remaining() / 2);
+        var connection = reserve == 0 ? budget : budget.slice(budget.remaining() - reserve);
+        // If every final route needs finite stock, extra suppliers can
+        // still help the mix, but cannot close the entire order. Limit
+        // exploration to one more pass over the indexed materials.
+        if (checkWork > 0 && needsStock(target, budget.slice(checkWork)))
+            connection = budget.slice(stock.length);
         var added = completeIndex ? new LinkedHashMap<K, CraftPattern<K>>() : V3PriceClosure.connect(graph, target, key -> {
             int i = index.keyId(key);
             return i >= 0 && settled[i] ? prices[i] : Double.POSITIVE_INFINITY;
-        }, reserve == 0 ? budget : budget.slice(budget.remaining() - reserve));
+        }, connection);
         if (added == null) return null;
 
         long quantity = amount;
@@ -471,7 +631,7 @@ final class V3SupplyPrices<K> {
             // Bulk discounts may become visible only after the original
             // settlement. Rebuild the order on the demanded sources alone.
             if (!budget.spend(Java17Compat.ceilDiv(stock.length, ROWS_PER_WORK))) return null;
-            relax(budget.slice(budget.remaining() / 2));
+            relax(budget.slice(budget.remaining() / 2), false);
             size = 0;
             var state = new byte[stock.length];
             for (int k = 0; k < demand.length; k++) {
@@ -499,7 +659,7 @@ final class V3SupplyPrices<K> {
     // A more expensive ingredient can enable a cheaper bulk conversion after
     // settlement. Propagate a discount only to its consumers. Ignore improvements
     // worth less than one execution on the order. No price authorizes a cycle.
-    private void relax(CraftPlannerV3.Budget budget) {
+    private void relax(CraftPlannerV3.Budget budget, boolean keepRoutes) {
         var topology = index.fullTopology();
         var dirty = new BitSet(waiting.length);
         var later = new BitSet(waiting.length);
@@ -519,6 +679,7 @@ final class V3SupplyPrices<K> {
                 value /= index.outAmount[p];
                 if ((prices[k] - value) * amount < 1) continue;
                 prices[k] = value;
+                if (keepRoutes) via[k] = p;
                 for (int i = topology.consumerStart()[k]; i < topology.consumerStart()[k + 1]; i++) {
                     if ((visits++ % ROWS_PER_WORK) == 0 && !budget.spend()) return;
                     int next = topology.patterns()[topology.consumer()[i]];
@@ -558,8 +719,15 @@ final class V3SupplyPrices<K> {
     static <K> CraftPlan<K> replay(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             K target, long amount, CraftPlannerV3.Budget budget) {
         for (var route : counts.keySet()) {
-            if (!budget.spend(1 + route.inputs().size() + route.byproducts().size())
-                    || !V3StockSupport.ordinary(route)) return null;
+            if (!budget.spend(1 + route.inputs().size() + route.byproducts().size())) {
+                // A replay needs every slot. If the slice stops partway
+                // through one route, bill the visited prefix up to the
+                // limit independently of identity-map iteration order.
+                int rest = budget.remaining();
+                if (rest > 0) budget.spend(rest);
+                return null;
+            }
+            if (!V3StockSupport.ordinary(route)) return null;
         }
         if (!CraftPlannerV3.boundedOutputs(counts)) return null;
         var plan = MaterialDagReplay.tryPrimaryPlan(graph, counts, target, amount);
