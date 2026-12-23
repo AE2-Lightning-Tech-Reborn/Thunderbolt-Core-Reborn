@@ -16,6 +16,43 @@ final class V3FrontierPricing<K> {
     record Graph<K>(int rootId, long[] stk, List<CraftPattern<K>> pats,
             int[] patOut, int[] inStart, int[] inKeyId, long[] inAmt, int[] head, int[] consumer) {}
 
+    // When another DFS is ready to resume, measure the first real reduction
+    // in an unpaid bill. Once it improves, let pricing finish its own search.
+    static final class Progress {
+        private final int shortlistWork;
+        private int window;
+        private int firstWork, firstConflicts;
+        private long firstPressure;
+        private boolean stalled;
+
+        Progress(int shortlistWork, int window) {
+            this.shortlistWork = shortlistWork;
+            this.window = window;
+        }
+
+        void beforePricing(int wideWork, int remaining) {
+            // If a complete narrow + wide pass would still fit after
+            // repeating the narrow search, mixed lots can run as usual.
+            if (remaining >= 2L * shortlistWork + wideWork) window = 0;
+        }
+
+        boolean stalled() { return stalled; }
+
+        private boolean advance(int work, int conflicts, long pressure, boolean raised) {
+            if (window == 0) return raised;
+            if (firstConflicts == 0) {
+                firstWork = work;
+                firstConflicts = conflicts;
+                firstPressure = pressure;
+            } else if (conflicts < firstConflicts || conflicts == firstConflicts && pressure < firstPressure) {
+                window = 0;
+                return raised;
+            }
+            stalled = !raised || work - firstWork >= window;
+            return !stalled;
+        }
+    }
+
     private final Graph<K> ig;
     private final long amount;
     private final double[] stockPrice, dist;
@@ -39,6 +76,11 @@ final class V3FrontierPricing<K> {
 
     CraftPlan<K> improve(CraftGraph<K> graph, K target, CraftPlan<K> incumbent, boolean union,
             CraftPlannerV3.Budget budget) {
+        return improve(graph, target, incumbent, union, budget, null);
+    }
+
+    CraftPlan<K> improve(CraftGraph<K> graph, K target, CraftPlan<K> incumbent, boolean union,
+            CraftPlannerV3.Budget budget, Progress progress) {
         // The incumbent already paid for its leaves. On a joint search a
         // tiny stock should not mask a supplier for the entire order.
         double weight = union ? (double) amount * amount : 0;
@@ -66,7 +108,7 @@ final class V3FrontierPricing<K> {
                         || new PlanImprovement<>(incumbent).improvedCost(candidate) != null)) return candidate;
                 break;
             }
-            if (!raise(demand, weight, previous)) break;
+            if (!raise(demand, weight, previous, progress, budget.used)) break;
             var spare = previous;
             previous = demand;
             demand = spare == null ? new long[ig.stk.length] : spare;
@@ -217,11 +259,17 @@ final class V3FrontierPricing<K> {
         return true;
     }
 
-    private boolean raise(long[] demand, double weight, long[] previous) {
+    private boolean raise(long[] demand, double weight, long[] previous, Progress progress, int work) {
         boolean raised = false;
+        int conflicts = 0;
+        long pressure = 0;
         for (int k = 0; k < ig.stk.length; k++) {
             if ((k & 255) == 255) PlanningCancellation.check();
             if (demand[k] > ig.stk[k] && via[k] < 0 && ig.stk[k] > 0 && Double.isFinite(stockPrice[k])) {
+                if (progress != null && progress.window > 0) {
+                    conflicts++;
+                    pressure = Math.max(pressure, Sat.ceilDiv(demand[k], ig.stk[k]));
+                }
                 double base = weight > 0 ? weight / ig.stk[k] : Math.max(1.0, (double) amount / ig.stk[k]);
                 double next = V3SupplyPrices.raise(base, stockPrice[k], demand[k], ig.stk[k],
                         previous == null ? 0 : previous[k]);
@@ -229,6 +277,6 @@ final class V3FrontierPricing<K> {
                 stockPrice[k] = next;
             }
         }
-        return raised;
+        return progress == null ? raised : progress.advance(work, conflicts, pressure, raised);
     }
 }

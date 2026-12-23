@@ -400,6 +400,22 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void aRepeatedMultiHopOrderKeepsItsPreviewAndLeavesWorkForAnotherPolicy() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1)))
+                .pattern("A", 1, List.of(of("B", 1)))
+                .pattern("B", 1, List.of(of("X", 1))).build();
+        var budget = new CraftPlannerV3.Budget(128);
+        var preview = V3LargeFrontier.previewOnly(graph, "X", 3, budget);
+        assertNotNull(preview);
+        assertFalse(preview.feasible());
+        assertEquals(Map.of("A", 3L), preview.missing());
+        assertFalse(budget.refused);
+        assertTrue(budget.remaining() > 0);
+        assertNotNull(CraftPlannerV3.replay(graph.withAdditionalStock(preview.missing()), preview.firings(), "X", 3));
+    }
+
+    @Test
     void virtualItemsAreNeverListedEvenWhenAnOrdinaryProducerComesFirst() {
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("tag", 1)))

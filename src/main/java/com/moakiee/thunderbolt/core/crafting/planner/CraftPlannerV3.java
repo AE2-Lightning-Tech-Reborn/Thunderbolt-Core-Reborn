@@ -222,6 +222,7 @@ final class CraftPlannerV3 {
         private final boolean reused;
         private CraftPlan<K> best;
         private CraftPlan<K> priced;
+        private boolean firstPriceFunded;
         private CraftPlan<K> supplyAlternative;
         private List<CraftPattern<K>> quantitySupport = List.of();
         private Path supplyPath;
@@ -433,14 +434,18 @@ final class CraftPlannerV3 {
             // A stock-supported cone often gives a tight lower bound. A
             // reachable input-free factory opens competing production chains
             // outside that cone. Keep the work for comparing those chains.
+            boolean startPriced = usePrice && V3CostSearch.startWithPrice(graph, priced, work);
             if (usePrice && session.requested == 0 && !cache.hasInputFreeProducer
-                    && work > V3MaterialSearch.MAX_GRAPH_WORK
-                    && V3ExecutionBound.tight(graph, target, amount, priced, new Budget(shared,
-                            Math.min(FIXED_PROBE_WORK, shared.remaining / 2)))) {
-                accept(Path.PRICED, priced);
-                return finish();
+                    && work > V3MaterialSearch.MAX_GRAPH_WORK) {
+                var check = new Budget(shared, Math.min(FIXED_PROBE_WORK, shared.remaining / 2));
+                if (V3ExecutionBound.tight(graph, target, amount, priced, check)) {
+                    accept(Path.PRICED, priced);
+                    return finish();
+                }
+                if (!startPriced && firstPriceFunded)
+                    startPriced = V3CostSearch.forcedOrientation(graph, target, priced, check);
             }
-            if (usePrice && V3CostSearch.startWithPrice(graph, priced, work)) {
+            if (startPriced) {
                 accept(Path.PRICED, priced);
                 preferFixedRegions = true;
             }
@@ -1034,6 +1039,18 @@ final class CraftPlannerV3 {
                     }
                 }
             }
+            // A replenishment preview was funded with hypothetical stock. Give
+            // its first independent repair one share of a scan per missing key,
+            // leaving the rest for joint allocation on a multi-way conflict.
+            // An existing witness and a quantity walk own their remaining work.
+            boolean retryFrontier = ordinary && !best.feasible() && status == Status.UNRESOLVED
+                    && !attempts.contains(Path.FRONTIER)
+                    && session.requested == 0 && supplyAlternative == null && work > V3MaterialSearch.MAX_GRAPH_WORK
+                    && work <= MAX_DUAL_ALLOCATION_WORK && V3LargeFrontier.admits(graph, target, amount);
+            if (retryFrontier) {
+                int share = work / Math.max(1, best.missing().size());
+                if (repairFrontier(Math.min(share, shared.remaining / 2))) return;
+            }
             // A replenishment preview can switch routes when additional inputs arrive.
             // Redistribute actual inventory across the competing recipes only on a still
             // unresolved order, without consuming the reserve for later quantity probes.
@@ -1054,14 +1071,23 @@ final class CraftPlannerV3 {
                     && work > MAX_DUAL_ALLOCATION_WORK
                     && (session.requested == 0 || session.requested == amount)
                     && shared.remaining >= 8_192) {
-                var recovered = V3DeepFrontier.tryPlan(graph, target, amount,
-                        new Budget(shared, Math.min(MAX_COST_WORK, shared.remaining)));
-                if (recovered != null && recovered.feasible()) {
-                    best = null;
-                    accept(Path.FRONTIER, recovered);
-                }
+                repairFrontier(Math.min(MAX_COST_WORK, shared.remaining));
+            } else if (retryFrontier && !best.feasible() && shared.remaining >= work) {
+                // The local projection filters small piles. A one-batch
+                // supply can still unlock an entire production chain.
+                attempts.add(Path.SUPPLY);
+                var budget = new Budget(shared, Math.min(MAX_COST_WORK, shared.remaining));
+                acceptRepair(V3SupplyProjection.solve(graph, target, amount, budget, V3SupplyProjection.Scope.FRONTIER),
+                        Path.SUPPLY, budget);
             }
             cutoff |= best.budgetExhausted();
+        }
+
+        private boolean repairFrontier(int allowance) {
+            if (allowance <= 0) return false;
+            attempts.add(Path.FRONTIER);
+            var budget = new Budget(shared, allowance);
+            return acceptRepair(V3DeepFrontier.tryPlan(graph, target, amount, budget), Path.FRONTIER, budget);
         }
 
         private boolean repairBatches(Budget budget) {
@@ -1677,6 +1703,7 @@ final class CraftPlannerV3 {
         private void priceWideClosure() {
             var primary = primaryPrice();
             priced = primary == null ? null : primary.plan();
+            firstPriceFunded = primary != null && primary.directStock();
             if (priced != null) return;
             // An unavailable price is only a scheduling hint. Confirm a shortage against
             // the uncut graph. The default allocator still builds a usable missing-items plan.

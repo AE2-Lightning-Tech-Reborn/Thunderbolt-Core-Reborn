@@ -146,6 +146,8 @@ final class V3LargeFrontier<K> {
         var pending = new Layer();
         pending.add(target, amount, false);
         boolean priced = preferred != null;
+        Map<K, Long> returnedStock = null;
+        int returnedRoutes = 0;
         for (int depth = 0; !pending.empty() && depth < MAX_LAYERS; depth++) {
             if (!priced && (wide || shortLeaf && depth > 2)) {
                 priced = true;
@@ -171,6 +173,16 @@ final class V3LargeFrontier<K> {
                     return new V3LargePrices<>(graph, amount, budget).tryPlan(target, region, recovery);
                 }
                 return null;
+            }
+            // A chain of assemblies and co-products may ask for the entire
+            // original order again. Give it another turn only while inventory
+            // or the set of fired routes changes. Abandon just this ordering.
+            if (priced && next.tags.isEmpty() && next.material.size() == 1
+                    && next.material.getOrDefault(target, 0L) == amount && available(target) == 0) {
+                if (!budget.spend(stock.size())) return null;
+                if (returnedRoutes == counts.size() && stock.equals(returnedStock)) return null;
+                returnedRoutes = counts.size();
+                returnedStock = new HashMap<>(stock);
             }
             pending = next;
         }

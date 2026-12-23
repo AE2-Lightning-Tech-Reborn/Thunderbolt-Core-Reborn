@@ -419,13 +419,62 @@ class V3SupplyRecoveryTest {
     }
 
     @Test
+    void warmLotScanResetsThePriceQueueAndPaysForTheActualRoundedBatches() {
+        var press = new CraftPattern<>("X", 2, List.of(of("dust", 3)), "press");
+        var crush = new CraftPattern<>("dust", 4, List.of(of("ore", 2)), "crush");
+        var graph = CraftGraph.<String>builder().pattern(press).pattern(crush)
+                .pattern("dust", 1, List.of(of("unused", 1)))
+                .stock("X", 1).stock("dust", 1).stock("ore", 4).stock("unused", 1).build();
+        var index = ConsumptionIndex.build(graph, "X");
+        assertNotNull(index);
+        var stock = index.keys.stream().mapToLong(graph::ordinaryStock).toArray();
+        var before = stock.clone();
+        var budget = new CraftPlannerV3.Budget(512);
+        var tiny = budget.slice(1);
+        assertNull(V3SupplyPrices.recover(graph, index, Map.of(), "X", 7, null, stock, null,
+                tiny, null, V3SupplyPrices.Coverage.STOCK_ONLY));
+        assertTrue(tiny.refused);
+        assertFalse(budget.refused);
+        var plan = V3SupplyPrices.recover(graph, index, Map.of(), "X", 7, null, stock, null,
+                budget, null, V3SupplyPrices.Coverage.STOCK_ONLY);
+        assertNotNull(plan);
+        assertEquals(Map.of(press, 3L, crush, 2L), plan.firings());
+        assertEquals(Map.of("X", 1L, "dust", 1L, "ore", 4L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 7));
+        assertArrayEquals(before, stock);
+        assertFalse(budget.refused);
+    }
+
+    @Test
+    void competingLotsCannotDoubleSpendAnUnseenSharedInputOrOpenANewSource() {
+        // The two limiting piles each appear to cover half of the bill.
+        // Both also require the same four units of binder.
+        var builder = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("a", 1), of("binder", 1)))
+                .pattern("X", 1, List.of(of("b", 1), of("binder", 1)))
+                .stock("a", 3).stock("b", 3).stock("binder", 4);
+        var projection = builder.build();
+        var index = ConsumptionIndex.build(projection, "X");
+        assertNotNull(index);
+        var stock = index.keys.stream().mapToLong(projection::ordinaryStock).toArray();
+        var graph = builder.pattern("binder", 1, List.of()).build();
+        var budget = new CraftPlannerV3.Budget(4_096);
+        assertNull(V3SupplyPrices.recover(graph, index, Map.of(), "X", 6, null, stock, null,
+                budget, null, V3SupplyPrices.Coverage.STOCK_ONLY));
+        assertFalse(budget.refused);
+    }
+
+    @Test
     void failingTheFiniteStockEstimateCanStillOpenAnUnindexedSupplier() {
         var press = new CraftPattern<>("X", 1, List.of(of("ore", 2)), "press");
         var builder = CraftGraph.<String>builder().pattern(press).stock("ore", 4);
         var projection = builder.build();
         var cache = new FeasibleConsumptionOptimizer.IndexCache<String>(true);
         var reach = new java.util.ArrayList<boolean[]>();
-        FeasibleConsumptionOptimizer.primaryPlan(projection, "X", 11, cache, n -> true, reach::add);
+        FeasibleConsumptionOptimizer.primaryPlan(projection, "X", 11, cache, n -> true, result -> {
+            assertTrue(result.withStock());
+            reach.add(result.restricted());
+        });
         assertEquals(1, reach.size());
         var index = cache.get(projection, "X");
         var inventory = cache.ordinaryInventory(index);

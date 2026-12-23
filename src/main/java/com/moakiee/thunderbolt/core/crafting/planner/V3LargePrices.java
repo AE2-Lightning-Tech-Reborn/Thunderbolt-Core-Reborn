@@ -99,7 +99,7 @@ final class V3LargePrices<K> {
         private long[] inventory;
         private Map<CraftPattern<K>, CraftPattern<K>> originals;
         private final BiConsumer<Long, CraftPlan<K>> partial;
-        private boolean[] supplied;
+        private FeasibleConsumptionOptimizer.PrimaryReachability reach;
         private boolean inputFree;
 
         Recovery(BiConsumer<Long, CraftPlan<K>> partial) { this.partial = partial; }
@@ -111,7 +111,14 @@ final class V3LargePrices<K> {
         // Pricing exhausted the inventory policies on a projection with no
         // autonomous source. An omitted producer may still close the bill.
         boolean stockDependent() {
-            return index != null && supplied != null && !inputFree && !funded();
+            return index != null && reach != null && !inputFree && !funded();
+        }
+
+        CraftPlan<K> quoteStock(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
+            if (!stockDependent() || !reach.withStock() || inventory == null || index.useKey != index.needKey)
+                return null;
+            return V3SupplyPrices.recover(graph, index, originals, target, amount, null, inventory, null, budget,
+                    null, V3SupplyPrices.Coverage.STOCK_ONLY);
         }
 
         CraftPlan<K> retry(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
@@ -122,7 +129,7 @@ final class V3LargePrices<K> {
             var candidate = counts == null ? null : V3SupplyPrices.replay(graph, counts, target, amount, budget);
             if (budget.refused || index == null || inventory == null) return candidate;
             return V3SupplyPrices.recover(graph, index, originals, target, amount,
-                    candidate, inventory, partial, budget, supplied, canWiden
+                    candidate, inventory, partial, budget, reach == null ? null : reach.restricted(), canWiden
                             ? V3SupplyPrices.Coverage.REOPENABLE : V3SupplyPrices.Coverage.SHORTLISTED);
         }
     }
@@ -180,7 +187,7 @@ final class V3LargePrices<K> {
             if (projection.hasByproducts()) return null;
             boolean retain = attempt == 0 && recovery != null && shortlisted;
             var result = FeasibleConsumptionOptimizer.primaryPlan(projection, target, amount, index, budget::spend,
-                    retain ? supplied -> recovery.supplied = supplied : null);
+                    retain ? reach -> recovery.reach = reach : null);
             if (retain && index.isCompiled()) {
                 recovery.index = index.get(projection, target);
                 recovery.inputFree = projection.hasInputFreePattern();

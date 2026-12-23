@@ -34,13 +34,18 @@ final class V3DeepFrontier<K> {
     // The initial pass bounds each tier separately. If it ran out of
     // candidates, the caller may use leftover work to score a whole list.
     private enum Mode { SHORTLIST, FULL_LOTS, EXPANDED }
+    private enum Expansion { DIRECT, QUANTITY, SECOND_CHOICE }
     // A feasibility search without an alternative owns the rest of its slice.
     enum Alternative { NONE, WIDEN, QUANTITY, INCUMBENT }
 
     record Attempt<K>(CraftPlan<K> plan, boolean truncated, boolean flexibleFinish, V3DeepFrontier<K> search) {
-        CraftPlan<K> widen(CraftPlannerV3.Budget budget) { return search.catalog.widen(budget, true); }
+        CraftPlan<K> widen(CraftPlannerV3.Budget budget) {
+            return search.catalog.widen(budget, Expansion.DIRECT, canResume() ? search.pricingProgress() : null);
+        }
 
-        CraftPlan<K> widenForQuantity(CraftPlannerV3.Budget budget) { return search.catalog.widen(budget, false); }
+        CraftPlan<K> widenForQuantity(CraftPlannerV3.Budget budget) {
+            return search.catalog.widen(budget, Expansion.QUANTITY, null);
+        }
 
         boolean canResume() { return search.paused != null && search.budget.remaining() > 0; }
 
@@ -63,17 +68,28 @@ final class V3DeepFrontier<K> {
             this.amount = amount;
         }
 
-        CraftPlan<K> widen(CraftPlannerV3.Budget budget, boolean priceUnion) {
+        CraftPlan<K> widen(CraftPlannerV3.Budget budget, Expansion expansion, V3FrontierPricing.Progress progress) {
+            int available = budget.remaining();
+            boolean priceUnion = expansion != Expansion.QUANTITY;
             var full = new V3DeepFrontier<>(this, budget, Mode.FULL_LOTS);
+            full.secondChoice = expansion == Expansion.SECOND_CHOICE;
             var plan = full.run(Alternative.NONE);
             // Reprice a concrete conflict immediately. If no complete DAG
             // emerged, collect the mixed-lot subtrees before pricing the union.
             if (!budget.refused && (plan != null ? priceUnion : full.stockConflict))
-                plan = full.reprice(plan, true);
-            if (plan != null || budget.refused || budget.remaining() == 0) return plan;
+                plan = full.reprice(plan, true, plan == null ? progress : null);
+            if (plan != null || budget.refused || budget.remaining() == 0 || progress != null && progress.stalled())
+                return plan;
             var expanded = new V3DeepFrontier<>(this, budget, Mode.EXPANDED);
             plan = expanded.run(Alternative.NONE);
-            return priceUnion && plan == null && !budget.refused ? expanded.reprice(null, true) : plan;
+            if (priceUnion && plan == null && !budget.refused) plan = expanded.reprice(null, true, null);
+            // If both widths rejected exactly the same firings, change the first
+            // genuine choice once. A fresh catalog isolates the alternate DAG.
+            if (plan != null || progress == null || budget.refused || full.rejected == null
+                    || expanded.rejected == null || !sameFirings(full.rejected, expanded.rejected)) return plan;
+            int spent = available - budget.remaining();
+            if (spent <= 0 || spent > budget.remaining()) return null;
+            return new Catalog<>(graph, target, amount).widen(budget.slice(spent), Expansion.SECOND_CHOICE, null);
         }
     }
 
@@ -82,6 +98,8 @@ final class V3DeepFrontier<K> {
     private final Catalog<K> catalog;
     private final int width;
     private boolean truncated, flexibleFinish, stockConflict;
+    private boolean secondChoice, relaxationWorsened;
+    private Map<CraftPattern<K>, Long> rejected;
     private Allocation<K> paused;
     private int pausedRound;
     private int nextWidth;
@@ -174,7 +192,19 @@ final class V3DeepFrontier<K> {
         // A short pile blocks a proposed lot, even when it could pay for
         // a smaller one. Discard that pass's choices and negative cache
         // before considering mixed lots. Neither pass proves a shortage.
-        return new Catalog<>(graph, target, amount).widen(budget, true);
+        return new Catalog<>(graph, target, amount).widen(budget, Expansion.DIRECT, null);
+    }
+
+    private V3FrontierPricing.Progress pricingProgress() {
+        // A depleted intermediate can be made again. Leave all iterations
+        // available for finding its supplier. For raw stock, use the smaller
+        // of the observed cost per DFS round and cost per contested material.
+        for (K key : paused.overdrawn) {
+            PlanningCancellation.check();
+            if (!graph.patternsFor(key).isEmpty()) return new V3FrontierPricing.Progress(budget.used, 0);
+        }
+        int work = budget.used / Math.max(paused.overdrawn.size(), pausedRound + 1);
+        return new V3FrontierPricing.Progress(budget.used, Math.max(1, work));
     }
 
     private CraftPlan<K> run(Alternative alternative) {
@@ -209,13 +239,17 @@ final class V3DeepFrontier<K> {
             var result = paused != null ? paused : allocateAndVerify();
             paused = null;
             if (result == null) return null;
-            if (result.plan != null) return reprice(result.plan, false);
+            if (result.plan != null) return reprice(result.plan, false, null);
             int conflicts = result.overdrawn.size();
             if (conflicts == 0) return null;
             stockConflict = true;
             // Once all suppliers are visible, switching to another leaf
             // with the same deficit is a job for joint allocation.
-            if (mode != Mode.SHORTLIST && round > 0 && conflicts >= previous) return null;
+            if (mode != Mode.SHORTLIST && round > 0 && conflicts >= previous) {
+                rejected = result.counts;
+                relaxationWorsened = !hardMode && conflicts > previous;
+                return null;
+            }
             // A first DAG supplies the cost per contested material. On a
             // plateau, count how many whole inventories the worst draw
             // needs. A tiny relative change that still requires the same
@@ -233,7 +267,9 @@ final class V3DeepFrontier<K> {
                 }
                 boolean stalled = budget.used - lastMove >= reconsiderAt;
                 boolean worse = conflicts > previous && budget.used - started >= reconsiderAt;
-                if (alternative == Alternative.WIDEN && truncated && (worse || stalled)) {
+                // A falling conflict count can be progress even while the
+                // bill is still worse than an earlier local minimum.
+                if (alternative == Alternative.WIDEN && truncated && conflicts >= previous && (worse || stalled)) {
                     // Hard exclusions and the rejected bill are sufficient
                     // to resume. A shadow-price relaxation is local to a pass.
                     if (hardMode) {
@@ -281,6 +317,7 @@ final class V3DeepFrontier<K> {
     private static <K> boolean sameFirings(Map<CraftPattern<K>, Long> previous, Map<CraftPattern<K>, Long> current) {
         if (previous.size() != current.size()) return false;
         for (var entry : current.entrySet()) {
+            PlanningCancellation.check();
             if (!entry.getValue().equals(previous.get(entry.getKey()))) return false;
         }
         return true;
@@ -701,6 +738,10 @@ final class V3DeepFrontier<K> {
 
         scored.sort(V3DeepFrontier::compareScored);
         int keep = Math.min(candLimit, scored.size());
+        if (secondChoice && keep > 1) {
+            secondChoice = false;
+            java.util.Collections.swap(scored, 0, 1);
+        }
         if (scored.size() > candLimit) {
             skippedTemp = true;
             nextWidth = Math.max(nextWidth, scored.size());
@@ -818,18 +859,23 @@ final class V3DeepFrontier<K> {
     // Dijkstra on the union of solved subtrees and fully scanned alternatives.
     // The prices merely select a DAG. Exact allocation and replay are mandatory
     // even when that DAG replaces a failed attempt.
-    private CraftPlan<K> reprice(CraftPlan<K> incumbent, boolean union) {
+    private CraftPlan<K> reprice(CraftPlan<K> incumbent, boolean union, V3FrontierPricing.Progress progress) {
         if (budget.remaining() < 2_048 || solvedRank.size() < 2 && (!union || catalog.complete.size() < 2))
             return incumbent;
         int work = union && incumbent == null ? budget.remaining() : Math.min(16_384, budget.remaining() / 2);
         var optBudget = budget.slice(work);
-        var ig = buildImproveGraph(optBudget, union);
+        if (progress != null) progress.beforePricing(budget.used, budget.remaining());
+        // If softening exclusions increased conflicts, price only the
+        // current pass. The earlier routes remain in the resumable DFS.
+        var alternatives = progress != null && relaxationWorsened ? eligibleCache : catalog.complete;
+        var ig = buildImproveGraph(optBudget, union, alternatives);
         return ig == null ? incumbent : new V3FrontierPricing<>(ig, amount)
-                .improve(graph, target, incumbent, union, optBudget);
+                .improve(graph, target, incumbent, union, optBudget, progress);
     }
 
-    private V3FrontierPricing.Graph<K> buildImproveGraph(CraftPlannerV3.Budget optBudget, boolean union) {
-        int entries = solvedRank.size() + (union ? catalog.complete.size() : 0);
+    private V3FrontierPricing.Graph<K> buildImproveGraph(CraftPlannerV3.Budget optBudget, boolean union,
+            Map<K, Eligible<K>> alternatives) {
+        int entries = solvedRank.size() + (union ? alternatives.size() : 0);
         if (!optBudget.spend(Math.ceilDiv(entries, 8))) return null;
         var optScan = new SlotScan(optBudget);
         var keys = new ArrayList<K>(solvedRank.size());
@@ -840,7 +886,7 @@ final class V3DeepFrontier<K> {
             keys.add(k);
         }
         if (union) {
-            for (K key : catalog.complete.keySet()) {
+            for (K key : alternatives.keySet()) {
                 PlanningCancellation.check();
                 if (keyIds.putIfAbsent(key, keys.size()) == null) keys.add(key);
             }
@@ -859,7 +905,7 @@ final class V3DeepFrontier<K> {
                 pats.add(ch);
                 edges += ch.inputs().size();
             }
-            var elig = union ? catalog.complete.getOrDefault(k, eligibleCache.get(k)) : eligibleCache.get(k);
+            var elig = union ? alternatives.getOrDefault(k, eligibleCache.get(k)) : eligibleCache.get(k);
             if (elig == null) continue;
             var routes = elig.routes;
             if (!optScan.charge(routes.size())) return null;

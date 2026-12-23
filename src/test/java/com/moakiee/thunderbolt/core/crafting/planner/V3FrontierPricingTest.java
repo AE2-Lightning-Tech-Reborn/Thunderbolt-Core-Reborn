@@ -72,6 +72,46 @@ class V3FrontierPricingTest {
     }
 
     @Test
+    void aStalledQuoteYieldsOnlyWhenACompleteRetryWouldNotFit() {
+        var scarce = new CraftPattern<>("X", 1, List.of(of("ore", 2)), "overdraft");
+        var paid = CraftPattern.weighted("X", 1, List.of(of("cash", 1)), List.of(), "paid", 100);
+        var graph = CraftGraph.<String>builder().stock("ore", 1).stock("cash", 1)
+                .pattern(scarce).pattern(paid).build();
+        var model = model(graph, List.of("X", "ore", "cash"), List.of(scarce, paid));
+        var tight = new V3FrontierPricing.Progress(64, 1);
+        var budget = new CraftPlannerV3.Budget(128);
+        tight.beforePricing(16, budget.remaining());
+        assertNull(new V3FrontierPricing<>(model, 1).improve(graph, "X", null, true, budget, tight));
+        assertTrue(tight.stalled());
+        assertFalse(budget.refused);
+        var ample = new V3FrontierPricing.Progress(64, 1);
+        ample.beforePricing(16, 144);
+        var plan = new V3FrontierPricing<>(model, 1).improve(graph, "X", null, true,
+                new CraftPlannerV3.Budget(144), ample);
+        assertFalse(ample.stalled());
+        assertNotNull(plan);
+        assertEquals(Map.of(paid, 1L), plan.firings());
+    }
+
+    @Test
+    void reducingTheDeficitKeepsPricingAliveEvenIfALaterBillRepeats() {
+        var first = new CraftPattern<>("X", 1, List.of(of("ore", 3)), "first");
+        var second = CraftPattern.weighted("X", 1, List.of(of("dust", 2)), List.of(), "second", 10);
+        var paid = CraftPattern.weighted("X", 1, List.of(of("cash", 1)), List.of(), "paid", 100);
+        var graph = CraftGraph.<String>builder().stock("ore", 1).stock("dust", 1).stock("cash", 1)
+                .pattern(first).pattern(second).pattern(paid).build();
+        var model = model(graph, List.of("X", "ore", "dust", "cash"), List.of(first, second, paid));
+        var progress = new V3FrontierPricing.Progress(64, 1);
+        progress.beforePricing(16, 128);
+        var plan = new V3FrontierPricing<>(model, 1).improve(graph, "X", null, true,
+                new CraftPlannerV3.Budget(128), progress);
+        assertNotNull(plan);
+        assertFalse(progress.stalled());
+        assertEquals(Map.of(paid, 1L), plan.firings());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 1));
+    }
+
+    @Test
     void aChangedLeafReopensItsConsumersAndPreservesTheOtherBranch() {
         // X, A, B, ore, spare, flux, frame. The cheapest individual quotes
         // both use ore. Once combined, only A can keep its first quote.

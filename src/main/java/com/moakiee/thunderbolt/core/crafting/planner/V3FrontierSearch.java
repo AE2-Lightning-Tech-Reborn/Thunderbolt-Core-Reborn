@@ -254,10 +254,12 @@ final class V3FrontierSearch<K> {
         private void expand(V3LargePrices.Recovery<K> recovery) {
             boolean retry = recovery != null && recovery.hasAlternative();
             var cut = shortlist();
-            // A stock-dependent projection can spend a whole DFS pass just
-            // estimating coverage. Prefer an actual alternative when we have
-            // a resumable bill. Keep the original order for funded vectors.
+            // A projection that already reached the target with finite stock
+            // can quote its indexed lots without opening any new suppliers.
+            // Compare it with the wider DAG before resuming the old shortlist.
             boolean widenFirst = retry && direct && cut != null && cut.canResume() && recovery.stockDependent();
+            var offer = widenFirst ? recovery.quoteStock(graph, target, amount, new Budget(shared, shared.remaining))
+                    : null;
             if (best == null && retry && !widenFirst && shared.remaining > 0)
                 accept(Path.FRONTIER, recovery.retry(graph, target, amount,
                         new Budget(shared, shared.remaining), cut != null));
@@ -273,6 +275,7 @@ final class V3FrontierSearch<K> {
                 var budget = new Budget(shared, shared.remaining - (direct ? 0 : shared.remaining / 4));
                 accept(Path.FRONTIER, direct ? cut.widen(budget) : cut.widenForQuantity(budget));
             }
+            if (offer != null) accept(Path.FRONTIER, offer);
             // Resume an interrupted shortlist as a last recovery. When
             // already funded, let ordinary cost improvements go first.
             if (direct && cut != null && cut.canResume()) {
