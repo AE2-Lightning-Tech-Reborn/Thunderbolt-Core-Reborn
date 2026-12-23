@@ -10,7 +10,7 @@ batches, startup stock and the real orders below.
 | Maximum craftable quantity | [Bounds](quantity-oracle.md) · [Large orders](large-quantity.md) · [Adapter](adapter-quantity.md) · [Adapter oracle](adapter-oracle.md) |
 | Joint outputs, tags and physical execution | [Joint components](joint-components.md) · [Tags](tag-oracle.md) · [Execution](execution-oracle.md) |
 | Recipe data and inventory | [Dye and replenishment](dye.md) · [Wormgate tools](wormgate/README.md) · [Wormgate results](../../docs/planner-v3-wormgate.zh-CN.md) |
-| Work allocation, recipe workloads and offline search ranking | [Coordination](coordination.md) · [Search study and reproduction](search-study.zh-CN.md) |
+| Work allocation, recipe workloads and offline search ranking | [Search study and reproduction](search-study.zh-CN.md) |
 
 ## Replay the December 19 AWR samples
 
