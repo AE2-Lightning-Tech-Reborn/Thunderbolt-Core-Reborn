@@ -30,6 +30,25 @@ class BigExecutionProgramTest {
     }
 
     @Test
+    void partialIntermediateStockDoesNotSplitAWholeOrderDag() {
+        var source = new CraftPattern<>("part", 1, List.of(CraftInput.of("raw", 1)), null);
+        var consumer = new CraftPattern<>("goal", 1, List.of(CraftInput.of("part", 1)), null);
+        var partial = N.divide(BigInteger.TWO);
+        var stock = Map.of("part", partial, "raw", partial);
+        for (boolean reverse : List.of(false, true)) {
+            var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
+            if (reverse) counts.put(consumer, N);
+            counts.put(source, partial);
+            if (!reverse) counts.put(consumer, N);
+            var program = BigExecutionProgram.certify(counts, stock).orElseThrow();
+            assertEquals(1, program.blocks().size());
+            assertSame(source, program.blocks().getFirst().steps().getFirst().recipe());
+            assertEquals(stock, program.required());
+            assertCounts(program, counts);
+        }
+    }
+
+    @Test
     void thousandLevelCompressionChainCertifiesOneExactOrder() {
         var target = BigInteger.valueOf(9).multiply(BigInteger.TEN.pow(99));
         var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
