@@ -12,7 +12,7 @@ import java.util.regex.Pattern;
 public final class ComponentProbe {
     enum Method {
         DAG, MIX, ADAPTIVE, MATERIAL, PRIMARY, RETRY, CUTS, REVERSE, FRACTIONAL, DEMAND,
-        RING, COVER, JOINT, PRICED, FIXED, RANKED, FRONTIER, SUPPLY, FRONTIER_SUPPLY;
+        RING, COVER, JOINT, PRICED, FIXED, RANKED, FRONTIER, SUPPLY, FRONTIER_SUPPLY, DEEP, WIDEN;
         boolean dictionary() { return ordinal() >= PRIMARY.ordinal() && ordinal() <= DEMAND.ordinal(); }
     }
 
@@ -24,8 +24,11 @@ public final class ComponentProbe {
             PrimaryInputIndex.EntryScan<Integer> scan, PrimaryInputIndex<Integer> index, CraftPlannerV3.Budget budget) {
         // The frontier operates on the original producers, even if the entire graph
         // did not fit the entry scan. A fresh supply index belongs to one attempt.
-        if (method == Method.FRONTIER || method == Method.SUPPLY || method == Method.FRONTIER_SUPPLY) {
+        if (method == Method.FRONTIER || method == Method.SUPPLY || method == Method.FRONTIER_SUPPLY
+                || method == Method.DEEP || method == Method.WIDEN) {
             if (!V3LargeFrontier.admits(graph, target, amount)) throw new Unsupported();
+            if (method == Method.DEEP) return V3DeepFrontier.tryPlan(graph, target, amount, budget);
+            if (method == Method.WIDEN) return V3DeepFrontier.widen(graph, target, amount, budget);
             if (method == Method.FRONTIER) return V3LargeFrontier.tryPlan(graph, target, amount, budget);
             if (method == Method.FRONTIER_SUPPLY)
                 return V3SupplyProjection.frontier(graph, target, amount, new V3SupplyProjection.Index<>(graph, target, budget));
@@ -89,9 +92,11 @@ public final class ComponentProbe {
     }
 
     public static void main(String[] args) throws Exception {
+        boolean features = Boolean.getBoolean("bench.entryFeatures");
         System.out.println("request,graph_id,dataset,graph_work,keys,patterns,inputs,sides,alternatives,stocked,amount,"
                 + "budget,consumed_work,method,status,ms,allocated_bytes,cost,group,search_allocation,search_work,"
-                + "first_vector_work,exhausted,incomplete,model_count,graph_group");
+                + "first_vector_work,exhausted,incomplete,model_count,graph_group"
+                + (features ? ",roots,slots,ready,funded,root_sides,root_alternatives,stock_fraction,batch_fraction" : ""));
         var filter = Pattern.compile(System.getProperty("bench.methods", "DAG|MIX|RING|COVER|JOINT|PRICED|FIXED|RANKED"));
         int[] budgets = Arrays.stream(System.getProperty("bench.budgets", "1000000").split(","))
                 .mapToInt(Integer::parseInt).distinct().sorted().toArray();
@@ -151,6 +156,7 @@ public final class ComponentProbe {
                     }
                 }
                 String graphGroup = graphGroup(scan, tags, alternatives);
+                String extra = features ? entryFeatures(graph, target, amount) : "";
                 for (var method : Method.values()) {
                     if (!filter.matcher(method.name()).matches()) continue;
                     for (int allocation : budgets) {
@@ -192,7 +198,7 @@ public final class ComponentProbe {
                         var active = observations.stream().filter(o -> o.work() > 0).toList();
                         var single = active.size() == 1 ? active.getFirst() : null;
                         if (budget.used > allocation) throw new AssertionError("budget overrun");
-                        System.out.printf(Locale.ROOT, "%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.4f,%d,%s,%s,%d,%d,%d,%s,%s,%d,%s%n",
+                        System.out.printf(Locale.ROOT, "%s,%s,%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.4f,%d,%s,%s,%d,%d,%d,%s,%s,%d,%s%s%n",
                                 csv(key), csv(dataset + "/" + (target + 1)), csv(dataset), scan.work(),
                                 index == null ? 0 : index.keys.size(), scan.patternCount(), scan.inputCount(),
                                 scan.byproductCount(), alternatives, stocked, amount, allocation, budget.used, method, status,
@@ -200,11 +206,37 @@ public final class ComponentProbe {
                                 single == null ? "" : single.features().group(), single == null ? -1 : single.allocation(),
                                 single == null ? -1 : single.work(), single == null ? -1 : single.firstVectorWork(),
                                 single != null && single.exhausted(), single != null && single.incomplete(), active.size(),
-                                csv(graphGroup));
+                                csv(graphGroup), extra);
                     }
                 }
             }
         }
+    }
+
+    // Available before starting any solver. Never include recipe handles,
+    // the selected path, elapsed time or a result from another search.
+    private static String entryFeatures(CraftGraph<Integer> graph, int target, long amount) {
+        var routes = graph.patternsFor(target);
+        long slots = 0, ready = 0, funded = 0, sides = 0, alternatives = 0;
+        double coverage = 0;
+        long additional = Math.max(1, amount - graph.ordinaryStock(target));
+        for (var route : routes) {
+            long count = Sat.ceilDiv(additional, route.outputAmount());
+            sides += route.byproducts().size();
+            boolean available = true;
+            for (var input : route.inputs()) {
+                long stock = graph.ordinaryStock(input.key());
+                long bill = Sat.mul(count, input.amount());
+                slots++;
+                alternatives += graph.patternsFor(input.key()).size();
+                if (stock >= bill) funded++;
+                else available = false;
+                coverage += Math.min(1.0, (double) stock / bill);
+            }
+            if (available) ready++;
+        }
+        return "," + routes.size() + "," + slots + "," + ready + "," + funded + "," + sides + "," + alternatives
+                + "," + (double) graph.ordinaryStock(target) / amount + "," + coverage / Math.max(1, slots);
     }
 
     private static void restore(String key, String value) {
