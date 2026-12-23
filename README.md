@@ -98,9 +98,9 @@ Publish it to the local Maven repository:
 .\gradlew.bat publishToMavenLocal
 ```
 
-- Version: `2.1.0-alpha+26.3`
-- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt-reborn:2.1.0-alpha+26.3`
-- Distributable JAR: `build/libs/thunderbolt-2.1.0-alpha+26.3.jar`
+- Version: `2.1.0-alpha.2+26.3`
+- Maven coordinate: `com.moakiee.thunderbolt:thunderbolt-reborn:2.1.0-alpha.2+26.3`
+- Distributable JAR: `build/libs/thunderbolt-2.1.0-alpha.2+26.3.jar`
 
 Issues: [GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 License: [GNU LGPL 3.0](LICENSE)

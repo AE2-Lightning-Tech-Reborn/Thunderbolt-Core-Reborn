@@ -69,9 +69,9 @@ TB v3 会在搜索预算内比较库存和配方路线，优先减少配方执�
 .\gradlew.bat publishToMavenLocal
 ```
 
-- 版本：`2.1.0-alpha+26.3`
-- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt-reborn:2.1.0-alpha+26.3`
-- 可分发 JAR：`build/libs/thunderbolt-2.1.0-alpha+26.3.jar`
+- 版本：`2.1.0-alpha.2+26.3`
+- Maven 坐标：`com.moakiee.thunderbolt:thunderbolt-reborn:2.1.0-alpha.2+26.3`
+- 可分发 JAR：`build/libs/thunderbolt-2.1.0-alpha.2+26.3.jar`
 
 问题反馈：[GitHub Issues](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/issues) ·
 许可证：[GNU LGPL 3.0](LICENSE)
