@@ -400,6 +400,22 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void aRepeatedMultiHopOrderKeepsItsPreviewAndLeavesWorkForAnotherPolicy() {
+        var graph = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("A", 1)))
+                .pattern("A", 1, List.of(of("B", 1)))
+                .pattern("B", 1, List.of(of("X", 1))).build();
+        var budget = new CraftPlannerV3.Budget(128);
+        var preview = V3LargeFrontier.previewOnly(graph, "X", 3, budget);
+        assertNotNull(preview);
+        assertFalse(preview.feasible());
+        assertEquals(Map.of("A", 3L), preview.missing());
+        assertFalse(budget.refused);
+        assertTrue(budget.remaining() > 0);
+        assertNotNull(CraftPlannerV3.replay(graph.withAdditionalStock(preview.missing()), preview.firings(), "X", 3));
+    }
+
+    @Test
     void virtualItemsAreNeverListedEvenWhenAnOrdinaryProducerComesFirst() {
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("tag", 1)))
@@ -820,6 +836,23 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void aFundedPairCanSupplyItsSmallerOutputBeyondTheShortlist() {
+        var builder = CraftGraph.<String>builder();
+        for (int i = 0; i < V3LargePrices.MAX_CHOICES; i++) {
+            builder.pattern("X", 1, List.of(of("blocked" + i, 1)))
+                    .pattern("blocked" + i, 1, List.of(of("missing", 1)));
+        }
+        // A fluid input and co-product can use much larger units than X.
+        var pair = CraftPattern.weighted("X", 1, List.of(of("feed", 1_000)),
+                List.of(CraftOutput.of("residue", 900)), "pair", 1);
+        var graph = builder.pattern(pair).stock("feed", 3_000).build();
+        var plan = new V3LargePrices<>(graph, 3, new CraftPlannerV3.Budget(8_192)).tryPlan("X", g -> null);
+        assertNotNull(plan);
+        assertEquals(Map.of(pair, 3L), plan.firings());
+        assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 3));
+    }
+
+    @Test
     void convertsWholeBundlesOnlyAfterReservingDirectDemand() {
         var a = CraftPattern.tagConversion("A", 2, "tag", "a");
         var b = CraftPattern.tagConversion("B", 3, "tag", "b");
@@ -947,6 +980,24 @@ class V3LargeFrontierTest {
         assertNotNull(plan);
         assertEquals(Map.of(cheap, 2L), plan.firings());
         assertEquals(BigInteger.TWO, plan.executionCount());
+    }
+
+    @Test
+    void projectionKeepsIndependentListsAndDeduplicatesEqualKeysDespiteHashCollisions() {
+        assertEquals("Aa".hashCode(), "BB".hashCode());
+        var root = new CraftPattern<>("X", 1, List.of(of("Aa", 1), of("BB", 1)), "root");
+        var left = new CraftPattern<>("Aa", 1, List.of(of(new String("ore"), 1)), "left");
+        var right = new CraftPattern<>("BB", 1, List.of(of(new String("ore"), 1)), "right");
+        var other = CraftPattern.weighted("BB", 1, List.of(of("ore", 1)), List.of(), "other", 3);
+        var ore = new CraftPattern<>("ore", 2, List.of(of("dust", 1)), "share");
+        var graph = CraftGraph.<String>builder().pattern(root).pattern(left).pattern(other).pattern(right)
+                .pattern(ore).stock("dust", 1).build();
+        var prices = new V3LargePrices<>(graph, 1, new CraftPlannerV3.Budget(5_000));
+        var plan = prices.tryPlan("X", ignored -> null);
+        assertNotNull(plan);
+        assertEquals(Map.of(root, 1L, left, 1L, right, 1L, ore, 1L), plan.firings());
+        assertEquals(Map.of("dust", 1L), plan.usedStock());
+        assertEquals(List.of(other, right), graph.patternsFor("BB"));
     }
 
     @Test

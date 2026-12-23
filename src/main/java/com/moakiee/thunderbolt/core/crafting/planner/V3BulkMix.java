@@ -18,9 +18,12 @@ import java.util.List;
 final class V3BulkMix {
     private static final int MAX_KEYS = 24;
     static final int MAX_PATTERNS = 40;
+    // Admission floors shared by callers and the model itself. A smaller
+    // slice cannot enter that model, even if the first pivot would fit.
+    static final int MIN_ASSEMBLY_WORK = 1_024;
+    static final int MIN_MODEL_WORK = 4_096;
     // Partitioned DAGs may have many keys but few co-product constraints. Bound
     // their actual dictionary before allocating it, including every auxiliary row.
-    static final int MIN_ASSEMBLY_WORK = 1_024;
     private static final int MAX_ASSEMBLY_KEYS = 64;
     private static final int MAX_ASSEMBLY_PATTERNS = 80;
     private static final int MAX_ASSEMBLY_CELLS = 8_192;
@@ -60,7 +63,7 @@ final class V3BulkMix {
 
     static <K> OrdinaryModel ordinaryModel(PrimaryInputIndex<K> index, List<CraftPattern<K>> patterns,
             long[] stock, long amount, Budget budget) {
-        if (!admitsOrdinary(stock.length, patterns.size()) || budget.remaining() < 4_096) return null;
+        if (!admitsOrdinary(stock.length, patterns.size()) || budget.remaining() < MIN_MODEL_WORK) return null;
         var run = new V3BulkMix(patterns.size());
         if (!budget.spend(index.inputCount + patterns.size() + stock.length)) return null;
         try {
@@ -162,7 +165,7 @@ final class V3BulkMix {
         // A 4,096-work session can never grant all of it to a single quantity
         // model. Small co-product mixes can still fit in the assembly allowance.
         boolean small = assembly || mode == Mode.QUANTITY && compactJointQuantity(graph, index);
-        if (budget.remaining() < (small ? MIN_ASSEMBLY_WORK : 4_096)) return null;
+        if (budget.remaining() < (small ? MIN_ASSEMBLY_WORK : MIN_MODEL_WORK)) return null;
         // Wider tag models fit only without auxiliary rows. Never expand a cyclic or
         // co-product closure to this limit. Unreachable recipes do not classify the model.
         boolean wideTag = !assembly && !admitsJoint(index);

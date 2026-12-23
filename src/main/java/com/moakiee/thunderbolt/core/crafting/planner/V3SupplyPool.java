@@ -20,15 +20,6 @@ final class V3SupplyPool<K> {
 
     private V3SupplyPool() {}
 
-    // Partitioning removes shared members and consumes the capacity table.
-    V3SupplyPool<K> copy() {
-        var pool = new V3SupplyPool<K>();
-        pool.direct.addAll(direct);
-        pool.capacity.putAll(capacity);
-        pool.available = available;
-        return pool;
-    }
-
     long available() { return available; }
 
     private static double ratio(CraftPattern<?> p) {
@@ -78,7 +69,8 @@ final class V3SupplyPool<K> {
      * room for one auxiliary variable per batch. On larger models assign each
      * stock to at most one pool, leaving all explicit draws untouched.
      */
-    static <K> void reserve(Iterable<V3SupplyPool<K>> pools, Set<K> explicit, List<CraftPattern<K>> columns) {
+    static <K> void reserve(Map<K, V3SupplyPool<K>> allocations, Set<K> explicit, List<CraftPattern<K>> columns) {
+        var pools = allocations.values();
         int width = columns.size();
         for (var pool : pools) width += pool.direct.size();
         Set<K> shared = null;
@@ -91,25 +83,33 @@ final class V3SupplyPool<K> {
                 }
             }
         }
-        for (var pool : pools) pool.partition(explicit, shared, columns);
+        for (var entry : allocations.entrySet())
+            entry.setValue(entry.getValue().partition(explicit, shared, columns));
     }
 
-    private void partition(Set<K> occupied, Set<K> shared, List<CraftPattern<K>> columns) {
-        available = 0;
+    // Keep the capacity table on the index. A request only needs its exclusive
+    // routes and a scalar capacity after resolving competition for members.
+    private V3SupplyPool<K> partition(Set<K> occupied, Set<K> shared, List<CraftPattern<K>> columns) {
+        var allocation = new V3SupplyPool<K>();
+        var conflicts = shared;
         for (var entry : capacity.entrySet()) {
             PlanningCancellation.check();
-            boolean exclusive = shared == null ? occupied.add(entry.getKey()) : !shared.contains(entry.getKey());
-            if (exclusive) available = Sat.add(available, entry.getValue());
-            else entry.setValue(0L);
+            K member = entry.getKey();
+            if (shared != null ? !shared.contains(member) : occupied.add(member)) {
+                allocation.available = Sat.add(allocation.available, entry.getValue());
+            } else if (shared == null) {
+                if (conflicts == null) conflicts = new HashSet<>();
+                conflicts.add(member);
+            }
         }
-        direct.removeIf(p -> {
+        for (var route : direct) {
             PlanningCancellation.check();
-            if (capacity.get(p.inputs().getFirst().key()) > 0) return false;
-            if (shared != null) columns.add(p);
-            return true;
-        });
-        direct.sort(ORDER);
-        capacity.clear();
+            if (conflicts == null || !conflicts.contains(route.inputs().getFirst().key()))
+                allocation.direct.add(route);
+            else if (shared != null) columns.add(route);
+        }
+        allocation.direct.sort(ORDER);
+        return allocation;
     }
 
     boolean expand(CraftGraph<K> graph, long need, Map<CraftPattern<K>, Long> firings,

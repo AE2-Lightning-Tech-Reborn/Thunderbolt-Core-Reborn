@@ -1,19 +1,14 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import static com.moakiee.thunderbolt.core.crafting.planner.V3BulkMix.MIN_MODEL_WORK;
+
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.SharedCounterBudget;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Budget;
+import com.moakiee.thunderbolt.core.crafting.planner.V3IntegerDictionary.Mode;
 import com.moakiee.thunderbolt.core.crafting.planner.V3MaterialSearch.CostResult;
 
 /** A second objective for CRAFT_LESS. Every accepted amount has its own replayed firing vector. */
 final class V3QuantitySearch<K> {
-    private static final int MAX_NEARBY_PROBES = 4;
-    private static final int MIN_MODEL_WORK = 4_096;
-    private static final int MAX_MODEL_WORK = 131_072;
-    private static final int MAX_QUANTITY_MODEL_WORK = 256_000;
-    private static final int MAX_LARGE_ASSEMBLY_PREPASS_WORK = 16_384;
-    private static final int MAX_PRICE_WORK = 98_304;
-    private static final int MAX_CORRECTION_WORK = 163_840;
-
     // A reduced route set or an interrupted search can establish an attainable
     // amount. Only a matching upper bound on this entire graph can end the walk.
     record Batch<K>(long amount, CraftPlan<K> plan, boolean maximum) {
@@ -26,6 +21,19 @@ final class V3QuantitySearch<K> {
     private final V3MaterialSearch<K> material;
     private final SharedCounterBudget shared;
     private int skippedOrderingWork;
+
+    // Non-exact gap and cost models spend at most half their slice on the
+    // dictionary. Giving that model more cannot buy another pivot.
+    private static int modelWork() {
+        return 2 * V3IntegerDictionary.workLimit(Mode.QUANTITY);
+    }
+
+    // The reduced graph can use the whole slice. Retain one admission and
+    // enough work to scan the original closure for a later fixed probe.
+    private int projectionWork() {
+        long scan = (long) index.keys.size() + index.inputCount + index.patternCount;
+        return (int) Math.max(0, shared.remaining - Math.max(MIN_MODEL_WORK, scan));
+    }
 
     int skippedOrderingWork() {
         return skippedOrderingWork;
@@ -44,9 +52,12 @@ final class V3QuantitySearch<K> {
         var seed = index != null && V3BulkMix.admitsJoint(index) ? seedPartial(requested) : null;
         if (graph.hasByproducts() && V3JointComponents.admits(graph, target, index)
                 && !V3BulkMix.admitsJoint(index)) {
-            int assemblyWork = Math.min(MAX_MODEL_WORK, shared.remaining / 2);
-            assemblyWork = Math.min(assemblyWork,
-                    Math.min(MAX_LARGE_ASSEMBLY_PREPASS_WORK, shared.remaining / 10));
+            // Allow a basis sweep before projecting the graph. The sweep
+            // prices one pivot per row of the unexpanded material matrix.
+            int rows = index.keys.size() + 2;
+            long cells = (long) rows * (index.patternCount + 3);
+            long sweep = (long) rows * V3IntegerDictionary.tableWork(cells);
+            int assemblyWork = (int) Math.min(shared.remaining / 2, Math.max(MIN_MODEL_WORK, sweep));
             var assembly = V3BulkMix.largestAssembly(graph, target, requested, index,
                     new Budget(shared, assemblyWork));
             if (assembly != null && assembly.plan() != null && assembly.amount() > 0) {
@@ -56,23 +67,23 @@ final class V3QuantitySearch<K> {
             }
             if (assembly != null && assembly.plan() == null && assembly.upper() > 0
                     && assembly.upper() < requested) {
-                int probes = (int) Math.min(64, assembly.upper());
-                long candidate = assembly.upper();
-                for (int i = 0; i < probes && candidate > 0; i++, candidate--) {
-                    int slice = Math.min(MAX_MODEL_WORK, shared.remaining / 2);
+                long lower = seed == null ? 0 : seed.amount();
+                for (long candidate = assembly.upper(); candidate > lower; candidate--) {
+                    int slice = Math.min(modelWork(), shared.remaining / 2);
                     if (slice < MIN_MODEL_WORK) break;
+                    int before = shared.remaining;
                     var attempt = V3JointComponents.quantityFeasibility(graph, target, candidate, index,
                             new Budget(shared, slice));
                     if (attempt.result() != null) {
                         var plan = price(candidate, attempt.result().plan());
                         return better(seed, new Batch<>(candidate, plan, true));
                     }
-                    if (!attempt.provenInfeasible()) break;
+                    if (!attempt.provenInfeasible() || shared.remaining == before) break;
                 }
             }
         }
         if (graph.hasByproducts() && !V3BulkMix.admitsJoint(index)) {
-            int slice = Math.min(MAX_QUANTITY_MODEL_WORK, shared.remaining - shared.remaining / 64);
+            int slice = projectionWork();
             if (index.hasKnownCycle()) {
                 // Reuse the SCC result. The skipped sweeps are available to
                 // repair a complete order and to try smaller quantities.
@@ -87,11 +98,11 @@ final class V3QuantitySearch<K> {
             }
         }
         var result = V3BulkMix.largest(graph, target, requested, index,
-                new Budget(shared, Math.min(MAX_MODEL_WORK, shared.remaining - shared.remaining / 3)));
+                new Budget(shared, Math.min(modelWork(), shared.remaining - shared.remaining / 3)));
         if (graph.hasByproducts() && V3BulkMix.admitsJoint(index) && (result == null || !result.optimal())) {
             // A large coefficient can overflow the dictionary even on a small graph.
             var fixed = V3BatchCeiling.largest(graph, target, requested, index,
-                    new Budget(shared, Math.min(16_384, shared.remaining / 4)));
+                    new Budget(shared, shared.remaining / 4));
             if (fixed != null && (result == null || fixed.amount() > result.amount())) {
                 if (fixed.maximum()) return better(seed, fixed);
                 seed = better(seed, fixed);
@@ -122,9 +133,9 @@ final class V3QuantitySearch<K> {
      * useful even when the bounded maximum model cannot finish.
      */
     private Batch<K> seedPartial(long requested) {
-        if (requested <= 1 || !graph.hasByproducts() || shared.remaining < 16_384
+        if (requested <= 1 || !graph.hasByproducts() || shared.remaining / 4 < MIN_MODEL_WORK
                 || !V3JointComponents.admits(graph, target, index)) return null;
-        var budget = new Budget(shared, Math.min(65_536, shared.remaining / 4));
+        var budget = new Budget(shared, shared.remaining / 4);
         for (long candidate = Long.highestOneBit(requested); candidate > 0; candidate >>>= 1) {
             if (candidate >= requested) continue;
             if (budget.remaining() < V3BulkMix.MIN_ASSEMBLY_WORK) break;
@@ -138,8 +149,12 @@ final class V3QuantitySearch<K> {
     }
 
     private Batch<K> nearUpperBound(V3BulkMix.Quantity<K> result, long requested) {
-        int reserve = Math.max(shared.remaining / 6, shared.remaining - MAX_CORRECTION_WORK);
-        int count = (int) Math.min(MAX_NEARBY_PROBES, result.upper() - result.amount());
+        long gap = result.upper() - result.amount();
+        if (gap <= 0) return null;
+        // Limit linear corrections to the number of bits the quantity walk
+        // would spend across the same interval. Keep a fallback fixed probe.
+        int count = Long.SIZE - Long.numberOfLeadingZeros(gap);
+        int reserve = Math.max(MIN_MODEL_WORK, shared.remaining / (count + 1));
         // With several uncertain levels above a replayed material plan, an expensive
         // cost search at the top can strand the first feasible integer just below it.
         // Keep the full request's share until its upper bound actually falls.
@@ -147,7 +162,7 @@ final class V3QuantitySearch<K> {
                 && material != null && !graph.hasTagConversions();
         // Joint production needs extra columns for the primary demand of each
         // active producer. Allow a full price pass before retrying a smaller batch.
-        int minimum = material == null ? MAX_PRICE_WORK : MAX_MODEL_WORK / 2;
+        int minimum = V3IntegerDictionary.workLimit(material == null ? Mode.EXACT : Mode.COST);
         for (int i = 0; i < count; i++) {
             long candidate = result.upper() - i;
             // Split the reserve between competing quantities while there is room
@@ -160,7 +175,7 @@ final class V3QuantitySearch<K> {
             // Try the cost objective first. Different relaxations find different integer
             // points. Skip the exhaustive rollback search while other quantities compete.
             int stop = shared.remaining - block;
-            var cost = new Budget(shared, Math.min(spread ? MAX_MODEL_WORK / 4 : MAX_PRICE_WORK, block));
+            var cost = new Budget(shared, Math.min(spread ? minimum / 2 : V3IntegerDictionary.workLimit(Mode.EXACT), block));
             var priced = priceBatch(candidate, cost, false);
             if (priced.plan() != null) {
                 var plan = priced.completed() ? priced.plan() : price(candidate, priced.plan());
@@ -178,11 +193,11 @@ final class V3QuantitySearch<K> {
 
     CraftPlan<K> exact(long amount) {
         var result = V3BulkMix.exact(graph, target, amount, index,
-                new Budget(shared, Math.min(MAX_MODEL_WORK, shared.remaining)));
+                new Budget(shared, Math.min(modelWork(), shared.remaining)));
         if (result != null) return price(result.amount(), result.plan());
         if (graph.hasByproducts() && index != null && !V3BulkMix.admitsJoint(index)
                 && V3JointComponents.admits(graph, target, index)) {
-            int slice = Math.min(MAX_QUANTITY_MODEL_WORK, shared.remaining - shared.remaining / 64);
+            int slice = projectionWork();
             var projected = V3QuantityProjection.largest(graph, target, amount, index,
                     new Budget(shared, slice));
             if (projected != null && projected.amount() == amount)
@@ -192,15 +207,15 @@ final class V3QuantitySearch<K> {
     }
 
     private CraftPlan<K> price(long amount, CraftPlan<K> witness) {
-        if (shared.remaining < 16_384 || !OptionalPlanningStages.hasActiveAlternativeRoute(graph, witness))
+        if (shared.remaining / 4 < MIN_MODEL_WORK || !OptionalPlanningStages.hasActiveAlternativeRoute(graph, witness))
             return witness;
-        var budget = new Budget(shared, Math.min(32_768, shared.remaining / 4));
+        var budget = new Budget(shared, Math.min(V3IntegerDictionary.workLimit(Mode.COST) / 2, shared.remaining / 4));
         var attempt = priceBatch(amount, budget, true);
         witness = cheaper(witness, attempt.plan());
         // Keep the last replayed plan if the cost search cuts off. A larger pass
         // can still improve an unproved price within the original order budget.
-        if (!attempt.completed() && shared.remaining > 32_768) {
-            var larger = new Budget(shared, Math.min(MAX_MODEL_WORK, shared.remaining));
+        if (!attempt.completed() && shared.remaining >= MIN_MODEL_WORK && shared.remaining > budget.used) {
+            var larger = new Budget(shared, Math.min(modelWork(), shared.remaining));
             witness = cheaper(witness, priceBatch(amount, larger, false).plan());
         }
         return witness;

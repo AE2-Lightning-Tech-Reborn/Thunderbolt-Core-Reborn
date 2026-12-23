@@ -61,7 +61,7 @@ final class MaterialDagReplay {
     // justification alone do not establish startup or arbitrary dispatch safety.
     static <K> CraftPlan<K> tryFeedbackPlan(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             K target, long amount, CraftPlannerV3.Budget budget) {
-        if (counts.isEmpty() || counts.size() > V3ResidualProof.MAX_RECIPES || amount <= 0 || amount >= Sat.SAT) return null;
+        if (counts.isEmpty() || counts.size() > V3ResidualProof.MAX_SLOTS || amount <= 0 || amount >= Sat.SAT) return null;
         int slots = 0;
         for (var e : counts.entrySet()) {
             var p = e.getKey();

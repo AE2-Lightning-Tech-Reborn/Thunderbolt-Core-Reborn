@@ -146,6 +146,8 @@ final class V3LargeFrontier<K> {
         var pending = new Layer();
         pending.add(target, amount, false);
         boolean priced = preferred != null;
+        Map<K, Long> returnedStock = null;
+        int returnedRoutes = 0;
         for (int depth = 0; !pending.empty() && depth < MAX_LAYERS; depth++) {
             if (!priced && (wide || shortLeaf && depth > 2)) {
                 priced = true;
@@ -171,6 +173,16 @@ final class V3LargeFrontier<K> {
                     return new V3LargePrices<>(graph, amount, budget).tryPlan(target, region, recovery);
                 }
                 return null;
+            }
+            // A chain of assemblies and co-products may ask for the entire
+            // original order again. Give it another turn only while inventory
+            // or the set of fired routes changes. Abandon just this ordering.
+            if (priced && next.tags.isEmpty() && next.material.size() == 1
+                    && next.material.getOrDefault(target, 0L) == amount && available(target) == 0) {
+                if (!budget.spend(stock.size())) return null;
+                if (returnedRoutes == counts.size() && stock.equals(returnedStock)) return null;
+                returnedRoutes = counts.size();
+                returnedStock = new HashMap<>(stock);
             }
             pending = next;
         }
@@ -390,11 +402,6 @@ final class V3LargeFrontier<K> {
             return total;
         }
 
-        private static final int ASSEMBLY = 4;
-        private static final int READY = 8;
-        private static final int JOINT = 16;
-        private static final int BLOCKED = 32;
-
         /** Save binary alternatives for sharing across siblings, plus the best local choice. */
         @SuppressWarnings("deprecation")
         private List<Offer<K>> collect(K key, long need, Layer next) {
@@ -419,8 +426,8 @@ final class V3LargeFrontier<K> {
                 var inputs = route.inputs();
                 int iLen = inputs.size();
                 boolean unary = iLen == 1;
-                if (!stocked && !joint && best != null && best.priority >= ASSEMBLY
-                        && !(firstLayer && unary && best.priority == READY)
+                if (!stocked && !joint && best != null && best.productive()
+                        && !(firstLayer && unary && best.readyConversionAlternative())
                         && (unary || !byproducts.isEmpty())) continue;
 
                 double pressure = 0, fraction = 0;
@@ -451,19 +458,20 @@ final class V3LargeFrontier<K> {
                 // Favor an exact batch when rounding a mixed assembly would also take
                 // scarce raw inputs. Scores only order candidates, never certify them.
                 boolean excess = raw && !ready && times * route.outputAmount() != need;
-                int priority = (joint ? JOINT : 0) + (ready && !reverse ? READY : unary ? 0 : ASSEMBLY)
-                        - (excess ? 1 : 0) - (blocked ? BLOCKED : 0);
-                if (best != null && priority < best.priority) continue;
+                var state = ready && !reverse ? Supply.READY : unary ? Supply.CONVERSION
+                        : Supply.ASSEMBLY;
                 double score = pressure + 0.25 * ((double) times * route.executionCost() + need * fraction);
                 // A wide return fan-out can feed the same tag the route consumed.
                 if (!joint && !ready) score += 0.25 * times * route.byproducts().size();
-                var offer = new Offer<>(route, priority, score, raw);
+                var offer = new Offer<>(route, state, score, raw, blocked, joint, excess);
+                int rank = best == null ? 1 : offer.compare(best);
+                if (rank < 0) continue;
                 if (!stocked && !ready && !raw && route.inputs().size() == 2 && route.byproducts().isEmpty()) {
                     choices.add(offer);
                     support.merge(route.inputs().getFirst().key(), 1, Integer::sum);
                     support.merge(route.inputs().getLast().key(), 1, Integer::sum);
                 }
-                if (best == null || priority > best.priority || score < best.score) best = offer;
+                if (rank > 0 || score < best.score) best = offer;
             }
             if (best == null) return null;
             choices.add(best);
@@ -476,7 +484,7 @@ final class V3LargeFrontier<K> {
             for (int i = 0; i < choices.size() - 1; i++) {
                 if (!budget.spend()) return null;
                 var offer = choices.get(i);
-                if (offer.priority != best.priority) continue;
+                if (offer.compare(best) != 0) continue;
                 var inputs = offer.route.inputs();
                 double benefit = sharing(inputs.getFirst().key(), next) + sharing(inputs.getLast().key(), next);
                 double score = offer.score - need * benefit;
@@ -495,7 +503,27 @@ final class V3LargeFrontier<K> {
         }
     }
 
-    private record Offer<K>(CraftPattern<K> route, int priority, double score, boolean raw) {}
+    private enum Supply { CONVERSION, ASSEMBLY, READY }
+
+    private record Offer<K>(CraftPattern<K> route, Supply supply, double score, boolean raw,
+            boolean blocked, boolean joint, boolean excess) {
+        boolean productive() {
+            return !blocked && (joint || supply == Supply.READY || supply != Supply.CONVERSION && !excess);
+        }
+
+        boolean readyConversionAlternative() {
+            return !joint && supply == Supply.READY;
+        }
+
+        // Never trade an unpaid leaf for a better score. Compare joint
+        // production, then readiness, then batch rounding, in that order.
+        int compare(Offer<K> other) {
+            if (blocked != other.blocked) return blocked ? -1 : 1;
+            if (joint != other.joint) return joint ? 1 : -1;
+            int rank = supply.compareTo(other.supply);
+            return rank != 0 ? rank : Boolean.compare(other.excess, excess);
+        }
+    }
 
     private final Map<CraftPattern<K>, CraftPattern<K>> batches = new IdentityHashMap<>();
 

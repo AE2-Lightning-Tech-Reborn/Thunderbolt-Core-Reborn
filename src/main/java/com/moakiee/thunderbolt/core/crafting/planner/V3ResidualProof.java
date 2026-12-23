@@ -12,8 +12,8 @@ import java.util.Map;
  * Over-approximating these states is safe: only exclusion of every nonzero r passes.
  */
 final class V3ResidualProof {
-    // Bound the selected support, not the number of batches or the size of
-    // the candidate graph. The SCC potential solver admits 64 patterns.
+    // The general residual and potential solvers admit 64 patterns. The linear
+    // circuit certificate only needs the bound on total material slots.
     static final int MAX_RECIPES = 64;
     static final int MAX_SLOTS = V3CandidateBalance.MAX_KEYS;
 
@@ -69,12 +69,20 @@ final class V3ResidualProof {
                 proof.items[i].end -= e.getValue() * proof.total[j];
             }
             proof.inputs[j] = row;
-            int[] out = new int[1 + p.byproducts().size()];
-            proof.outputs[j] = out;
-            out[0] = proof.produce(proof.index(ids, p.output()), j, p.outputAmount());
-            int v = 1;
-            for (var side : p.byproducts())
-                out[v++] = proof.produce(proof.index(ids, side.key()), j, side.amount());
+            // A repeated output slot increases the yield of this one
+            // supplier. Counting it as two suppliers obscures simple cycles.
+            if (p.byproducts().isEmpty()) {
+                proof.outputs[j] = new int[] { proof.produce(proof.index(ids, p.output()), j, p.outputAmount()) };
+            } else {
+                var made = new LinkedHashMap<K, Long>();
+                made.put(p.output(), p.outputAmount());
+                for (var side : p.byproducts()) made.merge(side.key(), side.amount(), Math::addExact);
+                var out = new int[made.size()];
+                int v = 0;
+                for (var entry : made.entrySet())
+                    out[v++] = proof.produce(proof.index(ids, entry.getKey()), j, entry.getValue());
+                proof.outputs[j] = out;
+            }
         }
         for (var e : ids.entrySet()) {
             var item = proof.items[e.getValue()];
@@ -83,13 +91,69 @@ final class V3ResidualProof {
         }
         long[] upper = proof.total.clone();
         int width = ids.size();
-        if (!proof.findBlockers(upper, width)) return false;
+        if (proof.simpleCircuits(width, slots)) return true;
+        if (patterns.size() > MAX_RECIPES || !proof.findBlockers(upper, width)) return false;
         if (!proof.exclude(upper, width) && (budget.refused
                 || !V3ResidualPeriod.prove(proof, upper, width)
                 && (budget.refused || !V3ResidualBounds.prove(proof, upper, width)))) return false;
         // Never infer admissibility of a selected SCC from material balance or dispatch alone.
         return budget.spend(patterns.size() * ids.size())
                 && SmallConservativeSearch.conservative(new ArrayList<>(ids.keySet()), counts);
+    }
+
+    /**
+     * A large plan can have a tiny feedback core. Work on the selected bipartite
+     * graph, including every side output. In a source component of unfinished
+     * work all external suppliers have finished. Nonnegative final balances
+     * therefore cover all external inputs, even if downstream consumers ran first.
+     *
+     * Each internal step consumes one bundle, producing at most one bundle
+     * for the next step. Weight a material by the reciprocal of its withdrawal
+     * size. This is a positive non-increasing potential. If j needs a units
+     * from h producing b <= a, a stall implies F + a*r_j - b*r_h < a, where
+     * F is final stock and r is the residual firing vector. Hence r_j <= r_h,
+     * strictly if F >= b. One such strict edge rules out a stall anywhere on
+     * that circuit, regardless of the total number of firings.
+     */
+    private boolean simpleCircuits(int width, int slots) {
+        if (!budget.spend(3 * passWork)) return false;
+        int n = width + inputs.length;
+        int[] starts = new int[n + 1];
+        int[] to = new int[slots];
+        int size = 0;
+        for (int i = 0; i < width; i++) {
+            for (var use : items[i].consumed) to[size++] = width + use.id;
+            starts[i + 1] = size;
+        }
+        for (int j = 0; j < inputs.length; j++) {
+            for (int i : outputs[j]) to[size++] = i;
+            starts[width + j + 1] = size;
+        }
+        int[] component = PlannerGraphHelpers.tarjanScc(n, starts, to);
+        boolean[] funded = new boolean[n];
+        int[] incoming = new int[inputs.length];
+        int[] outgoing = new int[inputs.length];
+        for (int i = 0; i < width; i++) {
+            int c = component[i];
+            Term draw = null, supply = null;
+            for (var use : items[i].consumed) {
+                if (component[width + use.id] != c) continue;
+                if (draw != null || ++incoming[use.id] != 1) return false;
+                draw = use;
+            }
+            if (draw == null) continue;
+            for (var make : items[i].produced) {
+                if (component[width + make.id] != c) continue;
+                if (supply != null || ++outgoing[make.id] != 1) return false;
+                supply = make;
+            }
+            if (supply == null || supply.amount > draw.amount) return false;
+            if (items[i].end >= supply.amount) funded[c] = true;
+        }
+        for (int j = 0; j < inputs.length; j++) {
+            if (incoming[j] > 0 && !funded[component[width + j]]) return false;
+        }
+        return true;
     }
 
     private <K> int index(Map<K, Integer> ids, K key) {
