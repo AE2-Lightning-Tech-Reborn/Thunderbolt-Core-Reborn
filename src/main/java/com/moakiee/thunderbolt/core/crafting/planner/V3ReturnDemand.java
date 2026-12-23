@@ -230,6 +230,22 @@ final class V3ReturnDemand<K> {
             int shares = quotes.expanded() ? Math.min(2, pending) : pending;
             var plan = allocate(bid, direct, quotes.stock(assembly.start), shares);
             pending--;
+            if (plan != null && quotes.expanded() && budget.remaining() > 0) {
+                // The easiest lot to start may be costly over the whole bill.
+                // Compare the lowest debit for this delivery only, retaining
+                // work for the alternative primary orientation in balance().
+                var cheapest = bid;
+                if (!budget.spend(bids.size())) return plan;
+                for (var other : bids) {
+                    PlanningCancellation.check();
+                    if (other.delivery == bid.delivery && other.debit < cheapest.debit) cheapest = other;
+                }
+                if (cheapest != bid) {
+                    var alternative = allocate(cheapest, direct, quotes.stock(assembly.start), 2);
+                    if (alternative != null && new PlanImprovement<>(plan).improvedCost(alternative) != null)
+                        return alternative;
+                }
+            }
             if (plan != null || budget.refused) return plan;
         }
         return null;

@@ -35,7 +35,8 @@ final class V3FeedbackQuantity<K> {
     }
 
     static <K> Batch<K> search(CraftGraph<K> graph, K target, long amount, Map<K, List<CraftPattern<K>>> routes,
-            Set<K> inputs, Map<K, List<CraftPattern<K>>> direct, Budget budget) {
+            Set<K> inputs, Map<K, List<CraftPattern<K>>> direct, V3StockSupport.PartialWork work) {
+        var budget = work.completion();
         if (budget.refused || routes.size() > V3ResidualProof.MAX_RECIPES) return null;
         var projection = new V3FeedbackQuantity<>(graph, target, amount, routes, direct, budget);
         for (var choices : routes.values()) for (var origin : choices) {
@@ -51,7 +52,7 @@ final class V3FeedbackQuantity<K> {
                     if (!projection.rank(origin.output(), side.key(), entry.getKey())) return null;
                     entry.getValue().sort(Comparator.comparingLong(Route::reserve));
                     for (var option : entry.getValue()) {
-                        var result = projection.offer(origin, side.key(), option);
+                        var result = projection.offer(origin, side, option, entry.getValue(), work.improvement());
                         if (result != null || budget.refused) return result;
                     }
                 }
@@ -60,7 +61,9 @@ final class V3FeedbackQuantity<K> {
         return null;
     }
 
-    private Batch<K> offer(CraftPattern<K> origin, K anchor, Route<K> option) {
+    private Batch<K> offer(CraftPattern<K> origin, CraftOutput<K> side, Route<K> option, List<Route<K>> lots,
+            Budget improvement) {
+        K anchor = side.key();
         long gain = Sat.mul(origin.outputAmount(), option.scale());
         long stock = Sat.mul(graph.ordinaryStock(origin.output()), option.scale());
         long reserve = Math.max(0, option.reserve() - stock);
@@ -106,11 +109,25 @@ final class V3FeedbackQuantity<K> {
             }
         }
         var bill = List.copyOf(selected);
-        return V3CandidateBalance.partialSupply(graph::ordinaryStock, bill, target, amount, List.of(band), budget,
+        var funded = settle(bill, band, null, budget);
+        if (funded == null || funded.amount() >= amount || lots.size() == 1 || improvement.remaining() == 0)
+            return funded;
+        // Price a second lot only after the first has passed dispatch.
+        // Use at most what it cost to find the funded projection.
+        var extra = improvement.slice(budget.used);
+        var mix = V3FeedbackMix.quote(graph, origin, side, option, lots, bill, direct, funded.plan().firings(), extra);
+        if (mix == null) return funded;
+        var next = settle(mix.bill(), mix.band(), mix.funding(), extra);
+        return next != null && next.amount() > funded.amount() ? next : funded;
+    }
+
+    private Batch<K> settle(List<CraftPattern<K>> bill, V3BatchPresolve.Band<K> band,
+            V3BatchPresolve.Funding<K> funding, Budget allowance) {
+        return V3CandidateBalance.partialSupply(graph::ordinaryStock, bill, target, amount, List.of(band), funding, allowance,
                 (counts, n) -> {
                     var ordered = new LinkedHashMap<CraftPattern<K>, Long>();
                     for (var p : bill) if (counts.containsKey(p)) ordered.put(p, counts.get(p));
-                    return MaterialDagReplay.tryFeedbackPlan(graph, ordered, target, n, budget);
+                    return MaterialDagReplay.tryFeedbackPlan(graph, ordered, target, n, allowance);
                 });
     }
 

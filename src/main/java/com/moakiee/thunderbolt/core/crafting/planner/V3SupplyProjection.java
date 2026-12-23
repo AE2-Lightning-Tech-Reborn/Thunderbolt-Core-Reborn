@@ -319,7 +319,11 @@ final class V3SupplyProjection<K> {
         return depth.containsKey(target);
     }
 
-    private record Choice<K>(CraftPattern<K> route, int layer, double units) {}
+    private record Choice<K>(CraftPattern<K> route, int layer, double units) {
+        boolean tiedWith(Choice<K> other) {
+            return other != null && layer == other.layer && units == other.units;
+        }
+    }
 
     private Choice<K> score(CraftPattern<K> p, long share) {
         long batches = splitDemand ? Sat.ceilDiv(share, p.outputAmount()) : threshold;
@@ -367,6 +371,7 @@ final class V3SupplyProjection<K> {
         stock = available(key);
         long cap = stock;
         int first = UNKNOWN, count = 0;
+        Choice<K> last = null;
         Set<K> suppliers = opts.size() > 1 ? new HashSet<>() : Set.of();
         candidate: for (var choice : ordered(opts, need - stock)) {
             PlanningCancellation.check();
@@ -377,7 +382,11 @@ final class V3SupplyProjection<K> {
             if (pooled) {
                 if (count >= MAX_POOL_SUPPLIERS || d > MAX_DEPTH) break;
             } else if (count >= scope.choices && cap >= need) {
-                break;
+                // The previous allocation failed even though each supplier
+                // quoted enough. At a tied boundary let the integer model
+                // compare a competing input. Retaining the entire tie can
+                // crowd out every sibling on a wide tag.
+                if (!bulkQuote || count > scope.choices || !choice.tiedWith(last)) break;
             } else if (d > first + 1 && (cap >= need || first == 1 && cap >= threshold)
                     && !(bulkQuote || splitDemand && skippedJoint)) {
                 // Independent short routes may both spend the same stock.
@@ -427,6 +436,7 @@ final class V3SupplyProjection<K> {
             if (columns.size() >= V3CandidateBalance.MAX_PATTERNS) break;
             columns.add(p);
             count++;
+            last = choice;
             if (unary && opts.size() > 1) suppliers.add(p.inputs().getFirst().key());
             cap = Sat.add(cap, Sat.mul(batches, p.outputAmount()));
             first = Math.min(first, d);

@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
+import com.moakiee.thunderbolt.core.crafting.planner.V3BatchPresolve.Funding;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -94,6 +95,7 @@ final class V3CandidateBalance<K> {
     // The last tableau column tracks the response to reducing demand by one.
     // It is a parameter, never a recipe or a candidate entering variable.
     private static final class Demand<K> {
+        final Funding<K> funding;
         long amount;
         long best;
         CraftPlan<K> witness;
@@ -106,21 +108,22 @@ final class V3CandidateBalance<K> {
             return plan;
         }
 
-        Demand(long amount) {
+        Demand(long amount, Funding<K> funding) {
             this.amount = amount;
+            this.funding = funding;
         }
     }
 
     static <K> V3QuantitySearch.Batch<K> partialSupply(ToLongFunction<K> available, List<CraftPattern<K>> patterns,
             K target, long amount, CraftPlannerV3.Budget budget,
             BiFunction<Map<CraftPattern<K>, Long>, Long, CraftPlan<K>> verifier) {
-        return partialSupply(available, patterns, target, amount, List.of(), budget, verifier);
+        return partialSupply(available, patterns, target, amount, List.of(), null, budget, verifier);
     }
 
     static <K> V3QuantitySearch.Batch<K> partialSupply(ToLongFunction<K> available, List<CraftPattern<K>> patterns,
-            K target, long amount, List<V3BatchPresolve.Band<K>> bands, CraftPlannerV3.Budget budget,
+            K target, long amount, List<V3BatchPresolve.Band<K>> bands, Funding<K> funding, CraftPlannerV3.Budget budget,
             BiFunction<Map<CraftPattern<K>, Long>, Long, CraftPlan<K>> verifier) {
-        var demand = new Demand<K>(amount);
+        var demand = new Demand<>(amount, funding);
         search(available, patterns, target, amount, List.of(), budget,
                 counts -> demand.remember(verifier.apply(counts, demand.amount)), Branching.BATCH_FIRST, 0, bands, demand);
         // A restricted projection can only establish an attainable amount.
@@ -205,6 +208,8 @@ final class V3CandidateBalance<K> {
         int nKeys = keys.size();
         int variables = patterns.size() + auxiliaries + (delivery == null ? 0 : 1);
         int rows = 1 + nKeys + anchors.size() + auxiliaries + quotas.size() + required + bands.size() * 2;
+        var funding = delivery == null ? null : delivery.funding;
+        if (funding != null) rows += funding.rows();
         long cells = (long) rows * (variables + 1);
         if (nKeys > MAX_KEYS || cells > MAX_TABLE_CELLS || !spendCells(budget, cells)) return null;
         var table = new double[rows][variables + 1];
@@ -275,6 +280,10 @@ final class V3CandidateBalance<K> {
         for (var band : bands) {
             if (!band.write(table[lastBatchRow], table[lastBatchRow + 1], columns)) return null;
             lastBatchRow += 2;
+        }
+        if (funding != null) {
+            if (!funding.write(table, lastBatchRow, columns, budget)) return null;
+            lastBatchRow += funding.rows();
         }
         for (var quota : quotas) {
             table[lastBatchRow][0] = 1;
@@ -362,7 +371,13 @@ final class V3CandidateBalance<K> {
             double score = switch (branching) {
                 case FRACTIONAL, MIXED_BATCHES -> distance;
                 case REDISTRIBUTE -> -value;
-                case BATCH_FIRST -> patterns.get(table.basic[row - 1]).outputAmount() > 1 ? 1 + distance : distance;
+                case BATCH_FIRST -> {
+                    var pattern = patterns.get(table.basic[row - 1]);
+                    // Settle the refundable payments before rounding transfers.
+                    if (delivery != null && delivery.funding != null)
+                        yield delivery.funding.priority(pattern) + distance;
+                    yield pattern.outputAmount() > 1 ? 1 + distance : distance;
+                }
             };
             if (score > bestScore) {
                 bestScore = score;
@@ -402,10 +417,15 @@ final class V3CandidateBalance<K> {
             return null;
         }
         if (depth == MAX_DEPTH) return null;
+        // In a mixed bill the fine lot covers the remainder. Rounding
+        // it up first can displace a more productive bulk lot.
+        int variable = table.basic[split - 1];
+        boolean fill = delivery != null && delivery.funding != null
+                && patterns.get(variable) == delivery.funding.remainder();
         for (int direction = 0; direction < 2; direction++) {
-            boolean up = direction == 0;
+            boolean up = fill ? direction == 1 : direction == 0;
             int parentCopies = copiedCount;
-            var child = child(table, table.basic[split - 1],
+            var child = child(table, variable,
                     up ? Math.ceil(a[split][0]) : Math.floor(a[split][0]), up);
             if (child == null) {
                 copiedCount = parentCopies;

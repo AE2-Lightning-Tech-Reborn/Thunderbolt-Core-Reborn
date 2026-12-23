@@ -220,6 +220,43 @@ class V3ResidualProofTest {
     }
 
     @Test
+    void unequalRefundYieldsNeverCertifyABlockedDispatch() {
+        var source = new CraftPattern<>("dust", 2, List.of(of("seed", 1)),
+                List.of(CraftOutput.of("spent", 1)), "source");
+        var recycle = recipe("seed", 1, of("spent", 1));
+        var pack = recipe("pack", 1, of("dust", 2));
+        var fine = new CraftPattern<>("Y", 1, List.of(of("pack", 1)), List.of(CraftOutput.of("dust", 1)), "fine");
+        var finish = recipe("X", 1, of("Y", 1), of("seed", 1));
+        int certified = 0, blocked = 0;
+        for (int yield = 1; yield <= 4; yield++) {
+            var bulk = new CraftPattern<>("Y", yield, List.of(of("pack", 2)),
+                    List.of(CraftOutput.of("dust", 2)), "bulk");
+            var patterns = List.of(source, recycle, pack, fine, bulk, finish);
+            for (long lots = 1; lots <= 3; lots++) {
+                long goal = lots + yield;
+                for (long n = 2; n <= 5; n++) for (long seed = goal; seed <= goal + 2; seed++) {
+                    var builder = CraftGraph.<String>builder().stock("seed", seed);
+                    var counts = new LinkedHashMap<CraftPattern<String>, Long>();
+                    var times = List.of(n, n, lots + 2, lots, 1L, goal);
+                    for (int i = 0; i < patterns.size(); i++) {
+                        counts.put(patterns.get(i), times.get(i));
+                        builder.pattern(patterns.get(i));
+                    }
+                    var plan = MaterialDagReplay.tryFeedbackPlan(builder.build(), counts, "X", goal,
+                            new CraftPlannerV3.Budget(8_192));
+                    boolean safe = allOrders(patterns, new ArrayList<>(times), Map.of("seed", seed), new HashSet<>());
+                    if (plan != null) {
+                        assertTrue(safe, "unsafe refund mix " + times + " at stock " + seed);
+                        certified++;
+                    }
+                    if (!safe) blocked++;
+                }
+            }
+        }
+        assertTrue(certified > 0 && blocked > 0);
+    }
+
+    @Test
     void generatedBillsNeverCertifyAnUnsafeDispatch() {
         var random = new java.util.Random(914_753L);
         var keys = List.of("A", "B", "C");

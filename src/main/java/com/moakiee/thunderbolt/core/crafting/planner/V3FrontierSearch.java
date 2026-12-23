@@ -23,7 +23,9 @@ final class V3FrontierSearch<K> {
 
     // FRONTIER and SUPPLY carry verified plans. CAPACITY carries a proven
     // shortage. SKIPPED is an optional preview and makes no negative claim.
-    record Result<K>(Path path, CraftPlan<K> plan, boolean cutoff) {}
+    record Result<K>(Path path, CraftPlan<K> plan, boolean cutoff, V3DeepFrontier.Attempt<K> repair) {
+        Result(Path path, CraftPlan<K> plan, boolean cutoff) { this(path, plan, cutoff, null); }
+    }
 
     private final CraftGraph<K> graph;
     private final K target;
@@ -61,6 +63,7 @@ final class V3FrontierSearch<K> {
         private final Set<Path> attempts;
         private final int initial = shared.remaining;
         private CraftPlan<K> preview, best;
+        private V3DeepFrontier.Attempt<K> repair;
         private Path path = Path.SKIPPED;
         private boolean checkedBlocked, cutoff;
 
@@ -115,7 +118,7 @@ final class V3FrontierSearch<K> {
         }
 
         private Result<K> result() {
-            return new Result<>(path, best != null ? best : preview, cutoff);
+            return new Result<>(path, best != null ? best : preview, cutoff, repair);
         }
 
         private void accept(Path source, CraftPlan<K> candidate) {
@@ -263,6 +266,12 @@ final class V3FrontierSearch<K> {
             if (best == null && cut != null && shared.remaining > 0) {
                 var budget = new Budget(shared, shared.remaining - (direct ? 0 : shared.remaining / 4));
                 accept(Path.FRONTIER, direct ? cut.widen(budget) : cut.widenForQuantity(budget));
+            }
+            // Resume an interrupted shortlist as a last recovery. When
+            // already funded, let ordinary cost improvements go first.
+            if (direct && cut != null && cut.canResume()) {
+                if (best == null) accept(Path.FRONTIER, cut.resume());
+                else repair = cut;
             }
             if (best == null && firstQuantity && session.witness() == null
                     && supply != null && shared.remaining <= supply.budget.remaining())

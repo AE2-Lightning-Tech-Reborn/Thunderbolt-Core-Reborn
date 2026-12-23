@@ -469,7 +469,17 @@ final class V3SupplyPrices<K> {
         route: for (var p : graph.patternsFor(target)) {
             PlanningCancellation.check();
             if (!budget.spend(1 + p.inputs().size())) return false;
-            for (var in : p.inputs()) {
+            // A single closed input suffices to block an unlimited lot.
+            // Test short supplier lists first, as in the recursive closure.
+            // A wide sibling can otherwise spend this pass by itself.
+            var inputs = p.inputs();
+            if (inputs.size() > 1) {
+                int levels = Integer.SIZE - Integer.numberOfLeadingZeros(inputs.size() - 1);
+                if (!budget.spend((int) Math.ceilDiv((long) inputs.size() * levels, ROWS_PER_WORK))) return false;
+                inputs = new ArrayList<>(inputs);
+                inputs.sort(Comparator.comparingInt(in -> graph.patternsFor(in.key()).size()));
+            }
+            for (var in : inputs) {
                 int id = index.keyId(in.key());
                 if (id >= 0 && settled[id]) continue;
                 if (closed(in.key(), target, budget)) continue route;

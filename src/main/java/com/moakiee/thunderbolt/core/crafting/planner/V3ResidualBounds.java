@@ -21,6 +21,7 @@ final class V3ResidualBounds {
     private final List<Term> losses;
     private final long totalLoss;
     private final long margin;
+    private final OutputFloor floor;
 
     private V3ResidualBounds(V3ResidualProof proof, int width, int source, long gain,
             List<Term> losses, long totalLoss, long margin) {
@@ -31,6 +32,56 @@ final class V3ResidualBounds {
         this.losses = losses;
         this.totalLoss = totalLoss;
         this.margin = margin;
+        this.floor = losses.size() < 2 ? null : OutputFloor.find(proof, width, losses);
+    }
+
+    // Several remaining payments can cover a deficit together even when
+    // no individual one is mandatory. If they produce the same material,
+    // its consumers must account for at least the cheapest fractional mix.
+    private record Debit(int id, long loss, long output) {}
+
+    private record OutputFloor(Row item, List<Debit> order) {
+        static OutputFloor find(V3ResidualProof proof, int width, List<Term> losses) {
+            if (!proof.budget.spend(proof.passWork)) return null;
+            var rates = new long[proof.total.length];
+            for (var t : losses) rates[t.id()] = t.amount();
+            for (int k = 0; k < width; k++) {
+                var item = proof.items[k];
+                if (item.produced.size() != losses.size()) continue;
+                var order = new ArrayList<Debit>(losses.size());
+                for (var t : item.produced) {
+                    if (rates[t.id()] == 0) break;
+                    order.add(new Debit(t.id(), rates[t.id()], t.amount()));
+                }
+                if (order.size() != losses.size()) continue;
+                // Products have been combined by material and firing.
+                // An unrepresentable comparison abandons this projection.
+                order.sort((a, b) -> Long.compare(Math.multiplyExact(a.output, b.loss),
+                        Math.multiplyExact(b.output, a.loss)));
+                return new OutputFloor(item, order);
+            }
+            return null;
+        }
+
+        boolean tighten(long need, long[] low, long[] high) {
+            long output = 0;
+            for (var debit : order) {
+                long capacity = high[debit.id] * debit.loss;
+                if (capacity >= need) {
+                    // Earlier lots are whole. Only the last one can be
+                    // fractional, and the actual output is an integer.
+                    try {
+                        output += Math.ceilDiv(Math.multiplyExact(need, debit.output), debit.loss);
+                    } catch (ArithmeticException overflow) {
+                        return true;
+                    }
+                    return V3ResidualBounds.tighten(item.consumed, List.of(), item.end - output, low, high);
+                }
+                need -= capacity;
+                output += high[debit.id] * debit.output;
+            }
+            return false;
+        }
     }
 
     static boolean prove(V3ResidualProof proof, long[] upper, int width) {
@@ -152,6 +203,10 @@ final class V3ResidualBounds {
                     int j = t.id();
                     low[j] = Math.max(low[j], high[j] - slack / t.amount());
                     if (low[j] > high[j]) return true;
+                }
+                if (floor != null) {
+                    if (!proof.budget.spend(Math.ceilDiv(losses.size() + floor.item.consumed.size(), 8))) return false;
+                    if (!floor.tighten(Math.min(need, totalLoss), low, high)) return true;
                 }
             }
             boolean complete = true;

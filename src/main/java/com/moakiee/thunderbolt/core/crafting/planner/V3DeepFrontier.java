@@ -33,10 +33,14 @@ final class V3DeepFrontier<K> {
     // The initial pass bounds each tier separately. If it ran out of
     // candidates, the caller may use leftover work to score a whole list.
     private enum Mode { SHORTLIST, FULL_LOTS, EXPANDED }
-    record Attempt<K>(CraftPlan<K> plan, boolean truncated, boolean flexibleFinish, Catalog<K> catalog) {
-        CraftPlan<K> widen(CraftPlannerV3.Budget budget) { return catalog.widen(budget, true); }
+    record Attempt<K>(CraftPlan<K> plan, boolean truncated, boolean flexibleFinish, V3DeepFrontier<K> search) {
+        CraftPlan<K> widen(CraftPlannerV3.Budget budget) { return search.catalog.widen(budget, true); }
 
-        CraftPlan<K> widenForQuantity(CraftPlannerV3.Budget budget) { return catalog.widen(budget, false); }
+        CraftPlan<K> widenForQuantity(CraftPlannerV3.Budget budget) { return search.catalog.widen(budget, false); }
+
+        boolean canResume() { return search.paused != null && search.budget.remaining() > 0; }
+
+        CraftPlan<K> resume() { return canResume() ? search.run(false) : null; }
     }
 
     // Only complete, structural eligibility can cross passes. In particular,
@@ -56,14 +60,14 @@ final class V3DeepFrontier<K> {
         CraftPlan<K> widen(CraftPlannerV3.Budget budget, boolean priceUnion) {
             var full = new V3DeepFrontier<>(this, budget, Mode.FULL_LOTS);
             var plan = full.run(false);
-            // Individually rejected lots can form a different, funded DAG.
-            // Price their union before discarding the chosen subtrees.
-            // For a quantity walk, only spend its reserve on a concrete
-            // collision. An incomplete DFS alone is a poor price signal.
-            if (!budget.refused && (priceUnion || plan == null && full.stockConflict))
+            // Reprice a concrete conflict immediately. If no complete DAG
+            // emerged, collect the mixed-lot subtrees before pricing the union.
+            if (!budget.refused && (plan != null ? priceUnion : full.stockConflict))
                 plan = full.reprice(plan, true);
             if (plan != null || budget.refused || budget.remaining() == 0) return plan;
-            return new V3DeepFrontier<>(this, budget, Mode.EXPANDED).run(false);
+            var expanded = new V3DeepFrontier<>(this, budget, Mode.EXPANDED);
+            plan = expanded.run(false);
+            return priceUnion && plan == null && !budget.refused ? expanded.reprice(null, true) : plan;
         }
     }
 
@@ -71,6 +75,8 @@ final class V3DeepFrontier<K> {
     private final Catalog<K> catalog;
     private final int width;
     private boolean truncated, flexibleFinish, stockConflict;
+    private Allocation<K> paused;
+    private int pausedRound;
     private final CraftGraph<K> graph;
     private final boolean hasTags;
     private final K target;
@@ -152,7 +158,7 @@ final class V3DeepFrontier<K> {
         var catalog = new Catalog<>(graph, target, amount);
         var search = new V3DeepFrontier<>(catalog, budget, Mode.SHORTLIST);
         var plan = search.run(canWiden);
-        return new Attempt<>(plan, search.truncated, search.flexibleFinish, catalog);
+        return new Attempt<>(plan, search.truncated, search.flexibleFinish, search);
     }
 
     static <K> CraftPlan<K> widen(CraftGraph<K> graph, K target, long amount, CraftPlannerV3.Budget budget) {
@@ -170,9 +176,9 @@ final class V3DeepFrontier<K> {
         Map<CraftPattern<K>, Long> prevCounts = null;
         boolean hardMode = true;
         int started = budget.used, previous = 0, reconsiderAt = 0;
-        for (int round = 0; round < MAX_OUTER_ROUNDS && budget.remaining() > 0 && !budget.refused; round++) {
+        for (int round = pausedRound; round < MAX_OUTER_ROUNDS && budget.remaining() > 0 && !budget.refused; round++) {
             PlanningCancellation.check();
-            boolean solved = findDag();
+            boolean solved = paused != null || findDag();
             if (budget.refused) return null;
             if (!solved) {
                 if (lastHardAvoided != null && lastShadow != null) {
@@ -188,12 +194,16 @@ final class V3DeepFrontier<K> {
                 }
                 return null;
             }
-            var result = allocateAndVerify();
+            var result = paused != null ? paused : allocateAndVerify();
+            paused = null;
             if (result == null) return null;
             if (result.plan != null) return reprice(result.plan, false);
             int conflicts = result.overdrawn.size();
             if (conflicts == 0) return null;
             stockConflict = true;
+            // Once all suppliers are visible, switching to another leaf
+            // with the same deficit is a job for joint allocation.
+            if (mode != Mode.SHORTLIST && round > 0 && conflicts >= previous) return null;
             // Keep inexpensive repairs and any reduction in contested keys.
             // If a repair makes things worse after spending the original
             // search cost per conflict, reopen the discarded alternatives.
@@ -201,6 +211,13 @@ final class V3DeepFrontier<K> {
                 reconsiderAt = Math.ceilDiv(budget.used - started, conflicts);
                 started = budget.used;
             } else if (canWiden && truncated && conflicts > previous && budget.used - started >= reconsiderAt) {
+                // A hard repair has no active price relaxation. Its next
+                // step depends only on this bill and the retained DFS state.
+                // Reuse the original work slice and round limit if it resumes.
+                if (hardMode) {
+                    paused = result;
+                    pausedRound = round;
+                }
                 return null;
             }
             previous = conflicts;
@@ -760,7 +777,8 @@ final class V3DeepFrontier<K> {
     private CraftPlan<K> reprice(CraftPlan<K> incumbent, boolean union) {
         if (budget.remaining() < 2_048 || solvedRank.size() < 2 && (!union || catalog.complete.size() < 2))
             return incumbent;
-        var optBudget = budget.slice(Math.min(16_384, budget.remaining() / 2));
+        int work = union && incumbent == null ? budget.remaining() : Math.min(16_384, budget.remaining() / 2);
+        var optBudget = budget.slice(work);
         var ig = buildImproveGraph(optBudget, union);
         if (ig == null) return incumbent;
 
@@ -792,7 +810,7 @@ final class V3DeepFrontier<K> {
             var counts = new IdentityHashMap<CraftPattern<K>, Long>();
             int allocStatus = allocateImproved(ig, order, settledCount, via, demand, counts);
             if (allocStatus < 0) break;
-            if (allocStatus == 0) {
+            if (allocStatus == 0 || union && splitStock(ig, demand, via, counts, optBudget)) {
                 var candidate = V3SupplyPrices.replay(graph, counts, target, amount, optBudget);
                 if (candidate != null && (best == null || new PlanImprovement<>(best).improvedCost(candidate) != null))
                     best = candidate;
@@ -1002,6 +1020,41 @@ final class V3DeepFrontier<K> {
             }
         }
         return over ? 1 : 0;
+    }
+
+    // One shortest path per output cannot represent a large order split
+    // across several interchangeable stocks. Replace whole firings only
+    // after all sibling demands are known. The candidate still needs replay.
+    private boolean splitStock(ImproveGraph<K> ig, long[] demand, int[] via,
+            IdentityHashMap<CraftPattern<K>, Long> counts, CraftPlannerV3.Budget allowance) {
+        if (!allowance.spend(Math.ceilDiv(ig.pats.size() + demand.length, 16))) return false;
+        for (int i = 0; i < ig.pats.size(); i++) {
+            if ((i & 255) == 0) PlanningCancellation.check();
+            int out = ig.patOut[i], original = via[out];
+            if (original < 0 || original == i || demand[out] <= ig.stk[out]) continue;
+            int from = ig.inStart[original], to = ig.inStart[i];
+            if (ig.inStart[original + 1] != from + 1 || ig.inStart[i + 1] != to + 1) continue;
+            int shortKey = ig.inKeyId[from], spare = ig.inKeyId[to];
+            if (via[shortKey] >= 0 || demand[shortKey] <= ig.stk[shortKey]
+                    || spare == ig.rootId || demand[spare] >= ig.stk[spare]) continue;
+            var old = ig.pats.get(original);
+            var other = ig.pats.get(i);
+            if (other.outputAmount() != old.outputAmount() || other.executionCost() > old.executionCost()) continue;
+            long have = counts.getOrDefault(old, 0L);
+            long need = Sat.ceilDiv(demand[shortKey] - ig.stk[shortKey], ig.inAmt[from]);
+            long moved = Math.min(Math.min(have, need), (ig.stk[spare] - demand[spare]) / ig.inAmt[to]);
+            if (moved == 0) continue;
+            if (moved == have) counts.remove(old);
+            else counts.put(old, have - moved);
+            counts.put(other, moved);
+            demand[shortKey] -= moved * ig.inAmt[from];
+            demand[spare] += moved * ig.inAmt[to];
+        }
+        for (int k = 0; k < demand.length; k++) {
+            if ((k & 255) == 0) PlanningCancellation.check();
+            if (via[k] < 0 && demand[k] > ig.stk[k]) return false;
+        }
+        return true;
     }
 
     private boolean raiseImproveStockPrices(long[] stk, long[] demand, int[] via, double[] stockPrice) {

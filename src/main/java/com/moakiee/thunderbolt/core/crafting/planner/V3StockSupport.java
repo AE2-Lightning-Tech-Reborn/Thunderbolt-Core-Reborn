@@ -144,6 +144,15 @@ final class V3StockSupport<K> {
         return null;
     }
 
+    // All three stages draw from the same order. Failure to fund a larger
+    // lot never invalidates an earlier quantity.
+    record PartialWork(CraftPlannerV3.Budget scan, CraftPlannerV3.Budget completion, CraftPlannerV3.Budget improvement) {
+        static PartialWork reserve(CraftPlannerV3.Budget order, int scanLimit) {
+            var initial = order.slice(order.remaining() / 2);
+            return new PartialWork(initial.slice(scanLimit), initial, order);
+        }
+    }
+
     // An integral order can survive on the stock-backed part of a fractional
     // solution even when its full feedback cycle was rejected. Take the
     // shortest productive routes in that support before adding raw outlets:
@@ -155,7 +164,13 @@ final class V3StockSupport<K> {
 
     static <K> V3QuantitySearch.Batch<K> partial(CraftGraph<K> graph, K target, long amount,
             List<CraftPattern<K>> support, CraftPlannerV3.Budget budget, CraftPlannerV3.Budget completion) {
+        return partial(graph, target, amount, support, new PartialWork(budget, completion, completion));
+    }
+
+    static <K> V3QuantitySearch.Batch<K> partial(CraftGraph<K> graph, K target, long amount,
+            List<CraftPattern<K>> support, PartialWork work) {
         PlanningCancellation.check();
+        var budget = work.scan;
         if (support.isEmpty() || support.size() > V3CandidateBalance.MAX_PATTERNS
                 || amount <= graph.ordinaryStock(target)) return null;
         var routes = new LinkedHashMap<K, List<CraftPattern<K>>>();
@@ -212,7 +227,7 @@ final class V3StockSupport<K> {
         var batch = V3CandidateBalance.partialSupply(graph::ordinaryStock, List.copyOf(choices), target, amount, budget,
                 (counts, n) -> CraftPlannerV3.replay(graph, counts, target, n));
         if (batch != null && batch.amount() >= amount || !graph.hasByproducts()) return batch;
-        var joined = V3FeedbackQuantity.search(graph, target, amount, routes, inputs, direct, completion);
+        var joined = V3FeedbackQuantity.search(graph, target, amount, routes, inputs, direct, work);
         return joined != null && (batch == null || joined.amount() > batch.amount()) ? joined : batch;
     }
 

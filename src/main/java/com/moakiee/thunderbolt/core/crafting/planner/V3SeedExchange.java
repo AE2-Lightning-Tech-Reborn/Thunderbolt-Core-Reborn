@@ -169,10 +169,13 @@ final class V3SeedExchange<K> {
             }
             if (queue.size() > V3ResidualProof.MAX_RECIPES) return null;
         }
-        var plan = V3CandidateBalance.joined(graph, queue, support.size(), target, amount, List.of(), budget);
-        if (plan != null || budget.refused) return plan;
-        // Equal unit yields need not be interchangeable at startup. Rebuild
-        // the small model with finer purchases only when the first one fails.
+        // With two linked loops, a coarse transfer can tie up the entire
+        // startup stock of the other loop. Try divisible, equal-yield lots
+        // first in that case. Keep the cheaper bulk quote for a single loop.
+        if (circulation == null) {
+            var plan = V3CandidateBalance.joined(graph, queue, support.size(), target, amount, List.of(), budget);
+            if (plan != null || budget.refused) return plan;
+        }
         var finer = new LinkedHashSet<CraftPattern<K>>();
         boolean changed = false;
         int required = 0;
@@ -184,8 +187,13 @@ final class V3SeedExchange<K> {
             finer.add(candidate);
             if (i < support.size()) required = finer.size();
         }
-        return changed ? V3CandidateBalance.joined(graph, new ArrayList<>(finer), required, target, amount,
-                List.of(), budget) : null;
+        if (changed) {
+            var plan = V3CandidateBalance.joined(graph, new ArrayList<>(finer), required, target, amount,
+                    List.of(), budget);
+            if (plan != null || budget.refused) return plan;
+        }
+        return circulation == null ? null
+                : V3CandidateBalance.joined(graph, queue, support.size(), target, amount, List.of(), budget);
     }
 
     private CraftPattern<K> finerLot(CraftPattern<K> route) {

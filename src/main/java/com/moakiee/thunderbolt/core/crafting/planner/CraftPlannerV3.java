@@ -483,11 +483,11 @@ final class CraftPlannerV3 {
         }
 
         // Reuse the uncut fractional routes only on the first failed full-size
-        // probe. Protect at least half the remaining work for smaller probes.
+        // probe. Hold half the work back until we have a replayable quantity.
         private boolean recoverPartialSupply() {
             if (quantitySupport.isEmpty() || status != Status.UNRESOLVED) return false;
-            var budget = new Budget(shared, shared.remaining / 2);
-            var batch = V3StockSupport.partial(graph, target, amount, quantitySupport, budget.slice(work), budget);
+            var allowance = V3StockSupport.PartialWork.reserve(new Budget(shared, shared.remaining), work);
+            var batch = V3StockSupport.partial(graph, target, amount, quantitySupport, allowance);
             if (batch == null) return false;
             if (batch.amount() < amount) {
                 session.remember(batch.amount(), batch.plan());
@@ -802,7 +802,7 @@ final class CraftPlannerV3 {
             }
             best = result.plan();
             path = result.path();
-            return finishFrontier();
+            return finishFrontier(result.repair());
         }
 
         private boolean quickFrontierProof(CraftPlan<K> proposal) {
@@ -866,7 +866,7 @@ final class CraftPlannerV3 {
             return finish();
         }
 
-        private CraftPlan<K> finishFrontier() {
+        private CraftPlan<K> finishFrontier(V3DeepFrontier.Attempt<K> repair) {
             if (session.requested > amount + 1 && !session.triedQuantity && graph.hasByproducts()
                     && shared.remaining >= 8_192 && best.usedReusableStock().isEmpty()) {
                 session.triedQuantity = true;
@@ -881,6 +881,8 @@ final class CraftPlannerV3 {
                             graph, target, amount, best, new Budget(shared, shared.remaining), this::region)));
                 if (graph.hasByproducts()) accept(Path.OPTIMIZED, largeCandidate(this::trimPaidBatches));
             }
+            // Let the funded plan claim its normal cost improvements first.
+            if (repair != null && shared.remaining > 0) accept(Path.FRONTIER, repair.resume());
             return finish();
         }
 

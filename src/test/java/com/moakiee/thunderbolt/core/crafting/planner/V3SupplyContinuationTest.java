@@ -137,6 +137,87 @@ class V3SupplyContinuationTest {
     }
 
     @Test
+    void aPausedConflictResumesOnceWithoutPayingTwiceForTheSameAllocation() {
+        var builder = CraftGraph.<String>builder().stock("shared", 1).stock("t", 1).stock("u", 1).stock("raw", 2)
+                .pattern("X", 1, List.of(of("A", 1), of("B", 1)))
+                .pattern("second", 1, List.of(of("mid", 1)))
+                .pattern("reserve", 1, List.of(of("raw", 1)))
+                .pattern("reserve", 1, List.of(of("empty", 1)));
+        for (String key : List.of("A", "B")) {
+            builder.pattern(key, 1, List.of(of("shared", 1)))
+                    .pattern(key, 1, List.of(of("second", 1)))
+                    .pattern(key, 1, List.of(of("reserve", 1)));
+        }
+        // Avoiding the first shared input opens a wide list and two new
+        // conflicts. The remaining narrow repair can still pay from raw.
+        for (int i = 0; i < 128; i++) builder.pattern("mid", 1, List.of(of("t", 1), of("u", 1)));
+        var graph = builder.build();
+        var work = new CraftPlannerV3.Budget(16_384);
+        var paused = V3DeepFrontier.shortlist(graph, "X", 1, work);
+        assertTrue(paused.truncated());
+        assertTrue(paused.canResume());
+        assertNull(paused.plan());
+        int before = work.used;
+        var plan = paused.resume();
+        assertNotNull(plan);
+        assertEquals(Map.of("raw", 2L), plan.usedStock());
+        assertTrue(work.used > before);
+        assertFalse(paused.canResume());
+        assertNull(paused.resume());
+        var full = new CraftPlannerV3.Budget(16_384);
+        var continuous = V3DeepFrontier.shortlist(graph, "X", 1, full, false);
+        assertEquals(continuous.plan().firings(), plan.firings());
+        assertEquals(full.used, work.used);
+        var spent = new CraftPlannerV3.Budget(before);
+        var exhausted = V3DeepFrontier.shortlist(graph, "X", 1, spent);
+        assertNull(exhausted.resume());
+        assertEquals(before, spent.used);
+    }
+
+    @Test
+    void wideningSplitsWholeFiringsAfterSiblingStockReservations() {
+        for (boolean reverse : List.of(false, true)) {
+            var a = new CraftPattern<>("part", 2, List.of(of("a", 2)), "fromA");
+            var b = new CraftPattern<>("part", 2, List.of(of("b", 3)), "fromB");
+            var c = new CraftPattern<>("part", 2, List.of(of("c", 1)), "fromC");
+            var builder = CraftGraph.<String>builder().stock("a", 12).stock("b", 10).stock("c", 2)
+                    .pattern("X", 1, List.of(of("part", 1), of("a", 1)));
+            var routes = List.of(a, b, c);
+            (reverse ? routes.reversed() : routes).forEach(builder::pattern);
+            var graph = builder.build();
+            var plan = V3DeepFrontier.widen(graph, "X", 10, new CraftPlannerV3.Budget(16_384));
+            assertNotNull(plan);
+            assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "X", 10));
+            assertEquals(5, plan.firings().getOrDefault(a, 0L) + plan.firings().getOrDefault(b, 0L)
+                    + plan.firings().getOrDefault(c, 0L));
+            assertTrue(plan.usedStock().get("a") >= 10);
+            assertTrue(plan.usedStock().get("b") <= 9);
+            assertTrue(plan.usedStock().get("c") <= 2);
+            // Odd scraps on two different inputs cannot buy another batch.
+            var shortStock = graph.withoutStock(Map.of("a", 1L, "b", 2L));
+            assertNull(V3DeepFrontier.widen(shortStock, "X", 10, new CraftPlannerV3.Budget(16_384)));
+            assertNull(V3DeepFrontier.widen(graph, "X", 10, new CraftPlannerV3.Budget(1)));
+        }
+    }
+
+    @Test
+    void twoProductsCannotSpendTheSameSpareBatch() {
+        var base = CraftGraph.<String>builder()
+                .pattern("X", 1, List.of(of("p", 1), of("q", 1)))
+                .pattern("p", 1, List.of(of("left", 1)))
+                .pattern("p", 1, List.of(of("shared", 1)))
+                .pattern("q", 1, List.of(of("right", 1)))
+                .pattern("q", 1, List.of(of("shared", 1)))
+                .stock("left", 7).stock("right", 7).stock("shared", 6).build();
+        var plan = V3DeepFrontier.widen(base, "X", 10, new CraftPlannerV3.Budget(16_384));
+        assertNotNull(plan);
+        assertEquals(Map.of("left", 7L, "right", 7L, "shared", 6L), plan.usedStock());
+        assertNotNull(CraftPlannerV3.replay(base, plan.firings(), "X", 10));
+        assertNull(V3DeepFrontier.widen(base.withoutStock(Map.of("shared", 1L)), "X", 10,
+                new CraftPlannerV3.Budget(16_384)));
+    }
+
+    @Test
     void aDiscardedWideAlternativeCanBeTheOnlyPayableWholeOrder() {
         var builder = CraftGraph.<String>builder().stock("raw", 1_000);
         for (int i = 0; i < 128; i++) {
