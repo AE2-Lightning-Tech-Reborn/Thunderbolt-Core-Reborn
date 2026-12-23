@@ -983,6 +983,24 @@ class V3LargeFrontierTest {
     }
 
     @Test
+    void projectionKeepsIndependentListsAndDeduplicatesEqualKeysDespiteHashCollisions() {
+        assertEquals("Aa".hashCode(), "BB".hashCode());
+        var root = new CraftPattern<>("X", 1, List.of(of("Aa", 1), of("BB", 1)), "root");
+        var left = new CraftPattern<>("Aa", 1, List.of(of(new String("ore"), 1)), "left");
+        var right = new CraftPattern<>("BB", 1, List.of(of(new String("ore"), 1)), "right");
+        var other = CraftPattern.weighted("BB", 1, List.of(of("ore", 1)), List.of(), "other", 3);
+        var ore = new CraftPattern<>("ore", 2, List.of(of("dust", 1)), "share");
+        var graph = CraftGraph.<String>builder().pattern(root).pattern(left).pattern(other).pattern(right)
+                .pattern(ore).stock("dust", 1).build();
+        var prices = new V3LargePrices<>(graph, 1, new CraftPlannerV3.Budget(5_000));
+        var plan = prices.tryPlan("X", ignored -> null);
+        assertNotNull(plan);
+        assertEquals(Map.of(root, 1L, left, 1L, right, 1L, ore, 1L), plan.firings());
+        assertEquals(Map.of("dust", 1L), plan.usedStock());
+        assertEquals(List.of(other, right), graph.patternsFor("BB"));
+    }
+
+    @Test
     void projectedPriceRestoresOriginalIdentityAndAllSideProducts() {
         var recipe = CraftPattern.weighted("X", 2, List.of(of("ore", 1)),
                 List.of(CraftOutput.of("slag", 1)), "alloy", 3);

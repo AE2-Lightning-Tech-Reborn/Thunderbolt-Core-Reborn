@@ -10,8 +10,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+
+import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 
 /**
  * Build a bounded primary-only projection for a wide choice encountered during expansion.
@@ -149,7 +152,10 @@ final class V3LargePrices<K> {
         if (!V3LargeFrontier.admits(graph, target, amount)) return null;
         this.rootTarget = target;
         var queue = new PriorityQueue<>(Comparator.<Key<K>>comparingInt(Key::rank).thenComparingInt(Key::sequence));
-        var seen = new HashSet<K>();
+        // Membership and insertion count determine the frontier. The set
+        // is never iterated, so open addressing preserves the search order.
+        var seen = new ObjectOpenHashSet<K>();
+        var accepted = new ArrayList<CraftPattern<K>>(MAX_CHOICES);
         queue.add(new Key<>(target, 0, 0));
         seen.add(target);
         while (!queue.isEmpty() && width < limit) {
@@ -159,7 +165,7 @@ final class V3LargePrices<K> {
             if (budget.refused) return null;
             if (options.isEmpty()) continue;
             int rank = current.rank + Integer.SIZE - Integer.numberOfLeadingZeros(options.size());
-            var accepted = new ArrayList<CraftPattern<K>>(options.size());
+            accepted.clear();
             for (int oi = 0, oLen = options.size(); oi < oLen; oi++) {
                 var option = options.get(oi);
                 var inList = option.inputs();
@@ -181,7 +187,12 @@ final class V3LargePrices<K> {
                     }
                 }
             }
-            if (!accepted.isEmpty()) retained.put(current.key, accepted);
+            // Freeze once. CraftGraph.withPatterns can share immutable lists.
+            if (!accepted.isEmpty()) retained.put(current.key, switch (accepted.size()) {
+                case 1 -> List.of(accepted.getFirst());
+                case 2 -> List.of(accepted.getFirst(), accepted.getLast());
+                default -> List.copyOf(accepted);
+            });
         }
         // Append stocked wide-key shortcuts after the BFS cutoff so they never steal frontier
         // width or evict deeper multi-hop bulk chains during expansion.
@@ -220,11 +231,21 @@ final class V3LargePrices<K> {
         return null;
     }
 
-    private void appendReadyExtras(PriorityQueue<Key<K>> queue, HashSet<K> seen) {
+    // Only the extra stock offers and a rejected feedback route need edits.
+    // A mutable list is owned by this search and copied by withPatterns.
+    private List<CraftPattern<K>> editable(K key) {
+        var routes = retained.get(key);
+        if (routes == null || routes instanceof ArrayList<?>) return routes;
+        var copy = new ArrayList<>(routes);
+        retained.put(key, copy);
+        return copy;
+    }
+
+    private void appendReadyExtras(PriorityQueue<Key<K>> queue, Set<K> seen) {
         int extraWidth = 0;
         boolean hasTags = graph.hasTagConversions();
         for (var entry : readyExtras.entrySet()) {
-            var existing = retained.get(entry.getKey());
+            var existing = editable(entry.getKey());
             if (existing == null) continue;
             var extras = entry.getValue();
             for (int i = 0, n = extras.size(); i < n; i++) {
@@ -259,7 +280,7 @@ final class V3LargePrices<K> {
         }
     }
 
-    private void closeFrontierTags(PriorityQueue<Key<K>> queue, HashSet<K> seen) {
+    private void closeFrontierTags(PriorityQueue<Key<K>> queue, Set<K> seen) {
         while (!queue.isEmpty() && budget.remaining() > 0) {
             K pending = queue.remove().key;
             if (retained.containsKey(pending)) continue;
@@ -374,7 +395,7 @@ final class V3LargePrices<K> {
                 queue.addAll(inputs);
             }
             if (source.byproducts().stream().noneMatch(side -> seen.contains(side.key()))) continue;
-            var options = retained.get(route.output());
+            var options = editable(route.output());
             if (options == null || !budget.spend(options.size())) return false;
             changed |= options.removeIf(candidate -> originals.get(candidate) == source);
             if (options.isEmpty()) retained.remove(route.output());
@@ -386,7 +407,7 @@ final class V3LargePrices<K> {
         if (changed && directReturns.stream().anyMatch(proposal.firings()::containsKey)) {
             for (var invalid : directReturns) {
                 PlanningCancellation.check();
-                var options = retained.get(invalid.output());
+                var options = editable(invalid.output());
                 if (options == null) continue;
                 if (!budget.spend(options.size())) return false;
                 options.remove(invalid);
