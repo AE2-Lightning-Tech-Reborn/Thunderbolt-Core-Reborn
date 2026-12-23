@@ -1,6 +1,6 @@
 # Thunderbolt Core：Minecraft 26.1.2
 
-Minecraft 26.1.2 版本使用 Java 25 和 NeoForge 26.1.2.126。安装 `thunderbolt-2.1.0-alpha+26.1.2.jar` 与对应版本的 AE2；AE2 版本范围为 `[26.1.12-beta,26.2)`。
+Minecraft 26.1.2 版本使用 Java 25 和 NeoForge 26.1.2.126。安装 `thunderbolt-2.1.0-alpha.2+26.1.2.jar` 与对应版本的 AE2；AE2 版本范围为 `[26.1.12-beta,26.2)`。
 
 ## 构建与安装
 
