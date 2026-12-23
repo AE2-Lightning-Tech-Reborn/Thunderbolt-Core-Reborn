@@ -4,13 +4,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 final class MixinConfigIntegrityTest {
     private static final Path CONFIG_PATH = Path.of("src/main/resources/thunderbolt.mixins.json");
@@ -75,6 +82,41 @@ final class MixinConfigIntegrityTest {
                     () -> "OptionalMixinSelector references unregistered mixin: " + simpleName);
         }
         assertTrue(count > 0, "Expected at least one optional mixin mapping");
+    }
+
+    @Test
+    void mixinBytecodeDoesNotInvokeMethodsOnArrayOwners() throws Exception {
+        String config = Files.readString(CONFIG_PATH);
+        Set<String> declared = extractSectionEntries(config, "mixins");
+        declared.addAll(extractSectionEntries(config, "client"));
+
+        List<String> violations = new ArrayList<>();
+        ClassLoader loader = getClass().getClassLoader();
+        for (String relative : declared) {
+            String resource = "com/moakiee/thunderbolt/mixin/" + relative.replace('.', '/') + ".class";
+            try (InputStream in = loader.getResourceAsStream(resource)) {
+                assertNotNull(in, () -> "Missing compiled mixin class resource: " + resource);
+                new ClassReader(in).accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public MethodVisitor visitMethod(
+                            int access, String methodName, String methodDesc, String signature, String[] exceptions) {
+                        return new MethodVisitor(Opcodes.ASM9) {
+                            @Override
+                            public void visitMethodInsn(
+                                    int opcode, String owner, String name, String descriptor, boolean isInterface) {
+                                if (owner.startsWith("[")) {
+                                    violations.add(relative + "#" + methodName + " -> " + owner + "::" + name + descriptor);
+                                }
+                            }
+                        };
+                    }
+                }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            }
+        }
+
+        assertTrue(
+                violations.isEmpty(),
+                () -> "Mixin 0.8.5 fails with ClassInfo.forName NPE on array-owner method calls: " + violations);
     }
 
     private static Set<String> extractSectionEntries(String json, String section) {
