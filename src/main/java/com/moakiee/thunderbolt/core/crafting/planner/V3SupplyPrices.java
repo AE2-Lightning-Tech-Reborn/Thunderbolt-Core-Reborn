@@ -657,8 +657,15 @@ final class V3SupplyPrices<K> {
     static <K> CraftPlan<K> replay(CraftGraph<K> graph, Map<CraftPattern<K>, Long> counts,
             K target, long amount, CraftPlannerV3.Budget budget) {
         for (var route : counts.keySet()) {
-            if (!budget.spend(1 + route.inputs().size() + route.byproducts().size())
-                    || !V3StockSupport.ordinary(route)) return null;
+            if (!budget.spend(1 + route.inputs().size() + route.byproducts().size())) {
+                // A replay needs every slot. If the slice stops partway
+                // through one route, bill the visited prefix up to the
+                // limit independently of identity-map iteration order.
+                int rest = budget.remaining();
+                if (rest > 0) budget.spend(rest);
+                return null;
+            }
+            if (!V3StockSupport.ordinary(route)) return null;
         }
         if (!CraftPlannerV3.boundedOutputs(counts)) return null;
         var plan = MaterialDagReplay.tryPrimaryPlan(graph, counts, target, amount);

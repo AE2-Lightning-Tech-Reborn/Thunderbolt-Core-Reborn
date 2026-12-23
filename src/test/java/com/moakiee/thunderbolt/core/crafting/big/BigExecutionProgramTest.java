@@ -69,6 +69,20 @@ class BigExecutionProgramTest {
     }
 
     @Test
+    void aSharedPredecessorLinkCountsOnceForSeveralInputs() {
+        var source = new CraftPattern<>("A", 1, List.of(CraftInput.of("raw", 1)),
+                List.of(CraftOutput.of("B", 1)), null);
+        var merge = new CraftPattern<>("goal", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)), null);
+        var counts = new LinkedHashMap<CraftPattern<String>, BigInteger>();
+        counts.put(merge, N);
+        counts.put(source, N);
+        var program = BigExecutionProgram.certify(counts, Map.of("raw", N)).orElseThrow();
+        assertEquals(1, program.blocks().size());
+        assertSame(source, program.blocks().getFirst().steps().getFirst().recipe());
+        assertCounts(program, counts);
+    }
+
+    @Test
     void branchingDagIncludesByproductDependenciesAndSharedInputs() {
         var source = new CraftPattern<>("left", 1, List.of(CraftInput.of("raw", 2)),
                 List.of(CraftOutput.of("right", 1)), null);

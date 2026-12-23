@@ -11,6 +11,27 @@ import org.junit.jupiter.api.Test;
 
 class V3FrontierPricingTest {
     @Test
+    void aTruncatedReplayChargesTheSameSliceInEitherOrder() {
+        var small = new CraftPattern<>("A", 1, List.of(of("raw", 1)), null);
+        var large = new CraftPattern<>("X", 1, List.of(of("A", 1), of("wire", 1), of("fuel", 1)), null);
+        var graph = CraftGraph.<String>builder().pattern(small).pattern(large)
+                .stock("raw", 1).stock("wire", 1).stock("fuel", 1).build();
+        for (var order : List.of(List.of(small, large), List.of(large, small))) {
+            var firings = new java.util.LinkedHashMap<CraftPattern<String>, Long>();
+            for (var pattern : order) firings.put(pattern, 1L);
+            var shared = new CraftPlannerV3.Budget(11);
+            var slice = shared.slice(5);
+            assertNull(V3SupplyPrices.replay(graph, firings, "X", 1, slice));
+            assertTrue(slice.refused);
+            assertEquals(5, slice.used);
+            assertFalse(shared.refused);
+            assertEquals(6, shared.remaining());
+            assertNotNull(V3SupplyPrices.replay(graph, firings, "X", 1, shared));
+            assertEquals(0, shared.remaining());
+        }
+    }
+
+    @Test
     void indexedOffersMatchLinearMinimumAfterDecreasesTiesAndAbandonedPasses() {
         var random = new Random(20261223);
         int n = 97;
