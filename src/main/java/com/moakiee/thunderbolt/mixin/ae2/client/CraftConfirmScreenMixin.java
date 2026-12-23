@@ -1,5 +1,7 @@
 package com.moakiee.thunderbolt.mixin.ae2.client;
 
+import java.util.Arrays;
+
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import org.spongepowered.asm.mixin.Mixin;
@@ -58,7 +60,7 @@ public abstract class CraftConfirmScreenMixin {
                 && args.length > 0
                 && args[0] instanceof Long storage
                 && storage == Long.MAX_VALUE) {
-            args = args.clone();
+            args = Arrays.copyOf(args, args.length);
             args[0] = "∞";
         }
         return original.call(text, args);
