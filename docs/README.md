@@ -18,6 +18,7 @@
 | 任务 | 参考文档 |
 | --- | --- |
 | 注册算法、保存选择、解析优先级 | [算法提供器与能力声明](multi-planner-selection-and-capability-standard.zh-CN.md) · [规划器和 AE2LT 的职责](thunderbolt-ae2-planner-boundary.zh-CN.md) |
+| 检查 TB v3 的库存分配、缺料证明和 CPU 派发 | [整批补给与派发证明](planner-v3-supply.zh-CN.md) |
 | 处理超出 `long` 的请求 | [精确预览](exact-crafting-preview.md) · [大数执行认证与恢复](big-order-recovery.zh-CN.md) |
 | 处理循环、种子与缺料 | [自动闭环](v2-auto-closed-loop.zh-CN.md) · [非自增环](non-growing-cycle-solving.zh-CN.md) · [执行顺序](v2-cycle-execution-boundary.zh-CN.md) |
 | 适配供应器 | [批量派发](global-batch-provider-adapters.zh-CN.md) · [缓存与执行输入](provider-dispatch-cache.zh-CN.md) |
@@ -27,4 +28,5 @@
 
 - [场景与基准套件](planner-complex-workloads.zh-CN.md)列出输入准备步骤和各档命令。快速检查用 `smoke`，比较玩家常见订单用 `player`。
 - [能力参考测试](planner-capability-reference-tests.zh-CN.md)检查规划器的材料语义。[NeoForge 探针](../scripts/planner-v3/neo-probe/README.md)通过 AE2 服务验证引擎选择、提交和 CPU 执行。
-- [独立求解与尽量合成](planner-v3-independent.zh-CN.md)、[整批补给与派发证明](planner-v3-supply.zh-CN.md)和[星门循环配方](planner-v3-wormgate.zh-CN.md)记录特定版本的配方输入、结果和复现方法。复测时使用报告指定的图、库存和预算。
+- [V3 回放工具](../scripts/planner-v3/README.md)提供冻结样本、数量上界与独立性检查的命令。[真实配方与搜索预算](../scripts/planner-v3/search-study.zh-CN.md)比较默认预算、未决订单重试和离线分支排序。
+- 复查早期版本时，按[独立求解与尽量合成](planner-v3-independent.zh-CN.md)或[星门循环配方](planner-v3-wormgate.zh-CN.md)指定的图、库存和预算重放。
