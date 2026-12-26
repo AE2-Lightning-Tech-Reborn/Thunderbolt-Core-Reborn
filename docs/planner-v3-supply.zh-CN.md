@@ -116,7 +116,7 @@ V3 使用共享分配器时，每次只检查一个配方方向。对普通配�
 
 将图遍历和搜索都放宽到 2,000,000 时，`industrial-pack-s1/frontier/1028/4096` 的成本从 41,111,642 增至 84,851,799，`recipes-wormgate/leaves/4670/100000` 的工作量也有增加。复测时请区分[基准脚本和游戏的默认上限](planner-complex-workloads.zh-CN.md#抽测命令)。
 
-[真实配方与搜索预算](../scripts/planner-v3/search-study.zh-CN.md)另以 `2bff41a` 为对照，记录冻结样本、扩展订单、逐单性能回退和复现步骤。
+[真实配方与搜索预算](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/scripts/planner-v3/search-study.zh-CN.md)另以 `2bff41a` 为对照，记录冻结样本、扩展订单、逐单性能回退和复现步骤。
 
 ## 求解限制
 

@@ -4,7 +4,7 @@
 
 | 使用场景 | 选择方式 | 默认值 |
 | --- | --- | --- |
-| 游戏内的天枢控制器 | [CPU 算法选择](README.md#规划器选择) | 新设备选 TB v3，已有设备读取存档 |
+| 游戏内的天枢控制器 | [CPU 算法选择](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/docs/README.md#规划器选择) | 新设备选 TB v3，已有设备读取存档 |
 | `run.py` 普通请求 | `--planner v2` 或 `--planner v3` | TB v2 对照组 |
 | `run.py` 超出 `long` 的大数请求 | `--jvm-arg=-Dthunderbolt.experimentalPlannerV3=false` 可关闭 V3 大数模板 | 开启 V3 模板 |
 | `run_micro.py` 核心和游戏端微测 | 为测试进程设置 `JAVA_TOOL_OPTIONS=-Dthunderbolt.experimentalPlannerV3=false` 可测 TB v2 | TB v3 |
@@ -263,7 +263,7 @@ python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOM
 - **并行与大图隔离**：`--jobs N` 下相同 JVM 参数的小图共用进程与请求池，配方数 `≥ 100,000` 的大图排空小图后独占加载与执行窗口，S4 独立使用 6 GiB 堆。因补料细化（100 ms）和可选降本（500 ms）含墙钟停滞限制，并行下若出现成本或缺料预览差异，需用 `--jobs 1 --dataset <名称>` 复查。
 - **固定 V2 基线校验**：`--freeze-v2` 生成同目录 `v2-baseline.json`，复用前校验汇总摘要、请求顺序、图/库存指纹、校验器、夹具、依赖、JDK、JVM 设置及源码边界（仅普通单时覆盖除 `planner/CraftPlannerV3.java` 与 `planner/V3*.java` 外的全部主源码；含大数时校验完整源码树）。
 - **离线切片边界**：`--project` 保留原测量的预热顺序与样本统计，按目标冻结清单重选请求并刷新 `tier` / `scenarios` / `families` / `v3_paths`，`projected_from` 标明来源；`smoke` 的 6 笔 S1 结构单不在 `extended` 中，须独立运行。跨轮 A/B/B/A 汇总时应逐请求合并原始测量样本取中位数再按 Tier 求和。
-- **独立校验工具**：V3 独立性检查（`verify_independence.py`）、补料探测（`ReplenishmentProbe`）及编译缓存加速的 Oracle 入口（`run_oracles.py`）见 [scripts/planner-v3/README.md](../scripts/planner-v3/README.md)。
+- **独立校验工具**：V3 独立性检查（`verify_independence.py`）、补料探测（`ReplenishmentProbe`）及编译缓存加速的 Oracle 入口（`run_oracles.py`）见 [scripts/planner-v3/README.md](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/scripts/planner-v3/README.md)。
 
 ### 4. 资源额度与准备缓存
 
@@ -316,11 +316,11 @@ python scripts/planner-stress/run_micro.py --suite all --java-home $env:JAVA_HOM
 
 ## 相关文档
 
-- [独立求解与尽量合成的对照结果](planner-v3-independent.zh-CN.md)
-- [V3 真实配方回放、预算与离线搜索排序实验](../scripts/planner-v3/search-study.zh-CN.md)
-- [星门归途 1.1.0 循环配方验证](planner-v3-wormgate.zh-CN.md)
-- [NeoForge 下的 AE2 下单和 CPU 执行探针](../scripts/planner-v3/neo-probe/README.md)
-- [V3 独立校验与 Oracle 使用说明](../scripts/planner-v3/README.md)
+- [独立求解与尽量合成的对照结果](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/docs/planner-v3-independent.zh-CN.md)
+- [V3 真实配方回放、预算与离线搜索排序实验](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/scripts/planner-v3/search-study.zh-CN.md)
+- [星门归途 1.1.0 循环配方验证](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/docs/planner-v3-wormgate.zh-CN.md)
+- [NeoForge 下的 AE2 下单和 CPU 执行探针](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/scripts/planner-v3/neo-probe/README.md)
+- [V3 独立校验与 Oracle 使用说明](https://github.com/AE2-Lightning-Tech-Reborn/Thunderbolt-Core-Reborn/blob/dd156a3/scripts/planner-v3/README.md)
 - [TB v2 后续整体优化方向、玩家场景与验收标准](tbv2-optimization-roadmap-and-acceptance.zh-CN.md)
 - [TB v2 规划器优化汇总报告（2026-12-11）](tbv2-optimization-final-summary.zh-CN.md)
 - [TB v2 规划器优化对比报告（`alpha` vs 2026-12-05）](v2-solver-optimization-benchmark.zh-CN.md)
