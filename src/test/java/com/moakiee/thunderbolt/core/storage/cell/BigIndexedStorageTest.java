@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import appeng.api.config.Actionable;
 import appeng.api.stacks.AEItemKey;
+import com.moakiee.thunderbolt.core.storage.big.BigStorageOps;
 
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -274,6 +275,29 @@ class BigIndexedStorageTest {
     }
 
     @Test
+    void selectedSnapshotOnlyReadsRequestedKeysAndRemainsDetached() {
+        var inventory = new IndexedStorageCellInventory(
+                new net.minecraft.world.item.ItemStack(Items.PAPER),
+                IndexedCellTestFixtures.definition(),
+                RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY), null);
+        var source = appeng.api.networking.security.IActionSource.empty();
+        var gold = AEItemKey.of(Items.GOLD_INGOT);
+        var iron = AEItemKey.of(Items.IRON_INGOT);
+        var absent = AEItemKey.of(Items.STONE);
+        var wide = BigInteger.ONE.shiftLeft(512);
+        inventory.insertBig(gold, wide, Actionable.MODULATE, source);
+        inventory.insertBig(iron, wide, Actionable.MODULATE, source);
+        var before = inventory.storage().getModCount();
+        var snapshot = BigStorageOps.snapshot(inventory, source, Set.of(gold, absent));
+        assertEquals(Map.of(gold, wide), snapshot);
+        assertTrue(BigStorageOps.snapshot(inventory, source, Set.of()).isEmpty());
+        assertEquals(before, inventory.storage().getModCount());
+        inventory.extractBig(gold, wide, Actionable.MODULATE, source);
+        assertEquals(Map.of(gold, wide), snapshot);
+        assertEquals(Map.of(iron, wide), BigStorageOps.snapshot(inventory, source, Set.of(gold, iron)));
+    }
+
+    @Test
     void nonOptedInCellsAdvertiseOnlyOneExtractableLongChunk() {
         var definition =
                 new IIndexedStorageCellItem() {
@@ -316,6 +340,8 @@ class BigIndexedStorageTest {
         assertEquals(Map.of(key, amount, gold, BigInteger.valueOf(7)), snapshot);
         assertThrows(UnsupportedOperationException.class, () -> snapshot.clear());
         assertEquals(beforeSnapshot, inv.storage().getModCount());
+        assertNull(inv.thunderbolt$snapshotSelected(source, Set.of(key)));
+        assertEquals(Map.of(key, amount), BigStorageOps.snapshot(inv, source, Set.of(key)));
         assertEquals(
                 amount,
                 inv.extractBig(key, amount.multiply(BigInteger.TWO), Actionable.SIMULATE, source));
