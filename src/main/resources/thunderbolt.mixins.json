@@ -30,6 +30,7 @@
     "compat.advancedae.AaeExecutingCraftingJobAccessor",
     "compat.advancedae.AaeElapsedTimeTrackerAccessor",
     "compat.advancedae.AaeTaskProgressAccessor",
+    "ae2.storage.MEInventoryHandlerAccessor",
     "ae2.storage.NetworkBigStorageMixin",
     "ae2.storage.DriveBigStorageMixin"
   ],
