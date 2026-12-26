@@ -1,0 +1,22 @@
+// Apply after AE2LT's scripts/infinite-cell-test.init.gradle.
+def probeSource = initscript.sourceFile.parentFile
+allprojects {
+    afterEvaluate {
+        def candidate = providers.gradleProperty('cellBenchmarkCore').orNull
+        if (candidate) {
+            def jar = project.file(candidate)
+            if (!jar.isFile()) throw new GradleException("Missing Core jar: ${jar}")
+            ['compileOnly', 'runtimeOnly'].each { name ->
+                configurations.getByName(name).dependencies.removeIf { it.group == 'com.moakiee.thunderbolt' }
+                dependencies.add(name, files(jar))
+            }
+        }
+        sourceSets.jdb.java.srcDir probeSource
+        sourceSets.jdb.java.include '**/CellNetworkGameTest.java'
+        neoForge.runs.gameTestServer {
+            gameDirectory = project.file(providers.gradleProperty('cellBenchmarkDirectory').get())
+            jvmArgument '-Xmx2G'
+            systemProperty 'thunderbolt.cellQueryStats', 'true'
+        }
+    }
+}

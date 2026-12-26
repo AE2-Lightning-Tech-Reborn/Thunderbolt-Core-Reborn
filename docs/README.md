@@ -26,6 +26,7 @@
 
 ## 测试与复现
 
+- [无限存储元件的网络查询](benchmarks/infinite-cell-network-20261226.md)说明整网库存统计、终端精确数量查询和兼容回退，并提供通电驱动器的 GameTest 复现命令。
 - [场景与基准套件](planner-complex-workloads.zh-CN.md)列出输入准备步骤和各档命令。快速检查用 `smoke`，比较玩家常见订单用 `player`。
 - [能力参考测试](planner-capability-reference-tests.zh-CN.md)检查规划器的材料语义。[NeoForge 探针](../scripts/planner-v3/neo-probe/README.md)通过 AE2 服务验证引擎选择、提交和 CPU 执行。
 - [V3 回放工具](../scripts/planner-v3/README.md)提供冻结样本、数量上界与独立性检查的命令。[真实配方与搜索预算](../scripts/planner-v3/search-study.zh-CN.md)比较默认预算、未决订单重试和离线分支排序。
