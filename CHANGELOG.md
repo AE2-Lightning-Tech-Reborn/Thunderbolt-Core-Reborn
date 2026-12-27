@@ -1,5 +1,21 @@
 # Thunderbolt Core 变更日志
 
+## 2.1.0 — Forge 1.20.1
+
+### 中文
+
+相较于 `2.1.0-alpha.3`，本次正式版优化了无限存储元件的库存查询。
+
+- 大量使用无限存储元件时，ME 网络统计库存更快。
+- 搭配 AE2 闪电科技 `3.0.0-pre-alpha.1`，终端能更快显示超大库存的准确数量。
+
+### English
+
+This stable release improves inventory queries for Infinite Storage Cells compared with `2.1.0-alpha.3`.
+
+- ME networks count items faster when using many Infinite Storage Cells.
+- With AE2 Lightning Tech `3.0.0-pre-alpha.1`, terminals display exact counts for very large inventories more quickly.
+
 ## 2.1.0-alpha.3 — Forge 1.20.1
 
 对比版本：`1.20.1-2.1.0-alpha.2`
