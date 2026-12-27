@@ -1,5 +1,9 @@
 package com.moakiee.thunderbolt.core.storage.cell;
 
+import java.math.BigInteger;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import org.jetbrains.annotations.Nullable;
@@ -20,10 +24,13 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.CustomData;
 import net.neoforged.neoforge.server.ServerLifecycleHooks;
 
-import com.moakiee.thunderbolt.core.storage.cell.ByteTracker;
+import com.moakiee.thunderbolt.api.storage.BigMEStorage;
+import com.moakiee.thunderbolt.core.storage.big.BigStorageOps;
+import com.moakiee.thunderbolt.core.storage.big.SaturatingCollector;
 
 /** Shared AE2 {@link StorageCell} wrapper for every {@link IIndexedStorageCellItem}. */
-public final class IndexedStorageCellInventory implements StorageCell, com.moakiee.thunderbolt.api.storage.BigMEStorage {
+public final class IndexedStorageCellInventory implements StorageCell, BigMEStorage,
+        SaturatingCollector, BigStorageOps.Selected {
     private final ItemStack stack;
     private final IIndexedStorageCellItem definition;
     private final @Nullable HolderLookup.Provider explicitRegistries;
@@ -116,6 +123,20 @@ public final class IndexedStorageCellInventory implements StorageCell, com.moaki
 
     @Override public void getAvailableStacks(KeyCounter out) { storage.getAvailableStacks(out); }
 
+    @Override public boolean thunderbolt$canAccumulateSaturated() { return true; }
+
+    @Override
+    public @Nullable Map<AEKey, BigInteger> thunderbolt$snapshotSelected(
+            IActionSource source, Set<AEKey> keys) {
+        if (!definition.supportsBigAmounts(stack)) return null;
+        var result = new LinkedHashMap<AEKey, BigInteger>();
+        for (var key : keys) {
+            var amount = storage.getAmountExact(key);
+            if (amount.signum() > 0) result.put(key, amount);
+        }
+        return Map.copyOf(result);
+    }
+
     @Override
     public boolean isPreferredStorageFor(AEKey key, IActionSource source) {
         return definition.isPreferred(stack, key, storage, source);
@@ -188,14 +209,14 @@ public final class IndexedStorageCellInventory implements StorageCell, com.moaki
         if (definition.supportsBigAmounts(stack)) return storage.snapshotExact();
         // The non-opted-in bridge can extract only one long chunk per endpoint.
         // Do not promise its larger legacy ledger as atomically available to an exact plan.
-        var result = new java.util.LinkedHashMap<AEKey, java.math.BigInteger>();
+        var result = new LinkedHashMap<AEKey, BigInteger>();
         storage.snapshotExact().forEach((key, amount) -> {
             long available = extract(key,
                     com.moakiee.thunderbolt.core.storage.big.BigAmounts.project(amount),
                     Actionable.SIMULATE, source);
             if (available > 0) result.put(key, java.math.BigInteger.valueOf(available));
         });
-        return java.util.Map.copyOf(result);
+        return Map.copyOf(result);
     }
 
     public IndexedStorage storage() { return storage; }

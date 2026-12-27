@@ -145,7 +145,7 @@ python scripts/planner-stress/run.py --profile industrial-real --planner v3 `
 ### 2. 单元测试与工具链自检
 
 ```powershell
-# Gradle JUnit（按测试类分配到独立 JVM，默认最多 4 fork；-PtestForks=1 回退串行）
+# Gradle 默认最多使用 4 个测试进程，-PtestForks=1 改用串行
 .\gradlew.bat test
 .\gradlew.bat test --rerun -PtestForks=1
 .\gradlew.bat test --rerun -I scripts/planner-v3/adaptive-tests.init.gradle
@@ -159,9 +159,13 @@ python scripts/planner-stress/test_modpack.py --awrlib "$awBench/awrlib.py"
 python scripts/planner-stress/test_micro.py
 python scripts/awr-benchmark/test_adapter.py --awrlib "$awBench/awrlib.py"
 python scripts/planner-v3/test_solver_tools.py
+python scripts/planner-v3/test_replay_samples.py
+python scripts/planner-v3/test_rank_components.py  # 需要 NumPy
 python scripts/planner-v3/wormgate/test_model.py
 python scripts/planner-v3/gto/test_gto.py
 ```
+
+`test_replay_samples.py` 默认跳过 Java 探针。[抽测命令](#抽测命令)使用同一版本生成的 `classpath.txt` 补测该项。
 
 ### 3. 离线基准与微测常用运行模式
 
@@ -176,7 +180,7 @@ python scripts/planner-v3/gto/test_gto.py
 
 ### 抽测命令
 
-将 `JAVA_HOME` 指向 JDK 21。如果输入文件已经生成，直接从仓库根目录在同一个 PowerShell 窗口中运行下面两段命令。
+将 `JAVA_HOME` 指向 JDK 21，确保 `PATH` 中的 `java` 和 `javac` 也使用该版本。如果输入文件已经生成，直接从仓库根目录在同一个 PowerShell 窗口中运行下面两段命令。
 
 ```powershell
 $awrCorpus = 'recipes'
@@ -199,6 +203,7 @@ $expanded = @('--jvm-arg=-Dthunderbolt.maxReachablePlanningWork=2000000',
 ```powershell
 python scripts/planner-stress/run.py @plannerBenchArgs @limits --profile smoke --interleave --repeats 3 `
     --output build/planner-compare/smoke
+python scripts/planner-v3/test_replay_samples.py --run build/planner-compare/smoke
 python scripts/planner-stress/run.py @plannerBenchArgs @limits --profile player --planner v2 `
     --output build/planner-compare/player-v2
 python scripts/planner-stress/run.py @plannerBenchArgs @limits --profile player --planner v3 `

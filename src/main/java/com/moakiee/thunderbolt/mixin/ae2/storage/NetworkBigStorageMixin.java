@@ -4,12 +4,16 @@ import appeng.api.config.Actionable;
 import appeng.api.networking.security.IActionSource;
 import appeng.api.stacks.AEKey;
 import appeng.api.storage.MEStorage;
+import appeng.me.service.helpers.CraftingServiceStorage;
 import appeng.me.storage.NetworkStorage;
 
 import com.moakiee.thunderbolt.api.storage.BigMEStorage;
 import com.moakiee.thunderbolt.core.storage.big.BigAmounts;
 import com.moakiee.thunderbolt.core.storage.big.BigStorageOps;
+import com.moakiee.thunderbolt.core.storage.big.SaturatingCollector;
+import com.moakiee.thunderbolt.core.storage.big.StorageQueryStats;
 
+import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.*;
 
 import java.math.BigInteger;
@@ -17,7 +21,7 @@ import java.util.*;
 
 /** Additional interface only; native AE2 method descriptors and inventory ownership stay intact. */
 @Mixin(NetworkStorage.class)
-public abstract class NetworkBigStorageMixin implements BigMEStorage {
+public abstract class NetworkBigStorageMixin implements BigMEStorage, BigStorageOps.Selected {
     @Shadow @Final private NavigableMap<Integer, List<MEStorage>> priorityInventory;
     @Shadow private boolean mountsInUse;
 
@@ -42,6 +46,13 @@ public abstract class NetworkBigStorageMixin implements BigMEStorage {
             MEStorage storage,
             appeng.api.stacks.KeyCounter out,
             com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original) {
+        boolean direct = storage instanceof SaturatingCollector collector
+                && collector.thunderbolt$canAccumulateSaturated();
+        StorageQueryStats.enumeration(direct);
+        if (direct) {
+            original.call(storage, out);
+            return;
+        }
         var local = new appeng.api.stacks.KeyCounter();
         original.call(storage, local);
         for (var entry : local)
@@ -103,6 +114,18 @@ public abstract class NetworkBigStorageMixin implements BigMEStorage {
 
     @Override
     public Map<AEKey, BigInteger> snapshotBig(IActionSource source) {
+        return thunderbolt$collect(source, null);
+    }
+
+    @Override
+    public @Nullable Map<AEKey, BigInteger> thunderbolt$snapshotSelected(
+            IActionSource source, Set<AEKey> keys) {
+        return thunderbolt$collect(source, keys);
+    }
+
+    @Unique
+    private @Nullable Map<AEKey, BigInteger> thunderbolt$collect(
+            IActionSource source, @Nullable Set<AEKey> keys) {
         if (mountsInUse) return Map.of();
         mountsInUse = true;
         try {
@@ -111,8 +134,26 @@ public abstract class NetworkBigStorageMixin implements BigMEStorage {
             for (var inventories : priorityInventory.values())
                 for (var storage : inventories) {
                     if (!visited.add(storage) || isQueuedForRemoval(storage)) continue;
-                    BigStorageOps.snapshot(storage, source)
-                            .forEach((key, n) -> result.merge(key, n, BigInteger::add));
+                    Map<AEKey, BigInteger> stock;
+                    if (keys == null) {
+                        stock = BigStorageOps.snapshot(storage, source);
+                    } else if (storage instanceof BigStorageOps.Selected selected) {
+                        stock = selected.thunderbolt$snapshotSelected(source, keys);
+                        if (stock == null) {
+                            StorageQueryStats.unsupported(storage);
+                            return null;
+                        }
+                    } else if (storage.getClass().getNestHost() == CraftingServiceStorage.class) {
+                        // AE2 mounts its CPU insertion endpoint on every grid. Query that small
+                        // endpoint normally so it cannot force full snapshots of all drives.
+                        stock = BigStorageOps.snapshot(storage, source);
+                    } else {
+                        StorageQueryStats.unsupported(storage);
+                        return null;
+                    }
+                    stock.forEach((key, n) -> {
+                        if (keys == null || keys.contains(key)) result.merge(key, n, BigInteger::add);
+                    });
                 }
             return Map.copyOf(result);
         } finally {

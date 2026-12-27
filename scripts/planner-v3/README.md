@@ -1,8 +1,8 @@
 # TB v2 and TB v3 comparison
 
-Start with the [workload suite](../planner-stress/README.md) to compare ordinary orders.
-The [independent comparison](../../docs/planner-v3-independent.zh-CN.md) covers mixed
-batches, startup stock and the real orders below.
+Start with the [workload suite](../planner-stress/README.md) for ordinary orders.
+Use the same revision for the Java sources, probes and cached classpath. Run the
+shell examples from the repository root in Bash with JDK 21 on PATH and Python 3.10+.
 
 | Check | Instructions |
 | --- | --- |
@@ -10,7 +10,8 @@ batches, startup stock and the real orders below.
 | Maximum craftable quantity | [Bounds](quantity-oracle.md) · [Large orders](large-quantity.md) · [Adapter](adapter-quantity.md) · [Adapter oracle](adapter-oracle.md) |
 | Joint outputs, tags and physical execution | [Joint components](joint-components.md) · [Tags](tag-oracle.md) · [Execution](execution-oracle.md) |
 | Recipe data and inventory | [Dye and replenishment](dye.md) · [Wormgate tools](wormgate/README.md) · [Wormgate results](../../docs/planner-v3-wormgate.zh-CN.md) |
-| Work allocation, recipe workloads and offline search ranking | [Search study and reproduction](search-study.zh-CN.md) |
+| Frozen AWR samples and supply checks | [Independent comparison](../../docs/planner-v3-independent.zh-CN.md) · [Replay samples](#replay-the-december-19-awr-samples) · [Supply cohorts](#replay-the-supply-experiments) |
+| Real recipes, budget retries and offline ranking | [Results](search-study.zh-CN.md) · [Reproduction](search-study.zh-CN.md#复现方法) |
 
 ## Replay the December 19 AWR samples
 
@@ -18,7 +19,7 @@ Use a trusted local [full run](../planner-stress/README.md) with the four matchi
 exports and their original stock files. The [sample manifest](../../docs/benchmarks/planner-v3-independent-20261219.json)
 records the normalized graph and inventory hashes. The older AWR v1 files used by the frozen
 acceptance profiles have different item numbers. The runner rejects mismatched inputs before
-starting Java. Use one full run per build, JDK 21 on PATH, Python 3.10+ and fresh output paths.
+starting Java. Use one full run per build and fresh output paths.
 
 ```sh
 src=scripts/planner-v3
@@ -28,7 +29,6 @@ for sample in extra validation blind nast; do
   python3 -B "$src/replay_samples.py" "$run" "build/$sample-v2" --sample "$sample" --planner v2
 done
 python3 -B "$src/verify_independence.py" build/validation-v3 --compare-results
-python3 -B "$src/test_replay_samples.py"
 python3 -B "$src/test_replay_samples.py" --run "$run"
 ```
 
@@ -62,8 +62,7 @@ single-repeat V3 JSONL, ignoring warmups and timing.
 ### Check a separate set of real targets
 
 Pass `--holdout` to repeat the comparison for one dataset with different targets.
-For example, compare the build at `63f68c0` to the build at `87b390c` with the
-same AWR v3 inputs and the original full-run target list.
+Use the same AWR v3 inputs and original full-run target list for both builds.
 
 ```sh
 python3 -B "$src/compare_samples.py" build/awr-v3-before "$run" build/atm-holdout \
@@ -84,12 +83,11 @@ Use the same physical replay adapter for both revisions. The comparison maps
 the checked-out adapter's LF and CRLF hashes to its frozen LF hash. Graphs,
 stock files and target lists keep their byte-for-byte checks. Set `PLANNER_STRESS_RUN`
 to a trusted run directory or pass `--run <dir>` to `test_replay_samples.py` to
-include the Java probe in all 17 tests.
+include the Java probe. The other tests run without a local build.
 
 The comparison accepts the original manifest digest or the updated
-terminal-product replay digest. It
-rejects a mixture even if both versions accept every order. For a V3 baseline
-at `e6fa9b7`, build its original production sources with the updated benchmark
+terminal-product replay digest. Both builds must use the same digest. For a V3
+baseline at `e6fa9b7`, build its original production sources with the updated benchmark
 adapter on the classpath for both runs.
 
 The `--targets` files supply only item handles and per-group TSV digests. The
@@ -295,16 +293,9 @@ another's plan or budget. The default set of eight methods remains unchanged.
 
 `DEEP` and `WIDEN` also run on the original producers. Enable them with
 `-Dbench.methods='DEEP|WIDEN'`. The optional `-Dbench.entryFeatures=true` adds
-pre-search features for the [offline ranking experiment](search-study.zh-CN.md).
-The branch probe compiles temporary copies of the search and probe classes. Use
-the same revision for the source, classpath and control run. Only the offline
-ranking scripts need NumPy.
-
-Use `rank_branches.py --pairwise` to learn from comparisons with different
-outcomes. Evaluation still counts every order and charges both searches
-when a branch is retried. `study_sample.py` draws extra physical outputs
-without replacement. Its `--retry-from` option checks a complete default run
-and selects only unresolved orders for a new `--search-work` limit.
+pre-search features for offline ranking. The [search study](search-study.zh-CN.md#复现方法)
+shows how to sample additional targets, retry unresolved orders and rank branches
+in pairs. Only the ranking tools require NumPy.
 
 Each method starts with the same original graph and inventory. Each optional attempt has a cooperative 500 ms cap and up to one million search units. A successful result must replay against the physical recipes. The optional JVM argument `-Dbench.methods='PRICED|JOINT'` limits the screen to matching components. The summed hit counts overlap. A unique hit is one executable answer where every other measured method failed to produce one. The cheapest column includes ties. The screen measures candidate coverage. Methods build different indexes, and cold starts and time cutoffs affect the timings.
 

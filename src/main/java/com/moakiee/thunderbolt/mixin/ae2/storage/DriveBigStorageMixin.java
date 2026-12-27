@@ -9,18 +9,44 @@ import appeng.me.storage.DriveWatcher;
 import com.moakiee.thunderbolt.api.storage.BigMEStorage;
 import com.moakiee.thunderbolt.core.storage.big.BigAmounts;
 import com.moakiee.thunderbolt.core.storage.big.BigStorageOps;
+import com.moakiee.thunderbolt.core.storage.big.SaturatingCollector;
+import com.moakiee.thunderbolt.core.storage.cell.IndexedStorageCellInventory;
 
+import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.*;
 
 import java.math.BigInteger;
 import java.util.*;
 
 @Mixin(DriveWatcher.class)
-public abstract class DriveBigStorageMixin implements BigMEStorage {
+public abstract class DriveBigStorageMixin implements BigMEStorage, SaturatingCollector, BigStorageOps.Selected {
     @Shadow
     public abstract StorageCell getCell();
 
     @Shadow @Final private Runnable activityCallback;
+
+    @Override
+    public boolean thunderbolt$canAccumulateSaturated() {
+        // The filtered AE2 branch uses wrapping KeyCounter.add, even for a saturating delegate.
+        return ((Object) this).getClass() == DriveWatcher.class
+                && !((MEInventoryHandlerAccessor) this).thunderbolt$filtersAvailableContents()
+                && getCell() instanceof IndexedStorageCellInventory;
+    }
+
+    @Override
+    public @Nullable Map<AEKey, BigInteger> thunderbolt$snapshotSelected(
+            IActionSource source, Set<AEKey> keys) {
+        if (!thunderbolt$canAccumulateSaturated()) return null;
+        var stock = ((IndexedStorageCellInventory) getCell()).thunderbolt$snapshotSelected(source, keys);
+        if (stock == null) return null;
+        var self = (DriveWatcher) (Object) this;
+        var visible = new LinkedHashMap<AEKey, BigInteger>();
+        for (var entry : stock.entrySet()) {
+            if (self.extract(entry.getKey(), 1, Actionable.SIMULATE, source) > 0)
+                visible.put(entry.getKey(), entry.getValue());
+        }
+        return Map.copyOf(visible);
+    }
 
     @Override
     public BigInteger insertBig(AEKey key, BigInteger n, Actionable mode, IActionSource source) {
