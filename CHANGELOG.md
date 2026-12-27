@@ -4,21 +4,17 @@
 
 ### 中文
 
-相较于 `2.1.0-alpha.3`，本次正式版主要提升了大量使用无限存储元件时的 ME 网络查询速度。
+相较于 `2.1.0-alpha.3`，本次正式版优化了无限存储元件的库存查询。
 
-- ME 网络统计库存时减少了重复计算和临时内存分配。启用内容过滤的驱动器和第三方存储仍按原有规则统计。
-- 搭配 AE2 闪电科技 `3.0.0-pre-alpha.1`，终端只对当前可见且达到常规计数上限的条目查询精确数量。
-
-在挂载 10 个无限存储元件、存有 40,961 种物品的测试网络中，服务端整网统计的中位耗时从 20.98 毫秒降至 11.48 毫秒，终端查询单个超大库存条目的中位耗时从 26.05 毫秒降至 1.08 毫秒。
+- 大量使用无限存储元件时，ME 网络统计库存更快。
+- 搭配 AE2 闪电科技 `3.0.0-pre-alpha.1`，终端能更快显示超大库存的准确数量。
 
 ### English
 
-Compared with `2.1.0-alpha.3`, this stable release speeds up inventory queries on ME networks with large collections of items in Infinite Storage Cells.
+This stable release improves inventory queries for Infinite Storage Cells compared with `2.1.0-alpha.3`.
 
-- Counting items across the network now requires less repeated work and fewer temporary allocations. Drives with content filters and third-party storage retain their existing counting rules.
-- When paired with AE2 Lightning Tech `3.0.0-pre-alpha.1`, terminals request exact quantities only for visible entries that reach the standard count limit.
-
-On a test network with 10 Infinite Storage Cells holding 40,961 item types, the median server time to count inventory across the network fell from 20.98 ms to 11.48 ms. The median time for a terminal to look up the exact count of one item above the standard limit fell from 26.05 ms to 1.08 ms.
+- ME networks count items faster when using many Infinite Storage Cells.
+- With AE2 Lightning Tech `3.0.0-pre-alpha.1`, terminals display exact counts for very large inventories more quickly.
 
 ## 2.1.0-alpha.3 — NeoForge 1.21.1
 
