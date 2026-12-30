@@ -214,7 +214,7 @@ class TwoRouteBatchOptimizerTest {
 
     private static CraftPlan<String> baseline(CraftGraph<String> graph, long amount) {
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         return CraftPlannerV2.planDetailed(graph, "T", amount, session).plan();
     }
 

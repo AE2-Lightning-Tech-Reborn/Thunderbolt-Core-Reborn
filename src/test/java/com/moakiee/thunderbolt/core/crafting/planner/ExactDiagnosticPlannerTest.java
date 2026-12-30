@@ -303,6 +303,26 @@ class ExactDiagnosticPlannerTest {
     }
 
     @Test
+    void cachedExactPreviewChecksGraphTargetAndThreadBeforeReuse() throws Exception {
+        var graph = CraftGraph.<String>builder()
+                .pattern("T", 1, List.of(CraftInput.of("raw", 2)))
+                .pattern("T", 1, List.of(CraftInput.of("other", 3))).build();
+        var session = new CraftPlannerV2.PlanningSession<String>();
+        var expected = CraftPlannerV2.planExactDiagnostic(graph, "T", HUGE, session, Set.of());
+        assertNotNull(session.state.defaultPreparation());
+        var overlay = graph.withAdditionalStock(Map.of("raw", 1L));
+        assertThrows(IllegalArgumentException.class,
+                () -> CraftPlannerV2.planExactDiagnostic(overlay, "T", HUGE, session, Set.of()));
+        assertThrows(IllegalArgumentException.class,
+                () -> CraftPlannerV2.planExactDiagnostic(graph, "other", HUGE, session, Set.of()));
+        try (var worker = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            worker.submit(() -> assertThrows(IllegalStateException.class,
+                    () -> CraftPlannerV2.planExactDiagnostic(graph, "T", HUGE, session, Set.of()))).get();
+        }
+        assertEquals(expected, CraftPlannerV2.planExactDiagnostic(graph, "T", HUGE, session, Set.of()));
+    }
+
+    @Test
     void exactDiagnosticPreparesOnlyDefaultOrientationWithoutSpendingSearchBudget() throws Exception {
         // Multi-ring cyclic graph that would trigger orientation retries under a normal shortage probe.
         var builder = CraftGraph.<String>builder();
@@ -322,7 +342,7 @@ class ExactDiagnosticPlannerTest {
 
         // Compare against a session that first ran a full planning pass to populate default orientation.
         var fullSession = new CraftPlannerV2.PlanningSession<String>();
-        fullSession.optimizeFeasible = false;
+        fullSession.state.optimizeFeasible = false;
         CraftPlannerV2.planDetailed(graph, "T", 1, fullSession);
         var fromFull = CraftPlannerV2.planExactDiagnostic(graph, "T", HUGE, fullSession, Set.of());
 
@@ -332,11 +352,11 @@ class ExactDiagnosticPlannerTest {
         assertEquals(fromFull.grossDemand(), direct.grossDemand());
         assertEquals(fromFull.incomplete(), direct.incomplete());
 
-        var prepField = CraftPlannerV2.PlanningSession.class.getDeclaredField("preparedByOrientation");
+        var prepField = PlannerSession.class.getDeclaredField("preparedByOrientation");
         prepField.setAccessible(true);
-        Map<?, ?> prepared = (Map<?, ?>) prepField.get(directSession);
+        Map<?, ?> prepared = (Map<?, ?>) prepField.get(directSession.state);
         assertEquals(1, prepared.size(), "exact diagnostic must compile only the default orientation");
-        assertEquals(CraftPlannerV2.scaledSearchWorkBudget(graph, "T"), directSession.searchWorkBudget.remaining,
+        assertEquals(CraftPlannerV2.scaledSearchWorkBudget(graph, "T"), directSession.state.searchWorkBudget.remaining,
                 "exact diagnostic preparation must not spend shared search budget");
     }
 }

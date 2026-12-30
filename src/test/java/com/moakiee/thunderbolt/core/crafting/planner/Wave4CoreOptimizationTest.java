@@ -62,7 +62,7 @@ class Wave4CoreOptimizationTest {
 
     @Test
     void sharedCounterBudgetHonorsCancellationImmediatelyAndAcrossSamplingWindow() {
-        var budget = new CraftPlannerV2.SharedCounterBudget(200);
+        var budget = new PlannerWork.SharedCounterBudget(200);
         var exit = new PlanningExitException("cancelled");
         int[] calls = {0};
         PlanningAttemptContext ctx = new PlanningAttemptContext() {
@@ -82,7 +82,7 @@ class Wave4CoreOptimizationTest {
         }
 
         // Thread interruption on first call is always detected immediately
-        var fresh = new CraftPlannerV2.SharedCounterBudget(10);
+        var fresh = new PlannerWork.SharedCounterBudget(10);
         Thread.currentThread().interrupt();
         try {
             assertThrows(CancellationException.class, () -> fresh.tryConsume(1));

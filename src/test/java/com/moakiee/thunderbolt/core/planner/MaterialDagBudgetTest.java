@@ -171,8 +171,7 @@ class MaterialDagBudgetTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void portfolioTimeoutRetainsCompletedSupportsForTheNextReplenishmentProbe() throws Exception {
+    void portfolioTimeoutRetainsCompletedSupportsForTheNextReplenishmentProbe() {
         var graph = CraftGraph.<String>builder().stock("raw", 4L)
                 .pattern("A", 1, List.of(CraftInput.of("raw", 1)))
                 .pattern("A", 1, List.of(CraftInput.of("B", 1)))
@@ -181,9 +180,6 @@ class MaterialDagBudgetTest {
                 .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1))).build();
         var complete = MaterialDagOrders.compile(graph, "T");
         assertTrue(complete.size() > 1);
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        var deadline = (ThreadLocal<Long>) field.get(null);
         int[] boundChecks = {0};
         boolean[] expired = {false};
         var context = new PlanningAttemptContext() {
@@ -195,7 +191,7 @@ class MaterialDagBudgetTest {
                     if (frame.getClassName().equals(MaterialDagOrders.class.getName())
                             && frame.getMethodName().equals("optimisticCapacity") && ++boundChecks[0] == 5) {
                         expired[0] = true;
-                        deadline.set(System.nanoTime() - 1L);
+                        inspectOptionalDeadline(true);
                         return;
                     }
                 }
@@ -218,25 +214,33 @@ class MaterialDagBudgetTest {
         assertDoesNotThrow(PlanningCancellation::check);
     }
 
-    /** Inspect/expire existing scope deadlines without sleeps or a production-only test hook. */
+    /** Inspect/expire the actual active budget without sleeps or a production-only test hook. */
+    private static long inspectOptionalDeadline(boolean expire) {
+        try {
+            var current = PlanningCancellation.class.getDeclaredField("CURRENT");
+            current.setAccessible(true);
+            var limits = ((ThreadLocal<?>) current.get(null)).get();
+            assertNotNull(limits, "expected a bound planning scope");
+            var deadline = limits.getClass().getDeclaredField("optionalDeadline");
+            deadline.setAccessible(true);
+            var value = (Long) deadline.get(limits);
+            assertNotNull(value, "expected a bound optional deadline");
+            if (expire) deadline.set(limits, System.nanoTime() - 1L);
+            return value;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private static final class RefinementDeadlineProbe implements PlanningAttemptContext {
-        private final ThreadLocal<Long> optionalDeadline;
         private final PlanningExitException exit;
         private final boolean expire;
         long refinementDeadline, portfolioDeadline;
         boolean observedPortfolio, expiredRefinement;
 
-        @SuppressWarnings("unchecked")
         RefinementDeadlineProbe(PlanningExitException exit, boolean expire) {
             this.exit = exit;
             this.expire = expire;
-            try {
-                var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-                field.setAccessible(true);
-                optionalDeadline = (ThreadLocal<Long>) field.get(null);
-            } catch (ReflectiveOperationException e) {
-                throw new AssertionError(e);
-            }
         }
 
         @Override public long deadlineNanos() { return Long.MAX_VALUE; }
@@ -250,13 +254,13 @@ class MaterialDagBudgetTest {
                 portfolio |= frame.getClassName().equals(MaterialDagOrders.class.getName());
             }
             if (!refinement) return;
-            if (refinementDeadline == 0L) refinementDeadline = optionalDeadline.get();
+            if (refinementDeadline == 0L) refinementDeadline = inspectOptionalDeadline(false);
             if (expire) {
                 expiredRefinement = true;
-                optionalDeadline.set(System.nanoTime() - 1L);
+                inspectOptionalDeadline(true);
             } else if (portfolio) {
                 observedPortfolio = true;
-                portfolioDeadline = optionalDeadline.get();
+                portfolioDeadline = inspectOptionalDeadline(false);
                 if (exit != null) throw exit;
             }
         }

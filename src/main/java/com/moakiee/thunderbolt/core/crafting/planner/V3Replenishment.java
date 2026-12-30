@@ -3,7 +3,6 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import java.util.HashMap;
 import java.util.Map;
 
-import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.PlanningSession;
 
 /** Recheck reductions on a stock overlay of the full graph. Never infer a shortage from a failed probe. */
 final class V3Replenishment<K> {
@@ -22,7 +21,7 @@ final class V3Replenishment<K> {
     }
 
     private final Limits limits;
-    private final PlanningSession<K> cache;
+    private final PlannerSession<K> cache;
     private final PlanningDiagnostics allocation;
     private final int work;
     private final boolean compact;
@@ -30,7 +29,7 @@ final class V3Replenishment<K> {
     int probes, improvements;
     long nanos;
 
-    V3Replenishment(Limits limits, PlanningSession<K> cache, PlanningDiagnostics allocation, int work) {
+    V3Replenishment(Limits limits, PlannerSession<K> cache, PlanningDiagnostics allocation, int work) {
         this.limits = limits;
         this.cache = cache;
         this.allocation = allocation;
@@ -53,7 +52,7 @@ final class V3Replenishment<K> {
         if (preview.missing().isEmpty() || work > MAX_WORK || !compact && !graph.hasByproducts()
                 || !graph.seedOnlyKeys().isEmpty() || graph.hasHostFeedbackSeeds()
                 || !preview.usedReusableStock().isEmpty() || amount >= Sat.SAT
-                || shared.remaining < 2 * work || limits.probes >= CraftPlannerV2.MAX_MISSING_REFINEMENT_PROBES)
+                || shared.remaining < 2 * work || limits.probes >= PlannerWork.MAX_MISSING_REFINEMENT_PROBES)
             return preview;
         boolean alternatives = allocation.contendedOutputs() > 0 || graph.hasTagConversions();
         if (!alternatives && !graph.hasByproducts()) return preview;
@@ -92,7 +91,7 @@ final class V3Replenishment<K> {
                     (plan, key) -> bound == null ? minima.getOrDefault(key, -1L)
                             : bound.minimumSupply(target, amount, plan.missing(), key),
                     supplied -> {
-                        if (limits.probes >= CraftPlannerV2.MAX_MISSING_REFINEMENT_PROBES
+                        if (limits.probes >= PlannerWork.MAX_MISSING_REFINEMENT_PROBES
                                 || shared.remaining - reserve < (compact ? 2 * work : charge)) return null;
                         limits.probes++;
                         probes++;
@@ -173,7 +172,7 @@ final class V3Replenishment<K> {
         var only = preview.missing().entrySet().iterator().next();
         // Reserve the ordinary refinement probes when a tight cover cannot be found.
         if (only.getValue() <= 1 || available < 8 * work || !graph.patternsFor(only.getKey()).isEmpty()
-                || limits.probes + 2 >= CraftPlannerV2.MAX_MISSING_REFINEMENT_PROBES
+                || limits.probes + 2 >= PlannerWork.MAX_MISSING_REFINEMENT_PROBES
                 || !JointProductExactCoverRecovery.hasBoundedFootprint(graph, target, amount)) return null;
         if (bound == null) {
             if (!shared.tryConsume(work)) return null;

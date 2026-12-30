@@ -23,6 +23,8 @@ class OptionalMixinSelectorTest {
 
     @Test
     void appliesOptionalTargetsWhenTheirModIsLoaded() {
+        assertFalse(OptionalMixinSelector.shouldApply("NeoEcoV2CaptureMixin", "ae2"::equals));
+        assertTrue(OptionalMixinSelector.shouldApply("NeoEcoV2CaptureMixin", "neoecoae"::equals));
         assertTrue(OptionalMixinSelector.shouldApply("AaeExecutingCraftingJobAccessor", "advanced_ae"::equals));
         assertTrue(OptionalMixinSelector.shouldApply(
                 "AppliedETransmutationModuleBatchMixin",

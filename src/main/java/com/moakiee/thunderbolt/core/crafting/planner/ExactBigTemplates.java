@@ -5,91 +5,46 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.IdentityHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
 /**
- * Exact BigInteger fast-path and bounded template builders used exclusively by super-long orders.
- * Kept separate from {@link CraftPlannerV2} so ordinary long-precision hot methods stay compact.
+ * Internal entry points for the exact executor in the sibling big package. The common diagnostic
+ * and seed accounting are independent of the selected solver. Only the bounded recovery templates
+ * call the backup solver, and their results must still pass the executor's exact certificate.
  */
-final class ExactBigTemplates {
+public final class ExactBigTemplates {
     private static final BigInteger SCARCE_QUOTA_CAP = BigInteger.valueOf(64L);
 
     private ExactBigTemplates() {}
 
-    @SuppressWarnings("unchecked")
-    static <K> ExactCraftPlan<K> planDeterministicOrdinaryDag(
-            CraftGraph<K> graph,
-            BigInteger amount,
-            PrimaryInputIndex.DeterministicOrdinaryDag<K> dag,
-            Set<K> emitted) {
-        PlanningCancellation.check();
-        Object[] keys = dag.keys;
-        CraftPattern<K>[] patterns = dag.patterns;
-        int[] inputStarts = dag.inputStarts;
-        int[] inputKeyIds = dag.inputKeyIds;
-        int[] topoOrder = dag.topoOrder;
-        boolean hasSimpleCatalysts = dag.hasSimpleCatalysts();
-        int n = keys.length;
-        BigInteger[] need = new BigInteger[n];
-        need[0] = amount;
-
-        boolean hasEmitted = emitted != null && !emitted.isEmpty();
-        Map<CraftPattern<K>, BigInteger> fired = new IdentityHashMap<>();
-        Map<K, BigInteger> used = new HashMap<>();
-        Map<K, BigInteger> missing = new HashMap<>();
-        Map<K, BigInteger> gross = new HashMap<>();
-
-        for (int step = 0; step < n; step++) {
-            if ((step & 255) == 0 && step > 0) PlanningCancellation.check();
-            int i = topoOrder == null ? step : topoOrder[step];
-            BigInteger requested = need[i];
-            if (requested == null || requested.signum() == 0) continue;
-            K key = (K) keys[i];
-            gross.put(key, requested);
-            BigInteger remaining = requested;
-            BigInteger available = graph.exactStock(key);
-            long reserved = graph.seedOnlyStock(key);
-            if (reserved > 0) available = available.subtract(BigInteger.valueOf(reserved)).max(BigInteger.ZERO);
-            BigInteger fromStock = (hasEmitted && emitted.contains(key)) ? remaining : remaining.min(available);
-            if (fromStock.signum() > 0) {
-                used.put(key, fromStock);
-                remaining = remaining.subtract(fromStock);
-            }
-            if (remaining.signum() == 0) continue;
-            CraftPattern<K> pattern = i < patterns.length ? patterns[i] : null;
-            if (pattern == null) {
-                missing.put(key, remaining);
-                continue;
-            }
-            BigInteger times = ExactDiagnosticPlanner.checked(
-                    ExactDiagnosticPlanner.ceilDiv(remaining, pattern.exactOutputAmount()));
-            fired.put(pattern, times);
-            List<CraftInput<K>> inputs = pattern.inputs();
-            int inStart = inputStarts[i];
-            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
-                if ((s & 4095) == 0 && s > 0) PlanningCancellation.check();
-                CraftInput<K> input = inputs.get(s);
-                int inId = inputKeyIds[inStart + s];
-                BigInteger prev = need[inId];
-                if (hasSimpleCatalysts && input.returned()) {
-                    BigInteger req = ExactDiagnosticPlanner.checked(input.exactAmount());
-                    need[inId] = prev == null ? req : prev.max(req);
-                } else {
-                    BigInteger req = ExactDiagnosticPlanner.checked(input.exactAmount().multiply(times));
-                    need[inId] = prev == null ? req : ExactDiagnosticPlanner.checked(prev.add(req));
-                }
-            }
-        }
-        return new ExactCraftPlan<>(fired, used, missing, gross, false);
+    public static int recountWorkLimit() {
+        return PlannerWork.DEFAULT_SEARCH_WORK_BUDGET;
     }
 
-    static <K> Optional<CraftPlan<K>> findUnitTemplate(
-            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock, int maxWork) {
+    public static <K> ExactCraftPlan<K> diagnose(CraftGraph<K> graph, K target, BigInteger amount) {
+        return ExactDiagnosticPlanner.planWithSession(graph, target, amount, new PlannerSession<>(), Set.of());
+    }
+
+    /** A physical order may borrow a startup reserve but may not consume it as ordinary stock. */
+    public static <K> Map<K, BigInteger> seedShortages(CraftGraph<K> graph, Map<K, BigInteger> delta) {
+        if (graph.seedOnlyKeys().isEmpty()) return Map.of();
+        var missing = new HashMap<K, BigInteger>();
+        for (K key : graph.seedOnlyKeys()) {
+            PlanningCancellation.check();
+            var change = delta.get(key);
+            if (change == null || change.signum() >= 0) continue;
+            var ordinary = graph.exactStock(key).subtract(BigInteger.valueOf(graph.seedOnlyStock(key)));
+            var shortfall = change.negate().subtract(ordinary.max(BigInteger.ZERO));
+            if (shortfall.signum() > 0) missing.put(key, shortfall);
+        }
+        return Map.copyOf(missing);
+    }
+
+    public static <K> Optional<CraftPlan<K>> findUnitTemplate(
+            CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
         if (amount.signum() <= 0) throw new IllegalArgumentException("amount");
         ExactDiagnosticPlanner.checked(amount);
         Set<K> reachable = new HashSet<>();
@@ -101,11 +56,11 @@ final class ExactBigTemplates {
         while (!queue.isEmpty()) {
             PlanningCancellation.check();
             K key = queue.removeFirst();
-            if (++work > maxWork) return Optional.empty();
+            if (++work > PlannerWork.MAX_REACHABLE_PLANNING_WORK) return Optional.empty();
             for (var pattern : graph.patternsFor(key)) {
-                if (++work > maxWork) return Optional.empty();
+                if (++work > PlannerWork.MAX_REACHABLE_PLANNING_WORK) return Optional.empty();
                 for (var input : pattern.inputs()) {
-                    if (++work > maxWork) return Optional.empty();
+                    if (++work > PlannerWork.MAX_REACHABLE_PLANNING_WORK) return Optional.empty();
                     K inKey = input.key();
                     if (reachable.add(inKey)) {
                         queue.addLast(inKey);
@@ -149,8 +104,8 @@ final class ExactBigTemplates {
         return CraftPlannerV2.planBoundedExactTemplate(graph, target, 1L, limits);
     }
 
-    static <K> long inferTemplateBatch(CraftGraph<K> graph, K target, int maxWork) {
-        Set<K> reachable = collectReachableKeys(graph, target, maxWork);
+    public static <K> long inferTemplateBatch(CraftGraph<K> graph, K target) {
+        Set<K> reachable = collectReachableKeys(graph, target);
         if (reachable == null) return 1L;
         long batch = 1L;
         for (K key : reachable) {
@@ -169,12 +124,12 @@ final class ExactBigTemplates {
         return batch;
     }
 
-    static <K> Optional<CraftPlan<K>> findScaledTemplate(
+    public static <K> Optional<CraftPlan<K>> findScaledTemplate(
             CraftGraph<K> graph, K target, BigInteger totalAmount, long batchAmount,
-            Map<K, BigInteger> stock, boolean keepSubBatchSeeds, int maxWork) {
+            Map<K, BigInteger> stock, boolean keepSubBatchSeeds) {
         if (totalAmount.signum() <= 0 || batchAmount <= 0L) throw new IllegalArgumentException();
         ExactDiagnosticPlanner.checked(totalAmount);
-        Set<K> reachable = collectReachableKeys(graph, target, maxWork);
+        Set<K> reachable = collectReachableKeys(graph, target);
         if (reachable == null) return Optional.empty();
         BigInteger batchBig = BigInteger.valueOf(batchAmount);
         var limits = new HashMap<K, Long>();
@@ -194,10 +149,10 @@ final class ExactBigTemplates {
         return CraftPlannerV2.planBoundedExactTemplate(graph, target, batchAmount, limits);
     }
 
-    static <K> Optional<CraftPlan<K>> findResidualPlan(
-            CraftGraph<K> graph, K target, long remainderAmount, Map<K, BigInteger> residualStock, int maxWork) {
+    public static <K> Optional<CraftPlan<K>> findResidualPlan(
+            CraftGraph<K> graph, K target, long remainderAmount, Map<K, BigInteger> residualStock) {
         if (remainderAmount <= 0L) throw new IllegalArgumentException();
-        Set<K> reachable = collectReachableKeys(graph, target, maxWork);
+        Set<K> reachable = collectReachableKeys(graph, target);
         if (reachable == null) return Optional.empty();
         var limits = new HashMap<K, Long>();
         for (K key : reachable) {
@@ -212,7 +167,7 @@ final class ExactBigTemplates {
         return CraftPlannerV2.planBoundedExactTemplate(graph, target, remainderAmount, limits);
     }
 
-    private static <K> Set<K> collectReachableKeys(CraftGraph<K> graph, K target, int maxWork) {
+    private static <K> Set<K> collectReachableKeys(CraftGraph<K> graph, K target) {
         Set<K> reachable = new HashSet<>();
         Deque<K> queue = new ArrayDeque<>();
         reachable.add(target);
@@ -221,11 +176,11 @@ final class ExactBigTemplates {
         while (!queue.isEmpty()) {
             PlanningCancellation.check();
             K key = queue.removeFirst();
-            if (++work > maxWork) return null;
+            if (++work > PlannerWork.MAX_REACHABLE_PLANNING_WORK) return null;
             for (var pattern : graph.patternsFor(key)) {
-                if (++work > maxWork) return null;
+                if (++work > PlannerWork.MAX_REACHABLE_PLANNING_WORK) return null;
                 for (var input : pattern.inputs()) {
-                    if (++work > maxWork) return null;
+                    if (++work > PlannerWork.MAX_REACHABLE_PLANNING_WORK) return null;
                     if (reachable.add(input.key())) {
                         queue.addLast(input.key());
                     }

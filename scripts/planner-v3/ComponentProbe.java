@@ -47,15 +47,15 @@ public final class ComponentProbe {
         }
         return switch (method) {
             case FIXED, RANKED -> {
-                var session = new CraftPlannerV2.PlanningSession<Integer>();
+                var session = new PlannerSession<Integer>();
                 session.refineMissing = session.optimizeFeasible = false;
                 int work = session.reachableWork(graph, target);
-                if (work > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK) throw new Unsupported();
-                int limit = budget.remaining(), fallback = CraftPlannerV2.fallbackWorkBudget(work);
+                if (work > PlannerWork.MAX_REACHABLE_PLANNING_WORK) throw new Unsupported();
+                int limit = budget.remaining(), fallback = PlannerWork.fallbackWorkBudget(work);
                 session.bind(graph, target, limit, fallback, fallback);
-                var order = method == Method.FIXED ? CraftPlannerV2.AllocationOrder.DEFAULT
-                        : CraftPlannerV2.AllocationOrder.STOCK_FIRST;
-                var result = CraftPlannerV2.allocateFixed(session, amount, limit, order);
+                var order = method == Method.FIXED ? FixedOrderAllocator.AllocationOrder.DEFAULT
+                        : FixedOrderAllocator.AllocationOrder.STOCK_FIRST;
+                var result = FixedOrderAllocator.allocateFixed(session, amount, limit, order);
                 int used = limit - session.searchWorkBudget.remaining;
                 if (used > 0 && !budget.spend(used)) throw new AssertionError("fixed budget overrun");
                 yield result.plan();

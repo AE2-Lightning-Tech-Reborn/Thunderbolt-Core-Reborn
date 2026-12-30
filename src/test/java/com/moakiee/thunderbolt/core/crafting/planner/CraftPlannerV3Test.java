@@ -41,7 +41,7 @@ class CraftPlannerV3Test {
 
     @Test
     void nestedProbeLimitsReturnUnspentWorkEvenAfterCancellation() {
-        var shared = new CraftPlannerV2.SharedCounterBudget(100);
+        var shared = new PlannerWork.SharedCounterBudget(100);
         var existing = new CraftPlannerV3.Budget(shared, 100);
         assertThrows(CancellationException.class, () -> shared.withLimit(40, () -> {
             assertTrue(existing.spend(9));
@@ -466,7 +466,7 @@ class CraftPlannerV3Test {
 
     @Test
     void admissionRejectionIsNotAProofOrASearch() {
-        int limit = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK;
+        int limit = PlannerWork.MAX_REACHABLE_PLANNING_WORK;
         org.junit.jupiter.api.Assumptions.assumeTrue(limit <= 1_000_000);
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, Collections.nCopies(limit, of("A", 1)))

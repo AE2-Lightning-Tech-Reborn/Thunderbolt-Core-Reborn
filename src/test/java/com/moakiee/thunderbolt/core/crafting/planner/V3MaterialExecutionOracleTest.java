@@ -96,7 +96,7 @@ class V3MaterialExecutionOracleTest {
             for (int quantum : new int[]{1, 7, 64, 1_024}) {
                 try (var slice = property("searchQuantum", Integer.toString(quantum))) {
                     var search = V3MaterialSearch.compile(graph, "X");
-                    var shared = new CraftPlannerV2.SharedCounterBudget(8_192);
+                    var shared = new PlannerWork.SharedCounterBudget(8_192);
                     V3MaterialSearch.Outcome<String> result = null;
                     for (int limit : new int[]{1, 8, 64, 1_024, 8_192}) {
                         var budget = new CraftPlannerV3.Budget(shared, Math.min(limit, shared.remaining));

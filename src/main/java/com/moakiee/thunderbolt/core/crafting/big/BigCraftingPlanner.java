@@ -43,7 +43,7 @@ public final class BigCraftingPlanner {
             throw new IllegalArgumentException("amount");
         var result = planCandidate(graph, target, amount, stock, useV3Template);
         if (!result.verified()) return result;
-        var reserved = V3BigTemplate.seedShortages(graph, result.program().delta());
+        var reserved = ExactBigTemplates.seedShortages(graph, result.program().delta());
         if (reserved.isEmpty()) return result;
         var missing = new HashMap<>(result.missing());
         reserved.forEach((key, n) -> missing.merge(key, n, BigInteger::max));
@@ -97,7 +97,7 @@ public final class BigCraftingPlanner {
     private static <K> Optional<Result<K>> recount(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
             Collection<CraftPattern<K>> first, IntPredicate spend) {
-        int remaining = CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET;
+        int remaining = ExactBigTemplates.recountWorkLimit();
         if (first.size() > remaining || stock.size() > remaining) return Optional.empty();
         var selected = CraftGraph.<K>builder();
         var stockKeys = new HashSet<K>();
@@ -165,8 +165,7 @@ public final class BigCraftingPlanner {
 
     private static <K> Result<K> diagnosticResult(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock) {
-        var candidate = CraftPlannerV2.planExactDiagnostic(
-                graph, target, amount, new CraftPlannerV2.PlanningSession<>(), Set.of());
+        var candidate = ExactBigTemplates.diagnose(graph, target, amount);
         // Diagnostics allow wider arithmetic than physical requests and LT's missing-item
         // counters. Keep such a report intact without publishing a truncated withdrawal.
         for (var n : candidate.missing().values()) {

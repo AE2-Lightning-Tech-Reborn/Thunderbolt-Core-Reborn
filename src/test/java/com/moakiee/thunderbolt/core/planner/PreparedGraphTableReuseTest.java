@@ -284,7 +284,7 @@ class PreparedGraphTableReuseTest {
     private static <K> CraftPlannerV2.PlanningSession<K> session() {
         var session = new CraftPlannerV2.PlanningSession<K>();
         // Optimization has its own shared probe/time allowance; isolate prepared-table reuse here.
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         return session;
     }
 
@@ -295,17 +295,17 @@ class PreparedGraphTableReuseTest {
     }
 
     private static Map<?, ?> preparedTables(CraftPlannerV2.PlanningSession<?> session) throws Exception {
-        return field(session, "preparedByOrientation");
+        return field(session.state, "preparedByOrientation");
     }
 
     private static Object replay(Object prepared) throws Exception {
-        Class<?> diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> searchBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
+        Class<?> diagnosticsType = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
+        Class<?> searchBudgetType = Class.forName(PlannerWork.class.getName() + "$SearchBudget");
         var diagnosticsConstructor = diagnosticsType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
+                int.class, int.class, PlannerSession.class);
         diagnosticsConstructor.setAccessible(true);
-        Object diagnostics = diagnosticsConstructor.newInstance(1, 1, session());
-        var constructor = CraftPlannerV2.class.getDeclaredConstructor(prepared.getClass(), int.class,
+        Object diagnostics = diagnosticsConstructor.newInstance(1, 1, session().state);
+        var constructor = FixedOrderAllocator.class.getDeclaredConstructor(prepared.getClass(), int.class,
                 searchBudgetType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
         constructor.setAccessible(true);
         return constructor.newInstance(prepared, 1, null, null, diagnostics);

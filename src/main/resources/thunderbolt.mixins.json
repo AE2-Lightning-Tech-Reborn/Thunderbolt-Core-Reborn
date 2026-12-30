@@ -24,6 +24,7 @@
     "ae2.crafting.CraftingCpuLogicBatchMixin",
     "compat.advancedae.AdvCraftingCpuLogicBatchMixin",
     "compat.appliede.AppliedETransmutationModuleBatchMixin",
+    "compat.neoeco.NeoEcoV2CaptureMixin",
     "ae2.crafting.ExecutingCraftingJobAccessor",
     "ae2.crafting.ElapsedTimeTrackerAccessor",
     "ae2.crafting.TaskProgressAccessor",

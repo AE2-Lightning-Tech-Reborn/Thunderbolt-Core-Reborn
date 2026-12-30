@@ -12,12 +12,12 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class V3FixedFeedbackTest {
-    private static CraftPlannerV2.PlanningSession<String> prepare(CraftGraph<String> graph) {
-        var session = new CraftPlannerV2.PlanningSession<String>();
+    private static PlannerSession<String> prepare(CraftGraph<String> graph) {
+        var session = new PlannerSession<String>();
         session.refineMissing = session.optimizeFeasible = false;
         session.reachableWork(graph, "X");
         session.bind(graph, "X", 8192, 8192, 8192);
-        CraftPlannerV2.allocateFixed(session, 2, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
+        FixedOrderAllocator.allocateFixed(session, 2, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
         return session;
     }
 
@@ -44,11 +44,11 @@ class V3FixedFeedbackTest {
 
         var added = Map.of("A", 1L);
         var overlay = graph.withAdditionalOrdinaryStock(added);
-        var local = new CraftPlannerV2.PlanningSession<String>();
+        var local = new PlannerSession<String>();
         local.prepareSupplyProbe(source, overlay, added);
         local.refineMissing = local.optimizeFeasible = false;
         local.bind(overlay, "X", 8192, 8192, 8192);
-        var result = CraftPlannerV2.allocateFixed(local, 2, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
+        var result = FixedOrderAllocator.allocateFixed(local, 2, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
         assertTrue(result.plan().feasible());
         assertSame(ready.uncutPositiveFeedbackOutputs, local.defaultPreparation().uncutPositiveFeedbackOutputs);
         assertEquals(1L, graph.stock("A"));

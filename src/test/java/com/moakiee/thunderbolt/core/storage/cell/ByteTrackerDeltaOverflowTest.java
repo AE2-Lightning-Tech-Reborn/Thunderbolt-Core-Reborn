@@ -1,6 +1,7 @@
 package com.moakiee.thunderbolt.core.storage.cell;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -73,6 +74,68 @@ class ByteTrackerDeltaOverflowTest {
             tracker.onExtract(type, Long.MAX_VALUE, true);
             assertBytes(MASK, tracker);
             tracker.onExtract(type, Long.MAX_VALUE - charge, true);
+            assertBytes(BigInteger.ZERO, tracker);
+            assertEquals(0, tracker.trackedTypeEntries());
+        }
+    }
+
+    private static final BigInteger MAX_BYTES = BigInteger.ONE.shiftLeft(126).subtract(BigInteger.ONE);
+
+    @Test
+    void channelPlusKeyChargeCanExceedTheProjectionAndReturnBelowIt() {
+        var tracker = tracker(8);
+        var type = new Type(1);
+        var lo = new Object2LongOpenHashMap<AEKeyType>();
+        var hi = new Object2LongOpenHashMap<AEKeyType>();
+        var counts = new Object2IntOpenHashMap<AEKeyType>();
+        hi.put(type, Long.MAX_VALUE);
+        lo.put(type, Long.MAX_VALUE);
+        counts.put(type, 1);
+        tracker.rebuild(lo, hi, counts, 1);
+        assertBytes(MAX_BYTES, tracker);
+        assertTrue(tracker.isFull());
+        assertEquals(0L, tracker.computeMaxInsertable(type, false));
+
+        // The hidden excess must be borrowed back before any capacity becomes available.
+        tracker.onExtract(type, 7, false);
+        assertBytes(MAX_BYTES, tracker);
+        tracker.onExtract(type, 2, false);
+        assertBytes(MAX_BYTES.subtract(BigInteger.ONE), tracker);
+        assertEquals(1L, tracker.computeMaxInsertable(type, false));
+        tracker.onInsert(type, Long.MAX_VALUE, true);
+        assertBytes(MAX_BYTES, tracker);
+        tracker.onExtract(type, Long.MAX_VALUE, true);
+        assertBytes(MAX_BYTES.subtract(BigInteger.ONE), tracker);
+    }
+
+    @Test
+    void multipleProjectedChannelsNeverWrapAndShrinkingClearsExcess() {
+        var tracker = tracker(3);
+        var unit = new Type(1);
+        var types = new Type[]{unit, new Type(2), new Type(3), new Type(5), new Type(7), new Type(11)};
+        var lo = new Object2LongOpenHashMap<AEKeyType>();
+        var hi = new Object2LongOpenHashMap<AEKeyType>();
+        var counts = new Object2IntOpenHashMap<AEKeyType>();
+        for (int pass = 0; pass < 3; pass++) {
+            BigInteger total = BigInteger.ZERO;
+            for (int i = 0; i < types.length; i++) {
+                var type = types[i];
+                hi.put(type, Long.MAX_VALUE);
+                lo.put(type, Long.MAX_VALUE - 200);
+                counts.put(type, 1);
+                var divisor = BigInteger.valueOf(type.units);
+                total = total.add(MAX_BYTES.subtract(BigInteger.valueOf(200))
+                        .add(divisor).subtract(BigInteger.ONE).divide(divisor)).add(BigInteger.valueOf(3));
+                tracker.rebuild(lo, hi, counts, i + 1);
+                assertBytes(total.min(MAX_BYTES), tracker);
+                assertEquals(total.compareTo(MAX_BYTES) >= 0, tracker.isFull());
+                assertEquals(MAX_BYTES.subtract(total).max(BigInteger.ZERO).longValueExact(),
+                        tracker.computeMaxInsertable(unit, false));
+            }
+            lo.clear();
+            hi.clear();
+            counts.clear();
+            tracker.rebuild(lo, hi, counts, 0);
             assertBytes(BigInteger.ZERO, tracker);
             assertEquals(0, tracker.trackedTypeEntries());
         }

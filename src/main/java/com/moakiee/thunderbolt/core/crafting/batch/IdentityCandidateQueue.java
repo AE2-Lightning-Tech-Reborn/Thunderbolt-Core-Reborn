@@ -1,14 +1,16 @@
 package com.moakiee.thunderbolt.core.crafting.batch;
 
-import java.util.IdentityHashMap;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 
 /** Identity-based candidate queue with O(1) removal and success affinity. */
 final class IdentityCandidateQueue<T> implements Iterable<T> {
-    private final IdentityHashMap<T, Node<T>> active = new IdentityHashMap<>();
-    private IdentityHashMap<T, Node<T>> blocked;
+    // Candidate membership is stable until the provider revision changes. A rejection only
+    // unlinks the node for this tick, so retries never remove and reinsert identity-map keys.
+    private final IdentityHashMap<T, Node<T>> nodes = new IdentityHashMap<>();
+    private IdentityHashMap<T, Boolean> blockedOutsiders;
     private ArrayList<Node<T>> blockedNodes;
     private Node<T> head;
     private Node<T> tail;
@@ -16,9 +18,9 @@ final class IdentityCandidateQueue<T> implements Iterable<T> {
 
     IdentityCandidateQueue(Iterable<? extends T> candidates) {
         for (var candidate : candidates) {
-            if (candidate == null || active.containsKey(candidate)) continue;
+            if (candidate == null || nodes.containsKey(candidate)) continue;
             var node = new Node<>(candidate);
-            active.put(candidate, node);
+            nodes.put(candidate, node);
             if (tail == null) {
                 head = tail = node;
             } else {
@@ -30,54 +32,60 @@ final class IdentityCandidateQueue<T> implements Iterable<T> {
     }
 
     void block(T candidate) {
-        var node = active.remove(candidate);
-        if (blocked == null) {
-            blocked = new IdentityHashMap<>();
-            blockedNodes = new ArrayList<>();
-        } else if (node == null && blocked.containsKey(candidate)) return;
-        blocked.put(candidate, node);
-        if (node != null) {
-            blockedNodes.add(node);
-            if (node.previous != null) node.previous.next = node.next;
-            else head = node.next;
-            if (node.next != null) node.next.previous = node.previous;
-            else tail = node.previous;
-            // Keep next intact so in-flight iterators can walk past removed nodes. The unused
-            // predecessor marks inactivity without a per-node hash lookup or an extra field.
-            node.previous = node;
+        var node = nodes.get(candidate);
+        if (node == null) {
+            // A reported failure outside this snapshot must never become a candidate.
+            if (blockedOutsiders == null) blockedOutsiders = new IdentityHashMap<>();
+            blockedOutsiders.put(candidate, Boolean.TRUE);
+            return;
         }
-        if (node != null && preferred == node) preferred = null;
+        if (!node.isActive()) return;
+        if (blockedNodes == null) blockedNodes = new ArrayList<>();
+        blockedNodes.add(node);
+        if (node.previous != null) node.previous.next = node.next;
+        else head = node.next;
+        if (node.next != null) node.next.previous = node.previous;
+        else tail = node.previous;
+        // Keep next intact so in-flight iterators can walk past removed nodes.
+        node.previous = node;
+        if (preferred == node) preferred = null;
     }
 
     void markSuccess(T candidate) {
-        var node = active.get(candidate);
-        if (node != null) preferred = node;
+        var node = nodes.get(candidate);
+        if (node != null && node.isActive()) preferred = node;
     }
 
     boolean isBlocked(T candidate) {
-        return blocked != null && blocked.containsKey(candidate);
+        if (blockedCount() == 0) return false;
+        var node = nodes.get(candidate);
+        return node != null ? !node.isActive()
+                : blockedOutsiders != null && blockedOutsiders.containsKey(candidate);
     }
 
     int activeCount() {
-        return active.size();
+        return nodes.size() - blockedNodeCount();
+    }
+
+    private int blockedNodeCount() {
+        return blockedNodes == null ? 0 : blockedNodes.size();
     }
 
     int blockedCount() {
-        return blocked == null ? 0 : blocked.size();
+        return blockedNodeCount() + (blockedOutsiders == null ? 0 : blockedOutsiders.size());
     }
 
-    /** Re-enable only last tick's rejected candidates; stable active nodes are never rebuilt. */
+    /** Re-enable only last tick's rejected candidates in rejection order. */
     void restoreBlocked() {
-        if (blocked == null || blocked.isEmpty()) return;
+        if (blockedOutsiders != null && !blockedOutsiders.isEmpty()) blockedOutsiders.clear();
+        if (blockedNodes == null || blockedNodes.isEmpty()) return;
         for (var node : blockedNodes) {
             node.previous = tail;
             node.next = null;
             if (tail == null) head = node;
             else tail.next = node;
             tail = node;
-            active.put(node.value, node);
         }
-        blocked.clear();
         blockedNodes.clear();
     }
 
