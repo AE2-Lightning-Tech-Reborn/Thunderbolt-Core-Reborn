@@ -32,6 +32,30 @@ class IdentityCandidateQueueMutationTest {
     }
 
     @Test
+    void repeatedFullRejectionRestoresEachCandidateOnceInFailureOrder() {
+        var values = values(1024);
+        var queue = new IdentityCandidateQueue<>(values);
+        for (int tick = 0; tick < 16; tick++) {
+            var order = tick % 2 == 0 ? values.reversed() : values;
+            var outside = new EqualValue();
+            queue.block(outside);
+            for (var value : order) {
+                queue.markSuccess(value);
+                queue.block(value);
+                queue.block(value);
+                queue.markSuccess(value);
+            }
+            assertEquals(0, queue.activeCount());
+            assertEquals(values.size() + 1, queue.blockedCount());
+            assertFalse(queue.iterator().hasNext());
+            queue.restoreBlocked();
+            assertFalse(queue.isBlocked(outside));
+            assertEquals(values.size(), queue.activeCount());
+            assertOrder(order, queue);
+        }
+    }
+
+    @Test
     void oldIteratorsKeepTheirPreferredCandidateAndSkipConsecutiveRemovedNodes() {
         var values = values(5);
         var queue = new IdentityCandidateQueue<>(values);

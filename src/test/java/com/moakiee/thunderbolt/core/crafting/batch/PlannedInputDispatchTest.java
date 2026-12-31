@@ -12,6 +12,11 @@ import appeng.api.stacks.AEKeyType;
 import appeng.api.stacks.GenericStack;
 import appeng.api.stacks.KeyCounter;
 import appeng.crafting.inv.ListCraftingInventory;
+import com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode;
+import com.moakiee.thunderbolt.api.crafting.batch.BatchJobView;
+import com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle;
+import com.moakiee.thunderbolt.api.crafting.batch.IBatchCraftingProvider;
+import com.moakiee.thunderbolt.api.crafting.batch.PreparedBatch;
 import com.moakiee.thunderbolt.core.crafting.pattern.PlannedInputPattern;
 import com.moakiee.thunderbolt.core.crafting.support.CraftingPatternDelegates;
 import com.mojang.serialization.MapCodec;
@@ -110,30 +115,57 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
 
     @Test
     void dispatchSelectionKeepsSharedSeedOwnershipAndOrdinaryCopyBudgets() {
+        checkProviderSelection(false);
+    }
+
+    @Test
+    void preparedWinnerWithUnchangedCapacityCanPrecedeAnOrdinaryEndpoint() {
+        checkProviderSelection(true);
+    }
+
+    private void checkProviderSelection(boolean prepared) {
         for (boolean shared : List.of(false, true)) {
             var source = pattern(new Input(new AEKey[]{A}, 1, false, shared ? A : null), input(1, B));
             var planned = new PlannedInputPattern(source, List.of(Map.of(A, 1L), Map.of(B, 1L)));
             var stock = inventory(shared ? 1 : 20, 20);
             var waiting = inventory(0, 0);
             var calls = new java.util.ArrayList<String>();
-            class Provider implements com.moakiee.thunderbolt.api.crafting.batch.IBatchCraftingProvider {
+            var admissions = new java.util.ArrayList<String>();
+            class Provider implements IBatchCraftingProvider {
                 final String name;
                 final long capacity;
-                final com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode mode;
+                final BatchDispatchMode mode;
                 Provider(String name, long capacity, boolean unbounded) {
                     this.name = name;
                     this.capacity = capacity;
-                    this.mode = unbounded ? com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode.UNBOUNDED
-                            : com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode.NORMAL;
+                    this.mode = unbounded ? BatchDispatchMode.UNBOUNDED
+                            : BatchDispatchMode.NORMAL;
                 }
                 public List<IPatternDetails> getAvailablePatterns() { return List.of(source); }
                 public boolean isBusy() { return false; }
                 public boolean supportsSharedBatchInputs() { return true; }
                 public long getBatchCapacity(IPatternDetails details) { return capacity; }
-                public com.moakiee.thunderbolt.api.crafting.batch.BatchDispatchMode getBatchDispatchMode(IPatternDetails details) {
+                public BatchDispatchMode getBatchDispatchMode(IPatternDetails details) {
                     return mode;
                 }
+                public PreparedBatch prepareBatch(IPatternDetails details, KeyCounter[] inputs, long limit,
+                        BatchJobView job) {
+                    admissions.add(name + ":" + limit);
+                    // Shrinking a later candidate must not move it ahead of the already ordered endpoints.
+                    boolean shrink = !shared && name.equals("unbounded-tie");
+                    if (!prepared || (!shrink && !name.equals(shared ? "unbounded-large" : "unbounded-small"))) {
+                        return null;
+                    }
+                    return new PreparedBatch() {
+                        public long capacity() { return shrink ? 1 : limit; }
+                        public long push(long copies) {
+                            calls.add(name + ":" + copies);
+                            return 0;
+                        }
+                    };
+                }
                 public long pushBatch(IPatternDetails details, KeyCounter[] inputs, long copies) {
+                    assertFalse(prepared && name.equals(shared ? "unbounded-large" : "unbounded-small"));
                     assertSame(source, details);
                     assertEquals(1, inputs[0].get(A));
                     assertEquals(1, inputs[1].get(B));
@@ -148,16 +180,16 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
             schedule.beginTick(0);
             schedule.candidates(null, 0, source, () -> providers);
             var remaining = new long[]{20};
-            var task = new com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle() {
+            var task = new BatchTaskHandle() {
                 public IPatternDetails details() { return planned; }
                 public long getValue() { return remaining[0]; }
                 public void setValue(long value) { remaining[0] = value; }
             };
-            var job = new com.moakiee.thunderbolt.api.crafting.batch.BatchJobView() {
+            var job = new BatchJobView() {
                 public Level level() { return null; }
                 public java.util.UUID craftingId() { return null; }
-                public java.util.Iterator<com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle> taskIterator() {
-                    return List.<com.moakiee.thunderbolt.api.crafting.batch.BatchTaskHandle>of(task).iterator();
+                public java.util.Iterator<BatchTaskHandle> taskIterator() {
+                    return List.<BatchTaskHandle>of(task).iterator();
                 }
                 public ListCraftingInventory waitingFor() { return waiting; }
                 public void addContainerMaxItems(long count, AEKeyType type) { }
@@ -178,6 +210,18 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
                             false, schedule).dispatchedCopies());
                     assertTrue(calls.isEmpty());
                 }
+                // Missing a required input still probes availability, but may not prepare a provider.
+                var shortStock = inventory(1, 0);
+                var skipped = BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH,
+                        null, energy, job, shortStock, new java.util.HashMap<>(), () -> fail("dirty without input"),
+                        Map.of(), 10, 7, false, schedule);
+                assertTrue(skipped.sawBatchProvider());
+                assertEquals(0, skipped.dispatchedCopies());
+                assertTrue(admissions.isEmpty());
+                assertTrue(calls.isEmpty());
+                assertEquals(1, held(shortStock, A));
+                assertEquals(providers.size(), policies.size());
+                policies.clear();
                 var result = BatchExecutor.runBatchOnly(10, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH,
                     null, energy, job, stock, new java.util.HashMap<>(), () -> {}, Map.of(), 10, 7, false, schedule);
                 assertEquals(shared ? 5 : 7, result.dispatchedCopies());
@@ -185,11 +229,84 @@ class PlannedInputDispatchTest extends com.moakiee.thunderbolt.test.MinecraftCom
                 assertEquals(providers.size(), policies.size());
             }
             assertNull(schedule.scope);
+            assertEquals(shared ? List.of("unbounded-large:5")
+                    : List.of("unbounded-small:3", "unbounded-large:5", "unbounded-tie:5", "normal-large:7"),
+                    admissions);
             assertEquals(shared ? List.of("unbounded-large:5") : List.of("unbounded-small:3", "unbounded-large:4"), calls);
             assertEquals(shared ? 15 : 13, remaining[0]);
             assertEquals(shared ? 0 : 13, held(stock, A));
             assertEquals(shared ? 15 : 13, held(stock, B));
             assertEquals(shared ? 1 : 0, held(waiting, A));
+        }
+    }
+
+    @Test
+    void partialReceiptThenAmbiguousOfferOrBudgetStopRefundsOnlyUntouchedInputs() {
+        var details = pattern(input(1, A), input(2, B));
+        var energyType = appeng.api.networking.energy.IEnergyService.class;
+        var energy = (appeng.api.networking.energy.IEnergyService) java.lang.reflect.Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[]{energyType},
+                (proxy, method, args) -> method.getName().equals("extractAEPower") ? args[0] : null);
+        for (String mode : List.of("throw", "invalid", "budget", "dirty-failure")) {
+            boolean budgetStop = mode.equals("budget") || mode.equals("dirty-failure");
+            var stock = inventory(12, 24);
+            var offers = new java.util.ArrayList<Long>();
+            class Provider implements IBatchCraftingProvider {
+                public List<IPatternDetails> getAvailablePatterns() { return List.of(details); }
+                public boolean isBusy() { return false; }
+                public long getBatchCapacity(IPatternDetails pattern) { return 12; }
+                public long pushBatch(IPatternDetails pattern, KeyCounter[] template, long copies) {
+                    offers.add(copies);
+                    if (offers.size() == 1) return 1; // Three accepted, nine still unassigned.
+                    if (mode.equals("throw")) throw new IllegalStateException("unknown receipt");
+                    return -1;
+                }
+            }
+            class Job implements BatchJobView, BatchTaskHandle {
+                long remaining = 12;
+                int dirtyCalls;
+                String failure;
+                public IPatternDetails details() { return details; }
+                public long getValue() { return remaining; }
+                public void setValue(long value) { remaining = value; }
+                public Level level() { return null; }
+                public java.util.UUID craftingId() { return null; }
+                public java.util.Iterator<BatchTaskHandle> taskIterator() {
+                    return List.<BatchTaskHandle>of(this).iterator();
+                }
+                public ListCraftingInventory waitingFor() { throw new AssertionError("no outputs"); }
+                public void addContainerMaxItems(long count, AEKeyType type) { fail("no remainders"); }
+                public void failDispatch(String reason, Throwable cause) {
+                    assertNull(failure, "job failure reported twice");
+                    failure = reason;
+                }
+                void dirty() {
+                    dirtyCalls++;
+                    assertEquals(9, held(stock, A), "notify only after refund");
+                    assertEquals(18, held(stock, B));
+                    if (mode.equals("dirty-failure")) throw new IllegalStateException("save failed");
+                }
+            }
+            var schedule = new TickProviderDispatchSchedule();
+            schedule.beginTick(0);
+            schedule.candidates(null, 0, details, () -> List.of(new Provider(), new Provider(), new Provider()));
+            var job = new Job();
+            var result = BatchExecutor.runBatchOnly(budgetStop ? 1 : 3, BatchCpuAccounting.Mode.SUCCESSFUL_DISPATCH,
+                    null, energy, job, stock, new java.util.HashMap<>(), job::dirty, Map.of(), 3, 12, false, schedule);
+            assertEquals(3, result.dispatchedCopies(), mode);
+            assertEquals(1, result.consumedCpuOps(), mode);
+            assertEquals(9, job.remaining, mode);
+            assertEquals(budgetStop ? 1 : 0, job.dirtyCalls, mode);
+            assertEquals(budgetStop ? List.of(4L) : List.of(4L, 4L), offers, mode);
+            assertEquals(switch (mode) {
+                case "throw" -> "AMBIGUOUS_BATCH_PROVIDER_OWNERSHIP";
+                case "invalid" -> "INVALID_BATCH_PROVIDER_RESULT";
+                case "dirty-failure" -> "BATCH_DISPATCH_ACCOUNTING_FAILURE";
+                default -> null;
+            }, job.failure, mode);
+            // Never re-offer the four copies with an uncertain receipt.
+            assertEquals(budgetStop ? 9 : 5, held(stock, A), mode);
+            assertEquals(budgetStop ? 18 : 10, held(stock, B), mode);
         }
     }
 
