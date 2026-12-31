@@ -40,14 +40,14 @@ class InputAcquisitionOrderTest {
         var fixture = new Fixture(pattern);
         fixture.<Set<String>>field("reachableByproductKeys").add("deep-side-output");
         fixture.<Set<String>>field("fixedByproductReplayItems").add("A");
-        var ranks = CraftPlannerV2.class.getDeclaredField("activeReplayRanks");
+        var ranks = FixedOrderAllocator.class.getDeclaredField("activeReplayRanks");
         ranks.setAccessible(true);
         ranks.set(fixture.planner, Map.of("A", 0, "B", 1));
         assertEquals(List.of(CraftInput.of("A", 1), CraftInput.of("B", 1)), fixture.order(pattern));
     }
 
     private static final class Fixture {
-        private final CraftPlannerV2<String> planner;
+        private final FixedOrderAllocator<String> planner;
 
         @SafeVarargs
         @SuppressWarnings("unchecked")
@@ -55,16 +55,16 @@ class InputAcquisitionOrderTest {
             var builder = CraftGraph.<String>builder();
             for (var pattern : patterns) builder.pattern(pattern);
             var graph = builder.build();
-            Class<?> diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-            Class<?> budgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-            var dc = diagnosticsType.getDeclaredConstructor(int.class, int.class, CraftPlannerV2.PlanningSession.class);
+            Class<?> diagnosticsType = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
+            Class<?> budgetType = Class.forName(PlannerWork.class.getName() + "$SearchBudget");
+            var dc = diagnosticsType.getDeclaredConstructor(int.class, int.class, PlannerSession.class);
             dc.setAccessible(true);
-            var constructor = CraftPlannerV2.class.getDeclaredConstructor(CraftGraph.class, int.class,
+            var constructor = FixedOrderAllocator.class.getDeclaredConstructor(CraftGraph.class, int.class,
                     budgetType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
             constructor.setAccessible(true);
             planner = constructor.newInstance(graph, 1, null, null,
-                    dc.newInstance(1, 1, new CraftPlannerV2.PlanningSession<String>()));
-            var fallbackItems = CraftPlannerV2.class.getDeclaredField("fixedFallbackItems");
+                    dc.newInstance(1, 1, new PlannerSession<String>()));
+            var fallbackItems = FixedOrderAllocator.class.getDeclaredField("fixedFallbackItems");
             fallbackItems.setAccessible(true);
             fallbackItems.set(planner, Set.of());
             for (var pattern : patterns) {
@@ -77,14 +77,14 @@ class InputAcquisitionOrderTest {
 
         @SuppressWarnings("unchecked")
         <T> T field(String name) throws Exception {
-            var field = CraftPlannerV2.class.getDeclaredField(name);
+            var field = FixedOrderAllocator.class.getDeclaredField(name);
             field.setAccessible(true);
             return (T) field.get(planner);
         }
 
         @SuppressWarnings("unchecked")
         List<CraftInput<String>> order(CraftPattern<String> pattern) throws Exception {
-            var method = CraftPlannerV2.class.getDeclaredMethod("inputAcquisitionOrder", CraftPattern.class);
+            var method = FixedOrderAllocator.class.getDeclaredMethod("inputAcquisitionOrder", CraftPattern.class);
             method.setAccessible(true);
             return (List<CraftInput<String>>) method.invoke(planner, pattern);
         }

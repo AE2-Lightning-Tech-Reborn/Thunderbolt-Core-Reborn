@@ -57,7 +57,7 @@ class V3MaterialQuantityTest {
         var chosen = CraftPlannerV3.solve(graph, 0, 185, session);
         checkPlan(graph, 185, chosen);
         assertEquals(0, chosen.searchWork());
-        assertTrue(preview.searchWork() + chosen.searchWork() <= CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+        assertTrue(preview.searchWork() + chosen.searchWork() <= PlannerWork.DEFAULT_SEARCH_WORK_BUDGET);
     }
 
     private static void checkPlan(CraftGraph<Integer> graph, int amount, CraftPlannerV3.Result<Integer> result) {
@@ -65,7 +65,7 @@ class V3MaterialQuantityTest {
         assertTrue(plan.feasible());
         assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), 0, amount));
         assertEquals(result.searchWork(), result.planning().diagnostics().consumedSearchBudget());
-        assertTrue(result.searchWork() >= 0 && result.searchWork() <= CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+        assertTrue(result.searchWork() >= 0 && result.searchWork() <= PlannerWork.DEFAULT_SEARCH_WORK_BUDGET);
     }
 
     // Each row gives the output key and amount, quantity of the next item

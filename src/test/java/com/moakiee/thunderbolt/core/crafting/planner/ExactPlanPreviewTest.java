@@ -83,6 +83,20 @@ class ExactPlanPreviewTest {
     }
 
     @Test
+    void aggregateCeilingIsOnlyAnUpperBoundForDistinctOrdinaryOutputs() {
+        var first = pattern("a", LIMIT.subtract(BigInteger.ONE), List.of(), List.of());
+        var other = pattern("b", BigInteger.ONE, List.of(), List.of());
+        var same = pattern(new String("a"), BigInteger.ONE, List.of(), List.of());
+        assertFalse(ExactPlanPreview.needsExact(plan(Map.of(first, 1L, other, 1L))));
+        assertTrue(ExactPlanPreview.needsExact(plan(Map.of(first, 1L, same, 1L))));
+        var counts = new LinkedHashMap<CraftPattern<String>, Long>();
+        counts.put(first, 1L);
+        counts.put(same, 1L);
+        counts.put(pattern("a", BigInteger.ONE, List.of(), List.of()), -1L);
+        assertFalse(ExactPlanPreview.needsExact(plan(counts)), "A later signed count may cancel a saturated prefix");
+    }
+
+    @Test
     void randomizedPlansMatchAnIndependentBigIntegerOracle() {
         var random = new Random(0x5eeda11L);
         long[] counts = {0, 1, 2, 127, 1_000_000, Sat.SAT / 2, Sat.SAT - 1, Sat.SAT, -1, -Sat.SAT};

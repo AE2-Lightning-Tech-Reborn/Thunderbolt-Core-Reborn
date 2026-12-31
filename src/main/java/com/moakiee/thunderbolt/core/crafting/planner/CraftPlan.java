@@ -4,7 +4,7 @@ import java.math.BigInteger;
 import java.util.Map;
 
 /**
- * Result of {@link CraftPlannerV2#plan}.
+ * Compact result shared by the crafting planners.
  *
  * @param supported     {@code false} means the fast path declined (e.g. recursion/cycle detected);
  *                      caller must fall back to AE2's simulator. When {@code false} all other fields

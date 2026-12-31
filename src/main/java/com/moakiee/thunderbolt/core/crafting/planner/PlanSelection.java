@@ -9,6 +9,19 @@ import java.util.Map;
 final class PlanSelection {
     private PlanSelection() {}
 
+    static <K> CraftPlan<K> markBudgetExhausted(CraftPlan<K> plan) {
+        return new CraftPlan<>(
+                plan.supported(),
+                plan.feasible(),
+                plan.firings(),
+                plan.usedStock(),
+                plan.usedReusableStock(),
+                plan.missing(),
+                plan.grossDemand(),
+                plan.itemsProcessed(),
+                true);
+    }
+
     static <K> PlanningResult<K> finish(PlanningResult<K> result, CraftPlan<K> incumbent) {
         var plan = result.plan();
         // A repriced policy may have discarded useful partial stock.
@@ -17,7 +30,7 @@ final class PlanSelection {
         // even when the ordinary fallback completed with a concrete shortage.
         if (plan.supported() && !plan.feasible() && !plan.budgetExhausted()
                 && result.diagnostics().lowWidthCutoffs() > 0) {
-            plan = CraftPlannerV2.markBudgetExhausted(plan);
+            plan = markBudgetExhausted(plan);
         }
         return plan == result.plan() ? result : new PlanningResult<>(plan, result.diagnostics());
     }

@@ -9,10 +9,10 @@ import org.junit.jupiter.api.Test;
 
 class CapacityGroupOrderTest {
     @Test void sourceIdentityGroupsAndEveryCapacityTieKeepTheirOrder() throws Exception {
-        Class<?> plannerClass = CraftPlannerV2.class;
-        Class<?> diagClass = Class.forName(plannerClass.getName() + "$DiagnosticsCollector");
+        Class<?> plannerClass = FixedOrderAllocator.class;
+        Class<?> diagClass = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
         var diagCtor = diagClass.getDeclaredConstructors()[0]; diagCtor.setAccessible(true);
-        var diag = diagCtor.newInstance(1, 1, new CraftPlannerV2.PlanningSession<Integer>());
+        var diag = diagCtor.newInstance(1, 1, new PlannerSession<Integer>());
         var ctor = Arrays.stream(plannerClass.getDeclaredConstructors())
                 .filter(c -> c.getParameterTypes()[0] == CraftGraph.class).findFirst().orElseThrow();
         ctor.setAccessible(true);

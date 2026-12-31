@@ -33,7 +33,7 @@ class PreparedGraphIndexAndPagedLinearTest {
                 .build();
 
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
 
         // Linear success must not eagerly compute material footprints or static feature caches.
         var linearRes = CraftPlannerV2.planDetailed(graph, "T", 2, session);
@@ -49,7 +49,7 @@ class PreparedGraphIndexAndPagedLinearTest {
         // Demand requiring route split / fallback triggers lazy caches and matches fresh sessions.
         for (long amount : new long[] {4, 6, 3, 6}) {
             var freshSession = new CraftPlannerV2.PlanningSession<String>();
-            freshSession.optimizeFeasible = false;
+            freshSession.state.optimizeFeasible = false;
             var fresh = CraftPlannerV2.planDetailed(graph, "T", amount, freshSession);
             var reused = CraftPlannerV2.planDetailed(graph, "T", amount, session);
             assertEquals(fresh.plan(), reused.plan(), "amount=" + amount);
@@ -93,7 +93,7 @@ class PreparedGraphIndexAndPagedLinearTest {
         CraftGraph<String> graph = builder.build();
 
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         CraftPlan<String> feasible = CraftPlannerV2.planDetailed(graph, "target", 1, session).plan();
         assertTrue(feasible.feasible());
         assertEquals(1L, feasible.usedStock().get("cat"));
@@ -122,7 +122,7 @@ class PreparedGraphIndexAndPagedLinearTest {
                 .pattern("B", 2, List.of(CraftInput.of("raw1", 4)))
                 .build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         CraftPlannerV2.planDetailed(graph, "T", 1, session);
         @SuppressWarnings("unchecked")
         var prepared = (PreparedGraph<String>) onlyPrepared(session);
@@ -170,7 +170,7 @@ class PreparedGraphIndexAndPagedLinearTest {
         CraftGraph<String> graph = repairBuilder.build();
 
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         CraftPlan<String> plan = CraftPlannerV2.planDetailed(graph, "T", 1, session).plan();
         assertTrue(plan.feasible());
         assertEquals(1L, plan.usedStock().get("raw_p"));
@@ -216,7 +216,7 @@ class PreparedGraphIndexAndPagedLinearTest {
                 .build();
 
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         CraftPlan<String> plan = CraftPlannerV2.planDetailed(graph, "T", 1, session).plan();
         assertTrue(plan.feasible());
         assertEquals(1L, plan.firings().get(top));
@@ -246,7 +246,7 @@ class PreparedGraphIndexAndPagedLinearTest {
                 .stock("cat", 1L)
                 .build();
         var session1 = new CraftPlannerV2.PlanningSession<String>();
-        session1.optimizeFeasible = false;
+        session1.state.optimizeFeasible = false;
         CraftPlan<String> plan1 = CraftPlannerV2.planDetailed(twoRouteGraph, "T", 3, session1).plan();
         assertFalse(plan1.feasible());
         assertEquals(6L, plan1.missing().get("shared"));
@@ -264,7 +264,7 @@ class PreparedGraphIndexAndPagedLinearTest {
                 .pattern("T", 1, List.of(CraftInput.of("u3", 1)))
                 .build();
         var session2 = new CraftPlannerV2.PlanningSession<String>();
-        session2.optimizeFeasible = false;
+        session2.state.optimizeFeasible = false;
         CraftPlan<String> plan2 = CraftPlannerV2.planDetailed(threeRouteGraph, "T", 2, session2).plan();
         assertFalse(plan2.feasible());
         // r3 uses 0 of shared s1 while r1 uses 8 and r2 uses 4, so r3 strictly dominates on shared inputs.
@@ -283,7 +283,7 @@ class PreparedGraphIndexAndPagedLinearTest {
                 .stock("b", 2L)
                 .build();
         var sharedSession = new CraftPlannerV2.PlanningSession<String>();
-        sharedSession.optimizeFeasible = false;
+        sharedSession.state.optimizeFeasible = false;
         CraftPlan<String> firstFallback = CraftPlannerV2.planDetailed(fallbackGraph, "T", 3, sharedSession).plan();
         Object preparedFallback = onlyPrepared(sharedSession);
         Object[][] distinctCache = field(preparedFallback, "sharedDiagnosticInputsByDistinctId");
@@ -297,7 +297,7 @@ class PreparedGraphIndexAndPagedLinearTest {
         }
         assertNotNull(cachedEntry);
         var freshFallbackSession = new CraftPlannerV2.PlanningSession<String>();
-        freshFallbackSession.optimizeFeasible = false;
+        freshFallbackSession.state.optimizeFeasible = false;
         assertEquals(
                 CraftPlannerV2.planDetailed(fallbackGraph, "T", 5, freshFallbackSession).plan(),
                 CraftPlannerV2.planDetailed(fallbackGraph, "T", 5, sharedSession).plan());
@@ -306,7 +306,7 @@ class PreparedGraphIndexAndPagedLinearTest {
     }
 
     private static Object onlyPrepared(CraftPlannerV2.PlanningSession<?> session) throws Exception {
-        Map<?, ?> map = field(session, "preparedByOrientation");
+        Map<?, ?> map = field(session.state, "preparedByOrientation");
         assertEquals(1, map.size());
         return map.values().iterator().next();
     }

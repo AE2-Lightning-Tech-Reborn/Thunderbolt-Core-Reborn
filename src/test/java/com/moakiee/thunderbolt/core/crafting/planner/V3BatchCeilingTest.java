@@ -147,8 +147,8 @@ class V3BatchCeilingTest {
 
     @Test
     void growthFromASmallerFrontierPlanCanRecoverAnAmountAboveAFailedBit() {
-        int limit = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK;
-        assumeTrue(limit <= 1_000_000 && CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        int limit = PlannerWork.MAX_REACHABLE_PLANNING_WORK;
+        assumeTrue(limit <= 1_000_000 && PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         for (int blocked : new int[]{0, 1}) {
             var graph = CraftGraph.<Integer>builder()
                     .pattern(blocked, 1, Collections.nCopies(limit, of(8, 1)))

@@ -25,12 +25,12 @@ class ReachableGraphReuseTest {
                 .pattern("side", 1, List.of(CraftInput.of("unreachable", 1))).build();
         var session = new CraftPlannerV2.PlanningSession<String>();
 
-        assertEquals(22, session.reachableWork(graph, "T"));
+        assertEquals(22, session.state.reachableWork(graph, "T"));
         assertEquals(22, CraftPlannerV2.reachableWorkEstimate(graph, "T"));
-        Map<?, ?> distances = field(session, "inputDistances");
+        Map<?, ?> distances = field(session.state, "inputDistances");
         assertEquals(Map.of("T", 0, "A", 1, "B", 1, "C", 2, "tool", 2, "private", 2), distances);
         assertThrows(UnsupportedOperationException.class, distances::clear);
-        Object sizing = session.consumptionIndex;
+        Object sizing = session.state.consumptionIndex;
         assertEquals(6, (Integer) field(sizing, "expectedKeys"));
         assertEquals(5, (Integer) field(sizing, "expectedPatterns"));
         assertEquals(9, (Integer) field(sizing, "expectedInputs"));
@@ -47,17 +47,17 @@ class ReachableGraphReuseTest {
         for (long amount : new long[] {1, 7, 2, 0}) {
             var result = CraftPlannerV2.planDetailed(graph, "T", amount, session);
             assertEquals(CraftPlannerV2.planDetailed(graph, "T", amount).plan(), result.plan());
-            Object current = field(session, "inputDistances");
+            Object current = field(session.state, "inputDistances");
             if (distances != null) assertSame(distances, current);
             distances = current;
         }
-        assertThrows(IllegalArgumentException.class, () -> session.reachableWork(graph, "A"));
+        assertThrows(IllegalArgumentException.class, () -> session.state.reachableWork(graph, "A"));
         var projected = graph.withAdditionalStock(Map.of("A", 1L));
-        assertThrows(IllegalArgumentException.class, () -> session.reachableWork(projected, "T"));
+        assertThrows(IllegalArgumentException.class, () -> session.state.reachableWork(projected, "T"));
         var fresh = new CraftPlannerV2.PlanningSession<String>();
         assertEquals(CraftPlannerV2.planDetailed(projected, "T", 1).plan(),
                 CraftPlannerV2.planDetailed(projected, "T", 1, fresh).plan());
-        assertNotSame(distances, field(fresh, "inputDistances"));
+        assertNotSame(distances, field(fresh.state, "inputDistances"));
     }
 
     @Test
@@ -69,16 +69,16 @@ class ReachableGraphReuseTest {
         var session = new CraftPlannerV2.PlanningSession<InterruptKey>();
         input.armed = true;
         try {
-            assertThrows(CancellationException.class, () -> session.reachableWork(graph, target));
+            assertThrows(CancellationException.class, () -> session.state.reachableWork(graph, target));
         } finally {
             input.armed = false;
             Thread.interrupted();
         }
-        assertNull(field(session, "inputDistances"));
-        assertNull(field(session.consumptionIndex, "sizedGraph"));
-        assertEquals(0, (Integer) field(session, "reachableWorkEstimate"));
-        assertEquals(4, session.reachableWork(graph, target));
-        assertEquals(Map.of(target, 0, input, 1), field(session, "inputDistances"));
+        assertNull(field(session.state, "inputDistances"));
+        assertNull(field(session.state.consumptionIndex, "sizedGraph"));
+        assertEquals(0, (Integer) field(session.state, "reachableWorkEstimate"));
+        assertEquals(4, session.state.reachableWork(graph, target));
+        assertEquals(Map.of(target, 0, input, 1), field(session.state, "inputDistances"));
     }
 
     @Test
@@ -90,17 +90,17 @@ class ReachableGraphReuseTest {
             var sides = Collections.nCopies(limit - 2 + excess, CraftOutput.of("side", 1));
             var graph = CraftGraph.<String>builder().pattern("T", 1, List.of(), sides).build();
             var session = new CraftPlannerV2.PlanningSession<String>();
-            assertEquals(limit + excess, session.reachableWork(graph, "T"));
+            assertEquals(limit + excess, session.state.reachableWork(graph, "T"));
             assertEquals(limit + excess, CraftPlannerV2.reachableWorkEstimate(graph, "T"));
-            if (excess == 0) assertEquals(Map.of("T", 0), field(session, "inputDistances"));
+            if (excess == 0) assertEquals(Map.of("T", 0), field(session.state, "inputDistances"));
             else {
-                assertNull(field(session, "inputDistances"));
-                assertNull(field(session.consumptionIndex, "sizedGraph"));
+                assertNull(field(session.state, "inputDistances"));
+                assertNull(field(session.state.consumptionIndex, "sizedGraph"));
                 var plan = CraftPlannerV2.planDetailed(graph, "T", 1, session).plan();
                 assertTrue(plan.budgetExhausted());
                 assertFalse(plan.feasible());
                 assertEquals(Map.of("T", 1L), plan.missing());
-                assertNull(field(session, "inputDistances"));
+                assertNull(field(session.state, "inputDistances"));
             }
         }
     }

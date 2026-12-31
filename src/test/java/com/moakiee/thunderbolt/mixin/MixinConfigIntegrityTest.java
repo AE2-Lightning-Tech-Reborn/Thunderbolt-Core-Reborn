@@ -13,6 +13,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import com.moakiee.thunderbolt.api.crafting.PlanningAttemptContext;
+import com.moakiee.thunderbolt.api.crafting.PlanningEngineSession;
+import com.moakiee.thunderbolt.api.crafting.PlanningRequest;
+import com.moakiee.thunderbolt.core.crafting.planner.ThunderboltV2PlanningEngine;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -58,6 +62,15 @@ final class MixinConfigIntegrityTest {
                     getClass().getClassLoader());
             assertNotNull(clazz, () -> "Declared mixin class could not be loaded: " + relative);
         }
+    }
+
+    @Test
+    void neoEcoCanTargetCreateSessionDirectlyOnV2() throws NoSuchMethodException {
+        // A superclass-only implementation is callable, but not a V2 injection point.
+        var method = ThunderboltV2PlanningEngine.class.getDeclaredMethod(
+                "createSession", PlanningRequest.class, Object.class, PlanningAttemptContext.class);
+        assertEquals(PlanningEngineSession.class, method.getReturnType());
+        assertTrue(java.lang.reflect.Modifier.isPublic(method.getModifiers()));
     }
 
     @Test

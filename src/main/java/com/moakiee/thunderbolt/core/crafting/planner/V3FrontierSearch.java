@@ -5,7 +5,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
-import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.SharedCounterBudget;
+import com.moakiee.thunderbolt.core.crafting.planner.PlannerWork.SharedCounterBudget;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Budget;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Path;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Session;

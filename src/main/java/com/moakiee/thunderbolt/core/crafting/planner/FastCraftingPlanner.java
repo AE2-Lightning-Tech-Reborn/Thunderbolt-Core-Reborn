@@ -253,12 +253,19 @@ public final class FastCraftingPlanner {
         private final SolverKind solverKind;
         private final boolean requireNative;
         @Nullable
-        private CraftPlannerV2.PlanningSession<AEKey> plannerSession;
+        private ExactDisplay exactDisplay;
+        @Nullable
+        private CraftPlannerV2.PlanningSession<AEKey> v2Session;
         @Nullable
         private final CraftPlannerV3.Session<AEKey> v3Session;
         private final CpSatRankedFlowSolver.PlanningSession cpSatSession;
-        private ExactCraftPlan<AEKey> exactPreview;
-        private long exactAmount;
+
+        /** Ordinary orders need neither a second graph session nor a cached BigInteger result. */
+        private static final class ExactDisplay {
+            final PlannerSession<AEKey> session = new PlannerSession<>();
+            ExactCraftPlan<AEKey> preview;
+            long amount;
+        }
 
         public CalculationSession() {
             this(CraftPlannerV3.enabled() ? SolverKind.V3 : SolverKind.V2, false);
@@ -283,10 +290,25 @@ public final class FastCraftingPlanner {
             return new CalculationSession(SolverKind.V3, requireNative);
         }
 
-        // V3 uses this session only for the existing exact display path.
-        private CraftPlannerV2.PlanningSession<AEKey> v2OrExactSession() {
-            if (plannerSession == null) plannerSession = new CraftPlannerV2.PlanningSession<>();
-            return plannerSession;
+        private CraftPlannerV2.PlanningSession<AEKey> v2Session() {
+            if (v2Session == null) v2Session = new CraftPlannerV2.PlanningSession<>();
+            return v2Session;
+        }
+
+        private ExactCraftPlan<AEKey> preview(CompiledGraph compiled, AEKey output, long amount) {
+            if (solverKind == SolverKind.V2) {
+                // The backup solver may already have prepared an orientation for this calculation.
+                return IdOnlyInputGroups.project(ExactDiagnosticPlanner.planWithSession(compiled.graph, output,
+                        BigInteger.valueOf(amount), v2Session().state, compiled.emittable));
+            }
+            // V3 displays must not bind or spend the active solver's search budget.
+            if (exactDisplay == null) exactDisplay = new ExactDisplay();
+            if (exactDisplay.preview == null || amount != exactDisplay.amount) {
+                exactDisplay.preview = IdOnlyInputGroups.project(ExactDiagnosticPlanner.planWithSession(
+                        compiled.graph, output, BigInteger.valueOf(amount), exactDisplay.session, compiled.emittable));
+                exactDisplay.amount = amount;
+            }
+            return exactDisplay.preview;
         }
 
         public static CalculationSession cpSat() {
@@ -435,17 +457,17 @@ public final class FastCraftingPlanner {
             } else {
                 PlanningResult<AEKey> planning = CraftPlannerV2.planDetailed(
                         compiled.graph, output, amount,
-                        session.v2OrExactSession());
+                        session.v2Session());
                 plan = planning.plan();
             }
             if (!plan.supported()) {
                 return FastAttempt.decline();
             }
-            boolean needsExact = ExactPlanPreview.needsExact(plan);
+            boolean needsExact = exactPreview && ExactPlanPreview.needsExact(plan);
             plan = projectInputs(plan, session.usesV3(), compiled.graph.hasTagConversions());
             boolean alternativeSources = (compiled.pathFlags & ALTERNATIVE_PATTERN_SOURCES) != 0;
             boolean fuzzyInputs = (compiled.pathFlags & FUZZY_INPUT_SLOTS) != 0;
-            if (exactPreview && needsExact) {
+            if (needsExact) {
                 bytes = Long.MAX_VALUE;
             } else if (session.usesV3() && fuzzyInputs) {
                 bytes = computeBytes(plan, plan.grossDemand(), 0, compiled.durability,
@@ -455,15 +477,7 @@ public final class FastCraftingPlanner {
             }
         }
         if (exactPreview && bytes == Long.MAX_VALUE) {
-            var exact = session.exactPreview;
-            if (exact == null || amount != session.exactAmount) {
-                exact = IdOnlyInputGroups.project(CraftPlannerV2.planExactDiagnostic(compiled.graph, output,
-                        BigInteger.valueOf(amount), session.v2OrExactSession(), compiled.emittable));
-                if (session.usesV3()) {
-                    session.exactPreview = exact;
-                    session.exactAmount = amount;
-                }
-            }
+            var exact = session.preview(compiled, output, amount);
             return FastAttempt.handled(ExactPlanPreview.create(output, amount, multi,
                     exact, compiled.durability, compiled.emittable,
                     key -> usableStock(snapshot, key, reservedStock)), Map.of());
@@ -827,7 +841,7 @@ public final class FastCraftingPlanner {
                     // AE2 intentionally ignores pre-existing stock of the requested output. When a
                     // contracted gain loop uses that same key as its catalyst, publish only the part
                     // hidden by that ignore view. For a dependency key, its ordinary stock was
-                    // already published above and CraftPlannerV2 reserves the seed from that same
+                    // already published above and the allocator reserves the seed from that same
                     // pool; publishing it twice would undercount loop firings by one seed batch.
                     long selfSeedRequired = seeded.reusableStockRequirements()
                             .getOrDefault(key, 0L);

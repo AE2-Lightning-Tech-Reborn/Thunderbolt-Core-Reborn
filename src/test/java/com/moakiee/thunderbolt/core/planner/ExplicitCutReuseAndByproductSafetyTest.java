@@ -265,13 +265,13 @@ class ExplicitCutReuseAndByproductSafetyTest {
             CraftGraph<String> graph, String target, List<String> priorityRoots,
             CycleAnalysis<String> cycleAnalysis, Map<String, Integer> stableRank,
             PrimaryInputIndex<String> inputIndex, boolean ranked) throws Exception {
-        Class<?> diagType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> budgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-        Class<?> sharedBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SharedCounterBudget");
+        Class<?> diagType = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
+        Class<?> budgetType = Class.forName(PlannerWork.class.getName() + "$SearchBudget");
+        Class<?> sharedBudgetType = Class.forName(PlannerWork.class.getName() + "$SharedCounterBudget");
         Constructor<?> diagCtor = diagType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
+                int.class, int.class, PlannerSession.class);
         diagCtor.setAccessible(true);
-        Object diag = diagCtor.newInstance(1000, 1000, new CraftPlannerV2.PlanningSession<String>());
+        Object diag = diagCtor.newInstance(1000, 1000, new PlannerSession<String>());
 
         Constructor<?> sharedCtor = sharedBudgetType.getDeclaredConstructor(int.class);
         sharedCtor.setAccessible(true);
@@ -280,11 +280,11 @@ class ExplicitCutReuseAndByproductSafetyTest {
         budgetCtor.setAccessible(true);
         Object searchBudget = budgetCtor.newInstance(10_000, sharedBudget, diag);
 
-        Constructor<CraftPlannerV2> plannerCtor = CraftPlannerV2.class.getDeclaredConstructor(
+        Constructor<FixedOrderAllocator> plannerCtor = FixedOrderAllocator.class.getDeclaredConstructor(
                 CraftGraph.class, int.class, budgetType,
                 BoundedIntegerLinearSolver.WorkBudget.class, diagType);
         plannerCtor.setAccessible(true);
-        CraftPlannerV2<String> planner = (CraftPlannerV2<String>) plannerCtor.newInstance(
+        FixedOrderAllocator<String> planner = (FixedOrderAllocator<String>) plannerCtor.newInstance(
                 graph, CraftPlannerV2.DEFAULT_VISIT_CAP, searchBudget,
                 BoundedIntegerLinearSolver.WorkBudget.unlimited(), diag);
 
@@ -296,7 +296,7 @@ class ExplicitCutReuseAndByproductSafetyTest {
 
         List<String> postOrder = new ArrayList<>();
         Set<String> items = new LinkedHashSet<>();
-        Method buildDag = CraftPlannerV2.class.getDeclaredMethod(
+        Method buildDag = FixedOrderAllocator.class.getDeclaredMethod(
                 "buildDag", Object.class, List.class, List.class, Set.class, PrimaryInputIndex.class);
         buildDag.setAccessible(true);
         buildDag.invoke(planner, target, priorityRoots, postOrder, items, inputIndex);
@@ -317,14 +317,14 @@ class ExplicitCutReuseAndByproductSafetyTest {
     private static PlanningResult<String> invokeFinishProtected(
             CraftGraph<String> graph, CraftPlan<String> raw, CraftPlan<String> protectedPlan,
             String target, long amount) throws Exception {
-        Class<?> diagType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> budgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-        Class<?> sharedBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SharedCounterBudget");
+        Class<?> diagType = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
+        Class<?> budgetType = Class.forName(PlannerWork.class.getName() + "$SearchBudget");
+        Class<?> sharedBudgetType = Class.forName(PlannerWork.class.getName() + "$SharedCounterBudget");
         var session = new CraftPlannerV2.PlanningSession<String>();
         Constructor<?> diagCtor = diagType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
+                int.class, int.class, PlannerSession.class);
         diagCtor.setAccessible(true);
-        Object diag = diagCtor.newInstance(1000, 1000, session);
+        Object diag = diagCtor.newInstance(1000, 1000, session.state);
         Constructor<?> sharedCtor = sharedBudgetType.getDeclaredConstructor(int.class);
         sharedCtor.setAccessible(true);
         Object sharedBudget = sharedCtor.newInstance(10_000);
@@ -343,14 +343,14 @@ class ExplicitCutReuseAndByproductSafetyTest {
     @SuppressWarnings("unchecked")
     private static PlanningResult<String> invokeFinish(
             CraftGraph<String> graph, CraftPlan<String> plan, String target, long amount) throws Exception {
-        Class<?> diagType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> budgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
-        Class<?> sharedBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SharedCounterBudget");
+        Class<?> diagType = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
+        Class<?> budgetType = Class.forName(PlannerWork.class.getName() + "$SearchBudget");
+        Class<?> sharedBudgetType = Class.forName(PlannerWork.class.getName() + "$SharedCounterBudget");
         var session = new CraftPlannerV2.PlanningSession<String>();
         Constructor<?> diagCtor = diagType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
+                int.class, int.class, PlannerSession.class);
         diagCtor.setAccessible(true);
-        Object diag = diagCtor.newInstance(1000, 1000, session);
+        Object diag = diagCtor.newInstance(1000, 1000, session.state);
         Constructor<?> sharedCtor = sharedBudgetType.getDeclaredConstructor(int.class);
         sharedCtor.setAccessible(true);
         Object sharedBudget = sharedCtor.newInstance(10_000);

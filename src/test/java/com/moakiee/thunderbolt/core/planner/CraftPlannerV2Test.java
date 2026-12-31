@@ -3157,7 +3157,7 @@ class CraftPlannerV2Test {
                 routes.add(new CraftPattern<>("T", 1, List.of(CraftInput.of("R" + i, 1)), "r" + i));
                 scores[i] = (i % 5) * 10L;
             }
-            List<CraftPattern<String>> sorted = CraftPlannerV2.sortHotRoutesDescending(
+            List<CraftPattern<String>> sorted = FixedOrderAllocator.sortHotRoutesDescending(
                     routes, scores.clone(), n);
             assertEquals(n, sorted.size());
             // Reference stable sort descending by original score

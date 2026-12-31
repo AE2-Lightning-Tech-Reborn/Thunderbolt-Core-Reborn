@@ -17,7 +17,7 @@ import java.util.function.Function;
  */
 final class V3LargeFrontier<K> {
     private static final int MAX_LAYERS = 96;
-    private static final int MAX_COLUMNS_AND_SLOTS = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK / 2;
+    private static final int MAX_COLUMNS_AND_SLOTS = PlannerWork.MAX_REACHABLE_PLANNING_WORK / 2;
     final CraftGraph<K> graph;
     private final Map<K, List<CraftPattern<K>>> preferred;
     private final boolean quantityTrial;

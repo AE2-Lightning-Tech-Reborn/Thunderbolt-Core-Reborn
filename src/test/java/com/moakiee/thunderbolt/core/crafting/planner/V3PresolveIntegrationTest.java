@@ -39,7 +39,7 @@ class V3PresolveIntegrationTest {
             if (probe == 0)
                 assertTrue(result.attempts().contains(CraftPlannerV3.Path.PRESOLVED));
             assertNotNull(CraftPlannerV3.replay(graph, result.planning().plan().firings(), "X", amount));
-            assertTrue(work <= CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+            assertTrue(work <= PlannerWork.DEFAULT_SEARCH_WORK_BUDGET);
         }
         var supplied = graph.withAdditionalStock(Map.of("M0", 3L, "M2", 3L, "M3", 3L, "M4", 5L));
         assertThrows(IllegalArgumentException.class,

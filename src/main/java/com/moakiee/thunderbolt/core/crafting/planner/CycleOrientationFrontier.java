@@ -1,6 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
-import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.MAX_CONVERSION_ORIENTATION_RETRIES;
+import static com.moakiee.thunderbolt.core.crafting.planner.PlannerWork.MAX_CONVERSION_ORIENTATION_RETRIES;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;

@@ -20,7 +20,7 @@ class V3LargeFrontierTest {
     }
 
     private static List<CraftInput<String>> oversizedInputs(String key) {
-        int limit = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK;
+        int limit = PlannerWork.MAX_REACHABLE_PLANNING_WORK;
         assumeTrue(limit <= 1_000_000);
         return Collections.nCopies(limit, of(key, 1));
     }
@@ -83,7 +83,7 @@ class V3LargeFrontierTest {
 
     @Test
     void aNearbyMandatoryLimitMustBeReplayedBeforeSkippingQuantityBits() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 32_768);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 32_768);
         // The cell is mandatory. Plate has an alternate route, so its ore is not
         // included in the limit even when that alternate cannot start.
         for (int request : new int[]{4_096, 66_518}) {
@@ -116,7 +116,7 @@ class V3LargeFrontierTest {
 
     @Test
     void expensiveHighBitsLeaveWorkForStockedIntermediatesOnLowerBits() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var recipes = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("plate", 1)))
                 .pattern("plate", 1, List.of(of("huge", 1)))
@@ -501,7 +501,7 @@ class V3LargeFrontierTest {
 
     @Test
     void aLargeUnusedBranchStillAllowsCompetingTagsToReassignStock() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var blocked = new CraftPattern<>("X", 1, List.of(of("branch", 1)), "expansion");
         var builder = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("left", 2), of("right", 1), of("A", 1)))
@@ -529,7 +529,7 @@ class V3LargeFrontierTest {
 
     @Test
     void competingTagsCanUseASideOutputWithoutAPrimaryRecipeOnAWideGraph() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var batch = new CraftPattern<>("A", 2, List.of(of("ore", 1)), List.of(CraftOutput.of("B", 1)), "batch");
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("left", 2), of("right", 2), of("A", 1)))
@@ -615,7 +615,7 @@ class V3LargeFrontierTest {
 
     @Test
     void firstJointProbeCanMixBundlesAndCoProductsOnAWideGraph() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("T", 2), of("U", 1), of("B", 2)))
                 .pattern(CraftPattern.tagConversion("B", 3, "T", "B"))
@@ -641,7 +641,7 @@ class V3LargeFrontierTest {
 
     @Test
     void exactRefillStillWorksWhenTheNewStockChangesThePreferredCoProduct() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 2, List.of(of("P", 2), of("T", 2), of("U", 1), of("V", 2), of("B", 1)))
                 .pattern("P", 2, List.of(of("V", 1), of("A", 1)))
@@ -700,7 +700,7 @@ class V3LargeFrontierTest {
 
     @Test
     void lastQuantityBitCanSpendTheRemainingJointSearchAllowance() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var graph = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("P", 1), of("T", 1), of("U", 1), of("V", 1), of("C", 1)))
                 .pattern("P", 2, List.of(of("T", 1), of("A", 1)))
@@ -732,7 +732,7 @@ class V3LargeFrontierTest {
 
     @Test
     void partialProbeCanChangeBindingsAfterTwoLargerOrdersRunShort() {
-        assumeTrue(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
+        assumeTrue(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET >= 16_384);
         var blocked = new CraftPattern<>("X", 1, List.of(of("branch", 1)), "blocked");
         var builder = CraftGraph.<String>builder()
                 .pattern("X", 1, List.of(of("P", 2), of("T", 1), of("U", 2), of("B", 1)))
