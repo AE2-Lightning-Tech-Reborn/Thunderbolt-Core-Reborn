@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.storage.cell;
 
+import java.math.BigInteger;
 import java.util.function.IntSupplier;
 
 import appeng.api.stacks.AEKeyType;
@@ -57,9 +58,13 @@ public final class ByteTracker {
         if (unitTypeCount == channels.length) {
             channels = java.util.Arrays.copyOf(channels, channels.length * 2);
         }
-        var channel = new Channel(type, amountPerByte);
         int index = unitTypeCount++;
-        channels[index] = channel;
+        var channel = channels[index];
+        // During a rebuild the old, densely packed prefix is still available. A matching
+        // slot can be reused because rebuildChannel overwrites both of its mutable fields.
+        if (channel == null || channel.type != type || channel.amountPerByte != amountPerByte) {
+            channels[index] = channel = new Channel(type, amountPerByte);
+        }
         if (typeSlots != null) {
             typeSlots.put(type, index);
         } else if (unitTypeCount > 2) {
@@ -82,6 +87,36 @@ public final class ByteTracker {
 
     private long usedBytesLo;
     private long usedBytesHi;
+    // Each channel fits in 126 bits, but their sum plus key charges may not.
+    // Keep the carry internally so an extraction can cross back below the limit.
+    private int usedBytesBlocks;
+
+    private void addLow(long bytes) {
+        usedBytesLo += bytes;
+        if (usedBytesLo < 0) {
+            usedBytesLo &= Long.MAX_VALUE;
+            addHigh(1);
+        }
+    }
+
+    private void addHigh(long high) {
+        usedBytesHi += high;
+        if (usedBytesHi < 0) {
+            usedBytesHi &= Long.MAX_VALUE;
+            usedBytesBlocks++;
+        }
+    }
+
+    private void subtractLow(long bytes) {
+        usedBytesLo -= bytes;
+        if (usedBytesLo < 0) {
+            usedBytesLo &= Long.MAX_VALUE;
+            if (--usedBytesHi < 0) {
+                usedBytesHi = Long.MAX_VALUE;
+                usedBytesBlocks--;
+            }
+        }
+    }
 
     private long capacityLo;
     private long capacityHi;
@@ -109,6 +144,7 @@ public final class ByteTracker {
     // ══════════════════════════════════════════════════════════════════════
 
     public long computeMaxInsertable(AEKeyType type, boolean isNewKey) {
+        if (usedBytesBlocks > 0) return 0;
         if (isNewKey && totalTypesGetter.getAsInt() >= maxTypes) return 0;
         if (capacityHi < usedBytesHi
                 || (capacityHi == usedBytesHi && capacityLo < usedBytesLo)) return 0;
@@ -155,16 +191,12 @@ public final class ByteTracker {
         long byteDelta = amount / apb + extra
                 + (newR > 0 ? 1L : 0L) - (oldR > 0 ? 1L : 0L);
 
+        addLow(byteDelta);
         if (isNewKey) {
+            // A long-sized amount plus type overhead can itself exceed one 63-bit word.
+            // Apply each nonnegative delta separately so neither carry is lost.
+            addLow(bytesPerType);
             channel.keyCount++;
-        }
-
-        // Apply amount and key metadata separately: their sum can overflow a signed long.
-        usedBytesLo += byteDelta;
-        if (usedBytesLo < 0) { usedBytesLo &= Long.MAX_VALUE; usedBytesHi++; }
-        if (isNewKey) {
-            usedBytesLo += bytesPerType;
-            if (usedBytesLo < 0) { usedBytesLo &= Long.MAX_VALUE; usedBytesHi++; }
         }
     }
 
@@ -192,17 +224,12 @@ public final class ByteTracker {
                 + (oldR > 0 ? 1L : 0L) - (newR > 0 ? 1L : 0L);
 
         channel.remainder = newR;
+        subtractLow(bytesFreed);
         if (keyRemoved) {
+            subtractLow(bytesPerType);
             if (--channel.keyCount <= 0) {
                 removeType(index);
             }
-        }
-
-        usedBytesLo -= bytesFreed;
-        if (usedBytesLo < 0) { usedBytesLo &= Long.MAX_VALUE; usedBytesHi--; }
-        if (keyRemoved) {
-            usedBytesLo -= bytesPerType;
-            if (usedBytesLo < 0) { usedBytesLo &= Long.MAX_VALUE; usedBytesHi--; }
         }
     }
 
@@ -211,14 +238,16 @@ public final class ByteTracker {
     // ══════════════════════════════════════════════════════════════════════
 
     public long getUsedBytes() {
-        return DualLong126.cap(usedBytesHi, usedBytesLo);
+        return DualLong126.cap(getUsedBytesHi(), usedBytesLo);
     }
 
-    public long getUsedBytesHi() { return usedBytesHi; }
+    /** Both public words saturate together at the maximum 126-bit capacity. */
+    public long getUsedBytesHi() { return usedBytesBlocks > 0 ? Long.MAX_VALUE : usedBytesHi; }
 
-    public long getUsedBytesLo() { return usedBytesLo; }
+    public long getUsedBytesLo() { return usedBytesBlocks > 0 ? Long.MAX_VALUE : usedBytesLo; }
 
     public boolean isFull() {
+        if (usedBytesBlocks > 0) return true;
         if (capacityHi == usedBytesHi) return capacityLo <= usedBytesLo;
         return capacityHi < usedBytesHi;
     }
@@ -260,7 +289,7 @@ public final class ByteTracker {
     /**
      * Rebuild from the engine's identity-indexed type slots. This avoids materializing the
      * three per-type maps that the cold path above needs, and reuses the caller's scratch
-     * buffer. Only the small channel records are recreated.
+     * buffer. Unchanged channel types and units also reuse their records.
      */
     public void rebuild(IndexedStorage storage, long[] divBuf) {
         beginRebuild();
@@ -268,17 +297,22 @@ public final class ByteTracker {
         for (int slot = 0; slot < slots; slot++) {
             int count = storage.typeCountAt(slot);
             if (count <= 0) continue;
-            rebuildChannel(storage.typeAt(slot), storage.typeLoAt(slot), storage.typeHiAt(slot), count, divBuf);
+            var overflow = storage.finiteOverflowAt(slot);
+            if (overflow == null) {
+                rebuildChannel(storage.typeAt(slot), storage.typeLoAt(slot), storage.typeHiAt(slot), count, divBuf);
+            } else {
+                rebuildWideChannel(storage.typeAt(slot), overflow, count);
+            }
         }
         finishRebuild(storage.getTotalTypes());
     }
 
     private void beginRebuild() {
         if (typeSlots != null) typeSlots.clear();
-        java.util.Arrays.fill(channels, null);
         unitTypeCount = 0;
         usedBytesLo = 0;
         usedBytesHi = 0;
+        usedBytesBlocks = 0;
     }
 
     /** Both public rebuild entry points use exactly the same rounding and carry arithmetic. */
@@ -288,13 +322,25 @@ public final class ByteTracker {
         channel.keyCount = keyCount;
         channel.remainder = hi == 0 ? lo % apb : DualLong126.mod126(hi, lo, apb);
         DualLong126.ceilDiv126(hi, lo, apb, divBuf);
-        usedBytesLo += divBuf[1];
-        if (usedBytesLo < 0) { usedBytesLo &= Long.MAX_VALUE; usedBytesHi++; }
-        usedBytesHi += divBuf[0];
+        addLow(divBuf[1]);
+        addHigh(divBuf[0]);
+    }
+
+    private void rebuildWideChannel(AEKeyType type, BigInteger total, int keyCount) {
+        int apb = type.getAmountPerByte();
+        var channel = trackUnits(type, apb);
+        var parts = total.divideAndRemainder(BigInteger.valueOf(apb));
+        channel.keyCount = keyCount;
+        channel.remainder = parts[1].longValueExact();
+        addLow(parts[0].longValue() & Long.MAX_VALUE);
+        addHigh(parts[0].shiftRight(63).longValue() & Long.MAX_VALUE);
+        usedBytesBlocks += parts[0].shiftRight(126).intValueExact();
+        if (channel.remainder != 0) addLow(1);
     }
 
     private void finishRebuild(int totalKeys) {
-        usedBytesLo += (long) totalKeys * bytesPerType;
-        if (usedBytesLo < 0) { usedBytesLo &= Long.MAX_VALUE; usedBytesHi++; }
+        // Discard stale types after a shrink. Incremental additions always start at a null slot.
+        java.util.Arrays.fill(channels, unitTypeCount, channels.length, null);
+        addLow((long) totalKeys * bytesPerType);
     }
 }

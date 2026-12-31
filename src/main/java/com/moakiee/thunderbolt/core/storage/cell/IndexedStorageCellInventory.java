@@ -23,6 +23,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraftforge.server.ServerLifecycleHooks;
 
 import com.moakiee.thunderbolt.api.storage.BigMEStorage;
+import com.moakiee.thunderbolt.core.storage.big.BigAmounts;
 import com.moakiee.thunderbolt.core.storage.big.BigStorageOps;
 import com.moakiee.thunderbolt.core.storage.big.SaturatingCollector;
 
@@ -88,14 +89,7 @@ public final class IndexedStorageCellInventory implements StorageCell, BigMEStor
         boolean projectedTotal = storage.isTypeTotalSaturated(key.getType());
         accepted = storage.insert(key, accepted, Actionable.MODULATE);
         if (accepted <= 0) return 0;
-        if (projectedTotal || storage.isTypeTotalSaturated(key.getType())) {
-            syncByteTracker();
-        } else {
-            byteTracker.onInsert(key.getType(), accepted, storage.getTotalTypes() > typesBefore);
-        }
-        lastSyncModCount = storage.getModCount();
-        syncSummary();
-        markChanged();
+        recordTransfer(key, accepted, typesBefore, projectedTotal);
         return accepted;
     }
 
@@ -110,12 +104,7 @@ public final class IndexedStorageCellInventory implements StorageCell, BigMEStor
         boolean projectedTotal = storage.isTypeTotalSaturated(key.getType());
         long extracted = storage.extract(key, amount, Actionable.MODULATE);
         if (extracted > 0) {
-            boolean keyRemoved = storage.getTotalTypes() < typesBefore;
-            if (projectedTotal) syncByteTracker();
-            else byteTracker.onExtract(key.getType(), extracted, keyRemoved);
-            lastSyncModCount = storage.getModCount();
-            syncSummary();
-            markChanged();
+            recordTransfer(key, -extracted, typesBefore, projectedTotal);
         }
         return extracted;
     }
@@ -185,26 +174,64 @@ public final class IndexedStorageCellInventory implements StorageCell, BigMEStor
         syncSummary();
     }
 
-    @Override public java.math.BigInteger insertBig(AEKey key, java.math.BigInteger amount, Actionable mode, IActionSource source) {
-        com.moakiee.thunderbolt.core.storage.big.BigAmounts.nonNegative(amount);
-        if (!definition.supportsBigAmounts(stack)) return java.math.BigInteger.valueOf(insert(key,
-                com.moakiee.thunderbolt.core.storage.big.BigAmounts.project(amount), mode, source));
-        if (!definition.accepts(stack, key, source)) return java.math.BigInteger.ZERO;
+    @Override
+    public BigInteger insertBig(AEKey key, BigInteger amount, Actionable mode, IActionSource source) {
+        BigAmounts.nonNegative(amount);
+        if (!definition.supportsBigAmounts(stack)) {
+            return BigInteger.valueOf(insert(key, BigAmounts.project(amount), mode, source));
+        }
+        if (!definition.accepts(stack, key, source)) return BigInteger.ZERO;
+        if (mode == Actionable.SIMULATE) return storage.insertExact(key, amount, mode);
+        int typesBefore = storage.getTotalTypes();
+        boolean projected = storage.isTypeTotalSaturated(key.getType());
         var accepted = storage.insertExact(key, amount, mode);
-        if (mode == Actionable.MODULATE && accepted.signum() > 0) { syncByteTracker(); syncSummary(); markChanged(); }
+        if (accepted.signum() > 0) recordExactTransfer(key, accepted, true, typesBefore, projected);
         return accepted;
     }
 
-    @Override public java.math.BigInteger extractBig(AEKey key, java.math.BigInteger amount, Actionable mode, IActionSource source) {
-        com.moakiee.thunderbolt.core.storage.big.BigAmounts.nonNegative(amount);
-        if (!definition.supportsBigAmounts(stack)) return java.math.BigInteger.valueOf(extract(key,
-                com.moakiee.thunderbolt.core.storage.big.BigAmounts.project(amount), mode, source));
+    @Override
+    public BigInteger extractBig(AEKey key, BigInteger amount, Actionable mode, IActionSource source) {
+        BigAmounts.nonNegative(amount);
+        if (!definition.supportsBigAmounts(stack)) {
+            return BigInteger.valueOf(extract(key, BigAmounts.project(amount), mode, source));
+        }
+        if (mode == Actionable.SIMULATE) return storage.extractExact(key, amount, mode);
+        int typesBefore = storage.getTotalTypes();
+        boolean projected = storage.isTypeTotalSaturated(key.getType());
         var taken = storage.extractExact(key, amount, mode);
-        if (mode == Actionable.MODULATE && taken.signum() > 0) { syncByteTracker(); syncSummary(); markChanged(); }
+        if (taken.signum() > 0) recordExactTransfer(key, taken, false, typesBefore, projected);
         return taken;
     }
 
-    @Override public java.util.Map<AEKey, java.math.BigInteger> snapshotBig(IActionSource source) {
+    private void recordExactTransfer(AEKey key, BigInteger amount, boolean insert, int typesBefore, boolean projected) {
+        // The engine may be shared by multiple wrappers. A delta is safe only if this was the
+        // sole change since our last sync and the byte units have not been reconfigured.
+        if (!projected && amount.bitLength() <= 63 && lastSyncModCount + 1 == storage.getModCount()
+                && byteTracker.hasCurrentUnits()) {
+            recordTransfer(key, insert ? amount.longValue() : -amount.longValue(), typesBefore, false);
+        } else {
+            syncByteTracker();
+            syncSummary();
+            markChanged();
+        }
+    }
+
+    private void recordTransfer(AEKey key, long delta, int typesBefore, boolean projected) {
+        var type = key.getType();
+        if (projected || (delta > 0 && storage.isTypeTotalSaturated(type))) {
+            syncByteTracker();
+        } else if (delta > 0) {
+            byteTracker.onInsert(type, delta, storage.getTotalTypes() > typesBefore);
+        } else {
+            byteTracker.onExtract(type, -delta, storage.getTotalTypes() < typesBefore);
+        }
+        lastSyncModCount = storage.getModCount();
+        syncSummary();
+        markChanged();
+    }
+
+    @Override
+    public Map<AEKey, BigInteger> snapshotBig(IActionSource source) {
         if (definition.supportsBigAmounts(stack)) return storage.snapshotExact();
         // The non-opted-in bridge can extract only one long chunk per endpoint.
         // Do not promise its larger legacy ledger as atomically available to an exact plan.

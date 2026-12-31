@@ -41,6 +41,7 @@ import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
  */
 public final class IndexedStorage {
     private static final java.math.BigInteger MASK_63 = java.math.BigInteger.valueOf(Long.MAX_VALUE);
+    private static final org.slf4j.Logger LOGGER = com.mojang.logging.LogUtils.getLogger();
     private static final java.math.BigInteger MAX_126 = java.math.BigInteger.ONE.shiftLeft(126).subtract(java.math.BigInteger.ONE);
     private static final java.math.BigInteger MAX_EXACT = java.math.BigInteger.ONE
             .shiftLeft(com.moakiee.thunderbolt.core.storage.big.BigAmounts.MAX_BITS).subtract(java.math.BigInteger.ONE);
@@ -106,16 +107,27 @@ public final class IndexedStorage {
     public java.math.BigInteger insertExact(AEKey key, java.math.BigInteger amount, Actionable mode) {
         com.moakiee.thunderbolt.core.storage.big.BigAmounts.nonNegative(amount);
         if (!arbitraryPrecision) throw new IllegalStateException("Exact insertion requires an opted-in cell");
-        // Before any type approaches the 126-bit ceiling, a long-sized request is fully
-        // accepted by the primitive ledger. Keep its carry/dirty bookkeeping in one path.
-        if (!exactPathPossible && amount.bitLength() <= 63) {
+        // A saturated item ledger must not force unrelated fluid transfers through BigInteger.
+        // For this type below the high-word guard even Long.MAX_VALUE cannot overflow 126 bits.
+        if (amount.bitLength() <= 63 && (!exactPathPossible || !isTypeTotalSaturated(key.getType()))) {
             insert(key, amount.longValue(), mode);
             return amount;
         }
+        return insertClamped(key, amount, MAX_EXACT, mode);
+    }
+
+    private java.math.BigInteger insertClamped(AEKey key, java.math.BigInteger amount,
+                                                java.math.BigInteger limit, Actionable mode) {
         var current = getAmountExact(key);
-        var next = current.add(amount).min(MAX_EXACT);
-        var accepted = next.subtract(current);
-        if (accepted.signum() > 0 && mode == Actionable.MODULATE) setAmountExact(key, current, next);
+        if (mode == Actionable.SIMULATE && current.bitLength() < limit.bitLength()
+                && amount.bitLength() < limit.bitLength()) return amount;
+        var next = current.add(amount);
+        var accepted = amount;
+        if (next.compareTo(limit) > 0) {
+            next = limit;
+            accepted = next.subtract(current);
+        }
+        if (accepted.signum() > 0 && mode == Actionable.MODULATE) setAmountExact(key, next, accepted);
         return accepted;
     }
 
@@ -124,20 +136,26 @@ public final class IndexedStorage {
         if (!arbitraryPrecision) throw new IllegalStateException("Exact extraction requires an opted-in cell");
         // This guard also prevents recursion when the legacy facade delegates wide totals
         // back here. Reuse the caller's immutable quantity for a fully satisfied request.
-        if (!exactPathPossible && amount.bitLength() <= 63) {
+        if (amount.bitLength() <= 63 && (!exactPathPossible || !isTypeTotalSaturated(key.getType()))) {
             long requested = amount.longValue();
             long taken = extract(key, requested, mode);
             return taken == requested ? amount : java.math.BigInteger.valueOf(taken);
         }
+        return extractFromWideTotal(key, amount, mode);
+    }
+
+    private java.math.BigInteger extractFromWideTotal(AEKey key, java.math.BigInteger amount, Actionable mode) {
         var current = getAmountExact(key);
         var taken = current.min(amount);
-        if (taken.signum() > 0 && mode == Actionable.MODULATE) setAmountExact(key, current, current.subtract(taken));
+        if (taken.signum() > 0 && mode == Actionable.MODULATE) {
+            setAmountExact(key, current.subtract(taken), taken.negate());
+        }
         return taken;
     }
 
-    private void setAmountExact(AEKey key, java.math.BigInteger before, java.math.BigInteger amount) {
+    private void setAmountExact(AEKey key, java.math.BigInteger amount, java.math.BigInteger delta) {
         AEKeyType kt = key.getType();
-        var total = typeTotalExact(kt).add(amount.subtract(before));
+        var total = typeTotalExact(kt).add(delta);
         int id = resolveId(key);
         int slot;
         if (id < 0) {
@@ -160,13 +178,19 @@ public final class IndexedStorage {
             }
             if (freeCount > Math.max(totalTypes, 1) * COMPACT_THRESHOLD) needsCompact = true;
         } else {
-            var projection = amount.min(MAX_126);
-            lo[id] = projection.and(MASK_63).longValueExact(); hi[id] = projection.shiftRight(63).longValueExact();
-            if (amount.compareTo(MAX_126) > 0) wideAmounts.put(key, amount); else wideAmounts.remove(key);
+            boolean wide = amount.compareTo(MAX_126) > 0;
+            lo[id] = wide ? Long.MAX_VALUE : amount.longValue() & Long.MAX_VALUE;
+            hi[id] = wide ? Long.MAX_VALUE : highWord(amount);
+            if (wide) wideAmounts.put(key, amount); else wideAmounts.remove(key);
             enqueueDirty(id);
         }
         projectTypeTotal(kt, total);
         needsPersist = true; modCount++;
+    }
+
+    // Non-negative quantities up to 126 bits use two unsigned 63-bit words on disk.
+    private static long highWord(java.math.BigInteger amount) {
+        return amount.bitLength() <= 63 ? 0 : amount.shiftRight(63).longValueExact();
     }
 
     private void projectTypeTotal(AEKeyType type, java.math.BigInteger amount) {
@@ -185,9 +209,8 @@ public final class IndexedStorage {
         else exactTypeTotals.remove(type);
         if (slot < 0) slot = typeSlot(type);
         slotExact[slot] = exact;
-        var n = amount.min(MAX_126);
-        slotLo[slot] = n.and(MASK_63).longValueExact();
-        slotHi[slot] = n.shiftRight(63).longValueExact();
+        slotLo[slot] = exact ? Long.MAX_VALUE : amount.longValue() & Long.MAX_VALUE;
+        slotHi[slot] = exact ? Long.MAX_VALUE : highWord(amount);
         if (exact || slotHi[slot] == Long.MAX_VALUE) exactPathPossible = true;
     }
 
@@ -276,6 +299,9 @@ public final class IndexedStorage {
     private int totalTypes;
     private boolean needsPersist;
     private boolean needsCompact;
+    private boolean hasUnencodedKeys;
+    private boolean persisting;
+    private boolean reentrantPersistRequested;
     private long modCount;
 
     // Per-AEKeyType aggregates — identity-indexed slots, maintained incrementally.
@@ -342,7 +368,7 @@ public final class IndexedStorage {
 
     /** True when the 126-bit projection of this type can no longer track the exact total. */
     public boolean isTypeTotalSaturated(AEKeyType type) {
-        if (arbitraryPrecision && !exactPathPossible) return false;
+        if (!exactPathPossible) return false;
         int slot = typeToSlot.getInt(type);
         return slot >= 0 && slotHi[slot] == Long.MAX_VALUE;
     }
@@ -354,6 +380,12 @@ public final class IndexedStorage {
     long typeLoAt(int slot) { return slotLo[slot]; }
 
     long typeHiAt(int slot) { return slotHi[slot]; }
+
+    // Finite cells must charge every byte even when the sum of several representable
+    // keys exceeds the per-key format. Opted-in cells only need the projected summary.
+    @Nullable java.math.BigInteger finiteOverflowAt(int slot) {
+        return !arbitraryPrecision && slotExact[slot] ? exactTypeTotals.get(slotTypes[slot]) : null;
+    }
 
     int typeCountAt(int slot) { return slotCount[slot]; }
 
@@ -418,12 +450,14 @@ public final class IndexedStorage {
         // must not allocate arbitrary-precision quantities merely because the cell is unlimited.
         // Until some type reaches the projection ceiling this check can be skipped entirely,
         // which also keeps simulated unlimited inserts to a single lookup.
-        if (arbitraryPrecision && exactPathPossible) {
+        if (exactPathPossible) {
             // A key that is new to this cell has no id yet; resolve its type slot directly.
             int probe = slot >= 0 ? slot : typeToSlot.getInt(key.getType());
             if (probe >= 0 && (slotExact[probe]
                     || (slotHi[probe] == Long.MAX_VALUE && slotLo[probe] > Long.MAX_VALUE - amount))) {
-                return insertExact(key, java.math.BigInteger.valueOf(amount), mode).longValueExact();
+                // A finite cell can exceed 126 bits in aggregate, never on an individual key.
+                return insertClamped(key, java.math.BigInteger.valueOf(amount),
+                        arbitraryPrecision ? MAX_EXACT : MAX_126, mode).longValueExact();
             }
             slot = probe;
         }
@@ -480,8 +514,8 @@ public final class IndexedStorage {
         int id = resolveId(key);
         if (id == -1) return 0;
         int slot = slotOfId[id];
-        if (arbitraryPrecision && exactPathPossible && slotExact[slot]) {
-            return extractExact(key, java.math.BigInteger.valueOf(amount), mode).longValueExact();
+        if (exactPathPossible && slotExact[slot]) {
+            return extractFromWideTotal(key, java.math.BigInteger.valueOf(amount), mode).longValueExact();
         }
 
         long curLo = lo[id], curHi = hi[id];
@@ -582,64 +616,122 @@ public final class IndexedStorage {
     }
 
     public CompoundTag persist(@Nullable CompoundTag lastRoot, KeySerializer keySerializer, HolderLookup.Provider registries) {
-        if (needsCompact) {
-            compact();
-            lastRoot = null;
+        if (persisting) {
+            reentrantPersistRequested = true;
+            needsPersist = true;
+            return lastRoot != null ? lastRoot : emptyPersistRoot();
         }
-        if (lastRoot == null) {
-            return persistFull(keySerializer, registries);
-        }
-
-        ListTag keys = lastRoot.getList("keys", Tag.TAG_COMPOUND);
-        CompoundTag wide = arbitraryPrecision ? lastRoot.getCompound("bigAmounts") : null;
-        long[] pLo = lastRoot.getLongArray("lo");
-        long[] pHi = lastRoot.getLongArray("hi");
-
-        int tagLen = alignPow2(nextId);
-        if (pLo.length < nextId || pHi.length < nextId) {
-            pLo = Arrays.copyOf(pLo, tagLen);
-            pHi = Arrays.copyOf(pHi, tagLen);
-            lastRoot.put("lo", new LongArrayTag(pLo));
-            lastRoot.put("hi", new LongArrayTag(pHi));
-        }
-        for (int i = 0; i < dirtyCount; i++) {
-            int id = dirtyQueue[i];
-            inQueue[id] = false;
-
-            if (isStructDirty[id]) {
-                writeSnapshot.keysChanged();
-                isStructDirty[id] = false;
-                if (idToKey[id] != null) {
-                    if (serializedKey[id] == null) {
-                        serializedKey[id] = keySerializer.toTag(idToKey[id], registries);
+        persisting = true;
+        reentrantPersistRequested = false;
+        try {
+            // Encoding calls external codecs and can fail or mutate this storage reentrantly.
+            // Prepare all new keys in locals and verify slot/key/modCount before publishing,
+            // so a reused ID can never receive a stale key tag and retries reuse valid work.
+            // Amount-only saves skip this block completely and keep their single dirty-queue pass.
+            if (hasUnencodedKeys) {
+                long startModCount = modCount;
+                boolean aborted = false;
+                int count = dirtyCount;
+                for (int i = 0; i < count; i++) {
+                    int id = dirtyQueue[i];
+                    if (id < 0 || id >= nextId) continue;
+                    var key = idToKey[id];
+                    if (key == null || serializedKey[id] != null) continue;
+                    long beforeMod = modCount;
+                    var encoded = java.util.Objects.requireNonNull(
+                            keySerializer.toTag(key, registries), "Missing serialized cell key");
+                    if (modCount != beforeMod || id >= nextId || idToKey[id] != key) {
+                        aborted = true;
+                        break;
                     }
-                    putKeyEntry(keys, id, keyEntry(id));
-                } else {
-                    putKeyEntry(keys, id, new CompoundTag());
+                    if (serializedKey[id] == null) {
+                        serializedKey[id] = encoded;
+                    }
                 }
+                if (aborted || modCount != startModCount) {
+                    hasUnencodedKeys = true;
+                    needsPersist = true;
+                    return lastRoot != null ? lastRoot : emptyPersistRoot();
+                }
+                hasUnencodedKeys = false;
             }
+            if (needsCompact) {
+                compact();
+                lastRoot = null;
+            }
+            CompoundTag result;
+            if (lastRoot == null) {
+                result = persistFull();
+            } else {
+                ListTag keys = lastRoot.getList("keys", Tag.TAG_COMPOUND);
+                CompoundTag wide = arbitraryPrecision ? lastRoot.getCompound("bigAmounts") : null;
+                long[] pLo = lastRoot.getLongArray("lo");
+                long[] pHi = lastRoot.getLongArray("hi");
 
-            pLo[id] = lo[id];
-            if (pHi[id] != hi[id]) {
-                writeSnapshot.highChanged();
-            }
-            pHi[id] = hi[id];
-            if (wide != null && (!wideAmounts.isEmpty() || !wide.isEmpty())) {
-                var amount = idToKey[id] == null ? null : wideAmounts.get(idToKey[id]);
-                String index = Integer.toString(id);
-                if (amount != null) wide.putByteArray(index, amount.toByteArray());
-                else wide.remove(index);
-            }
-        }
-        dirtyCount = 0;
+                int tagLen = alignPow2(nextId);
+                if (pLo.length < nextId || pHi.length < nextId) {
+                    pLo = Arrays.copyOf(pLo, tagLen);
+                    pHi = Arrays.copyOf(pHi, tagLen);
+                    lastRoot.put("lo", new LongArrayTag(pLo));
+                    lastRoot.put("hi", new LongArrayTag(pHi));
+                }
+                for (int i = 0; i < dirtyCount; i++) {
+                    int id = dirtyQueue[i];
+                    inQueue[id] = false;
 
-        lastRoot.putInt("totalTypes", totalTypes);
-        needsPersist = false;
-        if (wide != null) {
-            lastRoot.putBoolean("arbitraryPrecision", true);
-            lastRoot.put("bigAmounts", wide);
+                    if (isStructDirty[id]) {
+                        writeSnapshot.keysChanged();
+                        isStructDirty[id] = false;
+                        if (idToKey[id] != null) {
+                            putKeyEntry(keys, id, keyEntry(id));
+                        } else {
+                            putKeyEntry(keys, id, new CompoundTag());
+                        }
+                    }
+
+                    pLo[id] = lo[id];
+                    if (pHi[id] != hi[id]) {
+                        writeSnapshot.highChanged();
+                    }
+                    pHi[id] = hi[id];
+                    if (wide != null && (!wideAmounts.isEmpty() || !wide.isEmpty())) {
+                        var amount = idToKey[id] == null ? null : wideAmounts.get(idToKey[id]);
+                        String index = Integer.toString(id);
+                        if (amount != null) wide.putByteArray(index, amount.toByteArray());
+                        else wide.remove(index);
+                    }
+                }
+                dirtyCount = 0;
+
+                lastRoot.putInt("totalTypes", totalTypes);
+                needsPersist = false;
+                if (wide != null) {
+                    lastRoot.putBoolean("arbitraryPrecision", true);
+                    lastRoot.put("bigAmounts", wide);
+                }
+                result = lastRoot;
+            }
+            if (reentrantPersistRequested) {
+                needsPersist = true;
+            }
+            return result;
+        } finally {
+            persisting = false;
+            reentrantPersistRequested = false;
         }
-        return lastRoot;
+    }
+
+    private CompoundTag emptyPersistRoot() {
+        CompoundTag root = new CompoundTag();
+        root.put("keys", new ListTag());
+        root.put("lo", new LongArrayTag(new long[0]));
+        root.put("hi", new LongArrayTag(new long[0]));
+        root.putInt("totalTypes", 0);
+        if (arbitraryPrecision) {
+            root.putBoolean("arbitraryPrecision", true);
+            root.put("bigAmounts", new CompoundTag());
+        }
+        return root;
     }
 
     private static void putKeyEntry(ListTag keys, int id, CompoundTag entry) {
@@ -670,7 +762,7 @@ public final class IndexedStorage {
 
     private static final KeySerializer DEFAULT_SERIALIZER = (key, registries) -> key.toTagGeneric();
 
-    private CompoundTag persistFull(KeySerializer keySerializer, HolderLookup.Provider registries) {
+    private CompoundTag persistFull() {
         // Clear dirty state — everything is being written
         for (int i = 0; i < dirtyCount; i++) {
             int id = dirtyQueue[i];
@@ -686,9 +778,6 @@ public final class IndexedStorage {
 
         for (int id = 0; id < nextId; id++) {
             if (idToKey[id] != null) {
-                if (serializedKey[id] == null) {
-                    serializedKey[id] = keySerializer.toTag(idToKey[id], registries);
-                }
                 keys.add(keyEntry(id));
                 pLo[id] = lo[id];
                 pHi[id] = hi[id];
@@ -779,6 +868,7 @@ public final class IndexedStorage {
         invalidateLookup();
         writeSnapshot.reset();
         exactPathPossible = false;
+        hasUnencodedKeys = false;
         wideAmounts.clear();
         exactTypeTotals.clear();
         arbitraryPrecision = root.getBoolean("arbitraryPrecision");
@@ -960,6 +1050,7 @@ public final class IndexedStorage {
         }
         keyToId.put(key, id);
         idToKey[id] = key;
+        hasUnencodedKeys = true;
         lo[id] = 0;
         hi[id] = 0;
         serializedKey[id] = null;

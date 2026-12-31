@@ -43,6 +43,62 @@ class IndexedStorageFastPathTest {
     }
 
     @Test
+    void failedIncrementalKeyEncodingKeepsTheSavedRootAndAllDirtyIdsForRetry() {
+        var store = new IndexedStorage();
+        store.enableArbitraryPrecision();
+        var original = variant(0);
+        store.insert(original, 123, Actionable.MODULATE);
+        var saved = store.persist(null, registries());
+        var before = saved.copy();
+        var detached = store.snapshotForWrite(saved);
+        store.extract(original, 9, Actionable.MODULATE);
+        var incoming = variant(1);
+        store.insertExact(incoming, BigInteger.ONE.shiftLeft(512), Actionable.MODULATE);
+        assertThrows(IllegalStateException.class, () -> store.persist(saved, (key, lookup) -> {
+            throw new IllegalStateException("encoder unavailable");
+        }, registries()));
+        assertTrue(store.needsPersist());
+        assertEquals(before, saved);
+        store.insert(incoming, 10, Actionable.MODULATE);
+        var retried = store.persist(saved, registries());
+        var loaded = new IndexedStorage();
+        loaded.load(retried, registries());
+        assertEquals(store.snapshotExact(), loaded.snapshotExact());
+        assertEquals(before, detached);
+        assertFalse(store.needsPersist());
+    }
+
+    @Test
+    void failedEncodingDoesNotLeaveRenumberedIdsPointingIntoAnOldRoot() {
+        var store = new IndexedStorage();
+        for (int i = 0; i < 16; ++i) store.insert(variant(i), 1, Actionable.MODULATE);
+        var saved = store.persist(null, registries());
+        for (int i = 0; i < 14; ++i) store.extract(variant(i), 1, Actionable.MODULATE);
+        store.insert(variant(16), 500, Actionable.MODULATE);
+        assertThrows(IllegalStateException.class, () -> store.persist(saved, (key, lookup) -> {
+            throw new IllegalStateException("encoder unavailable");
+        }, registries()));
+        store.extract(variant(16), 18, Actionable.MODULATE);
+        var loaded = new IndexedStorage();
+        loaded.load(store.persist(saved, registries()), registries());
+        assertEquals(store.snapshotExact(), loaded.snapshotExact());
+        assertEquals(3, loaded.getTotalTypes());
+    }
+
+    @Test
+    void loadAndIncrementalSaveSupportShortHighWordArrays() {
+        var store = new IndexedStorage();
+        store.insert(variant(0), 99, Actionable.MODULATE);
+        var saved = store.persist(null, registries());
+        saved.putLongArray("hi", new long[0]);
+        store.load(saved, registries());
+        store.insert(variant(0), Long.MAX_VALUE, Actionable.MODULATE);
+        var loaded = new IndexedStorage();
+        loaded.load(store.persist(saved, registries()), registries());
+        assertEquals(MAX_63.add(BigInteger.valueOf(99)), loaded.getAmountExact(variant(0)));
+    }
+
+    @Test
     void reloadAndLegacyUpgradeRestoreExactGuardAtThe126BitCeiling() {
         for (boolean legacy : new boolean[] {false, true}) {
             for (boolean sameKey : new boolean[] {false, true}) {
@@ -68,6 +124,115 @@ class IndexedStorageFastPathTest {
                 reloaded.load(restored.persist(null, registries()), registries());
                 assertEquals(restored.snapshotExact(), reloaded.snapshotExact());
             }
+        }
+    }
+
+    private static IndexedStorageCellInventory finiteCell(BigInteger capacity, BigInteger... amounts) {
+        var base = IndexedCellTestFixtures.definition();
+        var definition = new IIndexedStorageCellItem() {
+            public net.minecraft.resources.ResourceLocation storageType(ItemStack s) { return base.storageType(s); }
+            public double idleDrain(ItemStack s) { return 0; }
+            public ByteTracker createByteTracker(ItemStack s, IndexedStorage storage) {
+                var tracker = new ByteTracker(storage::getTotalTypes);
+                tracker.configure(8, 16, capacity.and(MAX_63).longValueExact(), capacity.shiftRight(63).longValueExact());
+                return tracker;
+            }
+        };
+        var inventory = new IndexedStorageCellInventory(new ItemStack(Items.PAPER), definition, registries(), null);
+        var source = new IndexedStorage();
+        source.enableArbitraryPrecision();
+        for (int i = 0; i < amounts.length; i++) source.insertExact(variant(i), amounts[i], Actionable.MODULATE);
+        var tag = source.persist(null, registries());
+        tag.remove("arbitraryPrecision");
+        tag.remove("bigAmounts");
+        inventory.storage().load(tag, registries());
+        return inventory;
+    }
+
+    @Test
+    void finiteCellClampsOnlyTheSaturatedKeyAndReportsTheSameSimulatedRoom() {
+        var inventory = finiteCell(MAX_126, MAX_126.subtract(BigInteger.valueOf(3)));
+        var store = inventory.storage();
+        var a = variant(0);
+        var b = variant(1);
+        var count = store.getModCount();
+        assertEquals(3, store.insert(a, 10, Actionable.SIMULATE));
+        assertEquals(3, inventory.insert(a, 10, Actionable.SIMULATE, SOURCE));
+        assertEquals(count, store.getModCount());
+        assertEquals(3, inventory.insert(a, 10, Actionable.MODULATE, SOURCE));
+        assertEquals(0, inventory.insert(a, 10, Actionable.MODULATE, SOURCE));
+        assertEquals(MAX_126, store.getAmountExact(a));
+        assertEquals(10, inventory.insert(b, 10, Actionable.MODULATE, SOURCE));
+        assertEquals(MAX_126, projectedTotal(store, a.getType()));
+        assertEquals(12, inventory.extract(a, 12, Actionable.MODULATE, SOURCE));
+        assertEquals(MAX_126.subtract(BigInteger.TWO), projectedTotal(store, a.getType()));
+        assertEquals(BigInteger.TEN, store.getAmountExact(b));
+        var tag = store.persist(null, registries());
+        assertFalse(tag.contains("arbitraryPrecision"));
+        assertFalse(tag.contains("bigAmounts"));
+        var loaded = new IndexedStorage();
+        loaded.load(tag, registries());
+        assertEquals(store.snapshotExact(), loaded.snapshotExact());
+        assertThrows(IllegalStateException.class, () -> loaded.insertExact(a, BigInteger.ONE, Actionable.MODULATE));
+    }
+
+    @Test
+    void finiteCellChargesEveryKeyAcrossAnOverflowingChannelReload() {
+        var a = variant(0);
+        var b = variant(1);
+        var units = BigInteger.valueOf(a.getType().getAmountPerByte());
+        var other = units.multiply(BigInteger.valueOf(3)).add(BigInteger.ONE);
+        var total = MAX_126.add(other);
+        var dataBytes = total.add(units).subtract(BigInteger.ONE).divide(units).add(BigInteger.ONE);
+        var room = dataBytes.multiply(units).subtract(total).longValueExact();
+        var inventory = finiteCell(dataBytes.add(BigInteger.valueOf(16)), MAX_126, other);
+        var store = inventory.storage();
+        assertEquals(MAX_126, projectedTotal(store, a.getType()));
+        assertEquals(room, inventory.insert(b, 512, Actionable.SIMULATE, SOURCE));
+        assertEquals(room, inventory.insert(b, 512, Actionable.MODULATE, SOURCE));
+        assertEquals(0, inventory.insert(b, 1, Actionable.MODULATE, SOURCE));
+        var before = store.snapshotExact();
+        store.load(store.persist(null, registries()), registries());
+        assertEquals(before, store.snapshotExact());
+        assertEquals(0, inventory.insert(b, 1, Actionable.SIMULATE, SOURCE));
+        assertEquals(3, inventory.extract(a, 3, Actionable.MODULATE, SOURCE));
+        assertEquals(3, inventory.insert(b, 512, Actionable.SIMULATE, SOURCE));
+        assertEquals(3, inventory.insert(b, 512, Actionable.MODULATE, SOURCE));
+    }
+
+    @Test
+    void randomFiniteTransfersAcrossTheProjectionMatchIndependentByteAndKeyLimits() {
+        var keys = List.of(variant(0), variant(1), variant(2), variant(3));
+        var initial = MAX_126.subtract(BigInteger.valueOf(100));
+        var units = BigInteger.valueOf(keys.get(0).getType().getAmountPerByte());
+        var capacity = MAX_126.divide(units).add(BigInteger.valueOf(96));
+        var inventory = finiteCell(capacity, initial);
+        var storage = inventory.storage();
+        var ledger = new HashMap<AEKey, BigInteger>();
+        ledger.put(keys.get(0), initial);
+        var rng = new Random(0x126ce11);
+        for (int step = 0; step < 5_000; step++) {
+            var key = keys.get(rng.nextInt(keys.size()));
+            var before = ledger.getOrDefault(key, BigInteger.ZERO);
+            var amount = step % 29 == 0 ? MAX_63 : BigInteger.valueOf(rng.nextInt(1, 65));
+            long requested = amount.longValueExact();
+            if (rng.nextBoolean()) {
+                int types = ledger.size() + (before.signum() == 0 ? 1 : 0);
+                var total = ledger.values().stream().reduce(BigInteger.ZERO, BigInteger::add);
+                var free = capacity.subtract(BigInteger.valueOf(8L * types)).multiply(units).subtract(total);
+                var accepted = amount.min(free.max(BigInteger.ZERO)).min(MAX_126.subtract(before));
+                assertEquals(accepted.longValueExact(), inventory.insert(key, requested, Actionable.SIMULATE, SOURCE));
+                assertEquals(accepted.longValueExact(), inventory.insert(key, requested, Actionable.MODULATE, SOURCE));
+                if (accepted.signum() > 0) ledger.put(key, before.add(accepted));
+            } else {
+                var taken = amount.min(before);
+                assertEquals(taken.longValueExact(), inventory.extract(key, requested, Actionable.SIMULATE, SOURCE));
+                assertEquals(taken.longValueExact(), inventory.extract(key, requested, Actionable.MODULATE, SOURCE));
+                if (taken.equals(before)) ledger.remove(key);
+                else ledger.put(key, before.subtract(taken));
+            }
+            if (step % 97 == 0) storage.load(storage.persist(null, registries()), registries());
+            assertEquals(ledger, storage.snapshotExact(), "step " + step);
         }
     }
 
@@ -292,6 +457,84 @@ class IndexedStorageFastPathTest {
         assertEquals(Long.MAX_VALUE, inv.usedBytes());
         inv.extractBig(keys[0], BigInteger.ONE.shiftLeft(513), Actionable.MODULATE, SOURCE);
         assertTrue(inv.usedBytes() < Long.MAX_VALUE);
+    }
+
+    @Test
+    void exactTransfersOnlyPublishAcceptedDeltasAndResyncAfterExternalChanges() {
+        var item = new ItemStack(Items.PAPER);
+        int[] saves = {0};
+        var inv = new IndexedStorageCellInventory(item, IndexedCellTestFixtures.definition(),
+                registries(), () -> saves[0]++);
+        var a = variant(0);
+        var b = AEFluidKey.of(Fluids.WATER);
+        var max = BigInteger.ONE.shiftLeft(com.moakiee.thunderbolt.core.storage.big.BigAmounts.MAX_BITS)
+                .subtract(BigInteger.ONE);
+        assertEquals(max.subtract(BigInteger.ONE),
+                inv.insertBig(a, max.subtract(BigInteger.ONE), Actionable.MODULATE, SOURCE));
+        assertEquals(BigInteger.ONE, inv.insertBig(a, BigInteger.TEN, Actionable.SIMULATE, SOURCE));
+        assertEquals(BigInteger.ONE, inv.insertBig(a, BigInteger.TEN, Actionable.MODULATE, SOURCE));
+        assertEquals(BigInteger.ZERO, inv.insertBig(a, BigInteger.ONE, Actionable.MODULATE, SOURCE));
+        assertEquals(2, saves[0]);
+        inv.storage().insert(b, b.getType().getAmountPerByte(), Actionable.MODULATE);
+        var summary = item.getTag();
+        assertEquals(BigInteger.ONE, inv.extractBig(b, BigInteger.ONE, Actionable.SIMULATE, SOURCE));
+        assertSame(summary, item.getTag());
+        assertEquals(2, saves[0]);
+        assertEquals(BigInteger.ONE, inv.insertBig(b, BigInteger.ONE, Actionable.MODULATE, SOURCE));
+        assertEquals(2, item.getTag().copy().getInt("ae2lt:types"));
+        assertEquals(Long.MAX_VALUE, inv.usedBytes());
+        assertEquals(max, inv.extractBig(a, max, Actionable.MODULATE, SOURCE));
+        assertEquals(10, inv.usedBytes());
+        inv.storage().insert(a, 1, Actionable.MODULATE);
+        assertEquals(BigInteger.ONE, inv.extractBig(b, BigInteger.ONE, Actionable.MODULATE, SOURCE));
+        assertEquals(18, inv.usedBytes());
+        assertEquals(BigInteger.ONE, inv.extractBig(a, max, Actionable.MODULATE, SOURCE));
+        assertEquals(9, inv.usedBytes());
+        assertEquals(9, item.getTag().copy().getLong("ae2lt:bytes"));
+        assertEquals(6, saves[0]);
+    }
+
+    @Test
+    void mixedExactAndLongTransfersKeepPublishedBytesEqualToAFullRebuild() {
+        var item = new ItemStack(Items.PAPER);
+        var definition = IndexedCellTestFixtures.definition();
+        int[] saves = {0};
+        var inv = new IndexedStorageCellInventory(item, definition, registries(), () -> saves[0]++);
+        var fresh = definition.createByteTracker(item, inv.storage());
+        var scratch = new long[2];
+        var keys = new AEKey[] {variant(0), variant(1), AEFluidKey.of(Fluids.WATER), AEFluidKey.of(Fluids.LAVA)};
+        var random = new Random(0x7462);
+        var quantities = List.of(BigInteger.ONE, BigInteger.ZERO, BigInteger.valueOf(8),
+                BigInteger.valueOf(997), MAX_63, MAX_63.add(BigInteger.ONE), MAX_126, BigInteger.ONE.shiftLeft(256));
+        for (int step = 0; step < 5000; step++) {
+            var key = keys[random.nextInt(keys.length)];
+            var amount = quantities.get(random.nextInt(quantities.size()));
+            if (step % 47 == 0) inv.storage().insert(key, 73, Actionable.MODULATE);
+            boolean insert = random.nextBoolean();
+            var mode = random.nextInt(6) == 0 ? Actionable.SIMULATE : Actionable.MODULATE;
+            var before = inv.storage().getModCount();
+            var previousSummary = item.getTag();
+            var previousSaves = saves[0];
+            if (amount.bitLength() <= 63 && random.nextBoolean()) {
+                if (insert) inv.insert(key, amount.longValue(), mode, SOURCE);
+                else inv.extract(key, amount.longValue(), mode, SOURCE);
+            } else {
+                if (insert) inv.insertBig(key, amount, mode, SOURCE);
+                else inv.extractBig(key, amount, mode, SOURCE);
+            }
+            if (before == inv.storage().getModCount()) {
+                assertSame(previousSummary, item.getTag());
+                assertEquals(previousSaves, saves[0]);
+            } else {
+                assertEquals(Actionable.MODULATE, mode);
+                assertEquals(previousSaves + 1, saves[0]);
+                fresh.rebuild(inv.storage(), scratch);
+                var tag = item.getTag().copy();
+                assertEquals(inv.storage().getTotalTypes(), tag.getInt("ae2lt:types"));
+                assertEquals(fresh.getUsedBytes(), tag.getLong("ae2lt:bytes"), "step " + step);
+                assertEquals(fresh.getUsedBytes(), inv.usedBytes());
+            }
+        }
     }
 
     private static BigInteger projectedTotal(IndexedStorage store, AEKeyType type) {
@@ -719,5 +962,105 @@ class IndexedStorageFastPathTest {
         units[0] = 4096;
         assertTrue(tracker.hasCurrentUnits());
         assertEquals(0, tracker.getUsedBytes());
+    }
+
+    @Test
+    void reentrantIdReuseDuringKeyEncodingNeverPublishesOldKeyWithNewAmount() {
+        var iron = AEItemKey.of(Items.IRON_INGOT);
+        var gold = AEItemKey.of(Items.GOLD_INGOT);
+        var diamond = AEItemKey.of(Items.DIAMOND);
+
+        for (boolean incremental : new boolean[]{false, true}) {
+            var store = new IndexedStorage();
+            CompoundTag baseRoot = null;
+            if (incremental) {
+                store.insert(diamond, 5, Actionable.MODULATE);
+                baseRoot = store.persist(null, registries());
+            }
+            store.insert(iron, 3, Actionable.MODULATE);
+            var firstRoot = store.persist(baseRoot, (key, lookup) -> {
+                if (key.equals(iron)) {
+                    store.extract(iron, 3, Actionable.MODULATE);
+                    store.insert(gold, 9, Actionable.MODULATE);
+                }
+                return key.toTagGeneric();
+            }, registries());
+
+            assertEquals(0, store.getAmount(iron));
+            assertEquals(9, store.getAmount(gold));
+            assertTrue(store.needsPersist(), "reentrant mutation during encoding must keep storage dirty");
+
+            var afterFirst = new IndexedStorage();
+            afterFirst.load(firstRoot, registries());
+            assertEquals(0, afterFirst.getAmount(iron), "stale iron key must never be paired with gold amount");
+            if (incremental) {
+                assertEquals(5, afterFirst.getAmount(diamond));
+            }
+
+            var retried = store.persist(firstRoot, registries());
+            assertFalse(store.needsPersist());
+            var loaded = new IndexedStorage();
+            loaded.load(retried, registries());
+            assertEquals(0, loaded.getAmount(iron));
+            assertEquals(9, loaded.getAmount(gold));
+            if (incremental) {
+                assertEquals(5, loaded.getAmount(diamond));
+            }
+        }
+    }
+
+    @Test
+    void recursivePersistDuringKeyEncodingIsDeferredWithoutCorruptingDirtyState() {
+        var iron = AEItemKey.of(Items.IRON_INGOT);
+        var gold = AEItemKey.of(Items.GOLD_INGOT);
+
+        var store = new IndexedStorage();
+        store.insert(iron, 3, Actionable.MODULATE);
+        store.insert(gold, 7, Actionable.MODULATE);
+        int[] recursiveCalls = {0};
+        var root = store.persist(null, (key, lookup) -> {
+            if (key.equals(iron) && recursiveCalls[0]++ == 0) {
+                var inner = store.persist(null, registries());
+                assertNotNull(inner);
+            }
+            return key.toTagGeneric();
+        }, registries());
+
+        assertEquals(1, recursiveCalls[0]);
+        assertTrue(store.needsPersist(), "deferred recursive persist must keep storage dirty for follow-up save");
+        var retried = store.persist(root, registries());
+        assertFalse(store.needsPersist());
+        var loaded = new IndexedStorage();
+        loaded.load(retried, registries());
+        assertEquals(3, loaded.getAmount(iron));
+        assertEquals(7, loaded.getAmount(gold));
+    }
+
+    @Test
+    void encodingExceptionAfterReentrantMutationResetsGuardAndAllowsCleanRetry() {
+        var iron = AEItemKey.of(Items.IRON_INGOT);
+        var gold = AEItemKey.of(Items.GOLD_INGOT);
+        var copper = AEItemKey.of(Items.COPPER_INGOT);
+
+        var store = new IndexedStorage();
+        store.insert(copper, 4, Actionable.MODULATE);
+        store.insert(iron, 3, Actionable.MODULATE);
+        assertThrows(IllegalStateException.class, () -> store.persist(null, (key, lookup) -> {
+            if (key.equals(iron)) {
+                store.extract(iron, 3, Actionable.MODULATE);
+                store.insert(gold, 9, Actionable.MODULATE);
+                throw new IllegalStateException("encoder failed after reentrant mutation");
+            }
+            return key.toTagGeneric();
+        }, registries()));
+
+        assertTrue(store.needsPersist());
+        var retried = store.persist(null, registries());
+        assertFalse(store.needsPersist());
+        var loaded = new IndexedStorage();
+        loaded.load(retried, registries());
+        assertEquals(4, loaded.getAmount(copper));
+        assertEquals(0, loaded.getAmount(iron));
+        assertEquals(9, loaded.getAmount(gold));
     }
 }
