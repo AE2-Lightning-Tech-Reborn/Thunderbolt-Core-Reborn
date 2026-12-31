@@ -1,5 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.batch;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Map;
@@ -234,7 +235,12 @@ public final class BatchExecutor {
 
             var providerPattern = CraftingPatternDelegates.forProviderLookup(details);
             var perTaskBatched = batchedByTask.get(details);
-            java.util.ArrayList<EligibleProvider> eligible = null;
+            ArrayList<EligibleProvider> eligible = null;
+            IBatchCraftingProvider sharedBatch = null;
+            ICraftingProvider sharedIdentity = null;
+            BatchDispatchMode sharedMode = null;
+            boolean hasUnboundedProvider = false;
+            long availableBatchCapacity = 0;
             var providerCandidates = dispatchSchedule != null
                     ? dispatchSchedule.candidates(cs, providerPattern, providerPattern)
                     : cs.getProviders(providerPattern);
@@ -273,29 +279,31 @@ public final class BatchExecutor {
                 if (dispatchMode == null) {
                     dispatchMode = BatchDispatchMode.NORMAL;
                 }
+                if (hasSharedInputs) {
+                    // A reusable seed has a single owner. Still query every provider,
+                    // but materialize only the winner, even for increasing capacities.
+                    if (sharedBatch == null || betterSharedProvider(
+                            dispatchMode, capacity, sharedMode, availableBatchCapacity)) {
+                        sharedBatch = batch;
+                        sharedIdentity = provider;
+                        sharedMode = dispatchMode;
+                        availableBatchCapacity = capacity;
+                    }
+                    continue;
+                }
                 if (eligible == null) {
-                    eligible = new java.util.ArrayList<>();
+                    eligible = new ArrayList<>();
                 }
                 eligible.add(new EligibleProvider(batch, provider, capacity, dispatchMode, null));
+                hasUnboundedProvider |= dispatchMode == BatchDispatchMode.UNBOUNDED;
+                availableBatchCapacity = saturatingAdd(availableBatchCapacity, capacity);
+            }
+            if (sharedBatch != null) {
+                eligible = new ArrayList<>(1);
+                eligible.add(new EligibleProvider(sharedBatch, sharedIdentity, availableBatchCapacity, sharedMode, null));
+                hasUnboundedProvider = sharedMode == BatchDispatchMode.UNBOUNDED;
             }
             if (eligible == null) continue;
-
-            if (hasSharedInputs && eligible.size() > 1) {
-                // One reusable seed cannot be in multiple executing providers simultaneously.
-                retainBestSharedProvider(eligible);
-            }
-
-            boolean hasUnboundedProvider = false;
-            long availableBatchCapacity = 0;
-            for (var provider : eligible) {
-                hasUnboundedProvider |= provider.mode() == BatchDispatchMode.UNBOUNDED;
-                availableBatchCapacity = saturatingAdd(availableBatchCapacity, provider.capacity());
-            }
-            if (availableBatchCapacity <= 0) continue;
-
-            // Legacy-unbounded providers get first access to the current CPU copy budget. They do
-            // not bypass copiesBudget. Normal providers retain the smaller-first balancing order.
-            if (eligible.size() > 1) eligible.sort(CAPACITY_ORDER);
 
             long copyBudget = hasUnboundedProvider
                     || unboundedCpuBatch
@@ -314,35 +322,16 @@ public final class BatchExecutor {
             }
             if (budget <= 0) continue;
 
-            var dispatchProviders = eligible;
+            var admission = new BatchAdmission(eligible, executionDetails, job);
             ParallelBatchCpuHelper.BulkResult result;
-            try (var scope = ParallelBatchCpuHelper.limitBatchCapacity(details, inv, (prototype, availableCopies) -> {
-                        long preparedCapacity = 0;
-                        for (int i = 0; i < dispatchProviders.size(); i++) {
-                            var candidate = dispatchProviders.get(i);
-                            long capacity = Math.min(candidate.capacity(), availableCopies);
-                            PreparedBatch prepared = null;
-                            try {
-                                prepared = candidate.provider().prepareBatch(
-                                        executionDetails, prototype, capacity, job);
-                                if (prepared != null) {
-                                    capacity = Math.min(capacity, Math.max(0L, prepared.capacity()));
-                                }
-                            } catch (Throwable failure) {
-                                appeng.core.AELog.warn("[thunderbolt] Batch admission failed before bulk extraction: %s", failure);
-                                capacity = 0;
-                            }
-                            dispatchProviders.set(i, new EligibleProvider(candidate.provider(),
-                                    candidate.identity(), capacity, candidate.mode(), prepared));
-                            preparedCapacity = saturatingAdd(preparedCapacity, capacity);
-                        }
-                        return preparedCapacity;
-                    })) {
+            try (var scope = ParallelBatchCpuHelper.limitBatchCapacity(details, inv, admission)) {
                 result = ParallelBatchCpuHelper.bulkExtract(details, inv, budget, true, reservedStock, job.level());
             }
             if (result == null) {
                 continue;
             }
+            // A host may supply a complete extraction without consulting the limiter.
+            admission.ensureOrdered();
             eligible.removeIf(provider -> provider.capacity() <= 0L);
             if (result.hasSharedInputs() && !hasSharedInputs) {
                 eligible.removeIf(provider -> !provider.provider().supportsSharedBatchInputs());
@@ -383,8 +372,9 @@ public final class BatchExecutor {
 
             long initialRealCraft = realCraft;
             long leftover = realCraft;
-            KeyCounter[] oneCopy = ParallelBatchCpuHelper.cloneSingleCopy(result);
+            KeyCounter[] oneCopy = null;
             boolean reportingFailure = false;
+            boolean settled = false;
 
             try {
                 for (int i = 0; i < eligible.size() && leftover > 0; i++) {
@@ -409,6 +399,11 @@ public final class BatchExecutor {
                     slice = Math.min(slice, sliceCap);
                     slice = Math.min(slice, eligibleProvider.capacity());
 
+                    // Prepared endpoints already own their admission state. Build the
+                    // ordinary template only if a non-prepared endpoint gets a slice.
+                    if (eligibleProvider.prepared() == null && oneCopy == null) {
+                        oneCopy = ParallelBatchCpuHelper.cloneSingleCopy(result);
+                    }
                     long subLeftover;
                     try {
                         subLeftover = eligibleProvider.prepared() != null
@@ -418,14 +413,12 @@ public final class BatchExecutor {
                         // The provider may already own the whole slice. Only untouched copies
                         // are returned by finally; never replay this ambiguous submission.
                         leftover -= slice;
-                        ParallelBatchCpuHelper.markDispatched(result, slice);
                         reportingFailure = true;
                         job.failDispatch("AMBIGUOUS_BATCH_PROVIDER_OWNERSHIP", t);
                         return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
                     }
                     if (subLeftover < 0 || subLeftover > slice) {
                         leftover -= slice;
-                        ParallelBatchCpuHelper.markDispatched(result, slice);
                         reportingFailure = true;
                         job.failDispatch("INVALID_BATCH_PROVIDER_RESULT",
                                 new IllegalStateException("leftover=" + subLeftover + ", slice=" + slice));
@@ -440,7 +433,6 @@ public final class BatchExecutor {
                         continue;
                     }
                     leftover -= dispatched;
-                    ParallelBatchCpuHelper.markDispatched(result, dispatched);
                     if (dispatchSchedule != null) {
                         dispatchSchedule.recordSuccess(providerPattern, eligibleProvider.identity());
                     }
@@ -483,10 +475,9 @@ public final class BatchExecutor {
                         return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
                     }
                     if (opsBudget <= 0 || copiesBudget <= 0) {
-                        if (leftover > 0) {
-                            ParallelBatchCpuHelper.reinject(result, leftover, inv);
-                            leftover = 0;
-                        }
+                        // Settle before notifying the host, even if markDirty reenters the CPU.
+                        settled = true;
+                        settleBatchInputs(result, initialRealCraft, leftover, inv);
                         if (dirty) markDirty.run();
                         return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
                     }
@@ -499,14 +490,76 @@ public final class BatchExecutor {
                 job.failDispatch("BATCH_DISPATCH_ACCOUNTING_FAILURE", failure);
                 return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
             } finally {
-                if (leftover > 0) {
-                    ParallelBatchCpuHelper.reinject(result, leftover, inv);
-                }
+                if (!settled) settleBatchInputs(result, initialRealCraft, leftover, inv);
             }
         }
 
         if (dirty) markDirty.run();
         return new BatchRunResult(totalPushed, consumedOps, sawBatchProvider);
+    }
+
+    /** Only order candidates once a concrete input copy exists. Capacity reports
+     * still run for every candidate, even on a tick with insufficient stock. */
+    private static final class BatchAdmission implements ParallelBatchCpuHelper.BatchCapacityLimiter {
+        private final ArrayList<EligibleProvider> providers;
+        private final IPatternDetails details;
+        private final BatchJobView job;
+        private boolean ordered;
+
+        BatchAdmission(ArrayList<EligibleProvider> providers, IPatternDetails details, BatchJobView job) {
+            this.providers = providers;
+            this.details = details;
+            this.job = job;
+        }
+
+        void ensureOrdered() {
+            // Unbounded first, then smaller capacities first. Admission may shrink
+            // capacities, but must never reorder dispatch after the first probe.
+            if (ordered) return;
+            if (providers.size() > 1) providers.sort(CAPACITY_ORDER);
+            ordered = true;
+        }
+
+        @Override
+        public long limit(KeyCounter[] prototype, long availableCopies) {
+            ensureOrdered();
+            long preparedCapacity = 0;
+            for (int i = 0; i < providers.size(); i++) {
+                var candidate = providers.get(i);
+                long capacity = Math.min(candidate.capacity(), availableCopies);
+                PreparedBatch prepared = null;
+                try {
+                    prepared = candidate.provider().prepareBatch(details, prototype, capacity, job);
+                    if (prepared != null) {
+                        capacity = Math.min(capacity, Math.max(0L, prepared.capacity()));
+                    }
+                } catch (Throwable failure) {
+                    appeng.core.AELog.warn("[thunderbolt] Batch admission failed before bulk extraction: %s", failure);
+                    capacity = 0;
+                }
+                if (prepared != candidate.prepared() || capacity != candidate.capacity()) {
+                    providers.set(i, new EligibleProvider(candidate.provider(),
+                            candidate.identity(), capacity, candidate.mode(), prepared));
+                }
+                preparedCapacity = saturatingAdd(preparedCapacity, capacity);
+            }
+            return preparedCapacity;
+        }
+    }
+
+    /**
+     * The stock for the whole batch was already extracted. Each submission immediately
+     * reduces leftover, including a slice whose ownership became uncertain. Only this
+     * CPU owns the scaled counters, so debit them once before refunding the untouched
+     * tail. Provider notifications, power and expected outputs stay per submission.
+     */
+    private static void settleBatchInputs(ParallelBatchCpuHelper.BulkResult result,
+                                          long admitted, long leftover, ListCraftingInventory inv) {
+        try {
+            ParallelBatchCpuHelper.markDispatched(result, admitted - leftover);
+        } finally {
+            if (leftover > 0) ParallelBatchCpuHelper.reinject(result, leftover, inv);
+        }
     }
 
     private static long saturatingAdd(long left, long right) {
@@ -583,19 +636,24 @@ public final class BatchExecutor {
     }
 
     /** Same winner as the stable unbounded-first, largest-capacity sort, without sorting losers. */
-    static void retainBestSharedProvider(java.util.ArrayList<EligibleProvider> eligible) {
+    static void retainBestSharedProvider(ArrayList<EligibleProvider> eligible) {
         if (eligible.size() <= 1) return;
         var best = eligible.getFirst();
         for (int i = 1; i < eligible.size(); i++) {
             var candidate = eligible.get(i);
-            boolean candidateUnbounded = candidate.mode() == BatchDispatchMode.UNBOUNDED;
-            boolean bestUnbounded = best.mode() == BatchDispatchMode.UNBOUNDED;
-            if (candidateUnbounded != bestUnbounded ? candidateUnbounded : candidate.capacity() > best.capacity()) {
+            if (betterSharedProvider(candidate.mode(), candidate.capacity(), best.mode(), best.capacity())) {
                 best = candidate;
             }
         }
         eligible.clear();
         eligible.add(best);
+    }
+
+    private static boolean betterSharedProvider(BatchDispatchMode mode, long capacity,
+                                                BatchDispatchMode bestMode, long bestCapacity) {
+        boolean unbounded = mode == BatchDispatchMode.UNBOUNDED;
+        boolean bestUnbounded = bestMode == BatchDispatchMode.UNBOUNDED;
+        return unbounded != bestUnbounded ? unbounded : capacity > bestCapacity;
     }
 
     record EligibleProvider(IBatchCraftingProvider provider, ICraftingProvider identity,
