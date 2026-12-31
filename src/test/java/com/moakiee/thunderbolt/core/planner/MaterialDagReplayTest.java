@@ -18,7 +18,7 @@ class MaterialDagReplayTest {
         var result = assertTimeoutPreemptively(Duration.ofSeconds(1),
                 () -> {
                     var session = new CraftPlannerV2.PlanningSession<String>();
-                    session.optimizeFeasible = false;
+                    session.state.optimizeFeasible = false;
                     return CraftPlannerV2.planDetailed(graph, target, amount, session);
                 });
         var plan = result.plan();

@@ -172,7 +172,7 @@ class DeterministicOrdinaryDagFastPathTest {
         var covered2 = CraftPlannerV2.planDetailed(graph, "L0", 2, session);
 
         assertTrue(preparedMap(session).isEmpty());
-        assertNull(session.searchWorkBudget);
+        assertNull(session.state.searchWorkBudget);
 
         assertTrue(covered1.plan().feasible());
         assertEquals(2, covered1.plan().itemsProcessed());
@@ -300,7 +300,7 @@ class DeterministicOrdinaryDagFastPathTest {
         BigInteger huge = BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE);
         var exactFromFastSession = CraftPlannerV2.planExactDiagnostic(graph, "L0", huge, session, Set.of());
         var forcedFullSession = new CraftPlannerV2.PlanningSession<String>();
-        forcedFullSession.requireFullPreparation = true;
+        forcedFullSession.state.requireFullPreparation = true;
         var exactFromFullSession = CraftPlannerV2.planExactDiagnostic(
                 graph, "L0", huge, forcedFullSession, Set.of());
 
@@ -416,13 +416,13 @@ class DeterministicOrdinaryDagFastPathTest {
         assertEquals(5, result.plan().itemsProcessed());
         assertPlansEqual(planForcingFull(graph, "andesite", 1).plan(), result.plan());
         assertTrue(preparedMap(session).isEmpty());
-        assertNull(session.searchWorkBudget);
+        assertNull(session.state.searchWorkBudget);
         assertReplays(graph, "andesite", 1, result.plan());
 
         var exact = CraftPlannerV2.planExactDiagnostic(graph, "andesite",
                 BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE), session, Set.of());
         var fullExactSession = new CraftPlannerV2.PlanningSession<String>();
-        fullExactSession.requireFullPreparation = true;
+        fullExactSession.state.requireFullPreparation = true;
         var fullExact = CraftPlannerV2.planExactDiagnostic(graph, "andesite",
                 BigInteger.ONE.shiftLeft(63).add(BigInteger.ONE), fullExactSession, Set.of());
         assertTrue(preparedMap(session).isEmpty());
@@ -478,12 +478,12 @@ class DeterministicOrdinaryDagFastPathTest {
         assertTrue(preparedMap(session).isEmpty());
         CraftPlannerV2.planDetailed(graph, "T", Sat.SAT, session);
         assertFalse(preparedMap(session).isEmpty());
-        var budget = session.searchWorkBudget;
+        var budget = session.state.searchWorkBudget;
         assertTrue(budget.tryConsume(3));
         int remaining = budget.remaining;
         var success = CraftPlannerV2.planDetailed(graph, "T", 1, session);
         assertTrue(success.plan().feasible());
-        assertSame(budget, session.searchWorkBudget);
+        assertSame(budget, session.state.searchWorkBudget);
         assertEquals(remaining, budget.remaining);
         assertEquals(0, success.diagnostics().consumedSearchBudget());
         assertFalse(success.plan().budgetExhausted());
@@ -675,7 +675,7 @@ class DeterministicOrdinaryDagFastPathTest {
         var bigFast = CraftPlannerV2.planExactDiagnostic(bigCat, "T", huge, bigFastSession, Set.of());
         assertTrue(preparedMap(bigFastSession).isEmpty());
         var bigFullSession = new CraftPlannerV2.PlanningSession<String>();
-        bigFullSession.requireFullPreparation = true;
+        bigFullSession.state.requireFullPreparation = true;
         var bigFull = CraftPlannerV2.planExactDiagnostic(bigCat, "T", huge, bigFullSession, Set.of());
         assertEquals(bigFull.firings(), bigFast.firings());
         assertEquals(bigFull.usedStock(), bigFast.usedStock());
@@ -746,7 +746,7 @@ class DeterministicOrdinaryDagFastPathTest {
 
     private static <K> PlanningResult<K> planForcingFull(CraftGraph<K> graph, K target, long amount) {
         var session = new CraftPlannerV2.PlanningSession<K>();
-        session.requireFullPreparation = true;
+        session.state.requireFullPreparation = true;
         return CraftPlannerV2.planDetailed(graph, target, amount, session);
     }
 
@@ -793,8 +793,8 @@ class DeterministicOrdinaryDagFastPathTest {
 
     @SuppressWarnings("unchecked")
     private static Map<?, ?> preparedMap(CraftPlannerV2.PlanningSession<?> session) throws Exception {
-        Field f = CraftPlannerV2.PlanningSession.class.getDeclaredField("preparedByOrientation");
+        Field f = PlannerSession.class.getDeclaredField("preparedByOrientation");
         f.setAccessible(true);
-        return (Map<?, ?>) f.get(session);
+        return (Map<?, ?>) f.get(session.state);
     }
 }

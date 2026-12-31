@@ -271,10 +271,10 @@ class PrimaryRecipePolicyTest {
         var session = new CraftPlannerV2.PlanningSession<String>();
         var first = CraftPlannerV2.planDetailed(graph, "T", 1, session);
         assertTrue(first.plan().feasible());
-        int afterFirst = session.searchWorkBudget.remaining;
+        int afterFirst = session.state.searchWorkBudget.remaining;
         var second = CraftPlannerV2.planDetailed(graph, "T", 100, session);
         assertTrue(second.plan().feasible());
-        assertTrue(session.searchWorkBudget.remaining < afterFirst);
+        assertTrue(session.state.searchWorkBudget.remaining < afterFirst);
         assertReplay(graph, second.plan(), "T", 100);
         assertTrue(second.diagnostics().consumedSearchBudget() <= afterFirst);
     }

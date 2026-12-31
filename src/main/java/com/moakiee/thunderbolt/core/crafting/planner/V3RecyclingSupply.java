@@ -76,7 +76,7 @@ final class V3RecyclingSupply<K> {
             CraftPattern<K> product, CraftPlannerV3.Budget budget) {
         if (index == null || index.hasStatefulInputs) return null;
         long width = (long) index.keys.size() + index.patternCount + index.inputCount;
-        if (width > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK || !budget.spend((int) Java17Compat.ceilDiv(width, 4)))
+        if (width > PlannerWork.MAX_REACHABLE_PLANNING_WORK || !budget.spend((int) Java17Compat.ceilDiv(width, 4)))
             return null;
         var model = new V3SupplyColumns<>(graph, index, budget);
         if (!model.collectInputs(product) || !budget.spend(model.rows + model.columns.size() / 4)) return null;

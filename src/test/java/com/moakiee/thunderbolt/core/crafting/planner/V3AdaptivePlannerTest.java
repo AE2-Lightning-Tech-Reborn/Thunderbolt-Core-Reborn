@@ -87,7 +87,7 @@ class V3AdaptivePlannerTest {
         var graph = V3MaterialQuantityTest.fullRequestGraph();
         try (var enabled = property("adaptiveScheduling", "true");
                 var neutral = property("neutralPriors", "true")) {
-            var shared = new CraftPlannerV2.SharedCounterBudget(65_536);
+            var shared = new PlannerWork.SharedCounterBudget(65_536);
             var models = new ArrayList<V3SolverStatistics.Model>();
             var search = V3MaterialSearch.compile(graph, 0);
             try (var capture = V3SolverStatistics.observeModels(models::add)) {

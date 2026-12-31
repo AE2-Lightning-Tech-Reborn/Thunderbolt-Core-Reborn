@@ -41,7 +41,7 @@ class IndexedRecursiveUndoTrailTest {
         CraftGraph<String> graph = builder.build();
 
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         CraftPlan<String> plan = CraftPlannerV2.planDetailed(graph, "target", 3, session).plan();
 
         assertTrue(plan.feasible());
@@ -73,7 +73,7 @@ class IndexedRecursiveUndoTrailTest {
         CraftGraph<String> graph = builder.build();
 
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         CraftPlan<String> plan = CraftPlannerV2.planDetailed(graph, "T", 3, session).plan();
         assertTrue(plan.feasible());
         assertEquals(3L, plan.usedStock().getOrDefault("Y", 0L));
@@ -91,7 +91,7 @@ class IndexedRecursiveUndoTrailTest {
         CraftGraph<String> graph = builder.build();
 
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         CraftPlan<String> plan = CraftPlannerV2.planDetailed(graph, "T", 6, session).plan();
         assertTrue(plan.feasible());
         assertEquals(Map.of("A", 9L, "B", 9L), plan.usedStock());

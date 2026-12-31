@@ -47,7 +47,7 @@ class V3QuantitySearchTest {
             assertEquals(n != 4, result.planning().plan().feasible());
             used += result.searchWork();
         }
-        assertTrue(used <= CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+        assertTrue(used <= PlannerWork.DEFAULT_SEARCH_WORK_BUDGET);
         assertEquals(6, session.certifiedAmountBelow(8));
         var chosen = CraftPlannerV3.solve(graph, "T", 6, session);
         assertEquals(CraftPlannerV3.Path.REUSED, chosen.path());

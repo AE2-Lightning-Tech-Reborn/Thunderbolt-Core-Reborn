@@ -10,8 +10,7 @@ import java.util.Map;
 
 /**
  * Dedicated fast-path sweep for acyclic, single-route DAGs containing pure infinite-use catalysts.
- * Kept out of {@link CraftPlannerV2} so the common zero-catalyst path stays compact and avoids
- * inflating {@code CraftPlannerV2.class} past class-loader buffer boundaries.
+ * Tracks peak simultaneous catalyst demand separately from ordinary consumed inputs.
  */
 final class DeterministicCatalystDag {
     private DeterministicCatalystDag() {}

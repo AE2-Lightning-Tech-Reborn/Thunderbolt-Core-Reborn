@@ -51,7 +51,7 @@ final class V3SparseSupply<K> {
                 || amount <= 0 || amount > NUMERIC_LIMIT || graph.ordinaryStock(index.keys.get(0)) >= amount)
             return null;
         long width = (long) index.keys.size() + index.patternCount + index.inputCount;
-        if (width > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK || !budget.spend((int) Java17Compat.ceilDiv(width, 4))) return null;
+        if (width > PlannerWork.MAX_REACHABLE_PLANNING_WORK || !budget.spend((int) Java17Compat.ceilDiv(width, 4))) return null;
         var model = new V3SupplyColumns<>(graph, index, budget);
         if (!model.collect()) return null;
         // Leave room to visit the competing balances and walk the original closure
@@ -75,7 +75,7 @@ final class V3SparseSupply<K> {
             CraftPlannerV3.Budget budget) {
         PlanningCancellation.check();
         long width = (long) index.keys.size() + index.patternCount + index.inputCount;
-        if (index.hasStatefulInputs || width > CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK
+        if (index.hasStatefulInputs || width > PlannerWork.MAX_REACHABLE_PLANNING_WORK
                 || !V3LargeFrontier.admits(graph, index.keys.get(0), amount) || amount > NUMERIC_LIMIT
                 || !budget.spend((int) Java17Compat.ceilDiv(width, 4))) return null;
         var model = new V3SupplyColumns<>(graph, index, budget);

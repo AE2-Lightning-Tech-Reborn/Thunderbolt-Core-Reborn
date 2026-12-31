@@ -34,8 +34,8 @@ class V3BigBatchTest {
     }
 
     private static boolean enabledForWideGraph() {
-        assumeTrue(CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK <= 65_536);
-        assumeTrue(Math.min(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET, CraftPlannerV2.bigTemplateSearchBudget()) >= 8192);
+        assumeTrue(PlannerWork.MAX_REACHABLE_PLANNING_WORK <= 65_536);
+        assumeTrue(Math.min(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET, PlannerWork.bigTemplateSearchBudget()) >= 8192);
         return CraftPlannerV3.enabled();
     }
 

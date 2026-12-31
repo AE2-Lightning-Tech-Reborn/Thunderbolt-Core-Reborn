@@ -47,7 +47,7 @@ class V3BigTemplateTest {
                 .pattern("raw", 1, List.of(of("item0", 1)));
         // A long chain behind stocked raw material makes this a large primary closure.
         // Keep it admissible even under the reduced graph guard used for small runs.
-        int depth = Math.min(4_100, (CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK - 12) / 3);
+        int depth = Math.min(4_100, (PlannerWork.MAX_REACHABLE_PLANNING_WORK - 12) / 3);
         for (int i = 0; i < depth; i++) builder.pattern("item" + i, 1, List.of(of("item" + (i + 1), 1)));
         var result = BigCraftingPlanner.plan(builder.build(), "X", AMOUNT, Map.of("raw", AMOUNT));
         var batches = AMOUNT.add(BigInteger.valueOf(6)).divide(BigInteger.valueOf(7));
@@ -62,8 +62,8 @@ class V3BigTemplateTest {
         var stock = Map.of("raw", AMOUNT, "seed", BigInteger.ONE);
         var graph = wide(stock, true);
         var trial = V3BigTemplate.tryUnit(graph, "X", AMOUNT, stock, (template, spend) -> Optional.of(template));
-        boolean enough = Math.min(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET,
-                CraftPlannerV2.bigTemplateSearchBudget()) >= 8192;
+        boolean enough = Math.min(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET,
+                PlannerWork.bigTemplateSearchBudget()) >= 8192;
         if (enough) assertTrue(trial.isPresent());
         if (trial.isPresent()) {
             var plan = BigCraftingPlanner.plan(graph, "X", AMOUNT, stock, true);

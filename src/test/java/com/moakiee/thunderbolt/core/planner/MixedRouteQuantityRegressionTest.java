@@ -37,7 +37,7 @@ class MixedRouteQuantityRegressionTest {
     void freshRecipeIdentitiesKeepTrillionScaleFeasibility() {
         var graph = MaterialDagReplayTest.mixedRoutesGraph(1_000_000_000_000L);
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         var result = CraftPlannerV2.planDetailed(graph, "M5", 1_000_000_000_000L, session);
         assertTrue(result.plan().feasible(), result::toString);
         assertEquals(Map.of(), result.plan().missing());

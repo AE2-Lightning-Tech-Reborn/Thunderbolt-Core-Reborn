@@ -155,9 +155,6 @@ class MaterialDagSupplyTest {
     @Test
     @SuppressWarnings("unchecked")
     void expiredIndependentProposalReportsCutoffAndKeepsAReplenishableFallback() throws Exception {
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        var deadline = (ThreadLocal<Long>) field.get(null);
         var expired = new java.util.concurrent.atomic.AtomicBoolean();
         // Two primary routes leave a real integer choice after propagation. This fixture must
         // still reach optional search, whose forced expiry remains observable and recoverable.
@@ -166,12 +163,12 @@ class MaterialDagSupplyTest {
             @Override public long deadlineNanos() { return Long.MAX_VALUE; }
             @Override public void report(com.moakiee.thunderbolt.api.crafting.PlanningDiagnosticSnapshot snapshot) {}
             @Override public void checkpoint() {
-                if (expired.get() || deadline.get() == null) return;
+                if (expired.get() || OptionalDeadlineAccess.get() == null) return;
                 if (StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                        frame.getClassName().equals(CraftPlannerV2.class.getName())
+                        frame.getClassName().equals(FixedOrderAllocator.class.getName())
                                 && frame.getMethodName().equals("tryIndependentRawStock")))) {
                     expired.set(true);
-                    deadline.set(System.nanoTime() - 1L);
+                    OptionalDeadlineAccess.set(System.nanoTime() - 1L);
                 }
             }
         };

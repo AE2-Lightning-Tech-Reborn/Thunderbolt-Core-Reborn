@@ -2,8 +2,8 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
-import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.DiagnosticsCollector;
-import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.FeedbackSeedBootstrap;
+import com.moakiee.thunderbolt.core.crafting.planner.PlannerWork.DiagnosticsCollector;
+import com.moakiee.thunderbolt.core.crafting.planner.FixedOrderAllocator.FeedbackSeedBootstrap;
 import com.moakiee.thunderbolt.core.crafting.planner.LowWidthPartition.LowWidthDecisions;
 import com.moakiee.thunderbolt.core.crafting.planner.LowWidthPartition.LowWidthTemplate;
 import com.moakiee.thunderbolt.core.crafting.planner.feedback.ConservativeFeedbackAnalysis;

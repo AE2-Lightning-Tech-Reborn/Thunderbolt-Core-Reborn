@@ -345,7 +345,7 @@ class OrdinaryBatchOptimizerTest {
             var graph = CraftGraph.<String>builder().stock("raw", 128).stock("tool", 1)
                     .pattern(special).pattern("T", 2, List.of(CraftInput.of("raw", 1))).build();
             var session = new CraftPlannerV2.PlanningSession<String>();
-            session.optimizeFeasible = false;
+            session.state.optimizeFeasible = false;
             var incumbent = CraftPlannerV2.planDetailed(graph.withPatterns(Map.of("T", List.of(special))),
                     "T", 8, session).plan();
             assertTrue(incumbent.feasible());
@@ -583,7 +583,7 @@ class OrdinaryBatchOptimizerTest {
 
     private static CraftPlan<String> surplusStockIncumbent(CraftGraph<String> graph) {
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         var incumbent = CraftPlannerV2.planDetailed(graph.withPatterns(Map.of("T",
                 List.of(graph.patternsFor("T").get(1)), "A", graph.patternsFor("A"))), "T", 1, session).plan();
         assertTrue(incumbent.feasible());

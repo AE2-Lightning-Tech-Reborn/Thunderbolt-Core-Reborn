@@ -4,7 +4,7 @@ import java.math.BigInteger;
 import java.util.Map;
 
 /**
- * Result of {@link CraftPlannerV2#plan}.
+ * Compact result shared by the crafting planners.
  *
  * @param supported     false declines to the host simulator with empty fields; v2 always reports true
  * @param feasible      whether stock satisfies the full request; otherwise a partial plan and missing

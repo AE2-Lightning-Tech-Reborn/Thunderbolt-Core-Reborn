@@ -291,7 +291,7 @@ class FeasiblePolicyAlternativesTest {
 
     private static CraftPlan<String> firstPlan(CraftGraph<String> graph, long amount) {
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         return CraftPlannerV2.planDetailed(graph, "machine", amount, session).plan();
     }
 

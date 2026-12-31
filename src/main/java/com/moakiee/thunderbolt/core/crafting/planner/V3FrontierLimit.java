@@ -74,7 +74,7 @@ final class V3FrontierLimit {
 
     // A partial admission still has the original target and side producers.
     static <K> long mandatory(CraftGraph<K> graph, K target, long amount,
-            CraftPlannerV2.SharedCounterBudget shared, Set<CraftPlannerV3.Path> attempts) {
+            PlannerWork.SharedCounterBudget shared, Set<CraftPlannerV3.Path> attempts) {
         if (shared.remaining < 16_384) return amount;
         attempts.add(CraftPlannerV3.Path.CAPACITY);
         var budget = new CraftPlannerV3.Budget(shared, 2_048);

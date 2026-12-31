@@ -10,11 +10,11 @@ class PositiveFeedbackCompilationTest {
     void originalGraphFactsAreSharedAcrossDirectionsAndQuantityProbes() throws Exception {
         var graph = ringsWithFeedback(true);
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
-        session.refineMissing = false;
+        session.state.optimizeFeasible = false;
+        session.state.refineMissing = false;
         var first = CraftPlannerV2.planDetailed(graph, "T", 3, session);
         assertFalse(first.plan().feasible());
-        Map<?, ?> prepared = field(session, "preparedByOrientation");
+        Map<?, ?> prepared = field(session.state, "preparedByOrientation");
         assertTrue(prepared.size() >= 2, "exercise independent cycle orientations");
         Map<CraftPattern<String>, Set<String>> facts = null;
         for (Object value : prepared.values()) {
@@ -47,7 +47,7 @@ class PositiveFeedbackCompilationTest {
         var fresh = new CraftPlannerV2.PlanningSession<String>();
         var result = CraftPlannerV2.planDetailed(changed, "T", 1, fresh);
         assertTrue(result.plan().feasible());
-        Map<?, ?> prepared = field(fresh, "preparedByOrientation");
+        Map<?, ?> prepared = field(fresh.state, "preparedByOrientation");
         for (Object value : prepared.values()) assertTrue(fieldFacts(value).isEmpty());
     }
 

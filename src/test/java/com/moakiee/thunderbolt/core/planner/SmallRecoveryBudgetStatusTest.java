@@ -46,12 +46,12 @@ class SmallRecoveryBudgetStatusTest {
         var measured = SmallConservativeSearch.tryPlan(graph, "T", 23, 4096, () -> { consumed[0]++; return true; });
         assertNotNull(measured);
         int needed = consumed[0];
-        var exact = new CraftPlannerV2.SharedCounterBudget(needed);
+        var exact = new PlannerWork.SharedCounterBudget(needed);
         var recovered = SmallConservativeSearch.tryPlan(graph, "T", 23, 4096, () -> exact.tryConsume(1));
         assertNotNull(recovered);
         assertTrue(recovered.feasible());
         assertEquals(0, exact.remaining);
-        var insufficient = new CraftPlannerV2.SharedCounterBudget(needed - 1);
+        var insufficient = new PlannerWork.SharedCounterBudget(needed - 1);
         assertNull(SmallConservativeSearch.tryPlan(graph, "T", 23, 4096, () -> insufficient.tryConsume(1)));
         assertEquals(0, insufficient.remaining);
         assertTrue(UnorderedByproductSafety.allOrdersFinishSmall(recovered, "T", 23));
@@ -60,9 +60,9 @@ class SmallRecoveryBudgetStatusTest {
     @Test void naturallyExhaustedQueueDoesNotTurnExactBudgetUseIntoARejection() {
         var graph = CraftGraph.<String>builder().pattern("T", 2, List.of(CraftInput.of("raw", 1))).build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.requireFullPreparation = true;
-        var result = PlanSelection.finish(OptionalPlanningStages.planDetailed(graph, "T", 1, 256, 1,
-                session.reachableWork(graph, "T"), session), null);
+        session.state.requireFullPreparation = true;
+        var result = OptionalPlanningStages.planDetailed(graph, "T", 1, 256, 1,
+                session.state.reachableWork(graph, "T"), session);
         assertFalse(result.plan().feasible());
         assertEquals(Map.of("raw", 1L), result.plan().missing());
         assertEquals(1, result.diagnostics().consumedSearchBudget());
@@ -123,9 +123,9 @@ class SmallRecoveryBudgetStatusTest {
 
     private static PlanningResult<String> planWithRecovery(CraftGraph<String> graph, int budget) {
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         return PlanSelection.finish(OptionalPlanningStages.planDetailed(graph, "T", 23, 256, budget,
-                session.reachableWork(graph, "T"), session), null);
+                session.state.reachableWork(graph, "T"), session), null);
     }
 
     private static void assertSameWitness(CraftPlan<String> expected, CraftPlan<String> actual) {

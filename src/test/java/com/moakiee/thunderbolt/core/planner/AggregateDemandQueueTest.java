@@ -9,7 +9,7 @@ import org.junit.jupiter.api.Test;
 class AggregateDemandQueueTest {
     @Test
     void sparseAndSharedDemandsMatchAnOrderedMapAcrossReuseAndEarlyClears() {
-        var queue = new CraftPlannerV2.AggregateDemands(131_073);
+        var queue = new FixedOrderAllocator.AggregateDemands(131_073);
         var expected = new TreeMap<Integer, Long>();
         var random = new Random(20261106);
         int[] boundaries = {0, 63, 64, 65, 127, 128, 65_535, 65_536, 131_072};
@@ -33,7 +33,7 @@ class AggregateDemandQueueTest {
 
     @Test
     void rootDemandRetainsItsFullLongValueBeforeChildAggregationSaturates() {
-        var queue = new CraftPlannerV2.AggregateDemands(65);
+        var queue = new FixedOrderAllocator.AggregateDemands(65);
         queue.put(0, Long.MAX_VALUE);
         queue.add(64, Sat.SAT - 1);
         queue.add(64, 10);
@@ -47,7 +47,7 @@ class AggregateDemandQueueTest {
         assertEquals(1, queue.take(0));
     }
 
-    private static void assertFirst(TreeMap<Integer, Long> expected, CraftPlannerV2.AggregateDemands queue) {
+    private static void assertFirst(TreeMap<Integer, Long> expected, FixedOrderAllocator.AggregateDemands queue) {
         assertFalse(queue.isEmpty());
         var first = expected.pollFirstEntry();
         int rank = queue.removeFirst();

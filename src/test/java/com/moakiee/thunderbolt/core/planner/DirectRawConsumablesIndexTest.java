@@ -204,7 +204,7 @@ class DirectRawConsumablesIndexTest {
                 .stock("cat", 1)
                 .build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
 
         assertTrue(CraftPlannerV2.planDetailed(graph, "T", 2, session).plan().feasible());
         Object prepared = onlyPrepared(session);
@@ -232,7 +232,7 @@ class DirectRawConsumablesIndexTest {
                 .stock("catA", 1)
                 .build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         assertTrue(CraftPlannerV2.planDetailed(graph, "T", 1, session).plan().feasible());
         Object prepared = onlyPrepared(session);
         assertNull(field(prepared, "directRawConsumablesByPattern"));
@@ -261,7 +261,7 @@ class DirectRawConsumablesIndexTest {
     }
 
     private static Object onlyPrepared(CraftPlannerV2.PlanningSession<?> session) throws Exception {
-        Map<?, ?> map = field(session, "preparedByOrientation");
+        Map<?, ?> map = field(session.state, "preparedByOrientation");
         assertEquals(1, map.size());
         return map.values().iterator().next();
     }
@@ -298,20 +298,20 @@ class DirectRawConsumablesIndexTest {
     @SuppressWarnings("unchecked")
     private static <K> Map<CraftPattern<K>, Map<K, Long>> index(
             CraftGraph<K> graph, Map<K, List<CraftPattern<K>>> selected) throws Exception {
-        Class<?> diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-        Class<?> searchBudgetType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
+        Class<?> diagnosticsType = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
+        Class<?> searchBudgetType = Class.forName(PlannerWork.class.getName() + "$SearchBudget");
         var diagnosticsConstructor = diagnosticsType.getDeclaredConstructor(
-                int.class, int.class, CraftPlannerV2.PlanningSession.class);
+                int.class, int.class, PlannerSession.class);
         diagnosticsConstructor.setAccessible(true);
-        var diagnostics = diagnosticsConstructor.newInstance(1, 1, new CraftPlannerV2.PlanningSession<K>());
-        var constructor = CraftPlannerV2.class.getDeclaredConstructor(CraftGraph.class, int.class,
+        var diagnostics = diagnosticsConstructor.newInstance(1, 1, new PlannerSession<K>());
+        var constructor = FixedOrderAllocator.class.getDeclaredConstructor(CraftGraph.class, int.class,
                 searchBudgetType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
         constructor.setAccessible(true);
         var planner = constructor.newInstance(graph, 1, null, null, diagnostics);
-        var patternsField = CraftPlannerV2.class.getDeclaredField("patternsByOutput");
+        var patternsField = FixedOrderAllocator.class.getDeclaredField("patternsByOutput");
         patternsField.setAccessible(true);
         ((Map<K, List<CraftPattern<K>>>) patternsField.get(planner)).putAll(selected);
-        var method = CraftPlannerV2.class.getDeclaredMethod("indexDirectRawConsumables");
+        var method = FixedOrderAllocator.class.getDeclaredMethod("indexDirectRawConsumables");
         method.setAccessible(true);
         try {
             method.invoke(planner);
@@ -320,17 +320,9 @@ class DirectRawConsumablesIndexTest {
             if (exception.getCause() instanceof Error cause) throw cause;
             throw exception;
         }
-        var indexField = CraftPlannerV2.class.getDeclaredField("directRawConsumablesByPattern");
+        var indexField = FixedOrderAllocator.class.getDeclaredField("directRawConsumablesByPattern");
         indexField.setAccessible(true);
         var actual = (Map<CraftPattern<K>, Map<K, Long>>) indexField.get(planner);
-        var lazyMethod = CraftPlannerV2.class.getDeclaredMethod("directRawConsumables", CraftPattern.class);
-        lazyMethod.setAccessible(true);
-        for (var patterns : selected.values()) {
-            for (var pattern : patterns) {
-                assertEquals(actual.getOrDefault(pattern, Map.of()), lazyMethod.invoke(planner, pattern),
-                        "lazy and full indexes must use the same selected producer lists");
-            }
-        }
         return actual;
     }
 

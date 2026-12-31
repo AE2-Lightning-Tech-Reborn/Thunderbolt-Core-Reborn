@@ -43,14 +43,14 @@ class PlanningSessionDiagnosticsTest {
                     assertStructure(first, diagnostics);
                     assertCacheHit(diagnostics);
                 }
-                assertTrue(session.searchWorkBudget.remaining > 0);
-                assertTrue(session.searchWorkBudget.remaining <= remaining);
-                assertTrue(session.consumptionOptimizationProbes >= probes);
-                assertTrue(session.consumptionOptimizationProbes <= FeasibleConsumptionOptimizer.MAX_PROBES);
-                assertTrue(session.consumptionOptimizationNanos >= elapsed);
-                remaining = session.searchWorkBudget.remaining;
-                probes = session.consumptionOptimizationProbes;
-                elapsed = session.consumptionOptimizationNanos;
+                assertTrue(session.state.searchWorkBudget.remaining > 0);
+                assertTrue(session.state.searchWorkBudget.remaining <= remaining);
+                assertTrue(session.state.consumptionOptimizationProbes >= probes);
+                assertTrue(session.state.consumptionOptimizationProbes <= FeasibleConsumptionOptimizer.MAX_PROBES);
+                assertTrue(session.state.consumptionOptimizationNanos >= elapsed);
+                remaining = session.state.searchWorkBudget.remaining;
+                probes = session.state.consumptionOptimizationProbes;
+                elapsed = session.state.consumptionOptimizationNanos;
             }
         }
     }
@@ -74,8 +74,8 @@ class PlanningSessionDiagnosticsTest {
             assertCacheHit(result.diagnostics());
             assertEquals(0, result.diagnostics().consumptionOptimizationProbes());
         }
-        assertEquals(0, session.consumptionOptimizationNanos);
-        assertEquals(0, session.consumptionOptimizationProbes);
+        assertEquals(0, session.state.consumptionOptimizationNanos);
+        assertEquals(0, session.state.consumptionOptimizationProbes);
     }
 
     @Test
@@ -86,8 +86,8 @@ class PlanningSessionDiagnosticsTest {
                 .pattern("full", 1, List.of(CraftInput.of("empty", 1), CraftInput.of("powder", 1)))
                 .stock("empty", 1).stock("powder", 16).build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
-        session.refineMissing = false;
+        session.state.optimizeFeasible = false;
+        session.state.refineMissing = false;
         var first = CraftPlannerV2.planDetailed(graph, "T", 1, session).diagnostics();
         for (long amount : new long[] {8, 3, 1}) {
             var result = CraftPlannerV2.planDetailed(graph, "T", amount, session);
@@ -110,8 +110,8 @@ class PlanningSessionDiagnosticsTest {
                 .pattern("Y", 1, List.of(CraftInput.of("y-dead", 1)))
                 .stock("seed-raw", 1).stock("y-raw", 1).build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
-        session.refineMissing = false;
+        session.state.optimizeFeasible = false;
+        session.state.refineMissing = false;
         var first = CraftPlannerV2.planDetailed(graph, "T", 1, session);
         assertTrue(first.plan().feasible());
         assertTrue(first.diagnostics().seedOrdered());
@@ -130,8 +130,8 @@ class PlanningSessionDiagnosticsTest {
                 .pattern("D", 9, List.of(CraftInput.of("B", 1)))
                 .stock("D", 9).build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
-        session.refineMissing = false;
+        session.state.optimizeFeasible = false;
+        session.state.refineMissing = false;
         var first = CraftPlannerV2.planDetailed(graph, "T", 1, session);
         assertTrue(first.plan().feasible());
         assertTrue(first.diagnostics().cycleCuts() > 0);
@@ -147,16 +147,16 @@ class PlanningSessionDiagnosticsTest {
         var graph = competingRoutes(1, false);
         var session = new CraftPlannerV2.PlanningSession<String>();
         var first = CraftPlannerV2.planDetailed(graph, "T", 1, session).diagnostics();
-        int probes = session.consumptionOptimizationProbes;
-        long elapsed = session.consumptionOptimizationNanos;
-        assertTrue(session.searchWorkBudget.remaining > 0);
-        assertTrue(session.searchWorkBudget.tryConsume(session.searchWorkBudget.remaining));
+        int probes = session.state.consumptionOptimizationProbes;
+        long elapsed = session.state.consumptionOptimizationNanos;
+        assertTrue(session.state.searchWorkBudget.remaining > 0);
+        assertTrue(session.state.searchWorkBudget.tryConsume(session.state.searchWorkBudget.remaining));
         var result = CraftPlannerV2.planDetailed(graph, "T", 1, session);
         assertStructure(first, result.diagnostics());
         assertCacheHit(result.diagnostics());
-        assertEquals(0, session.searchWorkBudget.remaining);
-        assertEquals(probes, session.consumptionOptimizationProbes);
-        assertEquals(elapsed, session.consumptionOptimizationNanos);
+        assertEquals(0, session.state.searchWorkBudget.remaining);
+        assertEquals(probes, session.state.consumptionOptimizationProbes);
+        assertEquals(elapsed, session.state.consumptionOptimizationNanos);
         assertEquals(0, result.diagnostics().consumptionOptimizationProbes());
         assertTrue(result.plan().feasible());
     }

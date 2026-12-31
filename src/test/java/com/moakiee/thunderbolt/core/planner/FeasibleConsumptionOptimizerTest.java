@@ -995,32 +995,29 @@ class FeasibleConsumptionOptimizerTest {
     @Test
     @SuppressWarnings("unchecked")
     void oracleInheritsTheRemainingStallDeadlineAndRestoresItsCallerScope() throws Exception {
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        var deadline = (ThreadLocal<Long>) field.get(null);
         var graph = batchGraph(1);
         var initial = baseline(graph, "T", 1);
         var calls = new AtomicInteger();
         try (var parent = PlanningCancellation.limitOptionalWork(5_000_000_000L)) {
-            long parentDeadline = deadline.get();
+            long parentDeadline = OptionalDeadlineAccess.get();
             try (var budget = new FeasibleOptimizationBudget(FeasibleConsumptionOptimizer.MAX_NANOS)) {
-                long stageDeadline = deadline.get();
+                long stageDeadline = OptionalDeadlineAccess.get();
                 var result = FeasibleConsumptionOptimizer.optimize(graph, "T", 1, initial, 32, candidate -> {
                     calls.incrementAndGet();
-                    long probeDeadline = deadline.get();
+                    long probeDeadline = OptionalDeadlineAccess.get();
                     assertTrue(probeDeadline < parentDeadline);
                     assertTrue(probeDeadline <= stageDeadline,
                             "a planning probe must inherit the installed absolute stage cutoff");
                     // Expire the installed probe directly; no wall-clock delay or relaxed budget.
-                    deadline.set(System.nanoTime() - 1L);
+                    OptionalDeadlineAccess.set(System.nanoTime() - 1L);
                     PlanningCancellation.check();
                     throw new AssertionError("the expired probe continued");
                 }, new FeasibleConsumptionOptimizer.IndexCache<>(), units -> true, budget);
                 assertEquals(1, calls.get());
                 assertSame(initial, result.plan());
-                assertEquals(stageDeadline, deadline.get());
+                assertEquals(stageDeadline, OptionalDeadlineAccess.get());
             }
-            assertEquals(parentDeadline, deadline.get());
+            assertEquals(parentDeadline, OptionalDeadlineAccess.get());
             assertDoesNotThrow(PlanningCancellation::check);
         }
         assertDoesNotThrow(PlanningCancellation::check);
@@ -1204,9 +1201,6 @@ class FeasibleConsumptionOptimizerTest {
     @Test
     @SuppressWarnings("unchecked")
     void smallBatchExecutionProofSurvivesExpiryOfTheFirstWholePlannerProbe() throws Exception {
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        var deadline = (ThreadLocal<Long>) field.get(null);
         for (int[] regression : new int[][] {{876, 8}, {2261, 11}}) {
             var sample = auditSample(regression[0]);
             var original = baseline(sample.graph(), 6, sample.amount());
@@ -1216,7 +1210,7 @@ class FeasibleConsumptionOptimizerTest {
                 result = FeasibleConsumptionOptimizer.optimize(sample.graph(), 6, sample.amount(), original, 32,
                     candidate -> {
                         calls.incrementAndGet();
-                        deadline.set(System.nanoTime() - 1L);
+                        OptionalDeadlineAccess.set(System.nanoTime() - 1L);
                         PlanningCancellation.check();
                         throw new AssertionError("expired planner probe continued");
                     }, new FeasibleConsumptionOptimizer.IndexCache<>(), units -> true, budget, true);
@@ -1226,7 +1220,7 @@ class FeasibleConsumptionOptimizerTest {
             assertTrue(result.improvements() > 0);
             assertTrue(result.probes() <= 32);
             assertTrue(calls.get() <= 1);
-            assertNull(deadline.get());
+            assertNull(OptionalDeadlineAccess.get());
             assertBalance(sample.graph(), result.plan(), 6, sample.amount());
         }
     }
@@ -1884,7 +1878,7 @@ class FeasibleConsumptionOptimizerTest {
 
     private static <K> CraftPlan<K> baseline(CraftGraph<K> graph, K target, long amount) {
         var session = new CraftPlannerV2.PlanningSession<K>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         return CraftPlannerV2.planDetailed(graph, target, amount, session).plan();
     }
 

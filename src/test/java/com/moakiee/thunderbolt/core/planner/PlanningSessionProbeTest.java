@@ -12,19 +12,19 @@ class PlanningSessionProbeTest {
         var graph = graph();
         var parent = new CraftPlannerV2.PlanningSession<String>();
         CraftPlannerV2.planDetailed(graph, "T", 1, parent);
-        parent.consumptionOptimizationProbes = 7;
-        parent.consumptionOptimizationNanos = 123;
+        parent.state.consumptionOptimizationProbes = 7;
+        parent.state.consumptionOptimizationNanos = 123;
 
         var probe = parent.newProbe();
-        assertSame(parent.lowWidthWorkBudget, probe.lowWidthWorkBudget);
-        assertSame(parent.searchWorkBudget, probe.searchWorkBudget);
-        assertSame(parent.resolutionWorkBudget, probe.resolutionWorkBudget);
-        assertSame(parent.fallbackWorkBudget, probe.fallbackWorkBudget);
-        assertNotSame(parent.consumptionIndex, probe.consumptionIndex);
-        assertFalse(probe.optimizeFeasible);
-        assertFalse(probe.refineMissing);
-        assertEquals(0, probe.consumptionOptimizationProbes);
-        assertEquals(0, probe.consumptionOptimizationNanos);
+        assertSame(parent.state.lowWidthWorkBudget, probe.state.lowWidthWorkBudget);
+        assertSame(parent.state.searchWorkBudget, probe.state.searchWorkBudget);
+        assertSame(parent.state.resolutionWorkBudget, probe.state.resolutionWorkBudget);
+        assertSame(parent.state.fallbackWorkBudget, probe.state.fallbackWorkBudget);
+        assertNotSame(parent.state.consumptionIndex, probe.state.consumptionIndex);
+        assertFalse(probe.state.optimizeFeasible);
+        assertFalse(probe.state.refineMissing);
+        assertEquals(0, probe.state.consumptionOptimizationProbes);
+        assertEquals(0, probe.state.consumptionOptimizationNanos);
     }
 
     @Test
@@ -35,7 +35,7 @@ class PlanningSessionProbeTest {
 
         var supplied = graph.withAdditionalStock(Map.of("raw", 3L));
         var probe = parent.newProbe();
-        assertEquals(parent.reachableWork(graph, "T"), probe.reachableWork(supplied, "T"));
+        assertEquals(parent.state.reachableWork(graph, "T"), probe.state.reachableWork(supplied, "T"));
         var plan = CraftPlannerV2.planDetailed(supplied, "T", 1, probe).plan();
         assertTrue(plan.feasible());
         assertEquals(Map.of("raw", 1L), plan.usedStock());

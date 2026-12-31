@@ -8,26 +8,47 @@ import com.moakiee.thunderbolt.api.crafting.PlanningExitException;
 
 /** Cooperative cancellation checkpoint shared by adapter and pure planner hot loops. */
 public final class PlanningCancellation {
-    private static final ThreadLocal<PlanningAttemptContext> CURRENT = new ThreadLocal<>();
-    private static final ThreadLocal<Long> OPTIONAL_DEADLINE = new ThreadLocal<>();
+    // Hot loops check both limits together. Bindings are thread-local and the two scopes
+    // can nest independently, including optional work outside a candidate.
+    private static final ThreadLocal<Limits> CURRENT = new ThreadLocal<>();
+
+    private static final class Limits {
+        PlanningAttemptContext context;
+        Long optionalDeadline;
+    }
+
+    private static Limits limits() {
+        var limits = CURRENT.get();
+        if (limits == null) {
+            limits = new Limits();
+            CURRENT.set(limits);
+        }
+        return limits;
+    }
+
+    private static void removeIfEmpty(Limits limits) {
+        if (limits.context == null && limits.optionalDeadline == null) CURRENT.remove();
+    }
 
     private PlanningCancellation() {
     }
 
     public static void check() {
-        var context = CURRENT.get();
+        var limits = CURRENT.get();
+        var context = limits == null ? null : limits.context;
         if (context != null) {
             context.checkpoint();
         } else if (Thread.currentThread().isInterrupted()) {
             throw new CancellationException("crafting calculation interrupted");
         }
-        Long optional = OPTIONAL_DEADLINE.get();
+        Long optional = limits == null ? null : limits.optionalDeadline;
         if (optional != null && System.nanoTime() - optional >= 0L) throw new OptionalWorkLimit();
     }
 
     /** Runs the bound planning checkpoint and reports whether this is candidate work. */
     public static boolean checkpointIfBound() {
-        var context = CURRENT.get();
+        var limits = CURRENT.get();
+        var context = limits == null ? null : limits.context;
         if (context == null) {
             return false;
         }
@@ -36,7 +57,8 @@ public final class PlanningCancellation {
     }
 
     public static void report(PlanningDiagnosticSnapshot snapshot) {
-        var context = CURRENT.get();
+        var limits = CURRENT.get();
+        var context = limits == null ? null : limits.context;
         if (context != null) {
             context.report(snapshot);
         }
@@ -46,36 +68,35 @@ public final class PlanningCancellation {
     public static long remainingNanos(long capNanos) {
         check();
         long boundedCap = Math.max(0L, capNanos);
-        Long optional = OPTIONAL_DEADLINE.get();
+        var limits = CURRENT.get();
+        if (limits == null) return boundedCap;
+        Long optional = limits.optionalDeadline;
         if (optional != null) boundedCap = Math.min(boundedCap, Math.max(0L, optional - System.nanoTime()));
-        var context = CURRENT.get();
-        if (context == null) {
-            return boundedCap;
-        }
-        long remaining = context.deadlineNanos() - System.nanoTime();
+        if (limits.context == null) return boundedCap;
+        long remaining = limits.context.deadlineNanos() - System.nanoTime();
         return Math.max(0L, Math.min(boundedCap, remaining));
     }
 
     /** A nested optional stage may stop itself without swallowing user cancellation or router exits. */
     static Scope limitOptionalWork(long nanos) {
-        Long previous = OPTIONAL_DEADLINE.get();
         long duration = remainingNanos(nanos);
+        var limits = limits();
+        Long previous = limits.optionalDeadline;
         long deadline = System.nanoTime() + duration;
-        // Preserve the parent's absolute cutoff; time spent computing a remaining slice must
-        // not push a nested proof beyond the scope it inherited.
-        if (previous != null && deadline - previous > 0L) deadline = previous;
-        OPTIONAL_DEADLINE.set(deadline);
+        limits.optionalDeadline = previous != null && deadline - previous > 0L ? previous : deadline;
         return () -> {
-            if (previous == null) OPTIONAL_DEADLINE.remove();
-            else OPTIONAL_DEADLINE.set(previous);
+            var current = limits();
+            current.optionalDeadline = previous;
+            removeIfEmpty(current);
         };
     }
 
     /** Install an absolute stage cutoff without adding elapsed installation time to it. */
     static Scope limitOptionalWorkUntil(long deadline) {
         Scope scope = limitOptionalWork(Math.max(0L, deadline - System.nanoTime()));
-        Long installed = OPTIONAL_DEADLINE.get();
-        if (installed != null && installed - deadline > 0L) OPTIONAL_DEADLINE.set(deadline);
+        var limits = limits();
+        Long installed = limits.optionalDeadline;
+        if (installed != null && installed - deadline > 0L) limits.optionalDeadline = deadline;
         return scope;
     }
 
@@ -84,14 +105,13 @@ public final class PlanningCancellation {
     }
 
     public static Scope bind(PlanningAttemptContext context) {
-        var previous = CURRENT.get();
-        CURRENT.set(context);
+        var limits = limits();
+        var previous = limits.context;
+        limits.context = context;
         return () -> {
-            if (previous == null) {
-                CURRENT.remove();
-            } else {
-                CURRENT.set(previous);
-            }
+            var current = limits();
+            current.context = previous;
+            removeIfEmpty(current);
         };
     }
 

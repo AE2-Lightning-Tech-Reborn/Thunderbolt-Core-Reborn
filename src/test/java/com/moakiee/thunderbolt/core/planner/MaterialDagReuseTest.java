@@ -114,16 +114,13 @@ class MaterialDagReuseTest {
     void reusedTraversalHonorsTheParentDeadlineAndPropagatesOuterCancellation() throws Exception {
         var graph = ordinaryCycle();
         var primary = MaterialDagOrders.compileCertificateFamily(graph, "T", unlimited(), c -> false, List.of());
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        @SuppressWarnings("unchecked") var deadline = (ThreadLocal<Long>) field.get(null);
         try (var scope = PlanningCancellation.limitOptionalWork(Long.MAX_VALUE / 4)) {
             long expired = System.nanoTime() - 1;
-            deadline.set(expired);
+            OptionalDeadlineAccess.set(expired);
             var result = MaterialDagOrders.compilePortfolio(graph, "T", unlimited(), c -> false, List.of(), f -> false, primary);
             assertFalse(result.complete());
             assertTrue(result.candidates().isEmpty());
-            assertEquals(expired, deadline.get());
+            assertEquals(expired, OptionalDeadlineAccess.get());
         }
         assertDoesNotThrow(PlanningCancellation::check);
         try {
@@ -153,10 +150,10 @@ class MaterialDagReuseTest {
                 .pattern("B", 1, List.of(CraftInput.of("raw", 1)))
                 .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1))).build();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
-        session.refineMissing = false;
+        session.state.optimizeFeasible = false;
+        session.state.refineMissing = false;
         int[] core = {0}, repeated = {0};
-        session.requireFullPreparation = true;
+        session.state.requireFullPreparation = true;
         var walker = StackWalker.getInstance();
         var context = new PlanningAttemptContext() {
             @Override public long deadlineNanos() { return Long.MAX_VALUE; }

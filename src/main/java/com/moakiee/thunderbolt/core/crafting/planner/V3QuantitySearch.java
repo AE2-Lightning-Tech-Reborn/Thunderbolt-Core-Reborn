@@ -2,7 +2,7 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static com.moakiee.thunderbolt.core.crafting.planner.V3BulkMix.MIN_MODEL_WORK;
 
-import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.SharedCounterBudget;
+import com.moakiee.thunderbolt.core.crafting.planner.PlannerWork.SharedCounterBudget;
 import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV3.Budget;
 import com.moakiee.thunderbolt.core.crafting.planner.V3IntegerDictionary.Mode;
 import com.moakiee.thunderbolt.core.crafting.planner.V3MaterialSearch.CostResult;

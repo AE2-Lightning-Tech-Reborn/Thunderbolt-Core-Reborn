@@ -10,8 +10,8 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 class V3NeighborhoodRepairTest {
-    private static CraftPlannerV2.PlanningSession<String> session(CraftGraph<String> graph) {
-        var session = new CraftPlannerV2.PlanningSession<String>();
+    private static PlannerSession<String> session(CraftGraph<String> graph) {
+        var session = new PlannerSession<String>();
         session.refineMissing = session.optimizeFeasible = false;
         session.reachableWork(graph, "X");
         session.bind(graph, "X", 8_192, 8_192, 8_192);
@@ -25,7 +25,7 @@ class V3NeighborhoodRepairTest {
         var graph = CraftGraph.<String>builder().pattern("X", 1, List.of(of("B", 1), of("A", 1)))
                 .pattern(forward).pattern(reverse).stock("B", 10).build();
         var cache = session(graph);
-        CraftPlannerV2.allocateFixed(cache, 1, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
+        FixedOrderAllocator.allocateFixed(cache, 1, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
         var prepared = cache.defaultPreparation();
         // A tiny graph can already be repaired by its replenishment policies.
         // Feed the new module the actual deficit on the compiled default cut.
@@ -34,9 +34,9 @@ class V3NeighborhoodRepairTest {
         assertFalse(failed.feasible());
         assertFalse(prepared.cutOutputs.isEmpty());
         int before = cache.searchWorkBudget.remaining;
-        assertNull(CraftPlannerV2.allocateFirstCut(cache, 1, failed, 0));
+        assertNull(FixedOrderAllocator.allocateFirstCut(cache, 1, failed, 0));
         assertEquals(before, cache.searchWorkBudget.remaining);
-        var next = CraftPlannerV2.allocateFirstCut(cache, 1, failed, 4096);
+        var next = FixedOrderAllocator.allocateFirstCut(cache, 1, failed, 4096);
         assertNotNull(next);
         assertTrue(next.feasible());
         assertEquals(1L, next.firings().get(reverse));
@@ -46,9 +46,9 @@ class V3NeighborhoodRepairTest {
         assertSame(prepared, cache.defaultPreparation());
         assertTrue(before - cache.searchWorkBudget.remaining >= 2 * cache.reachableWork(graph, "X"));
         var tiny = session(graph);
-        CraftPlannerV2.allocateFixed(tiny, 1, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
-        tiny.searchWorkBudget = new CraftPlannerV2.SharedCounterBudget(2 * tiny.reachableWork(graph, "X"));
-        assertNull(CraftPlannerV2.allocateFirstCut(tiny, 1, failed, 4096));
+        FixedOrderAllocator.allocateFixed(tiny, 1, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
+        tiny.searchWorkBudget = new PlannerWork.SharedCounterBudget(2 * tiny.reachableWork(graph, "X"));
+        assertNull(FixedOrderAllocator.allocateFirstCut(tiny, 1, failed, 4096));
         assertEquals(tiny.searchWorkBudget.initial, tiny.searchWorkBudget.remaining);
     }
 
@@ -62,7 +62,7 @@ class V3NeighborhoodRepairTest {
         var preview = CraftPlannerV3.replay(graph, Map.of(exact, 1L, iron, 3L), "X", 1, true);
         assertNotNull(preview);
         var cache = session(graph);
-        CraftPlannerV2.allocateFixed(cache, 1, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
+        FixedOrderAllocator.allocateFixed(cache, 1, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
         var prepared = cache.defaultPreparation();
         var plan = V3NeighborhoodRepair.reroute(graph, "X", 1, preview, prepared, new CraftPlannerV3.Budget(4096));
         assertNotNull(plan);
@@ -78,7 +78,7 @@ class V3NeighborhoodRepairTest {
                 new CraftPlannerV3.Budget(1), V3BatchProjection.Mode.EXPANDED));
         var shortGraph = graph.withStockLimits(Map.of("iron", 4L, "copper", 3L));
         var different = session(shortGraph);
-        CraftPlannerV2.allocateFixed(different, 1, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
+        FixedOrderAllocator.allocateFixed(different, 1, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
         assertNull(V3BatchProjection.solve(shortGraph, "X", 1, preview, different.defaultPreparation(),
                 new CraftPlannerV3.Budget(4096), V3BatchProjection.Mode.EXPANDED));
     }
@@ -90,7 +90,7 @@ class V3NeighborhoodRepairTest {
         var graph = CraftGraph.<String>builder().pattern(costly).pattern(cheap)
                 .stock("A", 12).stock("B", 12).stock("C", 4).build();
         var cache = session(graph);
-        CraftPlannerV2.allocateFixed(cache, 4, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
+        FixedOrderAllocator.allocateFixed(cache, 4, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
         var preview = CraftPlannerV3.replay(graph.withStockLimits(Map.of("A", 1L, "B", 4L)),
                 Map.of(costly, 4L), "X", 4, true);
         assertNotNull(preview);
@@ -112,7 +112,7 @@ class V3NeighborhoodRepairTest {
         var preview = CraftPlannerV3.replay(graph, Map.of(first, 6L), "X", 6, true);
         assertNotNull(preview);
         var cache = session(graph);
-        CraftPlannerV2.allocateFixed(cache, 6, 4096, CraftPlannerV2.AllocationOrder.DEFAULT);
+        FixedOrderAllocator.allocateFixed(cache, 6, 4096, FixedOrderAllocator.AllocationOrder.DEFAULT);
         var plan = V3NeighborhoodRepair.reroute(graph, "X", 6, preview, cache.defaultPreparation(),
                 new CraftPlannerV3.Budget(4096));
         assertNotNull(plan);
@@ -130,8 +130,8 @@ class V3NeighborhoodRepairTest {
         var preview = CraftPlannerV3.replay(graph, Map.of(first, 3L), "X", 3, true);
         assertNotNull(preview);
         var cache = session(graph);
-        var order = CraftPlannerV2.AllocationOrder.DEFAULT;
-        var before = CraftPlannerV2.allocateFixed(cache, 3, 4096, order).plan();
+        var order = FixedOrderAllocator.AllocationOrder.DEFAULT;
+        var before = FixedOrderAllocator.allocateFixed(cache, 3, 4096, order).plan();
         var prepared = cache.defaultPreparation();
         var budget = new CraftPlannerV3.Budget(4096);
         var mixed = V3NeighborhoodRepair.reroute(graph, "X", 3, preview, prepared, budget);
@@ -141,7 +141,7 @@ class V3NeighborhoodRepairTest {
         assertEquals(Map.of("A", 1L, "B", 1L), preview.missing());
         assertTrue(budget.used > 0 && budget.remaining() > 0);
         assertSame(prepared, cache.defaultPreparation());
-        var after = CraftPlannerV2.allocateFixed(cache, 3, 4096, order).plan();
+        var after = FixedOrderAllocator.allocateFixed(cache, 3, 4096, order).plan();
         assertEquals(before.firings(), after.firings());
         assertEquals(before.usedStock(), after.usedStock());
         var tiny = new CraftPlannerV3.Budget(1);
@@ -163,8 +163,8 @@ class V3NeighborhoodRepairTest {
         for (boolean stocked : List.of(false, true)) {
             var graph = (stocked ? builder.stock("ore", 4) : builder).build();
             var checked = new java.util.ArrayList<CraftPlan<String>>();
-            var result = CraftPlannerV2.allocateFixed(session(graph), 3, 4096,
-                    CraftPlannerV2.AllocationOrder.DEFAULT, false, null, linear -> {
+            var result = FixedOrderAllocator.allocateFixed(session(graph), 3, 4096,
+                    FixedOrderAllocator.AllocationOrder.DEFAULT, false, null, linear -> {
                         checked.add(linear);
                         return CraftPlannerV3.replay(graph, linear.firings(), "X", 3);
                     });

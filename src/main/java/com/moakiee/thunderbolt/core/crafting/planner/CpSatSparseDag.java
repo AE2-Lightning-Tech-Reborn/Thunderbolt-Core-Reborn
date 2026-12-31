@@ -132,7 +132,7 @@ final class CpSatSparseDag {
                     PlanningCancellation.check();
                     if (System.nanoTime() - start >= nanos) return status(CpSatRankedFlowSolver.Status.UNKNOWN);
                     if (certified != null) {
-                        if (weightedDomainLimited) certified = CraftPlannerV2.markBudgetExhausted(certified);
+                        if (weightedDomainLimited) certified = PlanSelection.markBudgetExhausted(certified);
                         return new CpSatRankedFlowSolver.Result<>(CpSatRankedFlowSolver.Status.SOLVED, certified, 0L);
                     }
                 }

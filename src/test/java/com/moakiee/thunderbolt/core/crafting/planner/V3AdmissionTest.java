@@ -122,7 +122,7 @@ class V3AdmissionTest {
         var tail = new Tail();
         var builder = CraftGraph.<Object>builder().stock("target", 1);
         var input = List.of(CraftInput.<Object>of("raw", 1));
-        for (int i = 0; i <= CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK / 2; i++)
+        for (int i = 0; i <= PlannerWork.MAX_REACHABLE_PLANNING_WORK / 2; i++)
             builder.pattern("target", 1, input);
         var graph = builder.pattern("target", 1, List.of(CraftInput.of(tail, 1))).build();
         tail.visits = 0;

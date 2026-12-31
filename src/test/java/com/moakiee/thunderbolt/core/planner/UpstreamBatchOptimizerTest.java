@@ -318,7 +318,7 @@ class UpstreamBatchOptimizerTest {
                     .pattern("T", 1, List.of(CraftInput.of("A", 1)))
                     .pattern("T", 3, List.of(CraftInput.of("A", 4))).build();
             var session = new CraftPlannerV2.PlanningSession<String>();
-            session.optimizeFeasible = false;
+            session.state.optimizeFeasible = false;
             var incumbent = CraftPlannerV2.planDetailed(graph, "T", 4, session).plan();
             assertTrue(incumbent.feasible());
             assertNull(UpstreamBatchOptimizer.tryImprove(graph, "T", 4, incumbent,

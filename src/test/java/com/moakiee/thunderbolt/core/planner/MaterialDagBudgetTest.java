@@ -45,8 +45,8 @@ class MaterialDagBudgetTest {
             for (var graph : List.of(batchCycle().withAdditionalStock(Map.of("M3", 1L)),
                     sharedCycle().withAdditionalStock(Map.of("M2", 2L)))) {
                 var session = new CraftPlannerV2.PlanningSession<String>();
-                session.optimizeFeasible = false;
-                session.refineMissing = false;
+                session.state.optimizeFeasible = false;
+                session.state.refineMissing = false;
                 var time = session.getClass().getDeclaredField("materialDagOrderNanos");
                 var attempts = session.getClass().getDeclaredField("materialDagOrderAttempts");
                 time.setAccessible(true);
@@ -54,7 +54,7 @@ class MaterialDagBudgetTest {
                 time.setLong(session, 100_000_000L);
                 attempts.setInt(session, 120);
                 var result = CraftPlannerV2.planCore(graph, "M6", 2, 1, 1,
-                        session.reachableWork(graph, "M6"), session);
+                        session.state.reachableWork(graph, "M6"), session);
                 assertTrue(result.plan().feasible(), () -> result.toString());
                 assertBalance(graph, result.plan());
                 ByproductReplaySafetyTest.assertEveryOrderFinishes(result.plan(), "M6", 2);
@@ -75,17 +75,14 @@ class MaterialDagBudgetTest {
                 candidate -> false, List.of());
         assertFalse(denied.complete());
         assertTrue(denied.candidates().isEmpty());
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        @SuppressWarnings("unchecked") var deadline = (ThreadLocal<Long>) field.get(null);
         try (var parent = PlanningCancellation.limitOptionalWork(Long.MAX_VALUE / 4L)) {
             long expired = System.nanoTime() - 1L;
-            deadline.set(expired);
+            OptionalDeadlineAccess.set(expired);
             var stopped = MaterialDagOrders.compileCertificates(graph, "M6",
                     BoundedIntegerLinearSolver.WorkBudget.unlimited(), candidate -> false, List.of());
             assertFalse(stopped.complete());
             assertTrue(stopped.candidates().isEmpty());
-            assertEquals(expired, deadline.get(), "core certification must not extend the parent's cutoff");
+            assertEquals(expired, OptionalDeadlineAccess.get(), "core certification must not extend the parent's cutoff");
         }
         assertDoesNotThrow(PlanningCancellation::check);
         try {
@@ -143,11 +140,11 @@ class MaterialDagBudgetTest {
     void anExhaustedSharedBudgetCannotRecursivelyRecompileTheSamePrefix() throws Exception {
         var graph = batchCycle();
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
-        session.refineMissing = false;
-        CraftPlannerV2.planDetailed(graph, "M6", 0, session);
-        session.lowWidthWorkBudget = BoundedIntegerLinearSolver.WorkBudget.bounded(1, 1, Long.MAX_VALUE);
-        assertFalse(session.lowWidthWorkBudget.tryConsume(2));
+        session.state.optimizeFeasible = false;
+        session.state.refineMissing = false;
+        session.state.bind(graph, "M6", 100_000, 100_000, 100_000);
+        session.state.lowWidthWorkBudget = BoundedIntegerLinearSolver.WorkBudget.bounded(1, 1, Long.MAX_VALUE);
+        assertFalse(session.state.lowWidthWorkBudget.tryConsume(2));
         var cached = session.getClass().getDeclaredField("materialDagOrders");
         cached.setAccessible(true);
         cached.set(session, List.of());
@@ -264,21 +261,18 @@ class MaterialDagBudgetTest {
     @Test
     @SuppressWarnings("unchecked")
     void replenishmentPortfolioUsesTheExistingRefinementDeadlineWithoutQuarteringItAgain() throws Exception {
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        var deadline = (ThreadLocal<Long>) field.get(null);
         try (var refinement = PlanningCancellation.limitOptionalWork(100_000_000L)) {
-            long parentDeadline = deadline.get();
+            long parentDeadline = OptionalDeadlineAccess.get();
             try (var portfolio = MaterialDagOrders.limitWork(0L, true)) {
                 assertNotNull(portfolio);
-                assertEquals(parentDeadline, deadline.get(), "replenishment retains the exact parent cutoff");
+                assertEquals(parentDeadline, OptionalDeadlineAccess.get(), "replenishment retains the exact parent cutoff");
             }
-            assertEquals(parentDeadline, deadline.get());
+            assertEquals(parentDeadline, OptionalDeadlineAccess.get());
             try (var ordinary = MaterialDagOrders.limitWork(0L, false)) {
                 assertNotNull(ordinary);
-                assertTrue(deadline.get() < parentDeadline, "ordinary planning reserves caller time");
+                assertTrue(OptionalDeadlineAccess.get() < parentDeadline, "ordinary planning reserves caller time");
             }
-            assertEquals(parentDeadline, deadline.get());
+            assertEquals(parentDeadline, OptionalDeadlineAccess.get());
             assertNull(MaterialDagOrders.limitWork(100_000_000L, true), "the cumulative cap still applies");
         }
         assertDoesNotThrow(PlanningCancellation::check);
@@ -376,8 +370,7 @@ class MaterialDagBudgetTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void portfolioTimeoutRetainsCompletedSupportsForTheNextReplenishmentProbe() throws Exception {
+    void portfolioTimeoutRetainsCompletedSupportsForTheNextReplenishmentProbe() {
         var graph = CraftGraph.<String>builder().stock("raw", 4L)
                 .pattern("A", 1, List.of(CraftInput.of("raw", 1)))
                 .pattern("A", 1, List.of(CraftInput.of("B", 1)))
@@ -386,9 +379,6 @@ class MaterialDagBudgetTest {
                 .pattern("T", 1, List.of(CraftInput.of("A", 1), CraftInput.of("B", 1))).build();
         var complete = MaterialDagOrders.compile(graph, "T");
         assertTrue(complete.size() > 1);
-        var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-        field.setAccessible(true);
-        var deadline = (ThreadLocal<Long>) field.get(null);
         int[] boundChecks = {0};
         boolean[] expired = {false};
         var context = new PlanningAttemptContext() {
@@ -400,7 +390,7 @@ class MaterialDagBudgetTest {
                     if (frame.getClassName().equals(MaterialDagOrders.class.getName())
                             && frame.getMethodName().equals("optimisticCapacity") && ++boundChecks[0] == 5) {
                         expired[0] = true;
-                        deadline.set(System.nanoTime() - 1L);
+                        OptionalDeadlineAccess.set(System.nanoTime() - 1L);
                         return;
                     }
                 }
@@ -426,31 +416,23 @@ class MaterialDagBudgetTest {
         assertDoesNotThrow(PlanningCancellation::check);
     }
 
-    /** Inspect/expire existing scope deadlines without sleeps or a production-only test hook. */
+    /** Inspect/expire the actual active budget without sleeps or a production-only test hook. */
+
     private static final class RefinementDeadlineProbe implements PlanningAttemptContext {
-        private final ThreadLocal<Long> optionalDeadline;
         private final PlanningExitException exit;
         private final boolean expire;
         long refinementDeadline, portfolioDeadline;
         boolean observedPortfolio, expiredRefinement;
 
-        @SuppressWarnings("unchecked")
         RefinementDeadlineProbe(PlanningExitException exit, boolean expire) {
             this.exit = exit;
             this.expire = expire;
-            try {
-                var field = PlanningCancellation.class.getDeclaredField("OPTIONAL_DEADLINE");
-                field.setAccessible(true);
-                optionalDeadline = (ThreadLocal<Long>) field.get(null);
-            } catch (ReflectiveOperationException e) {
-                throw new AssertionError(e);
-            }
         }
 
         @Override public long deadlineNanos() { return Long.MAX_VALUE; }
         @Override public void report(PlanningDiagnosticSnapshot snapshot) {}
         @Override public void checkpoint() {
-            if (observedPortfolio || expiredRefinement || optionalDeadline.get() == null) return;
+            if (observedPortfolio || expiredRefinement || OptionalDeadlineAccess.get() == null) return;
             boolean refinement = false, portfolio = false;
             for (var frame : Thread.currentThread().getStackTrace()) {
                 refinement |= frame.getClassName().equals(MissingRefinement.class.getName())
@@ -458,13 +440,13 @@ class MaterialDagBudgetTest {
                 portfolio |= frame.getClassName().equals(MaterialDagOrders.class.getName());
             }
             if (!refinement) return;
-            if (refinementDeadline == 0L) refinementDeadline = optionalDeadline.get();
+            if (refinementDeadline == 0L) refinementDeadline = OptionalDeadlineAccess.get();
             if (expire) {
                 expiredRefinement = true;
-                optionalDeadline.set(System.nanoTime() - 1L);
+                OptionalDeadlineAccess.set(System.nanoTime() - 1L);
             } else if (portfolio) {
                 observedPortfolio = true;
-                portfolioDeadline = optionalDeadline.get();
+                portfolioDeadline = OptionalDeadlineAccess.get();
                 if (exit != null) throw exit;
             }
         }
