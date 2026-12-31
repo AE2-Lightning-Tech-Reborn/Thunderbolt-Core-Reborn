@@ -154,7 +154,7 @@ class V3QuantityProjectionTest {
                 }
                 var restored = CraftPlannerV3.solve(graph, "T", 6, session);
                 assertEquals(CraftPlannerV3.Path.REUSED, restored.path());
-                assertTrue(work <= CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+                assertTrue(work <= PlannerWork.DEFAULT_SEARCH_WORK_BUDGET);
                 var plan = restored.planning().plan();
                 assertNotNull(CraftPlannerV3.replay(graph, plan.firings(), "T", 6));
                 assertEquals(2, plan.usedStock().get("R"));
@@ -218,7 +218,7 @@ class V3QuantityProjectionTest {
         assertFalse(V3BulkMix.admitsJoint(index));
 
         var plan = new V3QuantitySearch<>(graph, "T", index, null,
-                new CraftPlannerV2.SharedCounterBudget(CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET)).exact(6);
+                new PlannerWork.SharedCounterBudget(PlannerWork.DEFAULT_SEARCH_WORK_BUDGET)).exact(6);
 
         assertNotNull(plan);
         assertTrue(plan.feasible());

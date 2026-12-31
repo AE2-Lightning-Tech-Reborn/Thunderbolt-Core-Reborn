@@ -22,7 +22,7 @@ final class BigExecutionRecovery {
         boolean mixedRoutes = hasSmallChoice(graph);
         if (mixedRoutes && insufficientRawStock(graph, target, amount, stock)) return Optional.empty();
 
-        var direct = CraftPlannerV2.findExactExecutionTemplate(graph, target, amount, stock)
+        var direct = ExactBigTemplates.findUnitTemplate(graph, target, amount, stock)
                 .flatMap(template -> fromTemplate(graph, target, amount, stock, template));
         if (direct.isPresent()) return direct;
 
@@ -32,7 +32,7 @@ final class BigExecutionRecovery {
             return Optional.empty();
         }
 
-        long inferredBatch = CraftPlannerV2.inferExactTemplateBatch(graph, target);
+        long inferredBatch = ExactBigTemplates.inferTemplateBatch(graph, target);
         if (inferredBatch > 1L) {
             var scaled = recoverScaledBatch(graph, target, amount, stock, inferredBatch, false);
             if (scaled.isPresent()) return scaled;
@@ -129,7 +129,7 @@ final class BigExecutionRecovery {
     private static <K> Optional<BigCraftingPlanner.Result<K>> recoverScaledBatch(
             CraftGraph<K> graph, K target, BigInteger amount, Map<K, BigInteger> stock,
             long batchAmount, boolean keepSubBatchSeeds) {
-        var templateOpt = CraftPlannerV2.findScaledExactExecutionTemplate(
+        var templateOpt = ExactBigTemplates.findScaledTemplate(
                 graph, target, amount, batchAmount, stock, keepSubBatchSeeds);
         if (templateOpt.isEmpty()) return Optional.empty();
         var supplied = suppliedStock(stock, target);
@@ -174,7 +174,7 @@ final class BigExecutionRecovery {
         residualStock.remove(target);
 
         long remLong = remainder.longValueExact();
-        var tailPlanOpt = CraftPlannerV2.findResidualExactPlan(graph, target, remLong, residualStock);
+        var tailPlanOpt = ExactBigTemplates.findResidualPlan(graph, target, remLong, residualStock);
         if (tailPlanOpt.isEmpty()) return Optional.empty();
         var certifiedTail = certifyTemplate(graph, target, remainder, residualStock, tailPlanOpt.get(), ignored -> true);
         if (certifiedTail.isEmpty()) return Optional.empty();

@@ -258,13 +258,13 @@ class RecursiveUndoTrailTest {
         private final Method rollback = method("rollback", int.class);
 
         Fixture() throws Exception {
-            var diagnosticsType = Class.forName(CraftPlannerV2.class.getName() + "$DiagnosticsCollector");
-            var searchType = Class.forName(CraftPlannerV2.class.getName() + "$SearchBudget");
+            var diagnosticsType = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
+            var searchType = Class.forName(PlannerWork.class.getName() + "$SearchBudget");
             var diagnosticsConstructor = diagnosticsType.getDeclaredConstructor(
-                    int.class, int.class, CraftPlannerV2.PlanningSession.class);
+                    int.class, int.class, PlannerSession.class);
             diagnosticsConstructor.setAccessible(true);
-            var diagnostics = diagnosticsConstructor.newInstance(1, 1, new CraftPlannerV2.PlanningSession<>());
-            var constructor = CraftPlannerV2.class.getDeclaredConstructor(CraftGraph.class, int.class,
+            var diagnostics = diagnosticsConstructor.newInstance(1, 1, new PlannerSession<>());
+            var constructor = FixedOrderAllocator.class.getDeclaredConstructor(CraftGraph.class, int.class,
                     searchType, BoundedIntegerLinearSolver.WorkBudget.class, diagnosticsType);
             constructor.setAccessible(true);
             planner = constructor.newInstance(CraftGraph.builder().build(), 1, null, null, diagnostics);
@@ -343,13 +343,13 @@ class RecursiveUndoTrailTest {
         }
 
         private static Field field(String name) throws Exception {
-            var field = CraftPlannerV2.class.getDeclaredField(name);
+            var field = FixedOrderAllocator.class.getDeclaredField(name);
             field.setAccessible(true);
             return field;
         }
 
         private static Method method(String name, Class<?>... types) throws Exception {
-            var method = CraftPlannerV2.class.getDeclaredMethod(name, types);
+            var method = FixedOrderAllocator.class.getDeclaredMethod(name, types);
             method.setAccessible(true);
             return method;
         }

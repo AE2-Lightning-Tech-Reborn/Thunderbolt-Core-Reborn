@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Test;
 
 class V3DeepFrontierTest {
     private static List<CraftInput<String>> oversizedInputs(String key) {
-        int limit = CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK;
+        int limit = PlannerWork.MAX_REACHABLE_PLANNING_WORK;
         assumeTrue(limit <= 1_000_000);
         return Collections.nCopies(limit, of(key, 1));
     }

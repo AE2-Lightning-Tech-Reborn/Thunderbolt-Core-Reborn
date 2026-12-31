@@ -1,7 +1,7 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
-import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.AllocationOrder.DEFAULT;
-import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.AllocationOrder.PRODUCIBLE;
+import static com.moakiee.thunderbolt.core.crafting.planner.FixedOrderAllocator.AllocationOrder.DEFAULT;
+import static com.moakiee.thunderbolt.core.crafting.planner.FixedOrderAllocator.AllocationOrder.PRODUCIBLE;
 import static com.moakiee.thunderbolt.core.crafting.planner.FeasibleConsumptionOptimizer.MAX_PROBES;
 import static com.moakiee.thunderbolt.core.crafting.planner.FeasibleConsumptionOptimizer.REGION_ALTERNATIVES;
 
@@ -31,8 +31,8 @@ final class V3CostSearch<K> {
     private final CraftGraph<K> graph;
     private final K target;
     private final long amount;
-    private final CraftPlannerV2.PlanningSession<K> cache;
-    private final CraftPlannerV2.SharedCounterBudget shared;
+    private final PlannerSession<K> cache;
+    private final PlannerWork.SharedCounterBudget shared;
     private final Set<Path> attempts;
     private final Region<K> region;
     private final BiFunction<Path, CraftPlan<K>, CraftPlan<K>> consider;
@@ -42,7 +42,7 @@ final class V3CostSearch<K> {
     private CraftPlan<K> best;
     int probes, improvements;
 
-    V3CostSearch(CraftGraph<K> graph, K target, long amount, CraftPlannerV2.PlanningSession<K> cache,
+    V3CostSearch(CraftGraph<K> graph, K target, long amount, PlannerSession<K> cache,
             Set<Path> attempts, int limit, Region<K> region, BiFunction<Path, CraftPlan<K>, CraftPlan<K>> consider) {
         this.graph = graph;
         this.target = target;
@@ -127,10 +127,10 @@ final class V3CostSearch<K> {
         return false;
     }
 
-    private CraftPlan<K> allocation(CraftPlannerV2.AllocationOrder order) {
+    private CraftPlan<K> allocation(FixedOrderAllocator.AllocationOrder order) {
         if (!shared.tryConsume(cache.scannedPatterns())) return null;
         attempts.add(order == DEFAULT ? Path.FIXED : Path.RANKED);
-        return CraftPlannerV2.allocateFixed(cache, amount, Math.min(CraftPlannerV3.FIXED_PROBE_WORK, shared.remaining), order).plan();
+        return FixedOrderAllocator.allocateFixed(cache, amount, Math.min(CraftPlannerV3.FIXED_PROBE_WORK, shared.remaining), order).plan();
     }
 
     private void repriceFrontier() {

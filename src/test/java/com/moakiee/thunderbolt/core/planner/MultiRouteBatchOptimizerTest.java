@@ -91,7 +91,7 @@ class MultiRouteBatchOptimizerTest {
         var result = CraftPlannerV2.planDetailed(graph, "T", 10, session);
         assertEquals(3, executions(result.plan()));
         assertEquals(3, result.plan().firings().size());
-        assertFalse(session.consumptionIndex.isCompiled());
+        assertFalse(session.state.consumptionIndex.isCompiled());
         balance(graph, result.plan(), 10);
     }
 
@@ -134,7 +134,7 @@ class MultiRouteBatchOptimizerTest {
         var session = new CraftPlannerV2.PlanningSession<String>();
         var result = CraftPlannerV2.planDetailed(graph, "T", 22, session);
         assertTrue(result.plan().feasible());
-        assertTrue(session.consumptionIndex.isCompiled(), "the general optimizer may reduce fixed target-stock draws");
+        assertTrue(session.state.consumptionIndex.isCompiled(), "the general optimizer may reduce fixed target-stock draws");
     }
 
     @Test void largeExecutionCountAndStatefulRoutesDeclineWithoutClaimingCompletion() {
@@ -162,7 +162,7 @@ class MultiRouteBatchOptimizerTest {
         var session = new CraftPlannerV2.PlanningSession<String>();
         var plan = CraftPlannerV2.planDetailed(graph, "T", 19, session);
         var calls = new AtomicInteger();
-        assertFalse(session.consumptionIndex.isCompiled(), "an exact result must skip general index construction");
+        assertFalse(session.state.consumptionIndex.isCompiled(), "an exact result must skip general index construction");
         try (var ignored = PlanningCancellation.limitOptionalWork(0)) {
             assertThrows(PlanningCancellation.OptionalWorkLimit.class,
                     () -> TwoRouteBatchOptimizer.solve(graph, "T", 19, initial, n -> { calls.incrementAndGet(); return true; }));

@@ -26,7 +26,7 @@ final class V3LargePrices<K> {
     private static final int MAX_SIDES = 64;
     private static final int MAX_READY_QUOTA = 4;
     private static final int MAX_READY_EXTRA_WIDTH = 4_096;
-    private static final int LIMIT = Math.min(65_536, CraftPlannerV2.MAX_REACHABLE_PLANNING_WORK);
+    private static final int LIMIT = Math.min(65_536, PlannerWork.MAX_REACHABLE_PLANNING_WORK);
 
     private final CraftGraph<K> graph;
     private final CraftPlannerV3.Budget budget;

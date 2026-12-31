@@ -3,7 +3,7 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 import static com.moakiee.thunderbolt.core.crafting.planner.RouteCapacity.hasSelfReturnedSeed;
 import static com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.lookupId;
 
-import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.DiagnosticsCollector;
+import com.moakiee.thunderbolt.core.crafting.planner.PlannerWork.DiagnosticsCollector;
 
 import java.util.ArrayList;
 import java.util.Arrays;

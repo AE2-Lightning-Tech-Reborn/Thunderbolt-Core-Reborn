@@ -1,6 +1,6 @@
 package com.moakiee.thunderbolt.core.crafting.planner;
 
-import static com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.byproductAmount;
+import static com.moakiee.thunderbolt.core.crafting.planner.FixedOrderAllocator.byproductAmount;
 import static com.moakiee.thunderbolt.core.crafting.planner.LazyDiagnosticUnitCosts.diagnosticRoute;
 import static com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.lookupId;
 

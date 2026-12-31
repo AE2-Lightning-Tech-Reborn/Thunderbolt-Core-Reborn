@@ -203,7 +203,7 @@ class DiagnosticUnitCostsLazyTest {
         var cheap = ordinary("target", "raw-b", 1);
         var fixture = new Fixture(graph(List.of(expensive, cheap), Map.of()),
                 List.of("target", "raw-a", "raw-b"));
-        assertSame(expensive, CraftPlannerV2.diagnosticRoute(1L, List.of(expensive, cheap)));
+        assertSame(expensive, FixedOrderAllocator.diagnosticRoute(1L, List.of(expensive, cheap)));
         assertSame(cheap, fixture.route(1, List.of(expensive, cheap),
                 () -> Map.of("raw-a", 1L, "raw-b", 1L)));
     }

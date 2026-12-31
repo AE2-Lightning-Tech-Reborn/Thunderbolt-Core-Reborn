@@ -27,7 +27,7 @@ class V3JoinedSupplyTest {
         assertFalse(budget.refused);
         var result = assertTimeout(Duration.ofSeconds(2), () -> CraftPlannerV3.solve(graph, "X", 10));
         assertTrue(result.attempts().contains(CraftPlannerV3.Path.JOINED_SUPPLY));
-        assertTrue(result.searchWork() <= CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+        assertTrue(result.searchWork() <= PlannerWork.DEFAULT_SEARCH_WORK_BUDGET);
         assertFalse(result.planning().plan().feasible());
     }
 

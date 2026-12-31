@@ -33,14 +33,14 @@ class AggregateDemandTraversalTest {
                 public void report(PlanningDiagnosticSnapshot snapshot) {}
                 public void checkpoint() {
                     if (!nested[0]) nested[0] = StackWalker.getInstance().walk(frames -> frames.filter(frame ->
-                            frame.getClassName().equals(CraftPlannerV2.class.getName())
+                            frame.getClassName().equals(FixedOrderAllocator.class.getName())
                                     && frame.getMethodName().equals("obtainAggregate")).count() > 1);
                 }
             };
             PlanningResult<String> result;
             try (var ignored = PlanningCancellation.bind(context)) {
                 var session = new CraftPlannerV2.PlanningSession<String>();
-                session.optimizeFeasible = false;
+                session.state.optimizeFeasible = false;
                 result = CraftPlannerV2.planDetailed(graph, "T", amount, session);
             }
             assertTrue(nested[0], "exercise a nested aggregate boundary");
@@ -91,7 +91,7 @@ class AggregateDemandTraversalTest {
             public void report(PlanningDiagnosticSnapshot snapshot) {}
             public void checkpoint() {
                 if (StackWalker.getInstance().walk(frames -> frames.anyMatch(frame ->
-                        frame.getClassName().equals(CraftPlannerV2.class.getName())
+                        frame.getClassName().equals(FixedOrderAllocator.class.getName())
                                 && frame.getMethodName().equals("obtainAggregate")))) throw exit;
             }
         };

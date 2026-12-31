@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Wide-number diagnostic sweep over V2's normalized graph and byproduct schedule.
+ * Wide-number diagnostic sweep over the shared normalized graph and byproduct schedule.
  * Uses the same aggregated demand/stock/recipe-capacity model as its linear backbone.
  * Quantities are never rounded or capped. The result is display-only: bounded route selection
  * and conservative cycle cuts are not a proof that every alternative is infeasible.
@@ -33,6 +33,104 @@ final class ExactDiagnosticPlanner<K> {
     private final Map<Object, Map<K, BigInteger>> seeds = new HashMap<>();
     private final Map<ReusableStockKey<K>, BigInteger> privateLeft = new HashMap<>();
     private final Map<CraftPattern<K>, BigInteger> fired = new IdentityHashMap<>();
+
+    /** Exact display reuses this calculation's normalization, independent of the routing policy. */
+    static <K> ExactCraftPlan<K> planWithSession(CraftGraph<K> graph, K target,
+            BigInteger amount, PlannerSession<K> session, Set<K> emitted) {
+        if (amount.signum() <= 0) throw new IllegalArgumentException("amount");
+        ExactDiagnosticPlanner.checked(amount);
+        int reachableWork = session.reachableWork(graph, target);
+        PreparedGraph<K> prepared = session.defaultPreparation();
+        if (prepared == null) {
+            if (reachableWork > PlannerWork.MAX_REACHABLE_PLANNING_WORK) {
+                return new ExactCraftPlan<>(Map.of(), Map.of(), Map.of(target, amount),
+                        Map.of(target, amount), true);
+            }
+            var deterministicDag = session.requireFullPreparation ? null : session.deterministicOrdinaryDag;
+            if (deterministicDag != null) {
+                return planDeterministicOrdinaryDag(graph, amount, deterministicDag, emitted);
+            }
+            // Exact display needs only the default orientation's normalized graph, without
+            // spending search/orientation retries on a saturating long-path shortage probe.
+            prepared = FixedOrderAllocator.prepareDefaultOrientation(graph, target, session);
+        }
+        if (prepared == null) {
+            return new ExactCraftPlan<>(Map.of(), Map.of(), Map.of(target, amount),
+                    Map.of(target, amount), true);
+        }
+        return new ExactDiagnosticPlanner<>(graph, prepared.byproductSchedule.order(),
+                prepared.patternsByOutput, prepared.suppressedPositiveFeedbackOutputs,
+                prepared.linearContainerBootstrapReserves, emitted)
+                .plan(target, amount, prepared.seedOrdered || !prepared.cutOutputs.isEmpty()
+                        || prepared.contendedOutputCount > 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    static <K> ExactCraftPlan<K> planDeterministicOrdinaryDag(
+            CraftGraph<K> graph,
+            BigInteger amount,
+            PrimaryInputIndex.DeterministicOrdinaryDag<K> dag,
+            Set<K> emitted) {
+        PlanningCancellation.check();
+        Object[] keys = dag.keys;
+        CraftPattern<K>[] patterns = dag.patterns;
+        int[] inputStarts = dag.inputStarts;
+        int[] inputKeyIds = dag.inputKeyIds;
+        int[] topoOrder = dag.topoOrder;
+        boolean hasSimpleCatalysts = dag.hasSimpleCatalysts();
+        int n = keys.length;
+        BigInteger[] need = new BigInteger[n];
+        need[0] = amount;
+
+        boolean hasEmitted = emitted != null && !emitted.isEmpty();
+        Map<CraftPattern<K>, BigInteger> fired = new IdentityHashMap<>();
+        Map<K, BigInteger> used = new HashMap<>();
+        Map<K, BigInteger> missing = new HashMap<>();
+        Map<K, BigInteger> gross = new HashMap<>();
+
+        for (int step = 0; step < n; step++) {
+            if ((step & 255) == 0 && step > 0) PlanningCancellation.check();
+            int i = topoOrder == null ? step : topoOrder[step];
+            BigInteger requested = need[i];
+            if (requested == null || requested.signum() == 0) continue;
+            K key = (K) keys[i];
+            gross.put(key, requested);
+            BigInteger remaining = requested;
+            BigInteger available = graph.exactStock(key);
+            long reserved = graph.seedOnlyStock(key);
+            if (reserved > 0) available = available.subtract(BigInteger.valueOf(reserved)).max(BigInteger.ZERO);
+            BigInteger fromStock = (hasEmitted && emitted.contains(key)) ? remaining : remaining.min(available);
+            if (fromStock.signum() > 0) {
+                used.put(key, fromStock);
+                remaining = remaining.subtract(fromStock);
+            }
+            if (remaining.signum() == 0) continue;
+            CraftPattern<K> pattern = i < patterns.length ? patterns[i] : null;
+            if (pattern == null) {
+                missing.put(key, remaining);
+                continue;
+            }
+            BigInteger times = ExactDiagnosticPlanner.checked(
+                    ExactDiagnosticPlanner.ceilDiv(remaining, pattern.exactOutputAmount()));
+            fired.put(pattern, times);
+            List<CraftInput<K>> inputs = pattern.inputs();
+            int inStart = inputStarts[i];
+            for (int s = 0, sLen = inputs.size(); s < sLen; s++) {
+                if ((s & 4095) == 0 && s > 0) PlanningCancellation.check();
+                CraftInput<K> input = inputs.get(s);
+                int inId = inputKeyIds[inStart + s];
+                BigInteger prev = need[inId];
+                if (hasSimpleCatalysts && input.returned()) {
+                    BigInteger req = ExactDiagnosticPlanner.checked(input.exactAmount());
+                    need[inId] = prev == null ? req : prev.max(req);
+                } else {
+                    BigInteger req = ExactDiagnosticPlanner.checked(input.exactAmount().multiply(times));
+                    need[inId] = prev == null ? req : ExactDiagnosticPlanner.checked(prev.add(req));
+                }
+            }
+        }
+        return new ExactCraftPlan<>(fired, used, missing, gross, false);
+    }
 
     ExactDiagnosticPlanner(CraftGraph<K> graph, List<K> order,
             Map<K, List<CraftPattern<K>>> patterns,

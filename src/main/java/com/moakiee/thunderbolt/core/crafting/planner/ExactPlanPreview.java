@@ -25,13 +25,28 @@ final class ExactPlanPreview {
         if (wide(plan.grossDemand()) || wide(plan.usedStock()) || wide(plan.missing())) {
             return true;
         }
+        // With non-negative counts, the sum across all products bounds every per-key
+        // total. Most ordinary plans are far below the ceiling and need no output map.
+        long total = 0;
+        for (var entry : plan.firings().entrySet()) {
+            long times = entry.getValue();
+            var pattern = entry.getKey();
+            if (Sat.isSaturated(times)) return true;
+            if (times < 0) return needsExactSigned(plan);
+            if (!pattern.isOrdinaryBounded() || !pattern.byproducts().isEmpty()) return needsExactByKey(plan);
+            total = Sat.add(total, Sat.mul(times, pattern.outputAmount()));
+            if (Sat.isSaturated(total)) return needsExactByKey(plan);
+        }
+        return false;
+    }
+
+    private static <K> boolean needsExactByKey(CraftPlan<K> plan) {
         // Check all counts before an early output-saturation return. Signed external plans
         // can cancel an earlier output and must retain the exact arithmetic fallback.
         for (long count : plan.firings().values()) {
             if (Sat.isSaturated(count)) return true;
             if (count < 0) return needsExactSigned(plan);
         }
-        if (plan.firings().isEmpty()) return false;
         var produced = new Object2LongOpenHashMap<K>(Math.min(16, plan.firings().size()));
         for (var entry : plan.firings().entrySet()) {
             long times = entry.getValue();

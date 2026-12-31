@@ -2,7 +2,7 @@ package com.moakiee.thunderbolt.core.crafting.planner;
 
 import static com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.lookupId;
 
-import com.moakiee.thunderbolt.core.crafting.planner.CraftPlannerV2.FeedbackSeedBootstrap;
+import com.moakiee.thunderbolt.core.crafting.planner.FixedOrderAllocator.FeedbackSeedBootstrap;
 import com.moakiee.thunderbolt.core.crafting.planner.PreparedGraph.IndexedLongMap;
 
 import java.util.Arrays;

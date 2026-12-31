@@ -24,7 +24,7 @@ public final class V3BigTemplate {
         if (amount.signum() <= 0 || amount.bitLength() <= 63
                 || graph.outputKeys().size() <= V3MaterialSearch.MAX_GRAPH_WORK
                 || !V3LargeFrontier.admits(graph, target, 1)) return Optional.empty();
-        int limit = Math.min(CraftPlannerV2.bigTemplateSearchBudget(), CraftPlannerV2.DEFAULT_SEARCH_WORK_BUDGET);
+        int limit = Math.min(PlannerWork.bigTemplateSearchBudget(), PlannerWork.DEFAULT_SEARCH_WORK_BUDGET);
         var budget = new CraftPlannerV3.Budget(Math.min(262_144, limit));
         // The bounded frontier is the first solver for a large closure. Interrupting its
         // replay on a private timer forces a much larger full-closure diagnostic on cold JVMs.
@@ -63,18 +63,8 @@ public final class V3BigTemplate {
         return plan;
     }
 
-    /** A physical order may borrow a startup reserve but may not consume it as ordinary stock. */
+    /** Compatibility entry point for the shared exact-order reserve check. */
     public static <K> Map<K, BigInteger> seedShortages(CraftGraph<K> graph, Map<K, BigInteger> delta) {
-        if (graph.seedOnlyKeys().isEmpty()) return Map.of();
-        var missing = new HashMap<K, BigInteger>();
-        for (K key : graph.seedOnlyKeys()) {
-            PlanningCancellation.check();
-            var change = delta.get(key);
-            if (change == null || change.signum() >= 0) continue;
-            var ordinary = graph.exactStock(key).subtract(BigInteger.valueOf(graph.seedOnlyStock(key)));
-            var shortfall = change.negate().subtract(ordinary.max(BigInteger.ZERO));
-            if (shortfall.signum() > 0) missing.put(key, shortfall);
-        }
-        return Map.copyOf(missing);
+        return ExactBigTemplates.seedShortages(graph, delta);
     }
 }

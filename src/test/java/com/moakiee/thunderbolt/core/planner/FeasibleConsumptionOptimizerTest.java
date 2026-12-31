@@ -1820,7 +1820,7 @@ class FeasibleConsumptionOptimizerTest {
 
     private static CraftPlan<String> baseline(CraftGraph<String> graph, String target, long amount) {
         var session = new CraftPlannerV2.PlanningSession<String>();
-        session.optimizeFeasible = false;
+        session.state.optimizeFeasible = false;
         return CraftPlannerV2.planDetailed(graph, target, amount, session).plan();
     }
 

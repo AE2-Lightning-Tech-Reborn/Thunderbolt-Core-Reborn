@@ -190,12 +190,12 @@ class FrameConstructionReuseTest {
         private final Method frameFor;
 
         private Fixture(CraftGraph<String> graph) throws Exception {
-            Class<?> plannerClass = CraftPlannerV2.class;
-            Class<?> diagnosticsClass = Class.forName(plannerClass.getName() + "$DiagnosticsCollector");
+            Class<?> plannerClass = FixedOrderAllocator.class;
+            Class<?> diagnosticsClass = Class.forName(PlannerWork.class.getName() + "$DiagnosticsCollector");
             var diagnosticsCtor = diagnosticsClass.getDeclaredConstructor(
-                    int.class, int.class, CraftPlannerV2.PlanningSession.class);
+                    int.class, int.class, PlannerSession.class);
             diagnosticsCtor.setAccessible(true);
-            var diagnostics = diagnosticsCtor.newInstance(1, 1, new CraftPlannerV2.PlanningSession<String>());
+            var diagnostics = diagnosticsCtor.newInstance(1, 1, new PlannerSession<String>());
             var plannerCtor = Arrays.stream(plannerClass.getDeclaredConstructors())
                     .filter(ctor -> ctor.getParameterTypes()[0] == CraftGraph.class).findFirst().orElseThrow();
             plannerCtor.setAccessible(true);
@@ -237,13 +237,13 @@ class FrameConstructionReuseTest {
 
         @SuppressWarnings("unchecked")
         private <T> T field(String name) throws Exception {
-            Field field = CraftPlannerV2.class.getDeclaredField(name);
+            Field field = FixedOrderAllocator.class.getDeclaredField(name);
             field.setAccessible(true);
             return (T) field.get(planner);
         }
 
         private void setField(String name, Object value) throws Exception {
-            Field field = CraftPlannerV2.class.getDeclaredField(name);
+            Field field = FixedOrderAllocator.class.getDeclaredField(name);
             field.setAccessible(true);
             field.set(planner, value);
         }
