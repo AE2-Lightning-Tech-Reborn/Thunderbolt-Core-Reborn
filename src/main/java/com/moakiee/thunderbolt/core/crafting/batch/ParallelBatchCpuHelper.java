@@ -350,7 +350,9 @@ public final class ParallelBatchCpuHelper {
             }
         }
         result.remainingCopies -= returnedCopies;
-        if (result.remainingCopies == 0 && !result.sharedDispatched) result.reinjectShared(inv);
+        if (result.remainingCopies == 0 && !result.sharedDispatched && result.hasSharedInputs()) {
+            result.reinjectShared(inv);
+        }
     }
 
     public static void registerExpectedOutputs(BatchJobView job, IPatternDetails details,
@@ -438,7 +440,7 @@ public final class ParallelBatchCpuHelper {
         var slice = new KeyCounter[result.scaledInputs.length];
         for (int slot = 0; slot < slice.length; slot++) {
             slice[slot] = new KeyCounter();
-            slice[slot].addAll(result.sharedPerBatch[slot]);
+            if (result.hasSharedInputs()) slice[slot].addAll(result.sharedPerBatch[slot]);
             addScaled(slice[slot], result.scalablePerCopy[slot], Math.max(0, sliceCount));
         }
         return slice;
@@ -454,7 +456,7 @@ public final class ParallelBatchCpuHelper {
                     result.scaledInputs[slot].remove(entry.getKey(), amount);
                 }
             }
-            if (!result.sharedDispatched) {
+            if (result.hasSharedInputs() && !result.sharedDispatched) {
                 for (var entry : result.sharedPerBatch[slot]) {
                     result.scaledInputs[slot].remove(entry.getKey(), entry.getLongValue());
                 }
@@ -472,6 +474,7 @@ public final class ParallelBatchCpuHelper {
         final boolean[] sharedInputs;
         final KeyCounter[] scalablePerCopy;
         final KeyCounter[] sharedPerBatch;
+        private final boolean hasSharedInputs;
         @Nullable
         final List<RemainderSpec> remainders;
         long remainingCopies;
@@ -494,6 +497,7 @@ public final class ParallelBatchCpuHelper {
                             .add(keys[slot], units[slot]);
                 }
             }
+            this.hasSharedInputs = hasAnySharedInput(sharedPerBatch);
             this.remainders = null;
             this.remainingCopies = actualCopies;
         }
@@ -523,13 +527,20 @@ public final class ParallelBatchCpuHelper {
             this.sharedInputs = new boolean[scaledInputs.length];
             this.scalablePerCopy = scalablePerCopy;
             this.sharedPerBatch = sharedPerBatch;
+            this.hasSharedInputs = hasAnySharedInput(sharedPerBatch);
             this.remainders = remainders;
             this.remainingCopies = actualCopies;
         }
 
         public boolean hasSharedInputs() {
-            for (var counter : sharedPerBatch) {
-                if (counter.iterator().hasNext()) return true;
+            return hasSharedInputs;
+        }
+
+        // Per-copy and shared templates are owned by this result and never debited.
+        // Only the scaled counters change as providers accept or return copies.
+        private static boolean hasAnySharedInput(KeyCounter[] shared) {
+            for (var counter : shared) {
+                if (!counter.isEmpty()) return true;
             }
             return false;
         }
