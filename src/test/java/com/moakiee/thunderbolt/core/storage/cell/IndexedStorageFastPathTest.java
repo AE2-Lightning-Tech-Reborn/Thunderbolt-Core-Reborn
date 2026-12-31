@@ -961,4 +961,107 @@ class IndexedStorageFastPathTest {
         assertTrue(tracker.hasCurrentUnits());
         assertEquals(0, tracker.getUsedBytes());
     }
+
+    @Test
+    void reentrantIdReuseDuringKeyEncodingNeverPublishesOldKeyWithNewAmount() {
+        var iron = AEItemKey.of(Items.IRON_INGOT);
+        var gold = AEItemKey.of(Items.GOLD_INGOT);
+        var diamond = AEItemKey.of(Items.DIAMOND);
+        var ops = registries().createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE);
+
+        for (boolean incremental : new boolean[]{false, true}) {
+            var store = new IndexedStorage();
+            CompoundTag baseRoot = null;
+            if (incremental) {
+                store.insert(diamond, 5, Actionable.MODULATE);
+                baseRoot = store.persist(null, registries());
+            }
+            store.insert(iron, 3, Actionable.MODULATE);
+            var firstRoot = store.persist(baseRoot, (key, lookup) -> {
+                if (key.equals(iron)) {
+                    store.extract(iron, 3, Actionable.MODULATE);
+                    store.insert(gold, 9, Actionable.MODULATE);
+                }
+                return (CompoundTag) AEKey.CODEC.encodeStart(ops, key).getOrThrow();
+            }, registries());
+
+            assertEquals(0, store.getAmount(iron));
+            assertEquals(9, store.getAmount(gold));
+            assertTrue(store.needsPersist(), "reentrant mutation during encoding must keep storage dirty");
+
+            var afterFirst = new IndexedStorage();
+            afterFirst.load(firstRoot, registries());
+            assertEquals(0, afterFirst.getAmount(iron), "stale iron key must never be paired with gold amount");
+            if (incremental) {
+                assertEquals(5, afterFirst.getAmount(diamond));
+            }
+
+            var retried = store.persist(firstRoot, registries());
+            assertFalse(store.needsPersist());
+            var loaded = new IndexedStorage();
+            loaded.load(retried, registries());
+            assertEquals(0, loaded.getAmount(iron));
+            assertEquals(9, loaded.getAmount(gold));
+            if (incremental) {
+                assertEquals(5, loaded.getAmount(diamond));
+            }
+        }
+    }
+
+    @Test
+    void recursivePersistDuringKeyEncodingIsDeferredWithoutCorruptingDirtyState() {
+        var iron = AEItemKey.of(Items.IRON_INGOT);
+        var gold = AEItemKey.of(Items.GOLD_INGOT);
+        var ops = registries().createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE);
+
+        var store = new IndexedStorage();
+        store.insert(iron, 3, Actionable.MODULATE);
+        store.insert(gold, 7, Actionable.MODULATE);
+        int[] recursiveCalls = {0};
+        var root = store.persist(null, (key, lookup) -> {
+            if (key.equals(iron) && recursiveCalls[0]++ == 0) {
+                var inner = store.persist(null, registries());
+                assertNotNull(inner);
+            }
+            return (CompoundTag) AEKey.CODEC.encodeStart(ops, key).getOrThrow();
+        }, registries());
+
+        assertEquals(1, recursiveCalls[0]);
+        assertTrue(store.needsPersist(), "deferred recursive persist must keep storage dirty for follow-up save");
+        var retried = store.persist(root, registries());
+        assertFalse(store.needsPersist());
+        var loaded = new IndexedStorage();
+        loaded.load(retried, registries());
+        assertEquals(3, loaded.getAmount(iron));
+        assertEquals(7, loaded.getAmount(gold));
+    }
+
+    @Test
+    void encodingExceptionAfterReentrantMutationResetsGuardAndAllowsCleanRetry() {
+        var iron = AEItemKey.of(Items.IRON_INGOT);
+        var gold = AEItemKey.of(Items.GOLD_INGOT);
+        var copper = AEItemKey.of(Items.COPPER_INGOT);
+        var ops = registries().createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE);
+
+        var store = new IndexedStorage();
+        store.insert(copper, 4, Actionable.MODULATE);
+        store.insert(iron, 3, Actionable.MODULATE);
+        assertThrows(IllegalStateException.class, () -> store.persist(null, (key, lookup) -> {
+            if (key.equals(iron)) {
+                store.extract(iron, 3, Actionable.MODULATE);
+                store.insert(gold, 9, Actionable.MODULATE);
+                throw new IllegalStateException("encoder failed after reentrant mutation");
+            }
+            return (CompoundTag) AEKey.CODEC.encodeStart(ops, key).getOrThrow();
+        }, registries()));
+
+        assertTrue(store.needsPersist());
+        var retried = store.persist(null, registries());
+        assertFalse(store.needsPersist());
+        var loaded = new IndexedStorage();
+        loaded.load(retried, registries());
+        assertEquals(4, loaded.getAmount(copper));
+        assertEquals(0, loaded.getAmount(iron));
+        assertEquals(9, loaded.getAmount(gold));
+    }
 }

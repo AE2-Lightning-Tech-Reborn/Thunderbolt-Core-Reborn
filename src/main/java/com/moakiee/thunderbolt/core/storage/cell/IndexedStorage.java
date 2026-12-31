@@ -300,6 +300,8 @@ public final class IndexedStorage {
     private boolean needsPersist;
     private boolean needsCompact;
     private boolean hasUnencodedKeys;
+    private boolean persisting;
+    private boolean reentrantPersistRequested;
     private long modCount;
 
     // Per-AEKeyType aggregates — identity-indexed slots, maintained incrementally.
@@ -581,74 +583,122 @@ public final class IndexedStorage {
     }
 
     public CompoundTag persist(@Nullable CompoundTag lastRoot, KeySerializer keySerializer, HolderLookup.Provider registries) {
-        // Encoding calls external codecs and can fail. Prepare all new keys before mutating the
-        // previous payload, consuming dirty flags or renumbering ids. A retry can reuse successful
-        // encodings. Amount-only saves still make a single pass over their dirty ids.
-        if (hasUnencodedKeys) {
-            for (int i = 0; i < dirtyCount; i++) {
-                int id = dirtyQueue[i];
-                if (idToKey[id] != null && serializedKey[id] == null) {
-                    serializedKey[id] = java.util.Objects.requireNonNull(
-                            keySerializer.toTag(idToKey[id], registries), "Missing serialized cell key");
+        if (persisting) {
+            reentrantPersistRequested = true;
+            needsPersist = true;
+            return lastRoot != null ? lastRoot : emptyPersistRoot();
+        }
+        persisting = true;
+        reentrantPersistRequested = false;
+        try {
+            // Encoding calls external codecs and can fail or mutate this storage reentrantly.
+            // Prepare all new keys in locals and verify slot/key/modCount before publishing,
+            // so a reused ID can never receive a stale key tag and retries reuse valid work.
+            // Amount-only saves skip this block completely and keep their single dirty-queue pass.
+            if (hasUnencodedKeys) {
+                long startModCount = modCount;
+                boolean aborted = false;
+                int count = dirtyCount;
+                for (int i = 0; i < count; i++) {
+                    int id = dirtyQueue[i];
+                    if (id < 0 || id >= nextId) continue;
+                    var key = idToKey[id];
+                    if (key == null || serializedKey[id] != null) continue;
+                    long beforeMod = modCount;
+                    var encoded = java.util.Objects.requireNonNull(
+                            keySerializer.toTag(key, registries), "Missing serialized cell key");
+                    if (modCount != beforeMod || id >= nextId || idToKey[id] != key) {
+                        aborted = true;
+                        break;
+                    }
+                    if (serializedKey[id] == null) {
+                        serializedKey[id] = encoded;
+                    }
                 }
-            }
-            hasUnencodedKeys = false;
-        }
-        if (needsCompact) {
-            compact();
-            lastRoot = null;
-        }
-        if (lastRoot == null) {
-            return persistFull();
-        }
-
-        ListTag keys = lastRoot.getList("keys", Tag.TAG_COMPOUND);
-        CompoundTag wide = arbitraryPrecision ? lastRoot.getCompound("bigAmounts") : null;
-        long[] pLo = lastRoot.getLongArray("lo");
-        long[] pHi = lastRoot.getLongArray("hi");
-
-        int tagLen = alignPow2(nextId);
-        if (pLo.length < nextId || pHi.length < nextId) {
-            pLo = Arrays.copyOf(pLo, tagLen);
-            pHi = Arrays.copyOf(pHi, tagLen);
-            lastRoot.put("lo", new LongArrayTag(pLo));
-            lastRoot.put("hi", new LongArrayTag(pHi));
-        }
-        for (int i = 0; i < dirtyCount; i++) {
-            int id = dirtyQueue[i];
-            inQueue[id] = false;
-
-            if (isStructDirty[id]) {
-                writeSnapshot.keysChanged();
-                isStructDirty[id] = false;
-                if (idToKey[id] != null) {
-                    putKeyEntry(keys, id, keyEntry(id));
-                } else {
-                    putKeyEntry(keys, id, new CompoundTag());
+                if (aborted || modCount != startModCount) {
+                    hasUnencodedKeys = true;
+                    needsPersist = true;
+                    return lastRoot != null ? lastRoot : emptyPersistRoot();
                 }
+                hasUnencodedKeys = false;
             }
+            if (needsCompact) {
+                compact();
+                lastRoot = null;
+            }
+            CompoundTag result;
+            if (lastRoot == null) {
+                result = persistFull();
+            } else {
+                ListTag keys = lastRoot.getList("keys", Tag.TAG_COMPOUND);
+                CompoundTag wide = arbitraryPrecision ? lastRoot.getCompound("bigAmounts") : null;
+                long[] pLo = lastRoot.getLongArray("lo");
+                long[] pHi = lastRoot.getLongArray("hi");
 
-            pLo[id] = lo[id];
-            if (pHi[id] != hi[id]) {
-                writeSnapshot.highChanged();
-            }
-            pHi[id] = hi[id];
-            if (wide != null && (!wideAmounts.isEmpty() || !wide.isEmpty())) {
-                var amount = idToKey[id] == null ? null : wideAmounts.get(idToKey[id]);
-                String index = Integer.toString(id);
-                if (amount != null) wide.putByteArray(index, amount.toByteArray());
-                else wide.remove(index);
-            }
-        }
-        dirtyCount = 0;
+                int tagLen = alignPow2(nextId);
+                if (pLo.length < nextId || pHi.length < nextId) {
+                    pLo = Arrays.copyOf(pLo, tagLen);
+                    pHi = Arrays.copyOf(pHi, tagLen);
+                    lastRoot.put("lo", new LongArrayTag(pLo));
+                    lastRoot.put("hi", new LongArrayTag(pHi));
+                }
+                for (int i = 0; i < dirtyCount; i++) {
+                    int id = dirtyQueue[i];
+                    inQueue[id] = false;
 
-        lastRoot.putInt("totalTypes", totalTypes);
-        needsPersist = false;
-        if (wide != null) {
-            lastRoot.putBoolean("arbitraryPrecision", true);
-            lastRoot.put("bigAmounts", wide);
+                    if (isStructDirty[id]) {
+                        writeSnapshot.keysChanged();
+                        isStructDirty[id] = false;
+                        if (idToKey[id] != null) {
+                            putKeyEntry(keys, id, keyEntry(id));
+                        } else {
+                            putKeyEntry(keys, id, new CompoundTag());
+                        }
+                    }
+
+                    pLo[id] = lo[id];
+                    if (pHi[id] != hi[id]) {
+                        writeSnapshot.highChanged();
+                    }
+                    pHi[id] = hi[id];
+                    if (wide != null && (!wideAmounts.isEmpty() || !wide.isEmpty())) {
+                        var amount = idToKey[id] == null ? null : wideAmounts.get(idToKey[id]);
+                        String index = Integer.toString(id);
+                        if (amount != null) wide.putByteArray(index, amount.toByteArray());
+                        else wide.remove(index);
+                    }
+                }
+                dirtyCount = 0;
+
+                lastRoot.putInt("totalTypes", totalTypes);
+                needsPersist = false;
+                if (wide != null) {
+                    lastRoot.putBoolean("arbitraryPrecision", true);
+                    lastRoot.put("bigAmounts", wide);
+                }
+                result = lastRoot;
+            }
+            if (reentrantPersistRequested) {
+                needsPersist = true;
+            }
+            return result;
+        } finally {
+            persisting = false;
+            reentrantPersistRequested = false;
         }
-        return lastRoot;
+    }
+
+    private CompoundTag emptyPersistRoot() {
+        CompoundTag root = new CompoundTag();
+        root.put("keys", new ListTag());
+        root.put("lo", new LongArrayTag(new long[0]));
+        root.put("hi", new LongArrayTag(new long[0]));
+        root.putInt("totalTypes", 0);
+        if (arbitraryPrecision) {
+            root.putBoolean("arbitraryPrecision", true);
+            root.put("bigAmounts", new CompoundTag());
+        }
+        return root;
     }
 
     private static void putKeyEntry(ListTag keys, int id, CompoundTag entry) {

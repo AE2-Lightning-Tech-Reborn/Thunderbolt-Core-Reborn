@@ -120,12 +120,15 @@ public final class IndexedCellStorageSavedData extends SavedData {
     }
 
     private CompoundTag encode(CompoundTag tag, HolderLookup.Provider registries, boolean snapshot) {
+        boolean stillDirty = false;
         for (var entry : storageCache.entrySet()) {
             if (entry.getValue().needsPersist()) {
                 cells.put(entry.getKey(), entry.getValue().persist(cells.get(entry.getKey()), registries));
                 writeSnapshots.remove(entry.getKey());
+                if (entry.getValue().needsPersist()) stillDirty = true;
             }
         }
+        if (stillDirty) setDirty();
         var storesTag = new CompoundTag();
         for (var entry : cells.entrySet()) {
             var typeTag = storesTag.getCompound(entry.getKey().type().toString());
